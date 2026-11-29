@@ -1,0 +1,11 @@
+# 004 珠颈斑鸠（Spilopelia chinensis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 004
+name 珠颈斑鸠
+latin Spilopelia chinensis
+mnemonic 咕—咕—咕
+s 0.22 0.4 0 1 0 0.035 0.25 0 0 0 0 | 0:490 0.5:445 1:430
+s 0.3 0.42 0 1 0 0.04 0.3 0 0 0 0 | 0:425 0.5:405 1:395
+g 0 0 1 | 0.16 0.14
+g 0 1 | 0.22

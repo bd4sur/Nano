@@ -108,6 +108,19 @@ static uint8_t  s_volume = 64;                                 // 播放音量�
 static int32_t  s_volume_init = 0;                             // 是否已从主音量取过初值
 static int32_t  s_audio_on = 0;                                // audio_out 是否已 init（对账 close）
 
+// ---- PCM 源模式（供 App 侧"先合成、再播放"，见 am_native_Music.h 的说明）----
+//   与文件模式（s_dec）互斥：pcm_open 会先清理文件模式，Music.open 会先退出 pcm 模式。
+static int16_t *s_src = NULL;        // 合成好的 PCM（int16 单声道），由 App 逐块写入
+static uint32_t s_src_total = 0;     // 总采样数
+static uint32_t s_src_pos = 0;       // 已送出（正在播）的采样数
+static uint32_t s_src_rate = 0;      // 采样率
+static int32_t  s_src_mode = 0;      // 1 = PCM 源模式生效
+static int32_t  s_src_playing = 0;   // 1 = 正在播（pcm_play 之后）
+static int32_t  s_src_silent = 0;    // 1 = 无音频设备（静音走带）
+static int32_t  s_src_eof = 0;       // 已播到尾部
+static uint64_t s_src_clock_ms = 0;  // 静音走带的下一块应播放时刻
+#define MUSIC_SRC_PUMP_BLOCKS (4)
+
 // 时钟来源：**解释器运行时的 now_ms**（宿主注入），而不是平台墙钟。
 //   · 与 (System.timestamp) 同一时基，App 侧算出来的时间与引擎内部推进一致；
 //   · 回归台可以注入虚拟时钟，于是"静音走带"的进度推进也是可复现的；
@@ -145,6 +158,33 @@ static bool music_pop_number(am_process_t *proc, double *out) {
     if (am_value_is_int(v))   { *out = (double)am_value_to_int(v);   return true; }
     if (am_value_is_uint(v))  { *out = (double)am_value_to_uint(v);  return true; }
     return false;
+}
+
+static bool music_pop_int(am_process_t *proc, int32_t *out) {
+    double f = 0.0;
+    if (!music_pop_number(proc, &f)) return false;
+    if (isnan(f)) return false;
+    if (f > 2147483647.0)  f = 2147483647.0;
+    if (f < -2147483648.0) f = -2147483648.0;
+    *out = (int32_t)f;
+    return true;
+}
+
+// 弹出一个**列表**对象（不复制，仅返回对象指针；模式同 am_native_Gfx.c）
+static bool music_pop_list(am_process_t *proc, am_list_t **out) {
+    am_value_t v = am_process_pop_operand(proc);
+    if (v == (am_value_t)UINTPTR_MAX) return false;
+    if (!am_value_is_handle(v)) return false;
+    {
+        am_handle_t hd = am_value_to_handle(v);
+        am_value_t obj_val = am_heap_get(proc->vm_alloc, proc->heap_alloc, proc->heap, hd);
+        am_object_t *obj;
+        if (!am_value_is_ptr(obj_val)) return false;
+        obj = am_value_to_ptr(obj_val);
+        if (obj->type != AM_OBJECT_TYPE_LIST) return false;
+        *out = (am_list_t *)obj;
+        return true;
+    }
 }
 
 // 从操作数栈弹出一个字符串对象（模式同 am_native_Fs.c）
@@ -556,6 +596,89 @@ static void music_advance_clock(uint32_t samples) {
     s_dec->clock_ms += ms;
 }
 
+// ===========================================================================
+// PCM 源模式：App 合成好样本 -> 本库按设备节奏流式播出
+//
+// 为什么放在音乐库里而不是另起一个库：播放这件事（audio_out 的空槽判定/背压、
+// 无设备时的静音走带、音量、暂停、进度）这里已经有一整套，且已被音乐盒 App 验证过；
+// 另起一个库等于把同一套东西抄一遍（见 am_native_Music.h 的设计说明）。
+// ===========================================================================
+
+static void music_src_release(void) {
+    if (s_src != NULL) { free(s_src); s_src = NULL; }
+    s_src_total = 0;
+    s_src_pos = 0;
+    s_src_rate = 0;
+    s_src_mode = 0;
+    s_src_playing = 0;
+    s_src_silent = 0;
+    s_src_eof = 0;
+}
+
+// 送一块到设备（或静音走带时直接丢弃）。返回 1=已推进 / 0=播完 / -1=投放失败
+static int32_t music_src_block(void) {
+    int16_t *pcm = s_pcm[s_fill];
+    uint32_t left = s_src_total - s_src_pos;
+    uint32_t n = (left > MUSIC_PCM_BLOCK) ? MUSIC_PCM_BLOCK : left;
+
+    if (n == 0) return 0;
+    if (pcm == NULL) return -1;
+    memcpy(pcm, s_src + s_src_pos, (size_t)n * sizeof(int16_t));
+    s_src_pos += n;
+
+    if (s_src_silent) {
+        uint64_t ms = (s_src_rate > 0) ? ((uint64_t)n * 1000u / s_src_rate) : 0u;
+        if (ms == 0) ms = 1;
+        s_src_clock_ms += ms;
+        return 1;
+    }
+    if (audio_out_enqueue(pcm, n) == 0) {
+        s_fill ^= 1;
+        return 1;
+    }
+    return -1;
+}
+
+// (Music.pump) 的 PCM 分支。语义与文件模式一致：0 正常 / 1 播完 / 2 未播放。
+static int32_t music_src_pump(void) {
+    int32_t i;
+    if (!s_src_mode) return MUSIC_PUMP_IDLE;
+    if (!s_src_playing) return MUSIC_PUMP_IDLE;
+    if (s_src_eof) return MUSIC_PUMP_EOF;
+
+    if (s_src_silent) {
+        // 静音走带：按墙钟追帧（一块 186ms，一拍 33ms，故一拍可能要追多块）
+        uint64_t now = music_now_ms();
+        for (i = 0; i < MUSIC_SRC_PUMP_BLOCKS; i++) {
+            int32_t rc;
+            if (now < s_src_clock_ms) return MUSIC_PUMP_OK;
+            rc = music_src_block();
+            if (rc == 0) { s_src_eof = 1; return MUSIC_PUMP_EOF; }
+            if (rc < 0) return MUSIC_PUMP_ERROR;
+        }
+        return MUSIC_PUMP_OK;
+    }
+
+    for (i = 0; i < MUSIC_SRC_PUMP_BLOCKS; i++) {
+        int32_t rc;
+        if (!audio_out_queue_free()) return MUSIC_PUMP_OK;
+        rc = music_src_block();
+        if (rc == 0) { s_src_eof = 1; return MUSIC_PUMP_EOF; }
+        if (rc < 0) return MUSIC_PUMP_ERROR;
+    }
+    return MUSIC_PUMP_OK;
+}
+
+static uint32_t music_src_duration_ms(void) {
+    if (s_src_rate == 0) return 0;
+    return (uint32_t)((uint64_t)s_src_total * 1000u / s_src_rate);
+}
+
+static uint32_t music_src_elapsed_ms(void) {
+    if (s_src_rate == 0) return 0;
+    return (uint32_t)((uint64_t)s_src_pos * 1000u / s_src_rate);
+}
+
 // 解码一块并投入扬声器队列（无音频设备时丢弃，按墙钟推进）。
 // 返回 1=已推进 / 0=EOF（无更多数据）/ -1=投放失败
 static int32_t music_pump_block(void) {
@@ -775,18 +898,21 @@ int32_t am_native_Music_open(am_runtime_t *rt, am_process_t *proc) {
 
     s_rt = rt;   // 记录运行时（引擎内部的时间基准取自 am_runtime_now_ms）
     if (!music_pop_wstring(proc, &ws)) return -1;
+    music_src_release();          // 切回文件模式前先释放合成缓冲
     if (am_native_fs_resolve(ws, path)) ok = music_start_track(path);
     return music_push_bool(proc, ok);
 }
 
 int32_t am_native_Music_close(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
+    music_src_release();
     music_player_cleanup();
     return music_push_bool(proc, true);
 }
 
 int32_t am_native_Music_pump(am_runtime_t *rt, am_process_t *proc) {
     s_rt = rt;
+    if (s_src_mode) return music_push_number(proc, music_src_pump());
     if (s_dec == NULL) return music_push_number(proc, MUSIC_PUMP_IDLE);
     if (!s_dec->playing) return music_push_number(proc, MUSIC_PUMP_IDLE);
     if (s_dec->eof) return music_push_number(proc, MUSIC_PUMP_EOF);
@@ -816,6 +942,12 @@ int32_t am_native_Music_pump(am_runtime_t *rt, am_process_t *proc) {
 
 int32_t am_native_Music_play(am_runtime_t *rt, am_process_t *proc) {
     s_rt = rt;
+    if (s_src_mode) {
+        if (!s_src_playing) s_src_clock_ms = music_now_ms();
+        s_src_playing = 1;
+        s_src_eof = 0;
+        return music_push_bool(proc, true);
+    }
     if (s_dec != NULL) {
         if (!s_dec->playing) s_dec->clock_ms = music_now_ms(); // 恢复：重置静音走带基准
         s_dec->playing = 1;
@@ -826,6 +958,10 @@ int32_t am_native_Music_play(am_runtime_t *rt, am_process_t *proc) {
 
 int32_t am_native_Music_pause(am_runtime_t *rt, am_process_t *proc) {
     s_rt = rt;
+    if (s_src_mode) {
+        s_src_playing = 0;
+        return music_push_bool(proc, true);
+    }
     if (s_dec != NULL) {
         s_dec->playing = 0;
         if (!s_dec->silent) audio_out_stop(); // 清空已排队的块（暂停 = 立即静音）
@@ -852,6 +988,7 @@ int32_t am_native_Music_toggle(am_runtime_t *rt, am_process_t *proc) {
 
 int32_t am_native_Music_is_playing(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
+    if (s_src_mode) return music_push_bool(proc, s_src_playing != 0);
     return music_push_bool(proc, s_dec != NULL && s_dec->playing != 0);
 }
 
@@ -861,6 +998,17 @@ int32_t am_native_Music_seek(am_runtime_t *rt, am_process_t *proc) {
 
     s_rt = rt;
     if (!music_pop_number(proc, &ratio)) return -1;
+    if (s_src_mode) {          // PCM 模式：定位到比例位置（App 一般只用 0）
+        if (ratio != ratio) ratio = 0.0;
+        if (ratio < 0.0) ratio = 0.0;
+        if (ratio > 1.0) ratio = 1.0;
+        s_src_pos = (uint32_t)((double)s_src_total * ratio);
+        if (s_src_pos >= s_src_total) s_src_pos = s_src_total;
+        s_src_eof = (s_src_pos >= s_src_total);
+        if (s_audio_on) audio_out_stop();
+        s_src_clock_ms = music_now_ms();
+        return music_push_bool(proc, true);
+    }
     if (music_seek_ratio(ratio) == 0) {
         if (s_dec != NULL && s_dec->playing && !s_dec->silent) {
             music_pump_block();
@@ -873,16 +1021,21 @@ int32_t am_native_Music_seek(am_runtime_t *rt, am_process_t *proc) {
 
 int32_t am_native_Music_progress(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
+    if (s_src_mode)
+        return music_push_number(proc, (s_src_total > 0)
+                                 ? (double)s_src_pos / (double)s_src_total : 0.0);
     return music_push_number(proc, music_progress());
 }
 
 int32_t am_native_Music_elapsed_ms(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
+    if (s_src_mode) return music_push_number(proc, (double)music_src_elapsed_ms());
     return music_push_number(proc, (double)music_elapsed_ms());
 }
 
 int32_t am_native_Music_duration_ms(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
+    if (s_src_mode) return music_push_number(proc, (double)music_src_duration_ms());
     return music_push_number(proc, (double)music_duration_ms());
 }
 
@@ -890,6 +1043,13 @@ int32_t am_native_Music_info(am_runtime_t *rt, am_process_t *proc) {
     double vals[4];
     (void)rt;
 
+    if (s_src_mode) {
+        vals[0] = (double)s_src_rate;
+        vals[1] = 1.0;      // 单声道
+        vals[2] = 16.0;     // 位深
+        vals[3] = 0.0;      // 码率（未压缩）
+        return music_push_number_list(proc, vals, 4);
+    }
     if (s_dec == NULL) return music_push_null(proc);
     vals[0] = (double)s_dec->sample_rate;
     vals[1] = (double)((s_dec->type == MUSIC_TYPE_WAV) ? s_dec->wav_channels : s_dec->mp3_channels);
@@ -902,6 +1062,7 @@ int32_t am_native_Music_format(am_runtime_t *rt, am_process_t *proc) {
     const char *s;
     (void)rt;
 
+    if (s_src_mode) return music_push_string(proc, "PCM", 3);
     if (s_dec == NULL) return music_push_null(proc);
     s = (s_dec->type == MUSIC_TYPE_WAV) ? "WAV" : "MP3";
     return music_push_string(proc, s, strlen(s));
@@ -926,6 +1087,140 @@ int32_t am_native_Music_set_volume(am_runtime_t *rt, am_process_t *proc) {
     return music_push_number(proc, (double)s_volume);
 }
 
+// ===========================================================================
+// PCM 源模式的原生接口
+// ===========================================================================
+
+// 只分配"喂给设备的乒乓块"（PCM 模式不需要解码用的大 scratch）
+static bool music_alloc_pcm_blocks(void) {
+    for (int32_t i = 0; i < AUDIO_OUT_QUEUE_DEPTH; i++) {
+        if (s_pcm[i] == NULL)
+            s_pcm[i] = (int16_t *)platform_calloc(MUSIC_PCM_BLOCK, sizeof(int16_t));
+        if (s_pcm[i] == NULL) return false;
+    }
+    return true;
+}
+
+// (Music.pcm_open total:Number rate:Number) : Boolean
+// —— 准备一块**空的** total 采样 × 16bit 单声道缓冲，并按 rate 打开扬声器。
+//    之后用 (Music.pcm_write) 逐块填样本，填完 (Music.pcm_play) 从头播放。
+//    重复调用会先释放上一块（幂等）。
+int32_t am_native_Music_pcm_open(am_runtime_t *rt, am_process_t *proc) {
+    double rate_v = 0.0;
+    double total_v = 0.0;
+    uint32_t total = 0;
+    uint32_t rate = 0;
+
+    s_rt = rt;
+    if (!music_pop_number(proc, &rate_v)) return -1;
+    if (!music_pop_number(proc, &total_v)) return -1;
+
+    if (!(total_v > 0.0) || !(rate_v >= 4000.0) || total_v > 6.0e7 || rate_v > 192000.0)
+        return music_push_bool(proc, false);
+    total = (uint32_t)total_v;
+    rate = (uint32_t)rate_v;
+
+    music_src_release();
+    music_player_cleanup();                 // 关掉可能还在跑的文件模式（含 audio_out）
+    if (!music_alloc_pcm_blocks()) return music_push_bool(proc, false);
+
+    s_src = (int16_t *)platform_calloc(total, sizeof(int16_t));
+    if (s_src == NULL) return music_push_bool(proc, false);
+    s_src_total = total;
+    s_src_rate = rate;
+    s_src_pos = 0;
+    s_src_eof = 0;
+    s_src_playing = 0;
+    s_src_mode = 1;
+
+    // 首次播放取主音量作初值（与文件模式同一策略）
+    if (!s_volume_init) {
+        uint8_t master = audio_out_get_master_volume();
+        s_volume = (master > MUSIC_VOL_MAX) ? (uint8_t)MUSIC_VOL_MAX : master;
+        s_volume_init = 1;
+    }
+    if (audio_out_init(rate, s_volume) == 0) {
+        s_audio_on = 1;
+        s_src_silent = 0;
+    }
+    else {
+        s_audio_on = 0;
+        s_src_silent = 1;                   // 无设备：静音走带（进度照常推进）
+    }
+    s_src_clock_ms = music_now_ms();
+    s_fill = 0;
+    return music_push_bool(proc, true);
+}
+
+// (Music.pcm_write offset:Number chunk:List) : Number
+// —— 把 chunk（int16 样本值的列表）写到 offset 处，越界部分丢弃。返回实际写入个数。
+int32_t am_native_Music_pcm_write(am_runtime_t *rt, am_process_t *proc) {
+    am_list_t *chunk = NULL;
+    int32_t off = 0;
+    int32_t n = 0;
+
+    (void)rt;
+    if (!music_pop_list(proc, &chunk)) return -1;
+    if (!music_pop_int(proc, &off)) return -1;
+    if (!s_src_mode || s_src == NULL) return music_push_number(proc, 0.0);
+    if (off < 0 || (uint32_t)off >= s_src_total || chunk == NULL) return music_push_number(proc, 0.0);
+
+    for (size_t i = 0; i < chunk->length; i++) {
+        am_value_t v = chunk->children[i];
+        double d;
+        int32_t s16;
+        uint32_t at = (uint32_t)off + (uint32_t)i;
+        if (at >= s_src_total) break;
+        if (am_value_is_float(v))      d = (double)am_value_to_float(v);
+        else if (am_value_is_int(v))   d = (double)am_value_to_int(v);
+        else if (am_value_is_uint(v))  d = (double)am_value_to_uint(v);
+        else continue;
+        if (d > 32767.0) d = 32767.0;
+        else if (d < -32768.0) d = -32768.0;
+        s16 = (int32_t)(d >= 0.0 ? (d + 0.5) : (d - 0.5));
+        s_src[at] = (int16_t)s16;
+        n++;
+    }
+    return music_push_number(proc, (double)n);
+}
+
+// (Music.pcm_play) : Boolean —— 从 0 开始播放（可重复调用 = 重播）
+int32_t am_native_Music_pcm_play(am_runtime_t *rt, am_process_t *proc) {
+    s_rt = rt;
+    if (!s_src_mode || s_src == NULL) return music_push_bool(proc, false);
+    if (s_audio_on) audio_out_stop();       // 丢掉上一轮还排在设备里没播完的块
+    s_src_pos = 0;
+    s_src_eof = 0;
+    s_src_playing = 1;
+    s_src_clock_ms = music_now_ms();
+    s_fill = 0;
+    return music_push_bool(proc, true);
+}
+
+// (Music.pcm_stop) : Boolean —— 停止并释放合成缓冲（回文件模式）
+int32_t am_native_Music_pcm_stop(am_runtime_t *rt, am_process_t *proc) {
+    (void)rt;
+    if (s_audio_on) {
+        audio_out_stop();
+        audio_out_close();
+        s_audio_on = 0;
+    }
+    music_src_release();
+    return music_push_bool(proc, true);
+}
+
+// (Music.pcm_ready) : Boolean —— PCM 源模式是否就绪（缓冲已分配）
+int32_t am_native_Music_pcm_ready(am_runtime_t *rt, am_process_t *proc) {
+    (void)rt;
+    return music_push_bool(proc, s_src_mode != 0);
+}
+
+// (Music.pcm_filled) : Number —— 已写入的采样数（App 用来算"合成到哪了"）
+int32_t am_native_Music_pcm_filled(am_runtime_t *rt, am_process_t *proc) {
+    (void)rt;
+    return music_push_number(proc, (double)(s_src_mode ? s_src_total : 0));
+}
+
 static const am_native_func_entry_t am_native_Music_funcs[] = {
     { L"list",       am_native_Music_list },
     { L"open",       am_native_Music_open },
@@ -943,6 +1238,12 @@ static const am_native_func_entry_t am_native_Music_funcs[] = {
     { L"format",     am_native_Music_format },
     { L"volume",     am_native_Music_volume },
     { L"set_volume", am_native_Music_set_volume },
+    { L"pcm_open",   am_native_Music_pcm_open },
+    { L"pcm_write",  am_native_Music_pcm_write },
+    { L"pcm_play",   am_native_Music_pcm_play },
+    { L"pcm_stop",   am_native_Music_pcm_stop },
+    { L"pcm_ready",  am_native_Music_pcm_ready },
+    { L"pcm_filled", am_native_Music_pcm_filled },
 };
 
 const am_native_lib_entry_t am_native_Music_lib = {

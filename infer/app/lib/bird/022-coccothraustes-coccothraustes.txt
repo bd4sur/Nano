@@ -1,0 +1,10 @@
+# 022 锡嘴雀（Coccothraustes coccothraustes）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 022
+name 锡嘴雀
+latin Coccothraustes coccothraustes
+mnemonic 嗒嗒
+s 0.026 0.7 2 0 0 0.002 0 39.848 0.55 0 0 | 0:2730 1:2340
+g 0 0 0 0 | 0.049 0.049 0.049
+g 0 0 0 | 0.069 0.069

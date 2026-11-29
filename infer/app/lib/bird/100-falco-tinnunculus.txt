@@ -1,0 +1,11 @@
+# 100 红隼（Falco tinnunculus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 100
+name 红隼
+latin Falco tinnunculus
+mnemonic 叽叽叽
+s 0.051 0.55 2 0 1 0.004 0 0 0 0 0 | 0:3496 1:4104
+s 0.083 0.5 2 0 0 0.004 0 0 0 0 0 | 0:3990 1:3344
+g 0 1 0 1 | 0.063 0.063 0.063
+g 0 0 0 | 0.094 0.094

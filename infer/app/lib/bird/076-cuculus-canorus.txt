@@ -1,0 +1,11 @@
+# 076 大杜鹃（Cuculus canorus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 076
+name 大杜鹃
+latin Cuculus canorus
+mnemonic 布谷—布谷
+s 0.146 0.5 0 1 0 0.02 0.3 0 0 0 0 | 0:700 0.4:665 1:637
+s 0.275 0.45 0 1 0 0.02 0.3 0 0 0 0 | 0:602 0.5:574 1:546
+g 0 1 | 0.091
+g 0 0 1 | 0.297 0.11

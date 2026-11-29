@@ -1,0 +1,11 @@
+# 096 白腰草鹬（Tringa ochropus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 096
+name 白腰草鹬
+latin Tringa ochropus
+mnemonic 嘀—嘀—嘀
+s 0.151 0.45 0 0 0 0.01 0.35 0 0 0 0 | 0:2964 0.5:4180 1:5497.8
+s 0.1 0.4 1 0 0 0.006 0.1 0 0 0 0 | 0:4940 1:5890
+g 0 |
+g 0 1 | 0.083

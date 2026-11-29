@@ -1,0 +1,11 @@
+# 016 沼泽山雀（Poecile palustris）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 016
+name 沼泽山雀
+latin Poecile palustris
+mnemonic 茶—茶
+s 0.1 0.55 1 0 1 0.006 0 0 0 0 0 | 0:3600 0.35:4236 1:3888
+s 0.142 0.6 1 0 1 0.006 0 0 0 0 0 | 0:3276 0.5:3024 1:2724.3
+g 0 1 | 0.068
+g 0 0 1 | 0.043 0.045

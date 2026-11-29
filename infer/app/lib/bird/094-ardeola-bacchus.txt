@@ -1,0 +1,11 @@
+# 094 池鹭（Ardeola bacchus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 094
+name 池鹭
+latin Ardeola bacchus
+mnemonic 呱
+s 0.139 0.8 2 0 0 0.01 0 11.033 0.35 0 0 | 0:770 0.5:714 1:644
+s 0.18 0.75 2 0 0 0.012 0 8.267 0.3 0 0 | 0:665 0.5:616 1:560
+g 0 0 | 0.153
+g 0 1 | 0.169

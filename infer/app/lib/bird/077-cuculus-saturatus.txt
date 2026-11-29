@@ -1,0 +1,11 @@
+# 077 中杜鹃（Cuculus saturatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 077
+name 中杜鹃
+latin Cuculus saturatus
+mnemonic 咕咕—咕
+s 0.148 0.5 0 1 0 0.02 0.3 0 0 0 0 | 0:620 0.4:589 1:564.2
+s 0.208 0.45 0 1 0 0.02 0.3 0 0 0 0 | 0:533.2 0.5:508.4 1:483.6
+g 0 1 | 0.092
+g 0 0 1 | 0.258 0.085

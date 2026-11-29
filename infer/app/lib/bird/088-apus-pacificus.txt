@@ -1,0 +1,11 @@
+# 088 白腰雨燕（Apus pacificus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 088
+name 白腰雨燕
+latin Apus pacificus
+mnemonic 咝——
+s 0.234 0.35 2 0 0 0.012 0 29.893 0.55 0 0 | 0:4680 0.4:5460 1:4160
+s 0.065 0.45 1 0 0 0.005 0 0 0 0 0 | 0:3120 0.5:3640 1:4004
+g 0 1 | 0.081
+g 1 1 0 | 0.079 0.073

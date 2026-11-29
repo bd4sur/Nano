@@ -1,0 +1,11 @@
+# 037 东方大苇莺（Acrocephalus orientalis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 037
+name 东方大苇莺
+latin Acrocephalus orientalis
+mnemonic 嘎—嘎—
+s 0.157 0.8 2 0 0 0.01 0 11.921 0.35 0 0 | 0:1980 0.5:1836 1:1656
+s 0.172 0.75 2 0 0 0.012 0 11.318 0.3 0 0 | 0:1710 0.5:1584 1:1440
+g 0 0 | 0.213
+g 0 1 | 0.112

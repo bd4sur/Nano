@@ -1,0 +1,12 @@
+# 009 黄鹂（Oriolus chinensis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 009
+name 黄鹂
+latin Oriolus chinensis
+mnemonic 嘀—嘀—嘀
+s 0.2 0.4 0 1 1 0.02 0.6 0 0 0 0 | 0:2200 0.4:3000 1:2600
+s 0.14 0.38 0 1 0 0.015 0.55 0 0 0 0 | 0:3400 0.5:3050 1:2800
+s 0.34 0.36 0 1 0 0.03 0.5 0 0 5 0.01 | 0:2500 0.5:3200 1:2100
+g 0 1 | 0.12
+g 0 1 2 | 0.1 0.1

@@ -1,0 +1,11 @@
+# 072 云雀（Alauda arvensis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 072
+name 云雀
+latin Alauda arvensis
+mnemonic 啾啾啾
+s 0.196 0.35 2 0 0 0.012 0 26.764 0.55 0 0 | 0:3780 0.4:4410 1:3360
+s 0.072 0.45 1 0 0 0.005 0 0 0 0 0 | 0:2520 0.5:2940 1:3234
+g 0 1 | 0.1
+g 1 1 0 | 0.067 0.078

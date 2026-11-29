@@ -1,0 +1,11 @@
+# 092 小䴙䴘（Tachybaptus ruficollis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 092
+name 小䴙䴘
+latin Tachybaptus ruficollis
+mnemonic 咝咝咝
+s 0.142 0.55 2 0 0 0.008 0 31.799 0.75 0 0 | 0:2800 1:2688
+s 0.256 0.5 2 1 0 0.01 0.05 21.635 0.6 0 0 | 0:2632 0.5:2520 1:2464
+g 0 1 | 0.053
+g 0 0 1 | 0.073 0.04

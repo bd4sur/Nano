@@ -1,0 +1,11 @@
+# 084 红角鸮（Otus sunia）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 084
+name 红角鸮
+latin Otus sunia
+mnemonic 喔—喔—
+s 0.161 0.38 0 1 1 0.04 0.15 0 0 0 0 | 0:945 0.35:828 1:774
+s 0.3 0.34 0 1 0 0.05 0.2 0 0 5.885 0.01 | 0:756 0.5:720 1:693
+g 0 0 | 0.217
+g 0 1 | 0.241

@@ -1,0 +1,12 @@
+# 071 蒙古百灵（Melanocorypha mongolica）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 071
+name 蒙古百灵
+latin Melanocorypha mongolica
+mnemonic 嘀哩—嘀哩
+s 0.221 0.5 1 1 0 0.02 0.4 0 0 6.81 0.02 | 0:1650 0.5:3090 1:2610
+s 0.115 0.45 1 0 0 0.008 0.1 20.424 0.3 0 0 | 0:3570 1:3210
+s 0.2 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:2130 0.5:2610 1:2910
+g 0 1 1 | 0.102 0.063
+g 2 2 2 | 0.081 0.081

@@ -1,0 +1,11 @@
+# 063 红尾伯劳（Lanius cristatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 063
+name 红尾伯劳
+latin Lanius cristatus
+mnemonic 嘶哑叽
+s 0.051 0.75 2 0 0 0.003 0 18.795 0.65 0 0 | 0:2520 1:2112
+s 0.069 0.7 2 0 0 0.003 0 15.021 0.6 0 0 | 0:2880 1:2232
+g 0 0 0 0 | 0.052 0.052 0.052
+g 1 1 1 | 0.071 0.071

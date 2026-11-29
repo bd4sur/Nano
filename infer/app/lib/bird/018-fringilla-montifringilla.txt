@@ -1,0 +1,12 @@
+# 018 燕雀（Fringilla montifringilla）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 018
+name 燕雀
+latin Fringilla montifringilla
+mnemonic 嘁嘁嘁
+s 0.109 0.45 0 0 0 0.008 0.35 0 0 0 0 | 0:3128 0.5:4080 1:3502
+s 0.104 0.42 0 0 0 0.008 0.3 0 0 0 0 | 0:3842 0.55:3230 1:2890
+s 0.162 0.4 1 0 0 0.012 0.15 0 0 10.354 0.015 | 0:3366 0.6:3774 1:3128
+g 0 1 0 1 | 0.073 0.073 0.073
+g 2 0 2 | 0.162 0.162

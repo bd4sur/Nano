@@ -1,0 +1,11 @@
+# 055 白颊噪鹛（Pterorhinus sannio）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 055
+name 白颊噪鹛
+latin Pterorhinus sannio
+mnemonic 咕—咕—
+s 0.175 0.38 0 1 1 0.04 0.15 0 0 0 0 | 0:1260 0.35:1104 1:1032
+s 0.241 0.34 0 1 0 0.05 0.2 0 0 6.305 0.01 | 0:1008 0.5:960 1:924
+g 0 0 | 0.369
+g 0 1 | 0.219

@@ -1,0 +1,12 @@
+# 048 红胁蓝尾鸲（Tarsiger cyanurus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 048
+name 红胁蓝尾鸲
+latin Tarsiger cyanurus
+mnemonic 嘀哩嘀哩
+s 0.265 0.5 1 1 0 0.02 0.4 0 0 9.247 0.02 | 0:1540 0.5:2884 1:2436
+s 0.098 0.45 1 0 0 0.008 0.1 18.105 0.3 0 0 | 0:3332 1:2996
+s 0.166 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:1988 0.5:2436 1:2716
+g 0 1 1 | 0.113 0.081
+g 2 2 2 | 0.086 0.086

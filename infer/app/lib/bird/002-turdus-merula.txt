@@ -1,0 +1,12 @@
+# 002 乌鸫（Turdus merula）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 002
+name 乌鸫
+latin Turdus merula
+mnemonic 笛—笛—啾
+s 0.28 0.45 0 1 1 0.03 0.55 0 0 0 0 | 0:1200 0.3:2100 0.75:2600 1:1900
+s 0.22 0.42 0 1 0 0.025 0.5 0 0 0 0 | 0:2400 0.5:1800 1:1500
+s 0.12 0.5 1 0 0 0.008 0.1 0 0 12 0.02 | 0:3000 0.55:2600 1:2250
+g 0 1 | 0.16
+g 0 0 2 | 0.2 0.12

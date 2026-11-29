@@ -1,0 +1,11 @@
+# 044 虎斑地鸫（Zoothera aurea）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 044
+name 虎斑地鸫
+latin Zoothera aurea
+mnemonic 喂—喂—
+s 0.367 0.4 1 1 0 0.03 0.4 0 0 14.285 0.03 | 0:1330 0.5:1470 1:1260
+s 0.166 0.42 1 0 0 0.01 0.15 0 0 0 0 | 0:1428 1:1190
+g 0 |
+g 0 1 | 0.169

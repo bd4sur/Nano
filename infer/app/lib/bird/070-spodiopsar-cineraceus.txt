@@ -1,0 +1,11 @@
+# 070 灰椋鸟（Spodiopsar cineraceus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 070
+name 灰椋鸟
+latin Spodiopsar cineraceus
+mnemonic 咯—咯
+s 0.062 0.75 2 0 0 0.003 0 18.423 0.65 0 0 | 0:2940 1:2464
+s 0.061 0.7 2 0 0 0.003 0 15.091 0.6 0 0 | 0:3360 1:2604
+g 0 0 0 0 | 0.039 0.039 0.039
+g 1 1 1 | 0.063 0.063

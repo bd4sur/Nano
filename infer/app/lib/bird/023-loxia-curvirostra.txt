@@ -1,0 +1,11 @@
+# 023 红交嘴雀（Loxia curvirostra）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 023
+name 红交嘴雀
+latin Loxia curvirostra
+mnemonic 咯—咯
+s 0.107 0.55 1 0 1 0.006 0 0 0 0 0 | 0:3000 0.35:3671.8 1:3240
+s 0.117 0.6 1 0 1 0.006 0 0 0 0 0 | 0:2730 0.5:2520 1:2204
+g 0 1 | 0.067
+g 0 0 1 | 0.048 0.048

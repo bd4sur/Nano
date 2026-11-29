@@ -1,0 +1,11 @@
+# 026 白腰朱顶雀（Acanthis flammea）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 026
+name 白腰朱顶雀
+latin Acanthis flammea
+mnemonic 咝咝咝
+s 0.279 0.35 2 0 0 0.012 0 28.072 0.55 0 0 | 0:3960 0.4:4620 1:3520
+s 0.086 0.45 1 0 0 0.005 0 0 0 0 0 | 0:2640 0.5:3080 1:3388
+g 0 1 | 0.091
+g 1 1 0 | 0.084 0.078

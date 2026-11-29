@@ -1,0 +1,10 @@
+# 012 戴胜（Upupa epops）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 012
+name 戴胜
+latin Upupa epops
+mnemonic 扑—扑—扑
+s 0.18 0.4 0 1 1 0.03 0.2 0 0 0 0 | 0:700 0.35:600 1:540
+g 0 0 0 | 0.22 0.22
+g 0 0 | 0.3

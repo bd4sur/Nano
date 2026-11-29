@@ -1,0 +1,12 @@
+# 042 灰背鸫（Turdus hortulorum）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 042
+name 灰背鸫
+latin Turdus hortulorum
+mnemonic 笛—笛
+s 0.271 0.45 0 1 1 0.03 0.55 0 0 0 0 | 0:1140 0.3:1995 0.75:2470 1:1805
+s 0.216 0.42 0 1 0 0.025 0.5 0 0 0 0 | 0:2280 0.5:1710 1:1425
+s 0.121 0.5 1 0 0 0.008 0.1 0 0 13.182 0.02 | 0:2850 0.55:2470 1:2128
+g 0 1 | 0.166
+g 0 0 2 | 0.243 0.141

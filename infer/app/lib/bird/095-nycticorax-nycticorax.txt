@@ -1,0 +1,11 @@
+# 095 夜鹭（Nycticorax nycticorax）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 095
+name 夜鹭
+latin Nycticorax nycticorax
+mnemonic 呱—
+s 0.123 0.8 2 0 0 0.01 0 13.644 0.35 0 0 | 0:660 0.5:612 1:552
+s 0.183 0.75 2 0 0 0.012 0 10.856 0.3 0 0 | 0:570 0.5:528 1:480
+g 0 0 | 0.16
+g 0 1 | 0.124

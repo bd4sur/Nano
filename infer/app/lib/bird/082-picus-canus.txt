@@ -1,0 +1,11 @@
+# 082 灰头绿啄木鸟（Picus canus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 082
+name 灰头绿啄木鸟
+latin Picus canus
+mnemonic 嘎—嘎—
+s 0.165 0.8 2 0 0 0.01 0 13.051 0.35 0 0 | 0:1210 0.5:1122 1:1012
+s 0.208 0.75 2 0 0 0.012 0 10.369 0.3 0 0 | 0:1045 0.5:968 1:880
+g 0 0 | 0.179
+g 0 1 | 0.109

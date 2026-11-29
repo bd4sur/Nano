@@ -1,0 +1,13 @@
+# 050 蓝喉歌鸲（Luscinia svecica）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 050
+name 蓝喉歌鸲
+latin Luscinia svecica
+mnemonic 咔嗒—嘀哩
+s 0.083 0.55 1 0 1 0.006 0 0 0 0 0 | 0:3000 0.35:3619.3 1:3240
+s 0.138 0.6 1 0 1 0.006 0 0 0 0 0 | 0:2730 0.5:2520 1:2197.1
+s 0.154 0.5 1 0 0 0.01 0 22.83 0.45 0 0 | 0:3330 0.6:3150 1:3030
+g 0 1 | 0.064
+g 0 0 1 | 0.052 0.042
+g 2 0 1 | 0.042 0.04

@@ -1,0 +1,11 @@
+# 057 黑脸噪鹛（Pterorhinus perspicillatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 057
+name 黑脸噪鹛
+latin Pterorhinus perspicillatus
+mnemonic 喀—喀—
+s 0.062 0.75 2 0 0 0.003 0 16.97 0.65 0 0 | 0:1470 1:1232
+s 0.077 0.7 2 0 0 0.003 0 15.656 0.6 0 0 | 0:1680 1:1302
+g 0 0 0 0 | 0.05 0.05 0.05
+g 1 1 1 | 0.069 0.069

@@ -1,0 +1,11 @@
+# 065 大嘴乌鸦（Corvus macrorhynchos）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 065
+name 大嘴乌鸦
+latin Corvus macrorhynchos
+mnemonic 啊—啊—
+s 0.165 0.8 2 0 0 0.01 0 12.657 0.35 0 0 | 0:990 0.5:918 1:828
+s 0.153 0.75 2 0 0 0.012 0 8.503 0.3 0 0 | 0:855 0.5:792 1:720
+g 0 0 | 0.176
+g 0 1 | 0.123

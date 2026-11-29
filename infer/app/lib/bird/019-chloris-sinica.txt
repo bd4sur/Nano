@@ -1,0 +1,13 @@
+# 019 金翅雀（Chloris sinica）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 019
+name 金翅雀
+latin Chloris sinica
+mnemonic 叮铃铃
+s 0.094 0.55 1 0 1 0.006 0 0 0 0 0 | 0:4200 0.35:4889.5 1:4536
+s 0.105 0.6 1 0 1 0.006 0 0 0 0 0 | 0:3822 0.5:3528 1:3302
+s 0.181 0.5 1 0 0 0.01 0 24.313 0.45 0 0 | 0:4662 0.6:4410 1:4242
+g 0 1 | 0.063
+g 0 0 1 | 0.042 0.041
+g 2 0 1 | 0.053 0.04

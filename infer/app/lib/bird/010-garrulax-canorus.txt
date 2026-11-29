@@ -1,0 +1,12 @@
+# 010 画眉（Garrulax canorus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 010
+name 画眉
+latin Garrulax canorus
+mnemonic 呜—啾哩哩
+s 0.24 0.5 1 1 0 0.02 0.4 0 0 8 0.02 | 0:1400 0.5:2600 1:2200
+s 0.1 0.45 1 0 0 0.008 0.1 20 0.3 0 0 | 0:3000 1:2700
+s 0.2 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:1800 0.5:2200 1:2450
+g 0 1 1 | 0.12 0.08
+g 2 2 2 | 0.1 0.1

@@ -1,0 +1,11 @@
+# 038 黑眉苇莺（Acrocephalus bistrigiceps）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 038
+name 黑眉苇莺
+latin Acrocephalus bistrigiceps
+mnemonic 喀喀
+s 0.049 0.75 2 0 0 0.003 0 14.719 0.65 0 0 | 0:2730 1:2288
+s 0.066 0.7 2 0 0 0.003 0 14.267 0.6 0 0 | 0:3120 1:2418
+g 0 0 0 0 | 0.049 0.049 0.049
+g 1 1 1 | 0.057 0.057

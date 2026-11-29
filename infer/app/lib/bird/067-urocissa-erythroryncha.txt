@@ -1,0 +1,11 @@
+# 067 红嘴蓝鹊（Urocissa erythroryncha）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 067
+name 红嘴蓝鹊
+latin Urocissa erythroryncha
+mnemonic 嘀嘀嘀
+s 0.119 0.8 2 0 0 0.01 0 13.635 0.35 0 0 | 0:1650 0.5:1530 1:1380
+s 0.144 0.75 2 0 0 0.012 0 10.379 0.3 0 0 | 0:1425 0.5:1320 1:1200
+g 0 0 | 0.196
+g 0 1 | 0.117

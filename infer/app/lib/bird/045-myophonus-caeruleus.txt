@@ -1,0 +1,11 @@
+# 045 紫啸鸫（Myophonus caeruleus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 045
+name 紫啸鸫
+latin Myophonus caeruleus
+mnemonic 笛—笛—笛
+s 0.162 0.45 0 0 0 0.01 0.35 0 0 0 0 | 0:2028 0.5:2860 1:3787.5
+s 0.1 0.4 1 0 0 0.006 0.1 0 0 0 0 | 0:3380 1:4030
+g 0 |
+g 0 1 | 0.09

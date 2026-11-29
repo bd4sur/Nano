@@ -1,0 +1,12 @@
+# 024 普通朱雀（Carpodacus erythrinus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 024
+name 普通朱雀
+latin Carpodacus erythrinus
+mnemonic 嘀哩—
+s 0.227 0.5 1 1 0 0.02 0.4 0 0 6.498 0.02 | 0:1760 0.5:3296 1:2784
+s 0.087 0.45 1 0 0 0.008 0.1 19.537 0.3 0 0 | 0:3808 1:3424
+s 0.223 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:2272 0.5:2784 1:3104
+g 0 1 1 | 0.117 0.08
+g 2 2 2 | 0.084 0.084

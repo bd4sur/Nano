@@ -1,0 +1,11 @@
+# 086 普通夜鹰（Caprimulgus indicus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 086
+name 普通夜鹰
+latin Caprimulgus indicus
+mnemonic 嗒嗒嗒
+s 0.13 0.55 2 0 0 0.008 0 27.231 0.75 0 0 | 0:2200 1:2112
+s 0.252 0.5 2 1 0 0.01 0.05 25.006 0.6 0 0 | 0:2068 0.5:1980 1:1936
+g 0 1 | 0.051
+g 0 0 1 | 0.077 0.064

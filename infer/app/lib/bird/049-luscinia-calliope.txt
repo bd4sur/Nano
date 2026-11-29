@@ -1,0 +1,12 @@
+# 049 红喉歌鸲（Luscinia calliope）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 049
+name 红喉歌鸲
+latin Luscinia calliope
+mnemonic 嘀哩—
+s 0.232 0.5 1 1 0 0.02 0.4 0 0 8.739 0.02 | 0:1320 0.5:2472 1:2088
+s 0.115 0.45 1 0 0 0.008 0.1 21.757 0.3 0 0 | 0:2856 1:2568
+s 0.163 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:1704 0.5:2088 1:2328
+g 0 1 1 | 0.112 0.066
+g 2 2 2 | 0.093 0.093

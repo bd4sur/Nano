@@ -1,0 +1,11 @@
+# 099 普通鵟（Buteo japonicus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 099
+name 普通鵟
+latin Buteo japonicus
+mnemonic 喵——
+s 0.327 0.45 1 1 0 0.03 0.35 0 0 7.988 0.015 | 0:1530 0.45:2340 1:1710
+s 0.363 0.4 1 1 0 0.03 0.3 0 0 4.648 0.012 | 0:1800 0.6:1476 1:1224
+g 0 1 | 0.136
+g 0 0 1 | 0.126 0.126

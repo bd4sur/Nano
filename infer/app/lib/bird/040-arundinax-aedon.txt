@@ -1,0 +1,12 @@
+# 040 厚嘴苇莺（Arundinax aedon）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 040
+name 厚嘴苇莺
+latin Arundinax aedon
+mnemonic 咕噜咕噜
+s 0.194 0.5 1 1 0 0.02 0.4 0 0 9.301 0.02 | 0:880 0.5:1648 1:1392
+s 0.102 0.45 1 0 0 0.008 0.1 23.186 0.3 0 0 | 0:1904 1:1712
+s 0.226 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:1136 0.5:1392 1:1552
+g 0 1 1 | 0.119 0.06
+g 2 2 2 | 0.105 0.105

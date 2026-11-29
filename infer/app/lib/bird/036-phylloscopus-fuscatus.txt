@@ -1,0 +1,12 @@
+# 036 褐柳莺（Phylloscopus fuscatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 036
+name 褐柳莺
+latin Phylloscopus fuscatus
+mnemonic 嘁嘁嘁
+s 0.109 0.45 0 0 0 0.008 0.35 0 0 0 0 | 0:3496 0.5:4560 1:3914
+s 0.088 0.42 0 0 0 0.008 0.3 0 0 0 0 | 0:4294 0.55:3610 1:3230
+s 0.192 0.4 1 0 0 0.012 0.15 0 0 8.719 0.015 | 0:3762 0.6:4218 1:3496
+g 0 1 0 1 | 0.053 0.053 0.053
+g 2 0 2 | 0.159 0.159

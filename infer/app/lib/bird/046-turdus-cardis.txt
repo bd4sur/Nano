@@ -1,0 +1,11 @@
+# 046 乌灰鸫（Turdus cardis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 046
+name 乌灰鸫
+latin Turdus cardis
+mnemonic 咝咝
+s 0.284 0.35 2 0 0 0.012 0 23.734 0.55 0 0 | 0:2520 0.4:2940 1:2240
+s 0.073 0.45 1 0 0 0.005 0 0 0 0 0 | 0:1680 0.5:1960 1:2156
+g 0 1 | 0.099
+g 1 1 0 | 0.052 0.052

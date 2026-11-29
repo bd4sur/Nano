@@ -1,0 +1,11 @@
+# 098 黑鸢（Milvus migrans）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 098
+name 黑鸢
+latin Milvus migrans
+mnemonic 咝——
+s 0.36 0.4 1 1 0 0.03 0.4 0 0 15.025 0.03 | 0:2470 0.5:2730 1:2340
+s 0.149 0.42 1 0 0 0.01 0.15 0 0 0 0 | 0:2652 1:2210
+g 0 |
+g 0 1 | 0.156

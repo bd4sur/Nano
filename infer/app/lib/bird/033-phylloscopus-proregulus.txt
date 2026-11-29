@@ -1,0 +1,13 @@
+# 033 黄腰柳莺（Phylloscopus proregulus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 033
+name 黄腰柳莺
+latin Phylloscopus proregulus
+mnemonic 嘀嘀嘀
+s 0.085 0.55 1 0 1 0.006 0 0 0 0 0 | 0:5200 0.35:6169.3 1:5616
+s 0.125 0.6 1 0 1 0.006 0 0 0 0 0 | 0:4732 0.5:4368 1:3850.7
+s 0.182 0.5 1 0 0 0.01 0 20.027 0.45 0 0 | 0:5772 0.6:5460 1:5252
+g 0 1 | 0.082
+g 0 0 1 | 0.064 0.046
+g 2 0 1 | 0.053 0.047

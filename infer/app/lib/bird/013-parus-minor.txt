@@ -1,0 +1,11 @@
+# 013 远东山雀（Parus minor）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 013
+name 远东山雀
+latin Parus minor
+mnemonic 叽叽嘿
+s 0.111 0.55 1 0 1 0.006 0 0 0 0 0 | 0:4300 0.35:5186.5 1:4644
+s 0.109 0.6 1 0 1 0.006 0 0 0 0 0 | 0:3913 0.5:3612 1:3229.6
+g 0 1 | 0.069
+g 0 0 1 | 0.061 0.064

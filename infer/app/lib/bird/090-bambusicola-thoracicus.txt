@@ -1,0 +1,11 @@
+# 090 灰胸竹鸡（Bambusicola thoracicus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 090
+name 灰胸竹鸡
+latin Bambusicola thoracicus
+mnemonic 你——好坏
+s 0.065 0.55 2 0 1 0.004 0 0 0 0 0 | 0:1288 1:1512
+s 0.06 0.5 2 0 0 0.004 0 0 0 0 0 | 0:1470 1:1232
+g 0 1 0 1 | 0.084 0.084 0.084 0.084
+g 0 0 0 | 0.097 0.097

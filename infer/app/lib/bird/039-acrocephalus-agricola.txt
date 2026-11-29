@@ -1,0 +1,11 @@
+# 039 稻田苇莺（Acrocephalus agricola）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 039
+name 稻田苇莺
+latin Acrocephalus agricola
+mnemonic 滋—滋—
+s 0.113 0.55 2 0 0 0.008 0 31.75 0.75 0 0 | 0:3000 1:2880
+s 0.21 0.5 2 1 0 0.01 0.05 22.305 0.6 0 0 | 0:2820 0.5:2700 1:2640
+g 0 1 | 0.052
+g 0 0 1 | 0.057 0.057

@@ -1,0 +1,11 @@
+# 064 灰喜鹊（Cyanopica cyanus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 064
+name 灰喜鹊
+latin Cyanopica cyanus
+mnemonic 叽—叽—叽
+s 0.115 0.8 2 0 0 0.01 0 10.156 0.35 0 0 | 0:2090 0.5:1938 1:1748
+s 0.178 0.75 2 0 0 0.012 0 10.532 0.3 0 0 | 0:1805 0.5:1672 1:1520
+g 0 0 | 0.158
+g 0 1 | 0.136

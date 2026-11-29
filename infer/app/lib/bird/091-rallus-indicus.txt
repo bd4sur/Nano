@@ -1,0 +1,11 @@
+# 091 普通秧鸡（Rallus indicus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 091
+name 普通秧鸡
+latin Rallus indicus
+mnemonic 叽——
+s 0.285 0.4 1 1 0 0.03 0.4 0 0 13.691 0.03 | 0:1520 0.5:1680 1:1440
+s 0.154 0.42 1 0 0 0.01 0.15 0 0 0 0 | 0:1632 1:1360
+g 0 |
+g 0 1 | 0.102

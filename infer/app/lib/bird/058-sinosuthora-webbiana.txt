@@ -1,0 +1,11 @@
+# 058 棕头鸦雀（Sinosuthora webbiana）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 058
+name 棕头鸦雀
+latin Sinosuthora webbiana
+mnemonic 啾啾啾
+s 0.073 0.55 2 0 1 0.004 0 0 0 0 0 | 0:3312 1:3888
+s 0.076 0.5 2 0 0 0.004 0 0 0 0 0 | 0:3780 1:3168
+g 0 1 0 1 | 0.077 0.077 0.077
+g 0 0 0 | 0.108 0.108

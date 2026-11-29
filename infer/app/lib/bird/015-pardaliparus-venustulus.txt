@@ -1,0 +1,11 @@
+# 015 黄腹山雀（Pardaliparus venustulus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 015
+name 黄腹山雀
+latin Pardaliparus venustulus
+mnemonic 吱吱吱
+s 0.061 0.55 2 0 1 0.004 0 0 0 0 0 | 0:4232 1:4968
+s 0.067 0.5 2 0 0 0.004 0 0 0 0 0 | 0:4830 1:4048
+g 0 1 0 1 | 0.058 0.058 0.058
+g 0 0 0 | 0.089 0.089

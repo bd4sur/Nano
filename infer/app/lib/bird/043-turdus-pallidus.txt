@@ -1,0 +1,12 @@
+# 043 白腹鸫（Turdus pallidus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 043
+name 白腹鸫
+latin Turdus pallidus
+mnemonic 嘀—嘀—
+s 0.308 0.45 0 1 1 0.03 0.55 0 0 0 0 | 0:1320 0.3:2310 0.75:2860 1:2090
+s 0.194 0.42 0 1 0 0.025 0.5 0 0 0 0 | 0:2640 0.5:1980 1:1650
+s 0.125 0.5 1 0 0 0.008 0.1 0 0 12.745 0.02 | 0:3300 0.55:2860 1:2464
+g 0 1 | 0.13
+g 0 0 2 | 0.254 0.152

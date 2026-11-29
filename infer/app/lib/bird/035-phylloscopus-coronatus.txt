@@ -1,0 +1,11 @@
+# 035 冕柳莺（Phylloscopus coronatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 035
+name 冕柳莺
+latin Phylloscopus coronatus
+mnemonic 滋—嘀
+s 0.049 0.55 2 0 1 0.004 0 0 0 0 0 | 0:3864 1:4536
+s 0.085 0.5 2 0 0 0.004 0 0 0 0 0 | 0:4410 1:3696
+g 0 1 0 1 | 0.056 0.056 0.056 0.056
+g 0 0 0 | 0.095 0.095

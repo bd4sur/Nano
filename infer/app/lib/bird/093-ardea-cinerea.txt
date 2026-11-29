@@ -1,0 +1,11 @@
+# 093 苍鹭（Ardea cinerea）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 093
+name 苍鹭
+latin Ardea cinerea
+mnemonic 嘎—
+s 0.157 0.8 2 0 0 0.01 0 13.479 0.35 0 0 | 0:550 0.5:510 1:460
+s 0.207 0.75 2 0 0 0.012 0 9.087 0.3 0 0 | 0:475 0.5:440 1:400
+g 0 0 | 0.148
+g 0 1 | 0.119

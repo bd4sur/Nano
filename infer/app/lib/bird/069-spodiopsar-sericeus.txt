@@ -1,0 +1,11 @@
+# 069 丝光椋鸟（Spodiopsar sericeus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 069
+name 丝光椋鸟
+latin Spodiopsar sericeus
+mnemonic 滋—滋
+s 0.04 0.45 0 0 0 0.004 0.2 0 0 0 0 | 0:4370 1:5483.7
+s 0.052 0.42 1 0 0 0.004 0.1 0 0 0 0 | 0:5060 1:4232
+g 0 |
+g 0 1 0 | 0.116 0.116

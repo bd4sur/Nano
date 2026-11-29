@@ -1,0 +1,13 @@
+# 020 黄雀（Spinus spinus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 020
+name 黄雀
+latin Spinus spinus
+mnemonic 嘀嘀嘀
+s 0.114 0.55 1 0 1 0.006 0 0 0 0 0 | 0:4800 0.35:5849.3 1:5184
+s 0.135 0.6 1 0 1 0.006 0 0 0 0 0 | 0:4368 0.5:4032 1:3760.9
+s 0.214 0.5 1 0 0 0.01 0 23.178 0.45 0 0 | 0:5328 0.6:5040 1:4848
+g 0 1 | 0.08
+g 0 0 1 | 0.071 0.042
+g 2 0 1 | 0.062 0.048

@@ -1,0 +1,12 @@
+# 060 红嘴相思鸟（Leiothrix lutea）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 060
+name 红嘴相思鸟
+latin Leiothrix lutea
+mnemonic 嘀哩—嘀哩
+s 0.2 0.5 1 1 0 0.02 0.4 0 0 7.6 0.02 | 0:1430 0.5:2678 1:2262
+s 0.099 0.45 1 0 0 0.008 0.1 19.756 0.3 0 0 | 0:3094 1:2782
+s 0.189 0.45 1 1 1 0.018 0.2 0 0 0 0 | 0:1846 0.5:2262 1:2522
+g 0 1 1 | 0.105 0.093
+g 2 2 2 | 0.078 0.078

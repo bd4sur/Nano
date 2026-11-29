@@ -1,0 +1,13 @@
+# 047 北红尾鸲（Phoenicurus auroreus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 047
+name 北红尾鸲
+latin Phoenicurus auroreus
+mnemonic 嘀—嘀嘀
+s 0.113 0.55 1 0 1 0.006 0 0 0 0 0 | 0:3200 0.35:3848.2 1:3456
+s 0.108 0.6 1 0 1 0.006 0 0 0 0 0 | 0:2912 0.5:2688 1:2409.9
+s 0.157 0.5 1 0 0 0.01 0 20.469 0.45 0 0 | 0:3552 0.6:3360 1:3232
+g 0 1 | 0.059
+g 0 0 1 | 0.056 0.065
+g 2 0 1 | 0.048 0.044

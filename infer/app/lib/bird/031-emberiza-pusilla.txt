@@ -1,0 +1,11 @@
+# 031 小鹀（Emberiza pusilla）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 031
+name 小鹀
+latin Emberiza pusilla
+mnemonic 吱
+s 0.047 0.45 0 0 0 0.004 0.2 0 0 0 0 | 0:5700 1:7087
+s 0.05 0.42 1 0 0 0.004 0.1 0 0 0 0 | 0:6600 1:5520
+g 0 |
+g 0 1 0 | 0.1 0.1

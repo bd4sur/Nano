@@ -1,0 +1,11 @@
+# 059 白喉噪鹛（Pterorhinus albogularis）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 059
+name 白喉噪鹛
+latin Pterorhinus albogularis
+mnemonic 咯咯咯
+s 0.054 0.75 2 0 0 0.003 0 20.217 0.65 0 0 | 0:1155 1:968
+s 0.058 0.7 2 0 0 0.003 0 15.13 0.6 0 0 | 0:1320 1:1023
+g 0 0 0 0 | 0.038 0.038 0.038
+g 1 1 1 | 0.071 0.071

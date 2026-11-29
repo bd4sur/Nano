@@ -1,0 +1,11 @@
+# 025 北朱雀（Carpodacus roseus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 025
+name 北朱雀
+latin Carpodacus roseus
+mnemonic 嘀—嘀
+s 0.159 0.45 0 0 0 0.01 0.35 0 0 0 0 | 0:2808 0.5:3960 1:5034.6
+s 0.079 0.4 1 0 0 0.006 0.1 0 0 0 0 | 0:4680 1:5580
+g 0 |
+g 0 1 | 0.072

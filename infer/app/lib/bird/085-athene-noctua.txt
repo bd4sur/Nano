@@ -1,0 +1,11 @@
+# 085 纵纹腹小鸮（Athene noctua）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 085
+name 纵纹腹小鸮
+latin Athene noctua
+mnemonic 喵—呜
+s 0.315 0.45 1 1 0 0.03 0.35 0 0 6.985 0.015 | 0:680 0.45:1040 1:760
+s 0.325 0.4 1 1 0 0.03 0.3 0 0 5.2 0.012 | 0:800 0.6:656 1:544
+g 0 1 | 0.113
+g 0 0 1 | 0.082 0.082

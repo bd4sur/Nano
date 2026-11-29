@@ -1,0 +1,10 @@
+# 083 星头啄木鸟（Yungipicus canicapillus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 083
+name 星头啄木鸟
+latin Yungipicus canicapillus
+mnemonic 嗒嗒
+s 0.028 0.7 2 0 0 0.002 0 35.081 0.55 0 0 | 0:2520 1:2160
+g 0 0 0 0 | 0.049 0.049 0.049
+g 0 0 0 | 0.083 0.083

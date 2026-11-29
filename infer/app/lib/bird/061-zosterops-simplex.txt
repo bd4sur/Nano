@@ -1,0 +1,11 @@
+# 061 暗绿绣眼鸟（Zosterops simplex）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 061
+name 暗绿绣眼鸟
+latin Zosterops simplex
+mnemonic 嘀—嘀—
+s 0.044 0.45 0 0 0 0.004 0.2 0 0 0 0 | 0:5130 1:5998.9
+s 0.056 0.42 1 0 0 0.004 0.1 0 0 0 0 | 0:5940 1:4968
+g 0 |
+g 0 1 0 | 0.099 0.099

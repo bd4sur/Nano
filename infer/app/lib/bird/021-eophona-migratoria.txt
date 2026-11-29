@@ -1,0 +1,12 @@
+# 021 黑尾蜡嘴雀（Eophona migratoria）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 021
+name 黑尾蜡嘴雀
+latin Eophona migratoria
+mnemonic 啾—啾—
+s 0.262 0.45 0 1 1 0.03 0.55 0 0 0 0 | 0:1320 0.3:2310 0.75:2860 1:2090
+s 0.237 0.42 0 1 0 0.025 0.5 0 0 0 0 | 0:2640 0.5:1980 1:1650
+s 0.112 0.5 1 0 0 0.008 0.1 0 0 12.999 0.02 | 0:3300 0.55:2860 1:2464
+g 0 1 | 0.201
+g 0 0 2 | 0.146 0.132

@@ -79,6 +79,32 @@ extern "C" {
 //    (Music.volume)           : Number           —— 当前播放音量 0~128
 //    (Music.set_volume v)     : Number           —— 设置音量（钳到 0~128），返回生效值
 //
+//  第二条音源：**PCM 源模式**（App 自己合成，本库只负责播放）
+//  ---------------------------------------------------------------
+//  有些 App 的声音是**算出来的**而不是文件（例如 app/bird.scm 的鸟鸣合成器：在
+//  Scheme 里按鸟种参数逐采样合成，没有现成音频文件可播）。这类"先合成、再播放"
+//  的场景不需要实时性，但要的仍然是**播放**这一整套：audio_out 的空槽/背压、无设备
+//  时的静音走带、音量、暂停、进度。把它放在本库而不是另起一个播放库，就是为了复用
+//  这一整套（见文件头的设计说明：PCM 永不跨 FFI 边界——这里是例外，样本**必须**由
+//  Scheme 交付，故按"块"交付、每块几百个样本，堆开销有界）。
+//
+//    (Music.pcm_open total rate) : Boolean   —— 准备 total 采样 × 16bit 单声道空缓冲，
+//                                               并按 rate 打开扬声器（重复调用先释放）；
+//                                               无音频设备时自动转静音走带
+//    (Music.pcm_write offset chunk) : Number —— 把 chunk（int16 样本值列表）写到 offset，
+//                                               返回实际写入个数（越界丢弃）
+//    (Music.pcm_play)         : Boolean      —— 从 0 开始播放（重复调用 = 重播）
+//    (Music.pcm_stop)         : Boolean      —— 停止并释放缓冲，回文件模式
+//    (Music.pcm_ready)        : Boolean      —— PCM 源模式是否就绪
+//    (Music.pcm_filled)       : Number       —— 缓冲总采样数（未就绪为 0）
+//
+//  进入 PCM 模式后，(Music.pump)/(Music.play)/(Music.pause)/(Music.toggle)/
+//  (Music.is_playing)/(Music.progress)/(Music.elapsed_ms)/(Music.duration_ms)/
+//  (Music.info)/(Music.format)/(Music.seek)/(Music.volume)/(Music.set_volume)
+//  **语义不变**，只是数据源从解码器换成合成缓冲（format 返回 "PCM"、info 返回
+//  (rate 1 16 0)）；(Music.open) 与 (Music.list) 仍走文件模式（open 会先退出 PCM 模式）。
+//  PCM 模式下 (Music.pump) 的返回值与文件模式一致：0 正常 / 1 播完 / 2 未播放。
+//
 //  音量域说明：音乐盒内部域为 0~128（与 C 版 MUSICBOX_VOLUME_MAX 一致：音乐内容动态
 //  范围大，主音量 255 的增益容易削顶）。首次打开时本库以**主音量**（clamp 到 128）
 //  作为初值，之后由 App 经 set_volume 调节，不回写主音量。

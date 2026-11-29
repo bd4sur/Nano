@@ -1,0 +1,11 @@
+# 080 灰斑鸠（Streptopelia decaocto）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 080
+name 灰斑鸠
+latin Streptopelia decaocto
+mnemonic 咕—咕咕
+s 0.177 0.4 0 1 0 0.035 0.25 0 0 0 0 | 0:620 0.5:564.2 1:545.6
+s 0.352 0.42 0 1 0 0.04 0.3 0 0 0 0 | 0:539.4 0.5:514.6 1:496
+g 0 0 1 | 0.134 0.152
+g 0 1 | 0.2

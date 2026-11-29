@@ -1,0 +1,11 @@
+# 066 白颈鸦（Corvus torquatus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 066
+name 白颈鸦
+latin Corvus torquatus
+mnemonic 啊—啊
+s 0.154 0.8 2 0 0 0.01 0 11.302 0.35 0 0 | 0:880 0.5:816 1:736
+s 0.192 0.75 2 0 0 0.012 0 9.443 0.3 0 0 | 0:760 0.5:704 1:640
+g 0 0 | 0.201
+g 0 1 | 0.129

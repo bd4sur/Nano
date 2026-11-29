@@ -1,0 +1,12 @@
+# 056 山噪鹛（Pterorhinus davidi）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 056
+name 山噪鹛
+latin Pterorhinus davidi
+mnemonic 唧唧—咕
+s 0.13 0.45 0 0 0 0.008 0.35 0 0 0 0 | 0:1472 0.5:1920 1:1648
+s 0.085 0.42 0 0 0 0.008 0.3 0 0 0 0 | 0:1808 0.55:1520 1:1360
+s 0.158 0.4 1 0 0 0.012 0.15 0 0 9.67 0.015 | 0:1584 0.6:1776 1:1472
+g 0 1 0 1 | 0.084 0.084 0.084
+g 2 0 2 | 0.118 0.118

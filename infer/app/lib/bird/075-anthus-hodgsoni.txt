@@ -1,0 +1,11 @@
+# 075 树鹨（Anthus hodgsoni）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 075
+name 树鹨
+latin Anthus hodgsoni
+mnemonic 咝—咝—
+s 0.04 0.45 0 0 0 0.004 0.2 0 0 0 0 | 0:6080 1:7251.7
+s 0.05 0.42 1 0 0 0.004 0.1 0 0 0 0 | 0:7040 1:5888
+g 0 |
+g 0 1 0 | 0.108 0.108

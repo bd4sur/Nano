@@ -1,0 +1,11 @@
+# 003 四声杜鹃（Cuculus micropterus）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 003
+name 四声杜鹃
+latin Cuculus micropterus
+mnemonic 快快割麦
+s 0.16 0.5 0 1 0 0.02 0.3 0 0 0 0 | 0:760 0.4:720 1:690
+s 0.24 0.45 0 1 0 0.02 0.3 0 0 0 0 | 0:640 0.5:615 1:590
+g 0 0 1 | 0.26 0.1
+g 0 1 | 0.09

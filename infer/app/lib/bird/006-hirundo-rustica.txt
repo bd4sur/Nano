@@ -1,0 +1,11 @@
+# 006 家燕（Hirundo rustica）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 006
+name 家燕
+latin Hirundo rustica
+mnemonic 咝—啾啾
+s 0.26 0.35 2 0 0 0.012 0 26 0.55 0 0 | 0:4800 0.4:5600 1:4250
+s 0.08 0.45 1 0 0 0.005 0 0 0 0 0 | 0:3000 0.5:3500 1:3850
+g 0 1 | 0.08
+g 1 1 0 | 0.07 0.07

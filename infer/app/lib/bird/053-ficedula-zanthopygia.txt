@@ -1,0 +1,11 @@
+# 053 白眉姬鹟（Ficedula zanthopygia）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）
+# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...
+# g 行：音节下标... | 间隔秒...
+id 053
+name 白眉姬鹟
+latin Ficedula zanthopygia
+mnemonic 嘀—嘀—嘀
+s 0.148 0.45 0 0 0 0.01 0.35 0 0 0 0 | 0:4620.3 0.55:3570 1:2720
+s 0.072 0.42 1 0 0 0.006 0.1 0 0 0 0 | 0:3230 1:2448
+g 0 1 | 0.083
+g 0 |
