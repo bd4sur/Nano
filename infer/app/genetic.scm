@@ -1,8 +1,78 @@
 ;@id=genetic
-;@title=遗传算法拟合图像
-;@version=2026-11-28
+;@title=演化算法四模式
+;@version=2026-11-29
 ;; ============================================================================
-;; 遗传算法拟合图像（Genetic Algorithm）—— 灵机应用程序
+;; 演化算法演示（Genetic Algorithm）—— 灵机应用程序：四种"基因组 → 图像"的编码
+;;
+;; 右上角切换钮（或 g/G）**循环六档**：16×16 → 32×32 → 64×64 → 三角 → 频域 → 四叉树。
+;; 前三档是 C 版 ui_genetic.h 的逐格基因（原实现原样保留，三通道各自一个伊甸园）；
+;; 后三档是本版新增的三种编码，共用同一个 GA 核（精英保留 / 5 元锦标赛 / 四切点段交叉 /
+;; 单点变异）但换一套基因组与一套渲染器：
+;;   · 三角（tri）   ：TRI_N=32 个三角形的 3 顶点 + RGB（9 基因/个，共 288 基因）——经典
+;;                    "少量参数拟合图像"：适应度强耦合、非凸、局部极值多，GA 在真搜索；
+;;   · 频域（dct）   ：16×16 图像的 6×6 低频 DCT 系数（每通道 36 个，共 108 基因）——
+;;                    只能表达"低频/平滑"内容，画面是逐步成形的色块；
+;;   · 四叉树（quad）：**变长基因组**，每个叶子一条记录 (depth, idx, r, g, b)，变异含
+;;                    分裂 / 合并两种结构算子——这是 GA 独有的一类问题（变长染色体、
+;;                    搜索空间本身随个体变化），逐格档与三角/频域档都做不到。
+;; 三种新编码都用 **RGB 联合适应度**（单种群，误差 = 三通道逐像素 MSE 的平均）；
+;; 三通道独立那套只属于逐格档（原实现的语义，不动）。
+;; 三种新编码的"基因组 → 图像"都落在同一张 RES×RES 的重构缓冲 (buf-r/g/b) 上，因此
+;; **适应度评的就是最后显示的那张图**（显示走 blit-buf，逐块 fill_rect）。
+;;
+;; 逐格三档（16/32/64）的历史说明、实测参数与踩坑见下面 ①~③ 与 doc/AGENTS.md 的四轮记录。
+;;
+;; ## 三种新编码：设计要点与实测（浏览器 wasm32 + 宿主回归台）
+;;
+;; 共同点：单种群、**RGB 联合适应度**（误差 = 三通道逐像素 MSE 的平均；四档口径一致，
+;; 页眉 e: 可以直接横比）；渲染都落在 RES×RES 缓冲上，显示（blit-buf）就是评分的那张图。
+;;
+;; 速率（浏览器 wasm32，本版管线；逐格三档的速率见 ① 的表）：
+;;     三角   ≈40 代/秒（32×32 重构 / 288 基因 / POP=4 / DRAW_EVERY=8）
+;;     频域   ≈22 代/秒（16×16 重构 / 108 基因 / POP=4 / DRAW_EVERY=8）
+;;     四叉树 ≈17 代/秒（64×64 重构 / 初始 256 叶 / POP=6 / DRAW_EVERY=8）
+;; 收敛（宿主回归台 + 虚拟时钟，e: = 每像素每通道 MSE）：
+;;     三角   250 代 2508 → 1250 代 1632（≈30 s：看得出人脸的三角形拼贴）
+;;     频域   250 代 3199 → 2100 代 1113（≈50 s，之后压在表达式的下限上）
+;;     四叉树 250 代 1578 → 500 代 802 → 1000 代 468（叶子 256 → 481 → 799 → 1024 顶格）
+;; 误差量级参照（同一张目标图）：全图填均值 ≈4550/5154/5635（16/32/64 分辨率）；
+;; 256 格的**均匀**马赛克 ≈1085。四叉树的 468 远好于它（细分落在需要的地方）；
+;; 三角档 1632 对 32 个三角形也接近这类表达式的极限（再多就要加三角形数）。
+;;
+;; ### 三角档（tri）
+;;   · 初始化：4×4 的格子、每格 2 个三角形 —— 32 个三角形**无缝铺满**画布（无黑洞）。
+;;     随机撒的版本互相重叠、留下大片空洞，同样代数下误差差约 50%。
+;;   · 交叉：切点对齐到"一个三角形的 9 个基因"（逐基因切会把 A 的顶点与 B 的颜色拼在
+;;     一起，实测收敛慢一个量级）。
+;;   · 变异：几何（挪一个顶点 ±6，1/8 概率全量程重掷）与颜色（朝重心处的参考色走
+;;     65%）各占一半。混在一个子代里时，几何改动几乎总让子代变差，连带的"本来会更
+;;     好"的改色也一起被淘汰。
+;;
+;; ### 频域档（dct）
+;;   · 基：B_0(x)=1、B_u(x)=cos(πu(x+0.5)/16)（u≥1）。于是 DC 系数就是图像均值、
+;;     细节系数落在 ±255 内，不需要另设标度；重构 img(x,y)=Σ_uΣ_v C[v][u]B_u(x)B_v(y)
+;;     分离变量算（行缓存 + 逐像素），比全 2D 逐个求和快约 3 倍。
+;;   · 只能表达 6×6 个低频 → 画面天生是"模糊色块"；实测在 e≈1110 处触底，那是这个
+;;     表达式的下限（不是算法没收敛）。
+;;   · 变异：一次改一个系数（±30，1/10 概率全量程重掷；DC 钳在 0..255）。
+;;
+;; ### 四叉树档（quad）—— 变长基因组
+;;   · 基因组 = 扁平记录序列（stride 5）：(depth, idx, r, g, b)；叶子恰好**划分**画布。
+;;     初始化是均匀深度 4（16×16 = 256 个叶子）。
+;;   · **格号算术**：深度 d 的行宽 W = 2^d、格号 = cy*W + cx，所以孩子不是 4i+j（要把
+;;     cy、cx 各自乘 2，位交错）、父亲也不是 floor(i/4)（要去掉两者最低位）。按 4i+j 写
+;;     会在"行边界"处错位（d=4 的 idx=16 父亲应是 0 却被算成 4），分裂/合并于是同时
+;;     产生空洞与重叠（各 32~128 px），细分彻底失效（叶子数卡在 280、误差卡在 1550）。
+;;   · 交叉：**子树交换**——取 A 的随机一个叶子那块，用 B 中覆盖该块的子树替换，方向
+;;     随机。不用段交叉：两个完整划分拼出来会重叠 + 留空洞（实测空洞占三成面积，
+;;     误差里全是"没画到的黑格"）。方向必须随机：只往一个方向换会单调膨胀（实测
+;;     250 代从 174 叶涨到 1723 叶，直接把堆吃光）。
+;;   · 变异：**改色与结构分开**（各一半）——改色是 8 次"朝该叶中心处参考色走 65%"的
+;;     定向步骤；结构是"分裂一个叶（偏向最差叶）/ 合并四兄弟"。混在一起时结构改动
+;;     往往让子代变差，把连带的改色一起拖死（实测 600 代才降 25% 误差）。
+;;   · 分裂时子叶颜色按参考色定向初始化（不是原样继承父色）：否则"分裂"对图像几乎
+;;     没有改变、子代总被淘汰，叶子数永远长不上去（实测 1100 代停在 286 叶、误差 1550）。
+;;   · 诊断行带 `n=`（精英叶子数），可以直接看细分发生。
 ;;
 ;; 参考实现：infer/ui_genetic.h（C 版，STATE_GENETIC，"小游戏 → 遗传算法拟合图像"）。
 ;; 结构逐条对应（三通道各自独立的伊甸园）：基因 = 网格上一个通道的亮度；适应度 = 1/MSE
@@ -10,7 +80,7 @@
 ;; [p0,p1] 与 [p2,p3] 内取父 A，其余取父 B）；随机单点变异；画面 = 三通道最优个体合成，
 ;; 居中、每格 4×4 像素；页眉 "演化算法 | 代数:N"；底部 "点此重新演化" 热区。
 ;;
-;; ## 与 C 版的差异（三条，都有实测依据，见 doc/AGENTS.md 的 2026-11-28 条目）
+;; ## 与 C 版的差异（三条，都有实测依据，见 doc/AGENTS.md 的 2026-11-28 条目；只管逐格三档）
 ;;
 ;; ① **算子参数按"墙钟进化速度"实测重选**（不是拍脑袋）：用 C 仿真复刻本算法的每个算子，
 ;;    以"评估一个基因的 VM 指令量"为统一成本、按实测吞吐（≈630k 基因评估/秒，wasm32）
@@ -23,7 +93,7 @@
 ;;      · 变异概率：1.0 > 0.6 > 0.3 > 0.1（变异是唯一的取值探索手段）。
 ;;      · 种群：**6**（不是 64）——每代成本正比于 POP，而每代进度在 POP≈6 后饱和，
 ;;        所以小种群反而更快；交叉概率 0.5/0.9/0.3 差异在噪声内，保留 C 版的 0.5。
-;;      · 网格：**16×16 / 32×32 / 64×64** 三档，右上角按钮（或 g/G 键）循环切换
+;;      · 网格：**16×16 / 32×32 / 64×64** 三档（现在挂在同一个模式钮的前三位上）
 ;;        （C 版固定 64×64 = 4096 基因）。浏览器 wasm32 实测（本版管线）：
 ;;          16×16   256 基因  POP=4  ≈290 代/秒   收敛 ≈3 s    每格 8 px（默认，最快）
 ;;          32×32  1024 基因  POP=4  ≈175 代/秒   收敛 ≈41 s   每格 4 px
@@ -68,7 +138,7 @@
 (native Key)
 (native App)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC + 右上角按钮 → 宿主全局退出确认框
-(import BTN "app/lib/button.scm") ; 通用按钮控件（右上角「16×16 / 32×32 / 64×64」切换钮）
+(import BTN "app/lib/button.scm") ; 通用按钮控件（右上角模式钮：三种网格 + 三种新编码）
 
 ;; ---- 画布与布局 -------------------------------------------------------------
 
@@ -81,7 +151,6 @@
 (define grids   '(16 32 64))
 (define GRID 16)                           ; 当前网格边长（由 load-grid 设置）
 (define N 256)                             ; 当前单通道基因数（GRID²）
-(define grid-idx 0)                        ; 当前网格在 grids 里的下标（0=16、1=32、2=64）
 (define bx (cdr (cons 0 '())))
 (define by (cdr (cons 0 '())))
 (define OX (Math.floor (/ (- SW IMG_W) 2)))   ; 图像左上角 x（居中）
@@ -94,8 +163,9 @@
 
 (define TIMESLICE 1250000)                 ; 本 App 的解释器时间片上限（默认 312500 的 4 倍）
 (define TICK_MS 16)                        ; 定时器间隔；实际节拍由"一拍算 BATCH 代"决定
-(define BATCH 6)                           ; 每拍推进的完整代数（三通道各一代算一代）
-(define DRAW_EVERY 24)                     ; 每多少代画一帧（≈2~3 帧/秒）
+(define BATCH 6)                           ; 每拍推进的完整代数（逐格档 = 三通道各一代）
+(define DRAW_EVERY 24)                     ; 每多少代画一帧（逐格档 24、新编码档 8，见 load-*）
+(define STAT_EVERY 1000)                   ; 每多少代打一行诊断（GENETIC stat ...）
 
 ;; ---- 算子参数（**逐网格**实测重选，见头部 ① 的两张表）---------------------------
 ;; 下表下标与 grids 一一对应（16 / 32 / 64）。搜索结论：
@@ -117,12 +187,49 @@
 (define P_MUT 1.0)                         ; 当前变异概率
 (define MUT_SITES 1)                       ; 当前变异位点数
 
+;; ---- 模式表（切换钮循环的六档）----------------------------------------------
+;; 下标 0..5 = 钮上的标签；KIND 是该档的编码类型：
+;;   0 = 逐格基因（原实现，三通道独立）   1 = 三角形   2 = 频域（DCT）   3 = 四叉树
+;; 前三档共用 ``逐格'' 那套代码，差别只有网格边长（grids 表按 msel 下标取）。
+(define kinds  '(0 0 0 1 2 3))
+(define labels '("16×16" "32×32" "64×64" "三角" "频域" "四叉树"))
+(define tags   '("g" "g" "g" "tri" "dct" "quad"))   ; 诊断行用的 ASCII 名
+(define nmodes 6)
+(define msel 0)                            ; 当前在模式表里的下标（0..5）
+(define KIND 0)                            ; 当前编码类型（见上）
+
+;; ---- 三种新编码的常量 --------------------------------------------------------
+;; 重构分辨率 RES：每格在 128×128 图像区的像素边长 = 128/RES（由 (build-grid) 算边界表）。
+;; 选值都是按"每个个体一次求值"的 VM 指令量估的（见 doc/AGENTS.md 的五轮条目）：
+;;   三角 32×32（1024 格 + 三角形光栅化）、频域 16×16（256 格 × 可分离 IDCT）、
+;;   四叉树 64×64（= 源图分辨率，叶子直接落在源像素上）。
+(define TRI_RES 32)                        ; 三角档重构网格边长
+(define TRI_N 32)                          ; 三角形个数（基因数 = 32×9 = 288）
+(define TRI_STRIDE 9)                      ; 每个三角形的基因：x1 y1 x2 y2 x3 y3 r g b
+(define TRI_LEN 288)
+(define DCT_RES 16)                        ; 频域档重构网格边长
+(define DCT_N 6)                           ; 每维取 6 个低频 → 36 个系数/通道
+(define DCT_K 36)                          ; DCT_N²
+(define DCT_LEN 108)                       ; 3 通道 × 36
+(define Q_RES 64)                          ; 四叉树档重构网格边长（= SRCW）
+(define Q_STRIDE 5)                        ; 每条叶子记录：(depth idx r g b)
+(define Q_MAXD 6)                          ; 最深深度（64 = 2⁶）
+(define Q_MAXL 1024)                       ; 叶子数上限（限制变长基因组与交叉代价）
+(define Q_INITD 4)                         ; 初始四叉树深度（256 个叶子 = 16×16 马赛克）
+
+;; 三种新编码的 GA 参数（下标 = KIND；逐格档的同类参数在 cfg-* 里）
+(define gen-pop   '(4 4 4 6))
+(define gen-tour  '(5 5 5 5))
+(define gen-pc    '(0.5 0.5 0.5 0.5))
+(define gen-pm    '(1.0 1.0 1.0 1.0))
+(define gen-sites '(1 1 1 1))              ; 每子代的变异次数（四叉树的"多次"在算子内部）
+
 ;; ---- 模块级状态 -------------------------------------------------------------
 ;; 三个"伊甸园"各自：参考向量 ref / 种群 pop（POP 个个体的表）/ 适应度 fit（POP 个浮点）
 ;; 约定：pop 的第 0 个个体永远是上一代的最优个体（精英保留，同 C 版 next_generation），
 ;; 其适应度缓存在 bfit-* 里（避免每代重算）。
 
-(define gen 0)                             ; 代数（三通道各推进一代算一代）
+(define gen 0)                             ; 代数（逐格档三通道各一代算一代；新编码档一代 = 一个联合种群）
 (define draw-gen 0)                        ; 上次绘制时的代数（控制绘制节流）
 (define ref-r '()) (define ref-g '()) (define ref-b '())
 (define pop-r '()) (define pop-g '()) (define pop-b '())
@@ -134,10 +241,28 @@
 (define tick-timer 0)
 (define down-x 0) (define down-y 0)        ; 本次点按的按下位置（松手时判定热区）
 
+;; 当前重构分辨率（逐格档 = GRID；三角 32 / 频域 16 / 四叉树 64）与像素边界表 bx/by
+(define RES 16)
+
+;; 参考向量缓存：每档分辨率一份三通道表 (r g b)，首次用到时降采样并记住
+(define refs16 '()) (define refs32 '()) (define refs64 '())
+(define ref-j '())                        ; 三种新编码当前用的三通道参考表（= refs-at RES）
+
+;; 三种新编码的联合种群（单一 RGB 基因组）
+(define gpop '())                         ; POP 个基因组（第 0 位永远是精英）
+(define gfit '())                         ; POP 个适应度（1/MSE）
+(define gbfit 0.0)                        ; 精英适应度缓存
+
+;; 重构缓冲：RES×RES 的三张通道表（与屏幕上的 128×128 图像逐格对应）
+(define zero-buf '())                     ; RES² 个 0 的模板（渲染前整表拷贝清空）
+(define buf-r '()) (define buf-g '()) (define buf-b '())
+(define drow '())                         ; 频域档可分离 IDCT 的行缓存（3×DCT_N×DCT_RES）
+(define bas '())                          ; 频域档余弦基表（DCT_N×DCT_RES）
+
 ;; 交叉用的四个切点表（模块级、只在加载时建一次；每次交叉原地覆写 + 冒泡排序）
 (define cuts (cdr (cons 0 '(0 0 0 0))))
 
-;; 右上角「16×16」网格切换钮（几何在启动块里设；样式与「退出」钮同一套深色系）
+;; 右上角的模式切换钮（几何在启动块里设；样式与「退出」钮同一套深色系）
 (define gbtn (BTN.new))
 
 ;; ---- 随机数 ---------------------------------------------------------------
@@ -146,44 +271,83 @@
 
 (define rnd-int (lambda (n) (Math.floor (* n (Math.random)))))
 
+;; ---- 小工具（本解释器没有 min/max/let/list/append）----------------------------
+
+(define mini (lambda (a b) (if (< a b) a b)))
+(define maxi (lambda (a b) (if (> a b) a b)))
+(define clampf (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 整表拷贝：cons/cdr 是 C 侧 memcpy，两条 VM 指令就完成一次拷贝（各 App 通用手法）
+(define copy-list (lambda (l) (cdr (cons 0 l))))
+;; n 个 0 的模板表（渲染前整表拷贝当"清屏"用，比 n 次 set_item! 便宜）
+(define mk-zero
+  (lambda (n) {
+    (define l (cdr (cons 0 '())))
+    (define i 0)
+    (while (< i n) { (push l 0) (set! i (+ i 1)) })
+    l}))
+
 ;; ---- 每格的像素边界表 ------------------------------------------------------
+;; bx/by 的边长 = 当前重构分辨率 RES（逐格档 = GRID，三角 32、频域 16、四叉树 64）。
+;; 边界表使 RES 不必整除 128（不必是 2 的幂）：bx[i] = floor(i×128/RES)。
 
 (define build-grid
   (lambda () {
     (define i 0)
     (set! bx (cdr (cons 0 '())))
     (set! by (cdr (cons 0 '())))
-    (while (<= i GRID) {
-      (push bx (Math.floor (/ (* i IMG_W) GRID)))
-      (push by (Math.floor (/ (* i IMG_W) GRID)))
+    (while (<= i RES) {
+      (push bx (Math.floor (/ (* i IMG_W) RES)))
+      (push by (Math.floor (/ (* i IMG_W) RES)))
       (set! i (+ i 1)) })
   }))
 
-;; ---- 参考向量：64×64 RGB888 → 三张 GRID×GRID 的盒式平均通道表 -----------------
-;; 映射与绘制端**同一套**：像素 (x,y) 属于格子 (floor(y*GRID/64), floor(x*GRID/64))。
-;; 因此 GRID 不必整除 64（16/32 是整块，24 是 2~3 px 的块），每个格子取其覆盖像素的平均值，
+;; ---- 参考向量：64×64 RGB888 → 三张 R×R 的盒式平均通道表 ---------------------
+;; 映射与绘制端**同一套**：像素 (x,y) 属于格子 (floor(y*R/64), floor(x*R/64))。
+;; 因此 R 不必整除 64（16/32/64 是整块），每个格子取其覆盖像素的平均值，
 ;; 整幅参考图始终覆盖完整的 64×64（早期版本用 FAC=floor(64/GRID) 采样，GRID=24 时只覆盖
 ;; 左上 48×48 的一块——画出来是"被裁掉一角的图"，与仿真对不上）。
 ;; 代价：一次 4096 像素 × (3 读图 + 3 读累加表 + 3 写累加表) ≈ 5 万次本地库/内建调用
-;; （≈50 ms，只在启动与切网格时发生一次）。
+;; （≈50 ms）；本版把三档（16/32/64）都**缓存**起来（refs-at），切档不再重建。
 
-(define build-refs
-  (lambda () {
+;; 原图边长（内联数据的 64×64）；三张参考表 / 四叉树的源像素都按它算
+(define SRCW 64)
+
+;; (refs-at R) → 三元素表 (r g b)，每个元素是 R² 长的浮点通道表；首次用到时现算并缓存。
+;; 为什么要缓存：三种新编码的分辨率固定（32/16/64），逐格档又可以在 16/32/64 之间切；
+;; 一次降采样 ≈50 ms，切档时重建会卡一下（帧间隔明显变长）。
+
+(define refs-at
+  (lambda (R) {
+    (define v '())
+    (if (== R 16) (set! v refs16)
+        (if (== R 32) (set! v refs32)
+            (set! v refs64)))
+    (if (null? v) {
+      (set! v (refs-of R))
+      (if (== R 16) (set! refs16 v)
+          (if (== R 32) (set! refs32 v)
+              (set! refs64 v)))
+    } #f)
+    v}))
+
+(define refs-of
+  (lambda (R) {
     (define sr (cdr (cons 0 '())))
     (define sg (cdr (cons 0 '())))
     (define sb (cdr (cons 0 '())))
     (define cnt (cdr (cons 0 '())))
+    (define nn (* R R))
     (define y 0) (define x 0) (define i 0)
     (define c 0) (define idx 0) (define n 0)
-    ;; 先铺 GRID² 个 0（累加器 + 计数）
-    (while (< i N) {
+    ;; 先铺 R² 个 0（累加器 + 计数）
+    (while (< i nn) {
       (push sr 0.0) (push sg 0.0) (push sb 0.0) (push cnt 0)
       (set! i (+ i 1)) })
     (while (< y SRCW) {
       (set! x 0)
       (while (< x SRCW) {
-        (set! c (+ (* (Math.floor (/ (* y GRID) SRCW)) GRID)
-                   (Math.floor (/ (* x GRID) SRCW))))
+        (set! c (+ (* (Math.floor (/ (* y R) SRCW)) R)
+                   (Math.floor (/ (* x R) SRCW))))
         (set! idx (* (+ (* y SRCW) x) 3))
         (set_item! sr c (+ (get_item sr c) (get_item image_rgb888 idx)))
         (set_item! sg c (+ (get_item sg c) (get_item image_rgb888 (+ idx 1))))
@@ -193,19 +357,22 @@
       (set! y (+ y 1)) })
     ;; 求平均
     (set! i 0)
-    (while (< i N) {
+    (while (< i nn) {
       (set! n (get_item cnt i))
       (set_item! sr i (/ (get_item sr i) n))
       (set_item! sg i (/ (get_item sg i) n))
       (set_item! sb i (/ (get_item sb i) n))
       (set! i (+ i 1)) })
-    (set! ref-r sr)
-    (set! ref-g sg)
-    (set! ref-b sb)
-  }))
+    (cons sr (cons sg (cons sb '()))) }))
 
-;; 原图边长（内联数据的 64×64）；放在这里是为了让 build-refs 的 FAC 读起来清楚
-(define SRCW 64)
+;; 把当前分辨率的参考表装进 ref-r/g/b（逐格三通道档的直接比较用）
+(define build-refs
+  (lambda () {
+    (define v (refs-at RES))
+    (set! ref-r (get_item v 0))
+    (set! ref-g (get_item v 1))
+    (set! ref-b (get_item v 2))
+  }))
 
 ;; ---- 种群：POP 个个体，每个个体是 N 个 [0,255) 的整数（同 g_individual_init）----
 
@@ -389,6 +556,854 @@
     (eval-rest ref pop fit bfit)
     (breed pop fit)}))
 
+;; ============================================================================
+;; 三种新编码（三角 / 频域 / 四叉树）—— 共用一套"基因组 → RES×RES 缓冲"的接口
+;;
+;; 为什么要新编码：逐格档的基因与像素一一对应（buf[k] = gene[k]），且适应度按格可分离，
+;; 于是那 N 维搜索其实是 N 个互不相干的 1 维搜索——"抄写"，不是搜索。下面三种编码把
+;; "基因 ≪ 像素自由度"或"基因强耦合"这一条补回来：
+;;   · 三角：一个三角形的 3 个顶点同时决定上千个像素的归属（强耦合、非凸、局部极值多）；
+;;   · 频域：一个低频系数影响整幅图（全局耦合），且只能表达平滑内容；
+;;   · 四叉树：基因组**长度可变**，变异可以改结构（分裂/合并）而不只是改数值。
+;;
+;; 三者的统一约定（也是"看到的 = 被评分的"这一条）：
+;;   (g-render g) —— 把基因组渲染进 buf-r/g/b（RES×RES 三通道缓冲）
+;;   (buf-mse)    —— 缓冲对 ref-j 的逐像素 MSE（三通道平均）；适应度 = 1/MSE
+;;   (blit-buf)   —— 把缓冲逐块 fill_rect 上屏（块边界来自 bx/by 边界表）
+;; 绘制时先 (g-render 精英) 再 (blit-buf)，所以屏幕上那张图就是评分用的那张图。
+;; ============================================================================
+
+;; ---- 三角档：TRI_N 个三角形的顶点 + 颜色（画家算法）-----------------------------
+;; 基因布局（每 9 个一个三角形）：x1 y1 x2 y2 x3 y3 r g b，坐标在 [0,RES) 网格内。
+;; 渲染：按基因顺序逐个光栅化（后画的覆盖先画的），只用顶点包围盒 + 三条边函数的符号
+;; 判定像素是否在内——不需要 Z 序、不需要 alpha；C 版没有这一档，是本版新增的"小参数拟合"。
+
+(define tri-init
+  (lambda () {
+    (define g (cdr (cons 0 '())))
+    (define t 0)
+    (define cs (Math.floor (/ TRI_RES 4)))    ; 4×4 格子的边长（RES=32 → 8）
+    (define c 0) (define cx 0) (define cy 0)
+    (define x0 0) (define y0 0) (define x1 0) (define y1 0)
+    ;; 初始：4×4 的格子、每格两个三角形 —— TRI_N 个三角形**无缝铺满**画布（没有黑洞），
+    ;; 初始画面是一张 4×4 彩色马赛克（≈2600 的误差），GA 在此基础上挪顶点、换颜色。
+    ;; 为什么铺满而不是随机撒：随机撒的三角形互相重叠、留下大片背景，误差里全是
+    ;; "没被盖住的洞"，选择压力全花在挪覆盖上（实测同样代数下误差差约 50%）。
+    (while (< t TRI_N) {
+      (set! c (Math.floor (/ t 2)))                    ; 格子序号 0..15
+      (set! cx (* cs (- c (* 4 (Math.floor (/ c 4))))))
+      (set! cy (* cs (Math.floor (/ c 4))))
+      (set! x0 cx) (set! x1 (+ x0 cs))
+      (set! y0 cy) (set! y1 (+ y0 cs))
+      (if (== (mod t 2) 0)
+          { (push g x0) (push g y0) (push g x1) (push g y0) (push g x0) (push g y1) }
+          { (push g x1) (push g y0) (push g x1) (push g y1) (push g x0) (push g y1) })
+      (push g (rnd-int 256))                ; r
+      (push g (rnd-int 256))                ; g
+      (push g (rnd-int 256))                ; b
+      (set! t (+ t 1)) })
+    g}))
+
+(define tri-render
+  (lambda (g) {
+    (define t 0)
+    (define k 0)
+    (define x1 0) (define y1 0) (define x2 0) (define y2 0) (define x3 0) (define y3 0)
+    (define rr 0) (define gg 0) (define bb 0)
+    (define area 0.0) (define sg 0.0)
+    (define lo-x 0) (define hi-x 0) (define lo-y 0) (define hi-y 0)
+    (define px 0) (define py 0) (define idx 0)
+    (define e1 0.0) (define e2 0.0) (define e3 0.0)
+    (set! buf-r (copy-list zero-buf))
+    (set! buf-g (copy-list zero-buf))
+    (set! buf-b (copy-list zero-buf))
+    (while (< t TRI_N) {
+      (set! k (* t TRI_STRIDE))
+      (set! x1 (get_item g k))
+      (set! y1 (get_item g (+ k 1)))
+      (set! x2 (get_item g (+ k 2)))
+      (set! y2 (get_item g (+ k 3)))
+      (set! x3 (get_item g (+ k 4)))
+      (set! y3 (get_item g (+ k 5)))
+      (set! rr (get_item g (+ k 6)))
+      (set! gg (get_item g (+ k 7)))
+      (set! bb (get_item g (+ k 8)))
+      ;; 2×有向面积；退化三角形（三点共线）直接跳过
+      (set! area (- (* (- x2 x1) (- y3 y1)) (* (- x3 x1) (- y2 y1))))
+      (if (not (== area 0.0)) {
+        (set! sg (if (> area 0.0) 1.0 (- 0.0 1.0)))
+        (set! lo-x (maxi 0 (mini x1 (mini x2 x3))))
+        (set! hi-x (mini (- RES 1) (maxi x1 (maxi x2 x3))))
+        (set! lo-y (maxi 0 (mini y1 (mini y2 y3))))
+        (set! hi-y (mini (- RES 1) (maxi y1 (maxi y2 y3))))
+        (set! py lo-y)
+        (while (<= py hi-y) {
+          (set! px lo-x)
+          (while (<= px hi-x) {
+            ;; 三条边函数的符号一致（乘以面积符号后恒为正）→ 在内
+            (set! e1 (* sg (- (* (- x2 x1) (- (+ py 0.5) y1))
+                              (* (- y2 y1) (- (+ px 0.5) x1)))))
+            (set! e2 (* sg (- (* (- x3 x2) (- (+ py 0.5) y2))
+                              (* (- y3 y2) (- (+ px 0.5) x2)))))
+            (set! e3 (* sg (- (* (- x1 x3) (- (+ py 0.5) y3))
+                              (* (- y1 y3) (- (+ px 0.5) x3)))))
+            (if (and (>= e1 0.0) (>= e2 0.0) (>= e3 0.0)) {
+              (set! idx (+ (* py RES) px))
+              (set_item! buf-r idx rr)
+              (set_item! buf-g idx gg)
+              (set_item! buf-b idx bb) } #f)
+            (set! px (+ px 1)) })
+          (set! py (+ py 1)) })
+      } #f)
+      (set! t (+ t 1)) })
+  }))
+
+;; 三角档的两个变异算子（各 50%，见 mut-tri）：
+;;   ① 几何（mut-tri-geo）：改一个顶点的 x 或 y（±6，1/8 概率全量程重掷）；
+;;   ② 颜色（mut-tri-col）：把某个三角形的**三个通道一起**朝"该三角形重心处的参考色"
+;;      走 65%（再叠 ±12 噪声）。
+;; 为什么要把两类分开、且颜色给方向：只做"随机改一位"时，颜色从随机值漂到目标要做
+;; 几十次随机游走，而每次都只有一半概率被接受——实测 1500 代才勉强看出人脸轮廓。
+;; 定向着色后颜色部分变成局部爬山，几何部分专心挪顶点。
+(define mut-tri-geo
+  (lambda (g) {
+    (define pos (+ (* (rnd-int TRI_N) TRI_STRIDE) (rnd-int 6)))   ; 只动 6 个顶点坐标
+    (define old 0)
+    (define lim 0)
+    (define v 0.0)
+    (set! old (get_item g pos))
+    (set! lim (- TRI_RES 1))
+    (if (< (Math.random) 0.125)
+        (set! v (* (+ lim 1.0) (Math.random)))
+        (set! v (+ old (* 12.0 (- (Math.random) 0.5)))))
+    (set_item! g pos (Math.floor (clampf v 0.0 lim)))
+    g}))
+
+(define mut-tri-col
+  (lambda (g) {
+    (define t (rnd-int TRI_N))
+    (define k (* t TRI_STRIDE))
+    (define cx 0.0) (define cy 0.0) (define ch 0)
+    (define px 0) (define py 0) (define p 0)
+    (define cur 0.0) (define tgt 0.0) (define part 0.0)
+    ;; 重心（三个顶点的平均）→ 缓冲/参考表里的下标
+    (set! cx (/ (+ (+ (get_item g k) (get_item g (+ k 2))) (get_item g (+ k 4))) 3.0))
+    (set! cy (/ (+ (+ (get_item g (+ k 1)) (get_item g (+ k 3))) (get_item g (+ k 5))) 3.0))
+    (set! px (Math.floor (clampf cx 0.0 (- RES 1))))
+    (set! py (Math.floor (clampf cy 0.0 (- RES 1))))
+    (set! p (+ (* py RES) px))
+    (set! ch 0)
+    (while (< ch 3) {
+      (set! cur (get_item g (+ k (+ 6 ch))))
+      (set! tgt (get_item (get_item ref-j ch) p))
+      (set_item! g (+ k (+ 6 ch))
+                 (Math.floor (clampf (+ (+ cur (* 0.65 (- tgt cur)))
+                                        (* 12.0 (- (Math.random) 0.5))) 0.0 255.0)))
+      (set! ch (+ ch 1)) })
+    g}))
+
+(define mut-tri
+  (lambda (g) {
+    (if (< (Math.random) 0.5)
+        (mut-tri-geo g)
+        (mut-tri-col g))
+    g}))
+
+;; ---- 频域档：16×16 图像的 6×6 低频 DCT 系数 -----------------------------------
+;; 基：B_0(x) = 1，B_u(x) = cos(π·u·(x+0.5)/N)（u ≥ 1）。于是 DC 系数就是图像均值，
+;; 其余系数按其自身的量级变化（对 0..255 的图，最优系数落在 ±255 内，不用另设标度）。
+;; 重构：img(x,y) = Σ_u Σ_v C[v][u]·B_u(x)·B_v(y) —— 分离变量，先算行缓存再算像素，
+;; 每个个体 ≈ 3×(96×6 + 256×6) ≈ 6.3k 次乘加（比全 2D 逐个求和快 3 倍）。
+(define DROW_CH (* DCT_N DCT_RES))         ; 行缓存每通道长（96）
+
+(define build-basis
+  (lambda () {
+    (define v 0) (define x 0)
+    (set! bas (cdr (cons 0 '())))
+    (while (< v DCT_N) {
+      (set! x 0)
+      (while (< x DCT_RES) {
+        (if (== v 0)
+            (push bas 1.0)
+            (push bas (Math.cos (* (/ (* 3.14159265358979 v) DCT_RES) (+ x 0.5)))))
+        (set! x (+ x 1)) })
+      (set! v (+ v 1)) })
+  }))
+
+(define dct-init
+  (lambda () {
+    (define g (cdr (cons 0 '())))
+    (define ch 0) (define uv 0)
+    (while (< ch 3) {
+      (set! uv 0)
+      (while (< uv DCT_K) {
+        (if (== uv 0)
+            (push g (rnd-int 256))                       ; DC ≈ 平均色
+            (push g (* 80.0 (- (Math.random) 0.5))))     ; 细节系数 ±40
+        (set! uv (+ uv 1)) })
+      (set! ch (+ ch 1)) })
+    g}))
+
+(define dct-render
+  (lambda (g) {
+    (define ch 0) (define v 0) (define u 0) (define x 0) (define y 0)
+    (define s 0.0) (define a 0.0)
+    ;; 第一遍：行变换 drow[ch][v][x] = Σ_u C[v][u]·B_u(x)
+    (set! drow (cdr (cons 0 '())))
+    (set! ch 0)
+    (while (< ch 3) {
+      (set! v 0)
+      (while (< v DCT_N) {
+        (set! x 0)
+        (while (< x DCT_RES) {
+          (set! s 0.0)
+          (set! u 0)
+          (while (< u DCT_N) {
+            (set! s (+ s (* (get_item g (+ (* ch DCT_K) (+ (* v DCT_N) u)))
+                            (get_item bas (+ (* u DCT_RES) x)))))
+            (set! u (+ u 1)) })
+          (push drow s)
+          (set! x (+ x 1)) })
+        (set! v (+ v 1)) })
+      (set! ch (+ ch 1)) })
+    ;; 第二遍：列变换 + 钳位，逐像素写三张缓冲
+    (set! buf-r (cdr (cons 0 '())))
+    (set! buf-g (cdr (cons 0 '())))
+    (set! buf-b (cdr (cons 0 '())))
+    (set! y 0)
+    (while (< y DCT_RES) {
+      (set! x 0)
+      (while (< x DCT_RES) {
+        (set! ch 0)
+        (while (< ch 3) {
+          (set! s 0.0)
+          (set! v 0)
+          (while (< v DCT_N) {
+            (set! s (+ s (* (get_item drow (+ (* ch DROW_CH) (+ (* v DCT_RES) x)))
+                            (get_item bas (+ (* v DCT_RES) y)))))
+            (set! v (+ v 1)) })
+          (set! a (Math.floor (clampf s 0.0 255.0)))
+          (if (== ch 0) (push buf-r a)
+              (if (== ch 1) (push buf-g a)
+                  (push buf-b a)))
+          (set! ch (+ ch 1)) })
+        (set! x (+ x 1)) })
+      (set! y (+ y 1)) })
+  }))
+
+;; 频域档变异：DC 大步（改整体明暗）、细节系数中等步长；1/10 概率全量程重掷。
+(define mut-dct
+  (lambda (g) {
+    (define pos (rnd-int DCT_LEN))
+    (define uv (- pos (* DCT_K (Math.floor (/ pos DCT_K)))))
+    (define old (get_item g pos))
+    (define v 0.0)
+    (if (< (Math.random) 0.1)
+        (if (== uv 0)
+            (set! v (* 256.0 (Math.random)))
+            (set! v (* 511.0 (- (Math.random) 0.5))))
+        (set! v (+ old (* 60.0 (- (Math.random) 0.5)))))
+    (if (== uv 0)
+        (set_item! g pos (Math.floor (clampf v 0.0 255.0)))
+        (set_item! g pos (Math.floor (clampf v (- 0.0 512.0) 512.0))))
+    g}))
+
+;; ---- 四叉树档：**变长基因组** --------------------------------------------------
+;; 基因组 = 扁平的定长记录序列（stride 5）：(depth idx r g b)。idx 是该深度下的
+;; 行优先格号（n = 2^depth 格每边），叶子覆盖源图 64×64 的一块 rect。
+;; 交叉按**记录边界**取切点（stride=5），变异含三种算子：改色 / 分裂 / 合并——这正是
+;; 逐格、三角、频域三档都做不到的"改结构"。叶子上限 Q_MAXL、深度上限 Q_MAXD 防爆。
+
+(define quad-init
+  (lambda () {
+    (define g (cdr (cons 0 '())))
+    (define n (Math.pow 4 Q_INITD))
+    (define i 0)
+    (while (< i n) {
+      (push g Q_INITD)
+      (push g i)
+      (push g (rnd-int 256))
+      (push g (rnd-int 256))
+      (push g (rnd-int 256))
+      (set! i (+ i 1)) })
+    g}))
+
+;; 某个叶子的矩形内、某通道的参考**均值**（改色/分裂的定向目标）
+;; 为什么不用"叶中心那一个像素"：照片在 4×4 块内的方差很大，单点采样会把每个叶子
+;; 拉向局部噪声，误差停在高位（实测用中心点时 48 s 只到 1511，而同样的叶子划分
+;; 本可以更低）。一个叶子最多 64×64 像素（深度 0），代价可忽略。
+(define quad-ref-mean
+  (lambda (d idx ch) {
+    (define side (Math.pow 2 d))
+    (define span (Math.floor (/ RES side)))
+    (define cy (Math.floor (/ idx side)))
+    (define cx (- idx (* cy side)))
+    (define x0 (* cx span)) (define y0 (* cy span))
+    (define rj (get_item ref-j ch))
+    (define x 0) (define y 0) (define s 0.0)
+    (set! y y0)
+    (while (< y (+ y0 span)) {
+      (set! x x0)
+      (while (< x (+ x0 span)) {
+        (set! s (+ s (get_item rj (+ (* y RES) x))))
+        (set! x (+ x 1)) })
+      (set! y (+ y 1)) })
+    (/ s (* span span))}))
+
+;; 叶子 → 屏幕/缓冲 rect 的左上角与边长（缓冲边长 = RES / 2^depth）
+(define quad-render
+  (lambda (g) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define r 0) (define k 0) (define d 0) (define idx 0)
+    (define side 0.0) (define span 0) (define cx 0) (define cy 0)
+    (define x0 0) (define x1 0) (define y0 0) (define y1 0)
+    (define x 0) (define y 0) (define p 0)
+    (define rr 0) (define gg 0) (define bb 0)
+    (set! buf-r (copy-list zero-buf))
+    (set! buf-g (copy-list zero-buf))
+    (set! buf-b (copy-list zero-buf))
+    (while (< r n) {
+      (set! k (* r Q_STRIDE))
+      (set! d (get_item g k))
+      (set! idx (get_item g (+ k 1)))
+      (set! rr (get_item g (+ k 2)))
+      (set! gg (get_item g (+ k 3)))
+      (set! bb (get_item g (+ k 4)))
+      (set! side (Math.pow 2 d))
+      (set! cy (Math.floor (/ idx side)))
+      (set! cx (- idx (* cy side)))
+      (set! span (Math.floor (/ RES side)))     ; RES = SRCW = 64 → span = 64/2^d
+      (set! x0 (* cx span)) (set! x1 (+ x0 span))
+      (set! y0 (* cy span)) (set! y1 (+ y0 span))
+      (set! y y0)
+      (while (< y y1) {
+        (set! p (* y RES))
+        (set! x x0)
+        (while (< x x1) {
+          (set_item! buf-r (+ p x) rr)
+          (set_item! buf-g (+ p x) gg)
+          (set_item! buf-b (+ p x) bb)
+          (set! x (+ x 1)) })
+        (set! y (+ y 1)) })
+      (set! r (+ r 1)) })
+  }))
+
+;; 把第 r 条叶子分裂成 4 个子叶，返回新基因组。
+;; 子叶颜色 = **朝各自中心处的参考色走 65%**（再叠 ±8 噪声），不是原样继承父色。
+;; 为什么：原样继承时"分裂"这一步对图像几乎没有改变（只多了一点抖动），子代因此
+;; 几乎总被淘汰，叶子数永远长不上去（实测 1100 代停在 286 个叶子、误差卡在 1550）。
+;; 定向着色之后，分裂在"需要细节的地方"立刻就是一步改进，细分才会真的发生。
+(define quad-split
+  (lambda (g r) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define out (cdr (cons 0 '())))
+    (define i 0) (define k 0) (define d 0) (define idx 0) (define j 0)
+    (define rr 0.0) (define gg 0.0) (define bb 0.0)
+    (define side 0.0) (define ci 0)
+    (define cr 0.0) (define cg 0.0) (define cb 0.0)
+    (while (< i n) {
+      (set! k (* i Q_STRIDE))
+      (if (== i r)
+          { (set! d (+ (get_item g k) 1))
+            (set! side (Math.pow 2 d))
+            (set! span (Math.floor (/ RES side)))
+            (set! rr (get_item g (+ k 2)))
+            (set! gg (get_item g (+ k 3)))
+            (set! bb (get_item g (+ k 4)))
+            (set! j 0)
+            (while (< j 4) {
+              (set! ci (quad-child (get_item g k) (get_item g (+ k 1)) j))
+              (set! cr (+ rr (* 0.65 (- (quad-ref-mean d ci 0) rr))))
+              (set! cg (+ gg (* 0.65 (- (quad-ref-mean d ci 1) gg))))
+              (set! cb (+ bb (* 0.65 (- (quad-ref-mean d ci 2) bb))))
+              (push out d) (push out ci)
+              (push out (Math.floor (clampf (+ cr (* 8.0 (- (Math.random) 0.5))) 0.0 255.0)))
+              (push out (Math.floor (clampf (+ cg (* 8.0 (- (Math.random) 0.5))) 0.0 255.0)))
+              (push out (Math.floor (clampf (+ cb (* 8.0 (- (Math.random) 0.5))) 0.0 255.0)))
+              (set! j (+ j 1)) }) }
+          { (push out (get_item g k))
+            (push out (get_item g (+ k 1)))
+            (push out (get_item g (+ k 2)))
+            (push out (get_item g (+ k 3)))
+            (push out (get_item g (+ k 4))) })
+      (set! i (+ i 1)) })
+    out}))
+
+;; 把第 r 条叶子所在的四兄弟合并成父叶（四兄弟必须都是叶子，否则原样返回）
+(define quad-merge
+  (lambda (g r) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define k (* r Q_STRIDE))
+    (define d (get_item g k))
+    (define idx (get_item g (+ k 1)))
+    (define pd 0) (define pidx 0) (define found 0) (define done 0)
+    (define i 0) (define k2 0) (define j 0) (define hit 0)
+    (define out '())
+    (define sr 0.0) (define sg 0.0) (define sb 0.0)
+    (if (== d 0)
+        (set! out g)
+        { (set! pd (- d 1))
+          (set! pidx (quad-parent d idx))
+          ;; 先数一遍四兄弟是否都在（同深度 d、父下标 pidx），
+          ;; 再逐个确认 4 个孩子下标各出现一次（防"重复记录"被当成四兄弟合并掉，
+          ;; 那会在画面上留下空洞）
+          (set! i 0)
+          (while (< i n) {
+            (set! k2 (* i Q_STRIDE))
+            (if (and (== (get_item g k2) d)
+                     (== (quad-parent d (get_item g (+ k2 1))) pidx))
+                (set! found (+ found 1))
+                #f)
+            (set! i (+ i 1)) })
+          (if (== found 4)
+              { (set! j 0)
+                (while (< j 4) {
+                  (set! i 0)
+                  (set! hit 0)
+                  (while (< i n) {
+                    (set! k2 (* i Q_STRIDE))
+                    (if (and (== (get_item g k2) d)
+                             (== (get_item g (+ k2 1)) (quad-child pd pidx j)))
+                        (set! hit 1)
+                        #f)
+                    (set! i (+ i 1)) })
+                  (if (== hit 0) (set! found 0) #f)
+                  (set! j (+ j 1)) }) }
+              #f)
+          (if (< found 4)
+              (set! out g)
+              { (set! out (cdr (cons 0 '())))
+                ;; 父叶颜色 = 四兄弟平均
+                (set! i 0)
+                (while (< i n) {
+                  (set! k2 (* i Q_STRIDE))
+                  (if (and (== (get_item g k2) d)
+                           (== (quad-parent d (get_item g (+ k2 1))) pidx))
+                      { (set! sr (+ sr (get_item g (+ k2 2))))
+                        (set! sg (+ sg (get_item g (+ k2 3))))
+                        (set! sb (+ sb (get_item g (+ k2 4)))) }
+                      #f)
+                  (set! i (+ i 1)) })
+                ;; 重建：父叶插在第一个子叶处，四个子叶丢掉
+                (set! i 0)
+                (while (< i n) {
+                  (set! k2 (* i Q_STRIDE))
+                  (if (and (== (get_item g k2) d)
+                           (== (quad-parent d (get_item g (+ k2 1))) pidx))
+                      (if (== done 0)
+                          { (set! done 1)
+                            (push out pd) (push out pidx)
+                            (push out (Math.floor (/ sr 4.0)))
+                            (push out (Math.floor (/ sg 4.0)))
+                            (push out (Math.floor (/ sb 4.0))) }
+                          #f)
+                      { (push out (get_item g k2))
+                        (push out (get_item g (+ k2 1)))
+                        (push out (get_item g (+ k2 2)))
+                        (push out (get_item g (+ k2 3)))
+                        (push out (get_item g (+ k2 4))) })
+                  (set! i (+ i 1)) }) })
+        })
+    out}))
+
+;; ---- 四叉树的格号算术 --------------------------------------------------------
+;; 深度 d 的一行有 W = 2^d 格，格号 = cy*W + cx（行优先）。所以
+;;   · 孩子不是 4i+j：孩子要把 cy、cx **各自**乘 2（位交错），
+;;   · 父亲也不是 floor(i/4)：要去掉 cy、cx 的最低位。
+;; 首版按 4i+j 写，父子关系在"行边界"处错位（如 d=4 的 idx=16，父亲应是 0 而不是 4），
+;; 于是分裂/合并会在画面上留下空洞与重叠（实测两者像素数相等，各 32~128 px）。
+(define quad-child
+  (lambda (d idx j) {
+    (define w (Math.pow 2 d))
+    (define cy (Math.floor (/ idx w)))
+    (define cx (- idx (* cy w)))
+    (define w2 (* 2 w))
+    (define cy2 (* 2 cy))
+    (define cx2 (* 2 cx))
+    (if (== j 0) (+ (* cy2 w2) cx2)
+        (if (== j 1) (+ (* cy2 w2) (+ cx2 1))
+            (if (== j 2) (+ (* (+ cy2 1) w2) cx2)
+                (+ (* (+ cy2 1) w2) (+ cx2 1)))))}))
+
+(define quad-parent
+  (lambda (d idx) {
+    (define w (Math.pow 2 d))
+    (define cy (Math.floor (/ idx w)))
+    (define cx (- idx (* cy w)))
+    (define w2 (Math.floor (/ w 2)))
+    (+ (* (Math.floor (/ cy 2)) w2) (Math.floor (/ cx 2)))}))
+
+;; (d, idx) 在深度 da（da ≤ d）的祖先格号
+(define quad-anc
+  (lambda (d idx da) {
+    (define dd d)
+    (define i idx)
+    (while (> dd da) {
+      (set! i (quad-parent dd i))
+      (set! dd (- dd 1)) })
+    i}))
+
+;; 一条叶子记录 (d, idx) 是否覆盖节点 (da, ia) 的像素区域
+;; （d ≤ da：往浅里回溯到 d 层看是不是同一个格；d > da：往深里回溯到 da 层）
+(define quad-covers?
+  (lambda (d idx da ia) {
+    (if (== d da)
+        (== idx ia)
+        (if (< d da)
+            (== (quad-anc da ia d) idx)
+            (== (quad-anc d idx da) ia)))}))
+
+;; 节点 (d, ia) 是否被基因组 g **原样铺满**（g 里没有更浅的叶子盖住它）。
+;; 四叉树的格子要么嵌套要么不相交，所以"没有更浅的叶子"等价于"这块被它的后代精确覆盖"。
+;; 交叉时必须查这一条：否则被换出的那一片会被一块**更浅**的叶子连着旁边的区域一起带走，
+;; 换完之后画面上同时出现空洞与重叠（实测两者像素数相等，正是这个错法）。
+(define quad-exact?
+  (lambda (g d ia) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define i 0) (define k 0) (define dd 0) (define ok 1)
+    (while (< i n) {
+      (set! k (* i Q_STRIDE))
+      (set! dd (get_item g k))
+      (if (< dd d)
+          (if (== (quad-anc d ia dd) (get_item g (+ k 1)))
+              (set! ok 0)
+              #f)
+          #f)
+      (set! i (+ i 1)) })
+    ok}))
+
+;; 四叉树档的交叉：**子树交换（粒度方向随机）**。
+;; 取"供体"的随机一个叶子当换出块，(g-render 意义上的) 覆盖该块的子树从"受体"里
+;; 搬过来；两边都是画布的一个**完整划分**，所以换完仍是完整划分——画面上不会出现
+;; 空洞。按记录切段（别的编码用的那套）会把两个划分拼出重叠与空洞：实测空洞占三成
+;; 面积，误差里全是"没画到的黑格"，收敛被拖慢。
+;; 方向随机是**必须的**：从粗的供体换出（换进细的子树）会让叶子数变多、从细的供体
+;; 换出会让它变少；只往一个方向换会单调膨胀（实测 250 代内从 174 个叶子涨到 1723，
+;; 直接把堆吃光）。
+(define quad-swap
+  (lambda (recv donor) {
+    (define nr (Math.floor (/ (length recv) Q_STRIDE)))
+    (define nd (Math.floor (/ (length donor) Q_STRIDE)))
+    (define r 0) (define kd 0)
+    (define d 0) (define ia 0)
+    (define child (cdr (cons 0 '())))
+    (define i 0) (define k 0)
+    (define tries 0) (define ok 0)
+    ;; 挑一块"受体也原样铺满"的供体叶子（最多试 6 次；都不行就退化成整份复制受体）
+    (while (and (< tries 6) (== ok 0)) {
+      (set! r (rnd-int nd))
+      (set! kd (* r Q_STRIDE))
+      (set! d (get_item donor kd))
+      (set! ia (get_item donor (+ kd 1)))
+      (if (quad-exact? recv d ia) (set! ok 1) #f)
+      (set! tries (+ tries 1)) })
+    (if (== ok 0)
+        (set! child (copy-list recv))
+        {
+          ;; ① 受体里**不覆盖**这一块的叶子原样留下
+          (set! i 0)
+          (while (< i nr) {
+            (set! k (* i Q_STRIDE))
+            (if (quad-covers? (get_item recv k) (get_item recv (+ k 1)) d ia)
+                #f
+                { (push child (get_item recv k))
+                  (push child (get_item recv (+ k 1)))
+                  (push child (get_item recv (+ k 2)))
+                  (push child (get_item recv (+ k 3)))
+                  (push child (get_item recv (+ k 4))) })
+            (set! i (+ i 1)) })
+          ;; ② 供体里覆盖这一块的子树整段搬过来（供体也是完整划分 → 恰好铺满这块）
+          (set! i 0)
+          (while (< i nd) {
+            (set! k (* i Q_STRIDE))
+            (if (quad-covers? (get_item donor k) (get_item donor (+ k 1)) d ia)
+                { (push child (get_item donor k))
+                  (push child (get_item donor (+ k 1)))
+                  (push child (get_item donor (+ k 2)))
+                  (push child (get_item donor (+ k 3)))
+                  (push child (get_item donor (+ k 4))) }
+                #f)
+            (set! i (+ i 1)) })
+        })
+    child}))
+
+;; 交叉（方向随机）：多数时候叶子数一涨一落互相抵消。万一超过叶子上限（两侧都特别
+;; 细的时候可能连涨几代），退化成"整份复制受体"——保守但不会吃爆堆。
+(define quad-crossover
+  (lambda (a b) {
+    (define child '())
+    (if (< (Math.random) 0.5)
+        (set! child (quad-swap a b))
+        (set! child (quad-swap b a)))
+    (if (> (Math.floor (/ (length child) Q_STRIDE)) Q_MAXL)
+        (set! child (copy-list a))
+        #f)
+    child}))
+
+;; 误差最大的叶子（用"叶中心像素对参考色"的差当代理——不重新扫一遍整幅图，
+;; 每次 O(叶子数) 次 get_item）。四叉树档的分裂/改色用它当**偏向**：
+;; 单纯随机挑叶子时，分裂大多落在已经很好的区域，误差下降得慢（实测同样 250 代
+;; 里误差是偏向版的 1.4 倍）。
+(define quad-worst
+  (lambda (g) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define rr (get_item ref-j 0))
+    (define gg (get_item ref-j 1))
+    (define bb (get_item ref-j 2))
+    (define i 0) (define k 0) (define d 0) (define idx 0)
+    (define side 0.0) (define span 0) (define cx 0) (define cy 0) (define p 0)
+    (define e 0.0) (define be -1.0) (define bi 0)
+    (define dr 0.0) (define dg 0.0) (define db 0.0)
+    (while (< i n) {
+      (set! k (* i Q_STRIDE))
+      (set! d (get_item g k))
+      (set! side (Math.pow 2 d))
+      (set! span (Math.floor (/ RES side)))
+      (set! idx (get_item g (+ k 1)))
+      (set! cy (Math.floor (/ idx side)))
+      (set! cx (- idx (* cy side)))
+      (set! p (+ (* (+ (* cy span) (Math.floor (/ span 2))) RES)
+                 (+ (* cx span) (Math.floor (/ span 2)))))
+      (set! dr (- (get_item rr p) (get_item g (+ k 2))))
+      (set! dg (- (get_item gg p) (get_item g (+ k 3))))
+      (set! db (- (get_item bb p) (get_item g (+ k 4))))
+      (set! e (+ (+ (* dr dr) (* dg dg)) (* db db)))
+      (if (> e be) { (set! be e) (set! bi i) } #f)
+      (set! i (+ i 1)) })
+    bi}))
+
+;; ---- 四叉树档的两个变异算子（交替使用，见 mut-quad）------------------------
+;; ① 定向改色（quad-recolor）：连着做 Q_COLOR_OPS 次，"朝该叶中心处的参考色走 65%"、
+;;    一次只改一个通道。**每个子代要么全是改色、要么只改一处结构**——把两类混在一个
+;;    子代里时，结构改动几乎总让子代变差，于是连带的那些"本来会更好"的改色也一起被
+;;    淘汰（实测：混着来的 600 代误差才降 25%，分开后 200 代就到同一水平）。
+;; ② 结构变异（quad-struct）：分裂一个叶（70%，偏向"最差叶"）或合并四兄弟（30%）。
+;;    分裂时子叶继承父色 + 少量抖动，尺寸刷新技术天然就是"哪里需要细节就往哪里细"。
+(define Q_COLOR_OPS 8)
+
+(define quad-recolor
+  (lambda (g) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define s 0)
+    (define r 0) (define k 0) (define d 0) (define idx 0) (define ch 0)
+    (define cur 0.0) (define tgt 0.0)
+    (while (< s Q_COLOR_OPS) {
+      (set! r (rnd-int n))
+      (set! k (* r Q_STRIDE))
+      (set! d (get_item g k))
+      (set! idx (get_item g (+ k 1)))
+      (set! ch (rnd-int 3))
+      (set! cur (get_item g (+ k (+ 2 ch))))
+      (set! tgt (quad-ref-mean d idx ch))
+      (set_item! g (+ k (+ 2 ch))
+                 (Math.floor (clampf (+ (+ cur (* 0.65 (- tgt cur)))
+                                        (* 12.0 (- (Math.random) 0.5))) 0.0 255.0)))
+      (set! s (+ s 1)) })
+    g}))
+
+(define quad-struct
+  (lambda (g) {
+    (define n (Math.floor (/ (length g) Q_STRIDE)))
+    (define r (rnd-int n))
+    (define out g)
+    ;; 分裂偏向"最差叶"（误差加权）；合并均匀随机
+    (if (and (< (Math.random) 0.7) (< (Math.random) 0.5)) (set! r (quad-worst g)) #f)
+    (if (< (Math.random) 0.7)
+        { (if (and (< n Q_MAXL) (< (get_item g (* r Q_STRIDE)) Q_MAXD))
+              (set! out (quad-split g r))
+              #f) }
+        { (if (> (get_item g (* r Q_STRIDE)) 0)
+              (set! out (quad-merge g r))
+              #f) })
+    out}))
+
+(define mut-quad
+  (lambda (g) {
+    (define out g)
+    (if (< (Math.random) 0.5)
+        (quad-recolor g)
+        (set! out (quad-struct g)))
+    out}))
+
+;; ---- 三种新编码的公共部分：渲染 / 适应度 / 繁殖 --------------------------------
+
+(define g-render
+  (lambda (g) {
+    (if (== KIND 1) (tri-render g)
+        (if (== KIND 2) (dct-render g)
+            (quad-render g)))
+  }))
+
+;; 缓冲对参考表的逐像素 MSE（三通道平均，跨档可比）
+(define buf-mse
+  (lambda () {
+    (define nn (* RES RES))
+    (define rr (get_item ref-j 0))
+    (define gg (get_item ref-j 1))
+    (define bb (get_item ref-j 2))
+    (define k 0) (define d 0.0) (define s 0.0)
+    (while (< k nn) {
+      (set! d (- (get_item rr k) (get_item buf-r k)))
+      (set! s (+ s (* d d)))
+      (set! d (- (get_item gg k) (get_item buf-g k)))
+      (set! s (+ s (* d d)))
+      (set! d (- (get_item bb k) (get_item buf-b k)))
+      (set! s (+ s (* d d)))
+      (set! k (+ k 1)) })
+    (/ s (* 3.0 nn))}))
+
+(define g-mse
+  (lambda (g) {
+    (g-render g)
+    (buf-mse)}))
+
+;; 交叉：切点按 stride 对齐（stride=1 → 定长基因组；stride=5 → 四叉树的记录边界）。
+;; 两亲本长度不同时（四叉树）按较短者取切点，并保证五段长度之和恰为 len。
+(define crossover-v
+  (lambda (a b stride) {
+    (define la (length a))
+    (define lb (length b))
+    (define len (if (< la lb) la lb))
+    (define nrec (Math.floor (/ len stride)))
+    (define child (cdr (cons 0 '())))
+    (define p0 0) (define p1 0) (define p2 0) (define p3 0)
+    (set_item! cuts 0 (* stride (rnd-int nrec)))
+    (set_item! cuts 1 (* stride (rnd-int nrec)))
+    (set_item! cuts 2 (* stride (rnd-int nrec)))
+    (set_item! cuts 3 (* stride (rnd-int nrec)))
+    (cut-sort)
+    (set! p0 (get_item cuts 0))
+    (set! p1 (+ (get_item cuts 1) stride))
+    (set! p2 (get_item cuts 2))
+    (set! p3 (+ (get_item cuts 3) stride))
+    (if (> p1 p2) (set! p1 p2) #f)         ; 两切点相邻时退化成空段（避免重复片段）
+    (copyseg child b 0 p0)
+    (copyseg child a p0 p1)
+    (copyseg child b p1 p2)
+    (copyseg child a p2 p3)
+    (copyseg child b p3 len)
+    child}))
+
+(define mutate-g
+  (lambda (g) {
+    (define s 0)
+    (define r g)
+    (while (< s MUT_SITES) {
+      (if (== KIND 1) (set! r (mut-tri r))
+          (if (== KIND 2) (set! r (mut-dct r))
+              (set! r (mut-quad r))))
+      (set! s (+ s 1)) })
+    r}))
+
+(define breed-g
+  (lambda (pop fit) {
+    (define np (cdr (cons 0 '())))
+    (define c 1)
+    (define stride 1)
+    (define pa '()) (define pb '()) (define ch '())
+    ;; 切点对齐到"记录"边界：三角 = 一个三角形的 9 个基因（频域档的系数彼此独立，
+    ;; 逐基因切即可）。逐基因切三角形会把顶点坐标与别的三角形的颜色拼在一起
+    ;; （实测收敛慢一个量级）。四叉树不走段交叉，另走子树交换（见 quad-crossover）。
+    (if (== KIND 1) (set! stride TRI_STRIDE) #f)
+    (push np (get_item pop out-best))            ; 精英保留（共享同一张基因组：后代只读）
+    (while (< c POP) {
+      (set! pa (get_item pop (pick fit)))
+      (if (<= (Math.random) P_CROSS)
+          { (set! pb (get_item pop (pick fit)))
+            (if (== KIND 3)
+                (set! ch (quad-crossover pa pb))
+                (set! ch (crossover-v pa pb stride))) }
+          (set! ch (copy-list pa)))
+      (if (<= (Math.random) P_MUT)
+          (set! ch (mutate-g ch))
+          #f)
+      (push np ch)
+      (set! c (+ c 1)) })
+    np}))
+
+(define eval-all-g
+  (lambda (pop fit) {
+    (define j 0)
+    (define mv -1.0)
+    (define mi 0)
+    (define tot 0.0)
+    (define m 0.0)
+    (define f 0.0)
+    (while (< j POP) {
+      (set! m (g-mse (get_item pop j)))
+      (set! f (if (<= m 0.0) 1e30 (/ 1.0 m)))
+      (set_item! fit j f)
+      (set! tot (+ tot f))
+      (if (>= f mv) { (set! mv f) (set! mi j) } #f)
+      (set! j (+ j 1)) })
+    (set! out-total tot)
+    (set! out-best mi)
+    (set! out-max mv)
+    mv}))
+
+(define eval-rest-g
+  (lambda (pp fit bfit) {
+    (define j 1)
+    (define mv bfit)
+    (define mi 0)
+    (define tot bfit)
+    (define m 0.0)
+    (define f 0.0)
+    (set_item! fit 0 bfit)
+    (while (< j POP) {
+      (set! m (g-mse (get_item pp j)))
+      (set! f (if (<= m 0.0) 1e30 (/ 1.0 m)))
+      (set_item! fit j f)
+      (set! tot (+ tot f))
+      (if (>= f mv) { (set! mv f) (set! mi j) } #f)
+      (set! j (+ j 1)) })
+    (set! out-total tot)
+    (set! out-best mi)
+    (set! out-max mv)}))
+
+(define evolve-g
+  (lambda (pp fit bfit) {
+    (eval-rest-g pp fit bfit)
+    (breed-g pp fit)}))
+
+;; ---- 三种新编码的绘制：缓冲逐块上屏（块边界 = 当前分辨率的 bx/by）----------------
+
+(define blit-buf
+  (lambda () {
+    (define gy 0) (define gx 0) (define k 0)
+    (define x0 0) (define x1 0) (define y0 0) (define y1 0)
+    (while (< gy RES) {
+      (set! y0 (+ OY (get_item by gy)))
+      (set! y1 (+ OY (get_item by (+ gy 1))))
+      (set! gx 0)
+      (while (< gx RES) {
+        (set! x0 (+ OX (get_item bx gx)))
+        (set! x1 (+ OX (get_item bx (+ gx 1))))
+        (set! k (+ (* gy RES) gx))
+        (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
+                       (get_item buf-r k) (get_item buf-g k) (get_item buf-b k))
+        (set! gx (+ gx 1)) })
+      (set! gy (+ gy 1)) })
+  }))
+
+;; 新编码的一帧：先把精英渲染进缓冲，再整块上屏
+(define draw-genome
+  (lambda () {
+    (g-render (get_item gpop 0))
+    (blit-buf)
+  }))
+
+;; ---- 当前最优误差（页眉 e:）--------------------------------------------------
+;; 逐格档存的是 1/MSE（每通道），这里还原成 SSE 再除以 3N，与新编码档的
+;; buf-mse（每像素每通道的 MSE）同一口径——四档的 e: 因此可以直接横比。
+(define inv-fit (lambda (f) (if (>= f 1e29) 0.0 (/ 1.0 f))))
+
+(define err-best
+  (lambda () {
+    (if (== KIND 0)
+        (/ (+ (+ (inv-fit bfit-r) (inv-fit bfit-g)) (inv-fit bfit-b)) (* 3.0 N))
+        (inv-fit gbfit))}))
+
 ;; ---- 绘制 ------------------------------------------------------------------
 
 ;; 合成图：三个通道的最优个体逐格取色，每格 CELL×CELL 像素（同 C 版 2×2 逐点写，
@@ -402,14 +1417,14 @@
     (define gx 0)
     (define k 0)
     (define x0 0) (define x1 0) (define y0 0) (define y1 0)
-    (while (< gy GRID) {
+    (while (< gy RES) {
       (set! y0 (+ OY (get_item by gy)))
       (set! y1 (+ OY (get_item by (+ gy 1))))
       (set! gx 0)
-      (while (< gx GRID) {
+      (while (< gx RES) {
         (set! x0 (+ OX (get_item bx gx)))
         (set! x1 (+ OX (get_item bx (+ gx 1))))
-        (set! k (+ (* gy GRID) gx))
+        (set! k (+ (* gy RES) gx))
         (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
                        (get_item gr k) (get_item gg k) (get_item gb k))
         (set! gx (+ gx 1)) })
@@ -423,34 +1438,36 @@
   (lambda () {
     (Gfx.set_font 1)                     ; 12px 抗锯齿（全 App 统一）
     (Gfx.clear)
-    (draw-image)
+    (if (== KIND 0) (draw-image) (draw-genome))   ; 逐格档画三通道精英；新编码画缓冲
     (Gfx.fill_rect 0 0 SW HEADER_H 39 39 39)
-    (Gfx.draw_text (String.concat "演化算法 | 代数:" (String.atom_to_string gen)) 0 0 255 255 255)
+    (Gfx.draw_text (String.concat "演化算法 | 代数:" (String.concat (String.atom_to_string gen)
+                    (String.concat " | e:" (String.atom_to_string (Math.round (err-best))))))
+                   0 0 255 255 255)
     (Gfx.draw_text_centered 1 "点此重新演化" (Math.floor (/ SW 2)) (- SH 12) 255 255 255 1)
     (EX.draw_button)
-    (BTN.draw_state gbtn (BTN.armed gbtn))   ; 右上角「16×16 / 32×32 / 64×64」切换钮
+    (BTN.draw_state gbtn (BTN.armed gbtn))   ; 右上角模式钮（16×16/32×32/64×64/三角/频域/四叉树）
     (Gfx.refresh)
   }))
 
-;; 按钮上的网格标签（"16×16" / "32×32" / "64×64"）
-(define grid-label
-  (lambda ()
-    (String.concat (String.atom_to_string GRID) (String.concat "×" (String.atom_to_string GRID)))))
+;; ---- 装载：逐格档（16/32/64）→ 参考向量 / 种群 / 算子参数 --------------------
+;; 说明：各档各自独立演化，**切过去就是重新撒种**（不保留上一次的进度），与"重新演化"同义；
+;; 参考向量走 refs-at 的缓存（首次降到该分辨率时算一次 ≈50 ms，之后切档不再重建），
+;; 像素边界表（bx/by）按 RES 重建。
 
-;; ---- 换网格：按 grids[idx] 重建参考向量、种群与算子参数 --------------------
-;; 说明：三档各自独立演化，**切过去就是重新撒种**（不保留上一次的进度），与"重新演化"同义；
-;; 参考向量按新网格重新降采样（64→GRID），像素边界表随之重建。
+;; ── 逐格档（kind 0）：16×16 / 32×32 / 64×64，三通道各自一个伊甸园（原实现）──────
 
 (define load-grid
   (lambda (idx) {
-    (set! grid-idx idx)
     (set! GRID (get_item grids idx))
+    (set! RES GRID)
     (set! N (* GRID GRID))
     (set! POP (get_item cfg-pop idx))
     (set! TOUR_K (get_item cfg-tour idx))
     (set! P_CROSS (get_item cfg-pc idx))
     (set! P_MUT (get_item cfg-pm idx))
     (set! MUT_SITES (get_item cfg-sites idx))
+    (set! STAT_EVERY 1000)
+    (set! DRAW_EVERY 24)
     (build-grid)
     (build-refs)
     (set! pop-r (new-pop))
@@ -464,23 +1481,81 @@
     (set! bfit-b (eval-all ref-b pop-b fit-b))
     (set! gen 0)
     (set! draw-gen 0)
-    (BTN.set_label gbtn (grid-label))
     (display "GENETIC grid=") (display GRID) (newline)   ; 诊断行（回归脚本断言用）
+  }))
+
+;; ── 三种新编码（kind 1/2/3）：按 KIND 定分辨率、参数、种群 ---------------------
+;; 种群规模/锦标赛/交叉/变异/变异次数都按 KIND 取（gen-* 表）；分辨率决定清零模板、
+;; 边框表与参考表（refs-at 首次用到时降采样，之后走缓存）。
+
+(define new-gpop
+  (lambda () {
+    (define pop (cdr (cons 0 '())))
+    (define j 0)
+    (define gg '())
+    (while (< j POP) {
+      (if (== KIND 1) (set! gg (tri-init))
+          (if (== KIND 2) (set! gg (dct-init))
+              (set! gg (quad-init))))
+      (push pop gg)
+      (set! j (+ j 1)) })
+    pop}))
+
+(define load-genome
+  (lambda () {
+    (if (== KIND 1) (set! RES TRI_RES)
+        (if (== KIND 2) (set! RES DCT_RES)
+            (set! RES Q_RES)))
+    (set! POP (get_item gen-pop KIND))
+    (set! TOUR_K (get_item gen-tour KIND))
+    (set! P_CROSS (get_item gen-pc KIND))
+    (set! P_MUT (get_item gen-pm KIND))
+    (set! MUT_SITES (get_item gen-sites KIND))
+    (set! STAT_EVERY 250)
+    (set! DRAW_EVERY 8)                 ; 新编码档代/秒低（40~90），画勤一点才跟手
+    (build-grid)
+    (set! ref-j (refs-at RES))
+    (set! zero-buf (mk-zero (* RES RES)))
+    (set! buf-r (copy-list zero-buf))
+    (set! buf-g (copy-list zero-buf))
+    (set! buf-b (copy-list zero-buf))
+    (if (== KIND 2) (build-basis) #f)
+    (set! gpop (new-gpop))
+    (set! gfit (new-fits))
+    (set! gbfit (eval-all-g gpop gfit))
+    (set! gen 0)
+    (set! draw-gen 0)
+    (display "GENETIC mode=") (display (get_item tags msel))
+    (display " res=") (display RES)
+    (display " genes=") (display (length (get_item gpop 0)))
+    (display " mse0=") (display (Math.round (inv-fit gbfit)))
+    (newline)
+
+  }))
+
+;; ── 模式切换（钮标签 + 分发 + 首帧）--------------------------------------------
+
+(define load-mode
+  (lambda (idx) {
+    (set! msel idx)
+    (set! KIND (get_item kinds idx))
+    (if (== KIND 0) (load-grid idx) (load-genome))
+    (BTN.set_label gbtn (get_item labels msel))
     (draw-frame)
   }))
 
-;; 循环切换 16 → 32 → 64 → 16
-(define cycle-grid
+;; 循环切换 16 → 32 → 64 → 三角 → 频域 → 四叉树 → 16
+(define cycle-mode
   (lambda () {
-    (define i (+ grid-idx 1))
-    (if (>= i 3) (set! i 0) #f)
-    (load-grid i)
+    (define i (+ msel 1))
+    (if (>= i nmodes) (set! i 0) #f)
+    (load-mode i)
   }))
 
-;; 每代采样一次：网格按钮（(BTN.track) 吞掉落在按钮内的按下/松开沿）
-(define handle-grid
+;; 每代采样一次：模式钮（(BTN.track) 吞掉落在按钮内的按下/松开沿）
+(define handle-mode
   (lambda () {
-    (if (BTN.track gbtn) (cycle-grid) #f)
+    (if (BTN.track gbtn) (cycle-mode) #f)
   }))
 
 ;; ---- 交互 ------------------------------------------------------------------
@@ -493,12 +1568,15 @@
     (display "GENETIC restart") (newline)
     (set! gen 0)
     (set! draw-gen 0)
-    (set! pop-r (new-pop))
-    (set! pop-g (new-pop))
-    (set! pop-b (new-pop))
-    (set! bfit-r (eval-all ref-r pop-r fit-r))
-    (set! bfit-g (eval-all ref-g pop-g fit-g))
-    (set! bfit-b (eval-all ref-b pop-b fit-b))
+    (if (== KIND 0)
+        { (set! pop-r (new-pop))
+          (set! pop-g (new-pop))
+          (set! pop-b (new-pop))
+          (set! bfit-r (eval-all ref-r pop-r fit-r))
+          (set! bfit-g (eval-all ref-g pop-g fit-g))
+          (set! bfit-b (eval-all ref-b pop-b fit-b)) }
+        { (set! gpop (new-gpop))
+          (set! gbfit (eval-all-g gpop gfit)) })
     (draw-frame)
   }))
 
@@ -508,7 +1586,7 @@
     (set! k (Key.take_press))
     (while (not (== k 0)) {
       (if (or (== k 13) (== k 100) (== k 68)) (restart) #f)
-      (if (or (== k 103) (== k 71)) (cycle-grid) #f)   ; g/G：切换网格 16/32/64
+      (if (or (== k 103) (== k 71)) (cycle-mode) #f)   ; g/G：切换模式（六档循环）
       (set! k (Key.take_press)) })
   }))
 
@@ -524,21 +1602,34 @@
         #f)
   }))
 
-;; ---- 一代（三通道各一代） ---------------------------------------------------
+;; ---- 一代：逐格档 = 三通道各一代；新编码档 = 联合种群的一代 ----------------
 
 (define step-one
   (lambda () {
-    (set! pop-r (evolve ref-r pop-r fit-r bfit-r))
-    (set! bfit-r out-max)
-    (set! pop-g (evolve ref-g pop-g fit-g bfit-g))
-    (set! bfit-g out-max)
-    (set! pop-b (evolve ref-b pop-b fit-b bfit-b))
-    (set! bfit-b out-max)
+    (if (== KIND 0)
+        { (set! pop-r (evolve ref-r pop-r fit-r bfit-r))
+          (set! bfit-r out-max)
+          (set! pop-g (evolve ref-g pop-g fit-g bfit-g))
+          (set! bfit-g out-max)
+          (set! pop-b (evolve ref-b pop-b fit-b bfit-b))
+          (set! bfit-b out-max) }
+        { (set! gpop (evolve-g gpop gfit gbfit))
+          (set! gbfit out-max) })
     (set! gen (+ gen 1))
+    ;; 进度诊断行：新编码档每 250 代、逐格档每 1000 代一行（gen 单调，用 mod 判准）
+    (if (== (mod gen STAT_EVERY) 0)
+        { (display "GENETIC stat gen=") (display gen)
+          (display " err=") (display (Math.round (err-best)))
+          (if (== KIND 3)
+              { (display " n=") (display (Math.floor (/ (length (get_item gpop 0)) Q_STRIDE))) }
+              #f)
+          (newline) }
+        #f)
   }))
 
 ;; ---- 每一拍：连续算 BATCH 代，输入每代采样，绘制按代数节流 --------------------
-;; 顺序（每代）：退出检查（硬 A/ESC + 右上角按钮）→ 键 → 触摸 → 三通道各一代；
+;; 顺序（每代）：退出检查（硬 A/ESC + 右上角按钮）→ 键 → 触摸 → 一代（逐格档 = 三通道各
+;; 一代；新编码档 = 联合种群的一代）；
 ;; 拍尾若距上次绘制已过 DRAW_EVERY 代，则整屏重绘 + 推屏。
 ;; 为什么输入塞在代循环里：一拍要算 BATCH 代（数十 ms），触摸边沿靠电平差分派生，
 ;; 采样粒度必须远小于一次点按（~150 ms）——每代一次（≈10 ms）就完全够了。
@@ -548,7 +1639,7 @@
     (define i 0)
     (while (< i BATCH) {
       (EX.check)
-      (handle-grid)
+      (handle-mode)
       (handle-keys)
       (handle-touch)
       (step-one)
@@ -1082,7 +2173,7 @@
 ;; ③ 画首屏 → 时间片提到上限 → 装上 16ms 定时器（实际节拍 = BATCH 代的耗时）。
 (EX.install_with draw-frame)
 
-;; 网格切换钮的几何与样式（右上角，紧挨着「退出」钮左侧：
+;; 模式切换钮的几何与样式（右上角，紧挨着「退出」钮左侧；标签随模式变，
 ;; 退出钮 46 宽占 x=270..316，本钮 52 宽占 x=212..264，中间留 6px）
 (BTN.set_font gbtn 1)
 (BTN.set_text_color gbtn 225 228 235)
@@ -1094,7 +2185,7 @@
 (BTN.set_size gbtn 52 16)
 (BTN.set_label gbtn "16×16")
 
-(load-grid 0)                           ; 建参考向量/种群/边界表 → 画首屏
+(load-mode 0)                           ; 建参考向量/种群/边界表 → 画首屏（16×16 档）
 
 (App.set_timeslice TIMESLICE)
 (set! tick-timer (System.set_interval TICK_MS tick))
