@@ -97,6 +97,11 @@ extern "C" {
 //    (Music.pcm_stop)         : Boolean      —— 停止并释放缓冲，回文件模式
 //    (Music.pcm_ready)        : Boolean      —— PCM 源模式是否就绪
 //    (Music.pcm_filled)       : Number       —— 缓冲总采样数（未就绪为 0）
+//    (Music.pcm_save path)    : Boolean      —— 把当前缓冲写成 **16bit 单声道 WAV**
+//                                               （自动建父目录；WASM 目标落进 IndexedDB）。
+//                                               用途：App 合成一次就存下来，下次直接
+//                                               (Music.open path) 播这个文件——合成只要
+//                                               几秒，第二次听不该再算一遍。
 //
 //  进入 PCM 模式后，(Music.pump)/(Music.play)/(Music.pause)/(Music.toggle)/
 //  (Music.is_playing)/(Music.progress)/(Music.elapsed_ms)/(Music.duration_ms)/

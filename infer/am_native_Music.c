@@ -1225,6 +1225,99 @@ int32_t am_native_Music_pcm_filled(am_runtime_t *rt, am_process_t *proc) {
     return music_push_number(proc, (double)(s_src_mode ? s_src_total : 0));
 }
 
+
+// ===========================================================================
+// PCM 源模式的**缓存落盘**：(Music.pcm_save path)
+//
+// 为什么需要：App 侧合成一首歌要几秒（见 app/bird.scm）；同一只鸟、同一个模式/旋钮
+// 组合听过一次就不该再算第二遍。把合成结果按 WAV 存下来，下次直接 (Music.open) 播
+// 这个文件（文件模式本来就支持 WAV），连"缓存读取"都是现成路径。
+//
+// 为什么写成 WAV 而不是裸 PCM：① 自描述（采样率/位深/声道都在头里），换算法或换采样率
+// 时旧文件会被头校验挡住；② 文件可以直接用任何播放器听、用 (Music.open) 播，便于排查。
+//
+// 目录/路径规则与 (native Fs) 一致：相对路径落在业务资源根（PLATFORM_ROOT_DIR）下，
+// 自动建父目录；WASM 目标经 am_native_fs_on_write 弱钩子写进 IndexedDB（刷新仍在）。
+// ===========================================================================
+
+// 逐级创建父目录（同 am_native_Fs.c 的 fs_make_parents：已存在视为成功）
+static void music_make_parents(const char *path) {
+    char buf[256];
+    size_t len = strlen(path);
+    if (len + 1 > sizeof buf) return;
+    memcpy(buf, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            platform_mkdir(buf);
+            buf[i] = '/';
+        }
+    }
+}
+
+static void music_put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
+static void music_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF); p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+// (Music.pcm_save path:String) : Boolean —— 把当前 PCM 源缓冲写成 16bit 单声道 WAV
+int32_t am_native_Music_pcm_save(am_runtime_t *rt, am_process_t *proc) {
+    am_wstring_t *ws = NULL;
+    char path[256];
+    uint8_t hdr[44];
+    uint32_t data_bytes;
+    FILE *f;
+
+    (void)rt;
+    if (!music_pop_wstring(proc, &ws)) return -1;
+    if (!s_src_mode || s_src == NULL || s_src_total == 0) return music_push_bool(proc, false);
+    if (!am_native_fs_resolve(ws, path)) return music_push_bool(proc, false);
+
+    music_make_parents(path);
+    f = fopen(path, "wb");
+    if (f == NULL) return music_push_bool(proc, false);
+
+    data_bytes = s_src_total * 2u;
+    memcpy(hdr, "RIFF", 4);
+    music_put_le32(hdr + 4, 36u + data_bytes);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    music_put_le32(hdr + 16, 16u);                 // fmt chunk 大小
+    music_put_le16(hdr + 20, 1u);                  // PCM
+    music_put_le16(hdr + 22, 1u);                  // 单声道
+    music_put_le32(hdr + 24, s_src_rate);
+    music_put_le32(hdr + 28, s_src_rate * 2u);     // 字节率
+    music_put_le16(hdr + 32, 2u);                  // 块对齐
+    music_put_le16(hdr + 34, 16u);                 // 位深
+    memcpy(hdr + 36, "data", 4);
+    music_put_le32(hdr + 40, data_bytes);
+
+    if (fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) { fclose(f); return music_push_bool(proc, false); }
+    if (fwrite(s_src, sizeof(int16_t), s_src_total, f) != (size_t)s_src_total) {
+        fclose(f);
+        return music_push_bool(proc, false);
+    }
+    fclose(f);
+
+    // WASM：把整份 WAV 交给持久化钩子（IndexedDB），刷新页面后缓存仍在
+#if defined(__GNUC__)
+    extern void am_native_fs_on_write(const char *path, const uint8_t *data, size_t size) __attribute__((weak));
+    if (am_native_fs_on_write) {
+        size_t total = sizeof hdr + (size_t)data_bytes;
+        uint8_t *blob = (uint8_t *)malloc(total);
+        if (blob != NULL) {
+            memcpy(blob, hdr, sizeof hdr);
+            memcpy(blob + sizeof hdr, s_src, (size_t)data_bytes);
+            am_native_fs_on_write(path, blob, total);
+            free(blob);
+        }
+    }
+#endif
+    printf("[music] pcm_save %s (%lu samples, %lu bytes)\n", path,
+           (unsigned long)s_src_total, (unsigned long)data_bytes);
+    return music_push_bool(proc, true);
+}
+
 static const am_native_func_entry_t am_native_Music_funcs[] = {
     { L"list",       am_native_Music_list },
     { L"open",       am_native_Music_open },
@@ -1248,6 +1341,7 @@ static const am_native_func_entry_t am_native_Music_funcs[] = {
     { L"pcm_stop",   am_native_Music_pcm_stop },
     { L"pcm_ready",  am_native_Music_pcm_ready },
     { L"pcm_filled", am_native_Music_pcm_filled },
+    { L"pcm_save",   am_native_Music_pcm_save },
 };
 
 const am_native_lib_entry_t am_native_Music_lib = {

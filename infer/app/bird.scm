@@ -58,6 +58,7 @@
 (native Math)
 (native App)
 (native Diag)
+(native Fs)
 
 (import BTN "app/lib/button.scm")
 (import EX "app/lib/exit.scm")
@@ -74,6 +75,15 @@
 (define TICK_MS 33)
 (define DIAG_EVERY 30)
 (define SYNTH_MS 20)          ; 每拍合成预算（毫秒）
+;; ---- 合成缓存 ----
+;;   合成一首歌要几秒（忠实复现的鸣管模型本就贵），同一只鸟 + 同一个模式/旋钮/曲目
+;;   听过一次就把 WAV 存下来，下次直接播这个文件。算法/表一改就换 CACHE_VER，
+;;   旧缓存自然失效（文件名不同）。
+(define CACHE_DIR "data/birdcache")
+(define CACHE_VER "v1")
+(define CACHE_MAX 24)         ; 缓存目录里最多留几个文件（≈24×~150KB≈3.5MB）
+(define cached 0)             ; 1 = 本次播放来自缓存（文件模式）
+(define cache_file "")
 (define CHUNK 256)            ; 每次合成 256 采样
 (define LOAD_PER_TICK 8)      ; 每拍读几个鸟种文件
 
@@ -162,6 +172,10 @@
 (define max2 (lambda (a b) (if (> a b) a b)))
 (define clampv (lambda (v lo hi) (max2 lo (min2 hi v))))
 (define wrapn (lambda (i n) (mod (+ (mod i n) n) n)))
+(define cache_count
+  (lambda ()
+    (define l (Fs.list CACHE_DIR))
+    (if (null? l) 0 (length l))))
 (define parts_of (lambda (m) (if (== m 0) 1 (if (== m 1) 2 4))))
 
 (define rebuild_text
@@ -187,21 +201,101 @@
 ;; 合成（每拍一小块，界面显示进度）
 ;; ============================================================================
 
-(define start_synth
-  (lambda ()
-    (define songs (cdr '(0)))
-    (define syls (cdr '(0)))
-    (define sk 0)
-    (set! syls (BD.syl_of species))
-    (set! songs (BD.songs_of species))
-    (set! sk (mod play_count (max2 1 (length songs))))
-    (set! pl (SYN.plan syls songs mode pitch_pct tempo_pct sk))
+(define cache_path
+  (lambda (sp md pi te sk)
+    (define name "")
+    (set! name (String.concat "b" (String.concat (String.atom_to_string sp)
+                 (String.concat "-m" (String.concat (String.atom_to_string md)
+                  (String.concat "-p" (String.concat (String.atom_to_string pi)
+                   (String.concat "-t" (String.concat (String.atom_to_string te)
+                    (String.concat "-s" (String.concat (String.atom_to_string sk)
+                     (String.concat "-" (String.concat CACHE_VER ".wav")))))))))))))
+    (String.concat CACHE_DIR (String.concat "/" name))))
+
+;; 排时间轴（很快：只是逐音节算参数，不做合成），并算出这一遍的缓存路径
+(define plan_for
+  (lambda (sk)
+    (set! pl (SYN.plan (BD.syl_of species) (BD.songs_of species) mode pitch_pct tempo_pct sk))
     (set! song_total (SYN.total pl))
+    (set! cache_file (cache_path species mode pitch_pct tempo_pct sk))
+    #t))
+
+;; 缓存目录只留 CACHE_MAX 个文件（按名字序删，跳过刚写的那个）
+(define prune_cache
+  (lambda ()
+    (define names (Fs.list CACHE_DIR))
+    (define n 0)
+    (define i 0)
+    (define p "")
+    (if (null? names)
+        #f
+        {
+          (set! n (length names))
+          (set! i 0)
+          (while (and (> n CACHE_MAX) (< i (length names)))
+            {
+              (set! p (String.concat CACHE_DIR (String.concat "/" (get_item names i))))
+              (if (String.equals p cache_file)
+                  #f
+                  (if (Fs.remove p) (set! n (- n 1)) #f))
+              (set! i (+ i 1))
+            })
+        })))
+
+(define songs_of_species
+  (lambda () (max2 1 (length (BD.songs_of species)))))
+
+(define cache_ok
+  (lambda ()
+    (define sz (Fs.size cache_file))
+    (and (number? sz) (>= sz (+ (* song_total 2) 44)))))
+
+;; 先查缓存：这一遍该唱的曲目优先；没命中就把**同一鸟种的其它曲目**也试一遍
+;; （都听过就直接播缓存，旋转曲目与"秒开"两个目标都保住）。返回 1 = 已开播。
+(define try_cache
+  (lambda ()
+    (define ns (songs_of_species))
+    (define base (mod play_count ns))
+    (define i 0)
+    (define hit 0)
+    (while (and (== hit 0) (< i ns))
+      {
+        (plan_for (mod (+ base i) ns))
+        (if (and (cache_ok) (Music.open cache_file))
+            (set! hit 1)
+            #f)
+        (set! i (+ i 1))
+      })
+    hit))
+
+;; 开始播放：**先查缓存**，没有才合成（合成完成后顺手落盘成缓存）
+(define start_play
+  (lambda ()
     (set! synth_pos 0)
     (set! played 0)
-    (set! levels (cdr '(0)))
     (set! playing #f)
+    (set! levels (cdr '(0)))
+    (set! level_now 0.0)
+    (set! cached 0)
     (GX.reset)
+    (if (> n_species 0)
+        (if (== (try_cache) 1)
+            {
+              (set! cached 1)
+              (set! phase 2)
+              (set! playing #t)
+              (set! play_count (+ play_count 1))
+              (set! dirty #t)
+            }
+            {
+              (plan_for (mod play_count (songs_of_species)))
+              (start_synth_now)
+            })
+        #f)))
+
+;; 没有缓存 → 开 PCM 缓冲，进入合成阶段（phase 1）
+(define start_synth_now
+  (lambda ()
     (if (Music.pcm_open song_total (SYN.rate pl))
         { (set! phase 1) (set! dirty #t) }
         { (set! phase 3) (set! dirty #t) })))
@@ -227,6 +321,9 @@
     (set! synth_ms_ema (+ (* synth_ms_ema 0.9) (* (* 1.0 last_synth_ms) 0.1)))
     (if (>= synth_pos song_total)
         {
+          ;; 合成完 → 落盘缓存（失败不影响这次播放），再起播
+          (Music.pcm_save cache_file)
+          (prune_cache)
           (Music.pcm_play)
           (set! playing #t)
           (set! play_count (+ play_count 1))
@@ -236,13 +333,27 @@
         }
         #f)))
 
+;; 换鸟/换模式/拧旋钮 → 停掉当前播放，重新走"查缓存 → 需要才合成"
 (define resynth
   (lambda ()
     {
       (Music.pcm_stop)
-      (if (> n_species 0) (start_synth) #f)
+      (Music.close)
+      (set! cached 0)
+      (if (> n_species 0) (start_play) #f)
       (set! dirty #t)
     }))
+
+;; 暂停/继续：PCM 模式用 pcm_play（从头）、缓存（文件）模式用 play/seek
+(define toggle_playback
+  (lambda ()
+    (if playing
+        (Music.pause)
+        (if (> cached 0)
+            (Music.play)
+            (Music.pcm_play)))
+    (set! playing (Music.is_playing))
+    (set! dirty #t)))
 
 (define select_species
   (lambda (idx)
@@ -300,7 +411,7 @@
               (set! level_now 0.0))
           (if (and (>= played (- song_total CHUNK)) (Music.is_playing))
               {
-                (Music.pcm_play)
+                (if (> cached 0) { (Music.seek 0.0) (Music.play) } (Music.pcm_play))
                 (set! played 0)
                 (set! playing #t)
                 (set! play_count (+ play_count 1))
@@ -330,6 +441,7 @@
       (Gfx.draw_text (get_item MODE_NAMES mode) 60 17 136 156 178)
       (Gfx.draw_text (String.concat (String.atom_to_string (parts_of mode)) " 只")
                      88 17 96 116 138)
+      (if (> cached 0) (Gfx.draw_text "缓存" 132 17 150 235 190) #f)
       (Gfx.draw_text (String.concat (String.atom_to_string voices_now)
                       (String.concat "/" (String.concat (String.atom_to_string (SYN.voices pl))
                         (String.concat " 声  DSP "
@@ -363,6 +475,16 @@
         {
           (set! snap (SYN.snapshot pl played))
           (set! voices_now (length snap))
+          (if (> cached 0)
+              { (define i 0)
+                (define lv 0.0)
+                (while (< i voices_now)
+                  { (if (> (get_item (get_item snap i) 2) lv)
+                        (set! lv (get_item (get_item snap i) 2))
+                        #f)
+                    (set! i (+ i 1)) })
+                (set! level_now lv) }
+              #f)
           (Gfx.set_clip 0 BAND_TOP SW BAND_H)
           (GX.frame snap n_species now_ms 0 0)
           (Gfx.reset_clip)
@@ -548,7 +670,7 @@
       {
         (if (== k 3) (step_species -1) #f)
         (if (== k 4) (step_species 1) #f)
-        (if (== k 32) (if playing (Music.pause) (Music.pcm_play)) #f)
+        (if (== k 32) (toggle_playback) #f)
         (if (or (== k 109) (== k 77)) (cycle_mode) #f)
         (if (== k 1) (set_volume_to (+ volume 8)) #f)
         (if (== k 2) (set_volume_to (- volume 8)) #f)
@@ -578,12 +700,7 @@
                   (set! list_page (Math.floor (/ (* 1.0 species) 12.0)))
                   (set! dirty #t) } #f)
             (if (BTN.track b_mode) (cycle_mode) #f)
-            (if (BTN.track b_play)
-                {
-                  (if playing (Music.pause) (Music.pcm_play))
-                  (set! playing (Music.is_playing))
-                  (set! dirty #t)
-                } #f)
+            (if (BTN.track b_play) (toggle_playback) #f)
             (BTN.track b_voldn)
             (BTN.track b_volup)
             (BTN.track b_pdn)
@@ -621,7 +738,7 @@
   (lambda ()
     (if (Touch.take_press)
         (if (and (> (Touch.y) BAND_TOP) (< (Touch.y) BAND_BOT))
-            { (set! play_count (+ play_count 1)) (start_synth) }
+            { (set! play_count (+ play_count 1)) (resynth) }
             #f)
         #f)))
 
@@ -664,7 +781,7 @@
           (set! n_species (BD.count))
           (set! dirty #t)
           (if (> n_species 0)
-              { (refresh_info) (start_synth) }
+              { (refresh_info) (start_play) }
               (set! phase 3))
         }
         (set! dirty #t))))
@@ -692,6 +809,8 @@
           (display " tempo=") (display tempo_pct)
           (display " plays=") (display play_count)
           (display " played=") (display played)
+          (display " cache=") (display cached)
+          (display " caches=") (display (cache_count))
           (display " loaded=") (display n_species)
           (display " gx=") (display (GX.stats))
 
