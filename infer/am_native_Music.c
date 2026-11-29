@@ -119,7 +119,11 @@ static int32_t  s_src_playing = 0;   // 1 = 正在播（pcm_play 之后）
 static int32_t  s_src_silent = 0;    // 1 = 无音频设备（静音走带）
 static int32_t  s_src_eof = 0;       // 已播到尾部
 static uint64_t s_src_clock_ms = 0;  // 静音走带的下一块应播放时刻
-#define MUSIC_SRC_PUMP_BLOCKS (4)
+#define MUSIC_SRC_PUMP_BLOCKS (8)
+// PCM 源模式的块长：文件模式用 4096（≈93ms）没问题，但 App 可能要靠
+// (Music.elapsed_ms) 逐帧取"此刻正在唱什么"（星图用它取音高/包络快照），
+// 播放头粒度必须明显小于一个音节（鸟叫音节 50~300ms），故用小块 1024（≈46ms）。
+#define MUSIC_SRC_BLOCK (1024)
 
 // 时钟来源：**解释器运行时的 now_ms**（宿主注入），而不是平台墙钟。
 //   · 与 (System.timestamp) 同一时基，App 侧算出来的时间与引擎内部推进一致；
@@ -619,7 +623,7 @@ static void music_src_release(void) {
 static int32_t music_src_block(void) {
     int16_t *pcm = s_pcm[s_fill];
     uint32_t left = s_src_total - s_src_pos;
-    uint32_t n = (left > MUSIC_PCM_BLOCK) ? MUSIC_PCM_BLOCK : left;
+    uint32_t n = (left > MUSIC_SRC_BLOCK) ? MUSIC_SRC_BLOCK : left;
 
     if (n == 0) return 0;
     if (pcm == NULL) return -1;

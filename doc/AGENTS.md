@@ -18745,123 +18745,116 @@ UI 功能”；对外 API 的 `ui_cloud_*` 也与它作为库的身份不符。�
 
 ------------------------------------
 
-# 2026-11-28（灵机 App：百鸟园 —— **Scheme 侧合成 + 宿主播放**，100 种鸟）
+# 2026-11-29（百鸟园：**忠实复现** syrinx 合成 + 星图乐队）
 
-参照 https://github.com/emwstudio/esp32-perch 的鸟叫合成算法，实现灵机 App「百鸟园」
-（`infer/app/bird.scm`）。本条目替代同日的上一版（那一版把合成放在 C 侧的新本地库
-`(native Bird)` 里、只带 12 种鸟、实时合成）；按需求改成：
+需求：忠实用 Scheme 复现参考实现（esp32-perch / `src/syrinx.cpp`）的算法，禁止用别的
+算法等效替代；可视化也要与参考实现（`src/galaxy.cpp`）一致；注意动态范围（破音）与
+解释器的数值精度。上一版（同日早些时候）为"加法合成等效替代 + 自创星图"，本轮**整体
+废弃重做**：`app/lib/bird_synth.scm`、`app/lib/bird_render.scm` 删除，新增
+`app/lib/syrinx.scm`（合成）+ `app/lib/syrinx_tables.scm`（自测标定表）+
+`app/lib/galaxy.scm`（星图），`app/bird.scm` 重写。
 
-- **合成在 Scheme 侧**（`app/lib/bird_synth.scm` + `bird_render.scm`），
-- **播放复用宿主本地库**（`(native Music)` 新加的 PCM 源模式），
-- **没有实时合成需求**：先合成、再播放，合成过程有进度条；
-- **鸟种参数放数据文件**（`app/lib/bird/*.txt`），启动时逐个读入，
-- **100 种鸟**（原有 12 种参数逐项不变 + 新增 88 种）。
+## 一、合成：逐函数复现 syrinx.cpp
 
-`(native Bird)` 已删除（`am_native_Bird.{c,h}`、`bird_calib.h`、`tools/gen_bird_calib.py`
-一并移除；各构建清单同步回退，Android CMakeLists 亦然）。
+| 参考实现 | 本仓 |
+|---|---|
+| `syrinxNote()` | `SYN.note`（轮廓/包络/AM/颤音/γ/双声门/个体 voicing 全套字段） |
+| `syrinxRender()` | `SYN.render_chunk` → `render_block`（控制率 32 采样 + 块内逐采样） |
+| `stepOsc()` | `render_block` 内的振荡器段（ODE + 半隐式欧拉 + 逐侧 180Hz 高通） |
+| `betaForF0()` | `SYN.beta_for`（压力×f0 双线性表反解 β；0 作"不可达"哨兵 → 解析式兜底） |
+| `ampPP()` | `SYN.amp_for`（压力×β 双线性表 → 峰峰振幅；退化时用参考实现的解析式） |
+| `Biquad::setBandpass/process` | `render_block` 内的 RBJ 系数与直接 II 型（四条：主/失谐 × f0/2f0） |
+| `contourLogAt()` / `gammaForContour()` / `oversampleForGamma()` | `SYN.contour_log` / `gamma_for_contour` / 子步数计算 |
+| 常量 | `CALIBRATION_GAMMA 24000`、`PHI_AT_BETA_ONE 0.17061`、`DETUNE_TWO 1.0040348`、`SOURCE_GAIN 0.35`、`MIX_DRIVE 1.28`、`MIX_TRIM 0.95`、`DECAY_TAU_DIVISOR 2.5`、`HOLD_FRACTION 0.75`、`RELEASE_S 0.006`、`DEFAULT_ATTACK 0.008`、`TIMBRE_GAIN {1,1.25,1.75}`、`TIMBRE_Q {9,5,3}`、`PRESSURE_STEP_INV 20`、`BETA_SEG1/2 85/145` 等逐一对齐 |
 
-## 分工
+### 唯一的**数值形式**差异：无量纲积分（方程逐项相同）
 
-| 层 | 位置 | 职责 |
-|---|---|---|
-| 鸟种数据 | `app/lib/bird/NNN-<latin>.txt`（100 个，48KB） | 音节（轮廓/包络/颤音/调幅/音色）+ 曲目（音节序列与间隔） |
-| 数据加载 | `app/lib/bird_data.scm` | 列目录、逐行解析、**每拍读 6 个**（不卡首帧）；`range_of` 供界面画音域 |
-| 合成 | `app/lib/bird_synth.scm`（计划）+ `bird_render.scm`（渲染） | 音节/曲目/模式 → 事件时间轴 → 逐块 PCM（int16 值列表） |
-| 播放 | `(native Music)` 的 **PCM 源模式** | `pcm_open/pcm_write/pcm_play/pcm_stop`（+ 原有 `pump/pause/seek/progress/elapsed_ms/duration_ms/info/format/set_volume`） |
-| 界面 | `app/bird.scm` | 载入/合成进度条、星图（整首歌的音高轨迹 + 播放游标）、小鸟、六段电平、11 个触屏控件、鸟种目录 |
+manual §6.2.1 写的是"浮点遵循 IEEE-754 双精度"，但宿主的 `am_float_t` 在 wasm32 上是
+float32 且尾数要让出 5 个类型位 —— 实测只有 **≈6 位有效数字**
+（`(+ 0.1 0.2) = 0.299999`、`(- (+ 1e9 1) 1e9) = 0`、`12345.6789 → 12345.7`）。
+参考实现直接积分 dx/dt、dy/dt，其中 γ² ≈ 5.76e8，各项相差 8~9 个数量级，照搬会每个
+采样点丢三位数字。故令 u = y/γ、τ = γt：
 
-## 为什么这样拆（以及为什么合成器是"加法合成"）
+    dx/dτ = u
+    du/dτ = -α - βx - x³ - x²u + x² - xu      ← 与原式逐项一一对应
 
-1. **合成必须在 Scheme 侧**（需求），而**播放必须复用现成能力**（需求）：`(native Music)`
-   已经有一整套经音乐盒验证过的播放设施（audio_out 空槽/背压、无设备时的静音走带、
-   音量、暂停、进度），于是给它加了"PCM 源模式"（6 个过程，见 `am_native_Music.h`
-   的新增段落），而不是另起一个播放库。
-2. **合成器最终是"相位累加 + 三次谐波"，不是 ODE**：这是**本仓自己的可读性/成本选择**
-   （热点只有 30 个局部、一层 while，改参数时好改），**不是**为了规避解释器缺陷——
-   见下面第 3 条的误诊复盘。保真度上的取舍写在 `bird_synth.scm` 文件头：**音高轮廓、
-   节奏、包络、颤音、调幅、音色（二次/三次谐波）、个体微差**这些可听要素都在，
-   放弃的是参考实现里 Mindlin–Laje 非线性振子特有的音色颗粒感。
-   实测合成速度：**~2M 采样/秒**（wasm32/node-V8，3 个正弦/采样），一首 0.3~1.5s 的歌
-   30~150ms 合成完，所以"先合成再播放"完全无感。
-3. **`cons` 是"往列表头加一个元素"**（manual §6.4），不是点对：本次踩过一次
-   `(cons ev st)` —— 它把 st 的元素逐个摊平，拿到的是 `(ev st0 st1 …)` 而不是 `(ev . st)`，
-   于是事件状态表整个错位（症状是渲染时 `get_item` 拿到一个**数字**，报
-   `[Runtime] 指令执行异常`）。正确写法：`(cons ev (cons st (cdr '(0))))`。
-   **复盘（重要）**：开发过程中我们一度把这棵树误判成"解释器对超大函数有布局敏感的
-   槽位错乱"，并据此做了两轮无谓的重构。事后系统压测（局部 define 10~400 个、循环内
-   建闭包、被捕获变量 `set!`、`if` 嵌套 1~4 层，外加 200 层嵌套表达式、200 自由变量，
-   共 42 组）**全部通过**，说明解释器没有这个问题；真正的原因就是上面这条 `cons` 误用
-   —— 而它之所以能骗过我们两天，是因为**内建过程的运行期类型错误只报
-   `[Runtime] 指令执行异常: PID=… PC=…`**，不说是哪个过程、哪个参数、什么类型。
-   完整复盘与建议已整理成上游问题报告：`doc/reports/animac-2026-11-28/README.md`
-   （含 5 个最小复现与压力用例生成器）。
+所有量 O(1)，γ 只在 φ→f0 与声源归一化各出现一次。子步数仍按参考实现的取法
+（`sub = clamp(round(γ/(sr·DTAU)),16,64)`、`dτ = γ/(sr·sub)`），DTAU 取 **0.05**
+（参考实现是 0.06；标定表就按 0.05 测，两者是同一个量级）。
 
-## 鸟种参数（100 种）与生成器
+### 标定表：自己测，不搬数据
 
-`infer/tools/gen_bird_data.py` 一次性生成 `infer/app/lib/bird/*.txt`：
+`tools/gen_syrinx_tables.py` → `app/lib/syrinx_tables.scm`（**83KB，11542 个数**）：
+网格形状与参考实现一致——压力 29 行（0…1.4 步 0.05）、f0 192 列（几何，首列 906.4768Hz、
+公比 1.0150616）、β 206 点（三段均匀，运行时用公式算，不存表）。表内容是按参考实现的
+积分器（无量纲、dτ=0.05、预热 260 + 统计 700 步）自测的 φ 与峰峰值，再反解 β。
+自检：α=0.10,β=1.00 时 φ=0.17114（参考实测 0.17061，偏差 0.31%）；抽查反解 β 的
+f0 相对误差 ≤0.08%。参考项目那份表是 CC BY-NC-SA 数据文件，本仓不搬运。
 
-- 原有 12 种（大山雀/乌鸫/四声杜鹃/珠颈斑鸠/麻雀/家燕/白头鹎/喜鹊/黄鹂/画眉/夜莺/戴胜）
-  **参数逐项照抄**上一版 C 实现（轮廓、包络、颤音、调幅、曲目全部不变）；
-- 新增 88 种：只给（中文名 / 拉丁名 / 拟声词 / 鸣声模板 / 基准音高），由 20 个模板
-  （two_note / flute / trill / chatter / warble / hoot / caw / dove / cuckoo / drum /
-  seep / whistle_up…）展开成音节与曲目，并带**可复现抖动**（`random.Random(序号)`），
-  同模板的不同鸟种在时长/音高/间隔上各不相同。
-- 文件格式（每行一条记录，`|` 分隔）：`id` / `name` / `latin` / `mnemonic` /
-  `s <11 个数值参数> | <t>:<hz> ...`（音节）/ `g <音节下标...> | <间隔秒...>`（曲目）。
-- 音域覆盖 395~7727Hz；全 100 种峰值 ≤0.79 FS（不削顶），三模式（独唱/应答/齐鸣）峰值
-  0.47/0.47/0.46 FS。
+### 实测
 
-## 验证（只构建/验证 WASM 目标；9002 服务未启停，浏览器回归另起 8642）
+- 合成速度（宿主 wall time）：**≈0.9× 实时**（单声部≈1.2×）；一首 2.7s 的"两遍歌 +
+  两段停顿"≈3s 合成完，浏览器里连载入 100 个鸟种一起 ≈5.2s（有进度条）。
+- 100 种鸟逐个合成（`tools/e2e/native/bird_probe.scm`）：**没有静音种**，
+  峰值 0.116~0.174 FS；三模式（独唱/应答/齐鸣）峰值 0.15/0.18/0.19 FS。
+- 浏览器实测（`regress_bird.js`）：送进扬声器的 PCM 峰值 0.181 FS，
+  FFT 主峰 3596Hz（大山雀第二音节轮廓 3650→3050）✓；齐鸣 4 只 0.27~0.35 FS。
 
-- **离线探针** `tools/e2e/native/bird_probe.scm`（宿主回归台）：
-  100 种全部出声明亮（有声块 3~40）、合成 0~144ms/首、峰值 0.23~0.79 无削顶；
-  三模式峰值与样本数正常。
-- **浏览器（真 wasm + 真 Web Audio）** `tools/e2e/browser/regress_bird.js` **35/35 PASS**（连跑三次稳定）：
-  载入进度条可见（bar=295 像素）→ loaded=100 → phase=2 → 自动开播；
-  **包一层 `nanoAudioOutPush` 抓真实送进扬声器的 PCM**，8192 点 FFT 估基频
-  大山雀 3.5~3.6kHz（音域 3.05~4.75kHz）、peak 0.47 不削顶；
-  星图轨迹/小鸟/电平表像素判据；换鸟（samples 变化=重新合成）、目录开合与选鸟、
-  音量/音高/速度/模式六个控件、暂停/播放、点按舞台重播（plays 递增）、
-  **一首唱完自动重播**、Esc→确认框→回主菜单、无 pageerror。
-- **既有 App 不被 PCM 改动影响**：`musicbox` 宿主回归 `err=none`（文件模式照旧）；
-  浏览器存活回归 `album/bird/flip/spectrogram` 全部 `launch=80 → end=80`。
-- `tools/check_scm_arity.py` 对 app/bird.scm 与三个 lib 均 0 处问题；
-  `am_native_Music.c` 在 `-Wall -Wextra` 下零告警；`ui_scheme_app.c` 语法检查通过
-  （`MB_ILCACHE_ABI` 6：Music 新增 PCM 源接口）。
+## 二、动态范围（破音）
 
-## 界面要点（换手/续做时先看这里）
+与参考实现同一条增益链，**不额外加任何限幅**：
+`声源按 ampPP 归一（响度跟包络、不跟音高） → 各声部相加 → fast_tanh(1.28·x)·0.95
+（天花板 0.95 FS） → 用户音量 → int16`。
+因此单鸟 ≈0.19 FS、4 鸟 ≈0.19~0.35 FS，任何音量下都不削顶；`hal_audio_out` 的 int16
+转换处还有一层钳位兜底。App 的音量域沿用 (Music) 的 0~128（默认 112 = 88%）。
 
-- 320x240：顶栏 22 / 舞台 22..172（星图 x 96..312，对数音高 250Hz..9kHz）/ 信息条 172..198 /
-  控件 A 行 198..218（`<`、目录、播放暂停、`>`、音量−、音量+、模式）/ B 行 220..238
-  （音高−/+、速度−/+、提示文字）。
-- 舞台在 phase 0/1 时画进度条（「正在载入鸟种…」/「正在合成鸟鸣…」+ 百分比），
-  phase 2 画星图：整首歌的音高轨迹按个体着色（已播部分亮、未播 35% 暗）+ 播放游标竖线。
-- 目录页：2 列 × 6 行 × 9 页（12/页），点名字选鸟；上/下页按钮在 A 行位置。
-- 诊断行 `[bird] phase=… sp=… name=… mode=… playing=… samples=… synth_pos=… synth_ms=…
-  vol=… pitch=… tempo=… plays=… loaded=…` 是回归判据来源（`plays` 用于区分
-  "人为重播"与"唱完自动重播"）。
+## 三、可视化：逐函数移植 galaxy.cpp
 
-## 本轮踩到的坑（按发生顺序）
+`app/lib/galaxy.scm` 与 `src/galaxy.cpp` 一一对应：`project` / `armFrame`（锚点、
+切向生长轴、半径轴、拧轴、每鸟种一个旋转角）/ `hash01` / `pitchNorm` /
+`uiVoiceColor`（hue = 0.06+0.21·(tag&3)，亮度 0.25+0.75·√env）/ `trailHead` /
+`trailDirection` / 相机（CAM_EASE 平移、DOLLY_EASE 进退、偏航拉向"侧看臂"、
+时钟漂移、FRAME_HOLD/FOCUS_HOLD）/ 手臂（GROW 0.10/帧、WIGGLE 0.55、TWIST 0.15·sin）/
+笔画（DOT_R 0.55~3.0、头部珠 3.4 + 三圈光晕）/ 网格 strike（6 槽、虚线 2/7、亮度
+0.3·rise·fall²、寿命 45 帧、长度按像素）。
 
-1. **`cons` 不是点对**：`(cons ev st)` 会把 st 摊平成 `(ev st0 st1 …)`（本语言 cons 是
-   "往列表头加一个元素，第二参数必须是列表"）。事件/状态打包必须写
-   `(cons ev (cons st (cdr '(0))))`。症状很误导：渲染时 `get_item` 取到 #undefined，
-   之后算术报 `[Runtime] 指令执行异常`（操作数栈为空）。
-2. **【误诊复盘】"大函数布局敏感"不成立**：当时的判断是"60~70 个局部 + 四层 if 会让
-   `load_slot` 拿到错误槽位"。事后压测（42 组用例，局部 10~400、闭包/变异/嵌套组合，
-   wasm32 与桌面两个宿主）**全部通过**；真实原因是 `(cons ev st)` 的展平（见上文第 3 条），
-   而通用错误信息让我们把"取到数字"误读成"取错槽位"。
-   现在仍保持"热路径拆小函数 + 用表传参 + 计划/渲染分模块"（`bird_synth.scm` /
-   `bird_render.scm`），但理由改为可读性与可测性，**不是**规避缺陷。
-3. **目录打开时按钮点不动**：`tick` 里原来用 `if list_open (handle_list_tap) (…handle_buttons…)`
-   互斥——列表分支不调用 `handle_buttons`，上/下页按钮的触屏边沿没人结算；
-   且 `handle_list_tap` 无条件 `Touch.take_press` 会抢掉按钮的按下沿。现在固定顺序：
-   `handle_keys → handle_buttons → (list_open ? handle_list_tap : handle_tap)`，
-   且列表点选**先看坐标再吃沿**。
-4. **进度条只存在 3~6 帧**（100 个文件 ≈0.2s 读完）：回归里要用 40ms 间隔抓帧，
-   而且检测的 y 区间必须对准进度条本身（本次一开始查错了行，误报"未捕捉到"）。
+**与参考实现的唯一数据差异**：每鸟坐标。参考实现的 `GALAXY[]` 是 2423 种鸟的相似度
+降维结果（54KB 表）；我们只有 100 种，用**黄金角螺旋**在半径 1.05 的球内确定性铺点
+（同一鸟号每次启动都在同一处）。画法、相机、笔触、节奏全部照抄。
 
-## 已知观测（与本次改动无关）
+星图的"谁在唱"来自 `(SYN.snapshot plan played)`：按当前播放头取每个在响的声部的
+(tag, f0, env)，等价于参考实现的 `syrinxSnapshot()`。
 
-浏览器全量存活回归（`regress.js`，一页连开 60 个 App）跑到 `markdown` 起 `STATE_SHUTDOWN(99)`：
-拿掉 `bird` 后同样复现，属既有累积资源问题。
+## 四、为星图改的一处宿主库行为
+
+`(native Music)` 的 PCM 源模式块长由 4096（93ms）改为 **1024（46ms）**（`MUSIC_SRC_BLOCK`，
+文件模式仍是 4096 不变）。原因：App 用 `(Music.elapsed_ms)` 作播放头，逐帧取"此刻正在
+唱什么"；块长 93ms 时播放头一次跳 93ms，会把 50~150ms 的音节整段跳过去（星图拿不到快照，
+实测 `snap` 几乎总是空）。46ms 的粒度足够。
+
+## 五、踩到的坑
+
+1. **`Gfx.set_clip` 只对 `fill_rect` 一类生效**：`draw_line_aa_mode` / `fill_dot_aa` 不认
+   裁剪矩形（实测：clip 设到 y≥100，仍能在 y=50 画出线/点）。星图原本想把越界的臂裁掉，
+   结果画到顶栏上；改成 galaxy 自己用 Liang–Barsky 裁线段 + 圆点做带内剔除。
+2. **又栽在"自己写错、却像解释器 bug"上**：测试脚本里 `(cons 0 (cons 4000 (cons 0.8 '())))`
+   当成"一个条目"传给星图（少了一层列表），于是 `(get_item e 0)` 拿到数字 0，
+   报 `[Runtime] 指令执行异常`——与上次误诊的 `(cons ev st)` 一模一样。
+   **教训**：本语言 `cons` 只往列表头加元素，包两层要写两层 cons。
+3. 解释器只有 6 位有效数字，`hash01`/坐标不能依赖大整数散列（27 位整数）；
+   参考实现的 fnv1a/mulberry32 换成浮点 LCG，只保留"同一鸟号跨启动稳定"这一性质。
+
+## 六、验证
+
+- 浏览器（真 wasm + 真 Web Audio）`regress_bird.js`：**29/29 PASS**（连跑两次）：
+  载入进度条 → loaded=100 → phase=2 → 自动开播；抓真实 PCM 做 FFT（f0 3596Hz）与
+  峰值（0.181 FS 不削顶）；星图在跑（arming/相机距离 1.73 在 1.5~6.0 内、band 内有亮像素）；
+  换鸟/目录选鸟（重新合成，samples 变化）/音量/音高/模式（4 只齐鸣仍不削顶）/
+  暂停播放/点星图换一首/唱完自动续播/退出，全程无 pageerror。
+- 宿主：`bird` / `musicbox` / `spectrogram` 三个 App 回归 `err=none`（PCM 块长改动未影响
+  文件模式）；100 种离线探针见上。
+- `tools/check_scm_arity.py`：`app/bird.scm`、`app/lib/syrinx.scm`、`galaxy.scm`、
+  `syrinx_tables.scm`（数据）、`tools/e2e/native/*.scm` 全部 0 处问题；
+  `am_native_Music.c` 在 `-Wall -Wextra` 下零告警。
+
+------------------------------------
