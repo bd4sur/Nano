@@ -5,7 +5,7 @@
  * 内容来源：include/animac.h 伞形头文件登记的解释器核心头文件，
  *           按依赖顺序拓扑排序合并；局部 #include 已剔除。
  *           不含 am_host.h / am_native_*.h / am_highlight.h / am_repl.h 等宿主相关头文件。
- * 生成时间：2026-11-25 11:55:18 +0800
+ * 生成时间：2026-11-29 12:36:18 +0800
  * ============================================================================ */
 
 #ifndef __ANIMAC_CORE_H__
@@ -1697,6 +1697,11 @@ am_strindex_t *am_strindex_load(am_allocator_t *alloc, uint8_t *buffer, size_t o
 // 返回值为实际匹配条目数量；若不存在则返回 0；若出错则返回 SIZE_MAX。
 size_t am_strindex_get_all(am_allocator_t *alloc, am_strindex_t *obj, wchar_t *str, am_value_t *values, size_t n_values);
 
+// 按已知 hash 查询，避免对同一字符串重复计算哈希（编译期字符串驻留使用）。
+// values 为 NULL 或 n_values 为 0 时仅计数；返回匹配数量，出错返回 SIZE_MAX。
+size_t am_strindex_get_all_by_hash(am_allocator_t *alloc, am_strindex_t *obj, uint32_t hash,
+                                   am_value_t *values, size_t n_values);
+
 // 插入新键值对。对输入的字符串计算hash，插入(key=hash,handle)时，直接根据hash找到对应的桶，如果被占用，则往后寻找第一个空桶插入。
 // 当负载因子（含墓碑）超过 75% 时自动扩容。
 // 返回新的对象指针；失败返回 NULL。调用者必须使用返回的指针替换原有指针。
@@ -1756,11 +1761,14 @@ extern "C" {
 
 // 基础数据结构 vocab：词典，即字符串集合，实现为不重复的字符串数组，保证相同的字符串在数组中至多存在一个
 // 该数据结构用于编译阶段，记录variable和symbol的集合，并通过递增index为其赋予am_varid_t或am_symbol_t
+struct am_vocab_index_t;
+
 typedef struct am_vocab_t {
     am_object_t base;
 
     size_t  capacity; // words数组的容量
     size_t  length;   // words数组实际容纳的元素数
+    struct am_vocab_index_t *index; // 字符串内容 -> words 下标的开放寻址索引（纯加速结构，不参与转储）
     wchar_t *words[]; // 弹性数组
 } am_vocab_t;
 
@@ -1792,7 +1800,12 @@ am_vocab_t *am_vocab_load(am_allocator_t *alloc, uint8_t *buffer, size_t offset)
 // 检查词典中是否存在某个词，返回其在vocab->words中的index。
 // 实现提示：将word与vocab->words中的词逐个进行比较，如果有相同的，返回其index；
 //           如果遍历完所有words也不存在相同的，返回SIZE_MAX，表示不存在。
+// 说明：内部使用开放寻址索引，平均 O(1)；小词典也走同一路径。
 size_t am_vocab_find(am_allocator_t *alloc,am_vocab_t *vocab, wchar_t *word);
+
+// 长度感知版本：word 的前 len 个字符构成待查词（不要求 NUL 结尾）。
+// 用于直接查询源码区间中的 token 文本，避免为每个 token 分配临时 NUL 缓冲区。
+size_t am_vocab_find_n(am_allocator_t *alloc, am_vocab_t *vocab, const wchar_t *word, size_t len);
 
 // 向词典中插入一个词，返回新的容器对象指针；失败返回 NULL。
 // 插入的 index 通过 out_index 输出；若 word 已存在，则返回原 vocab 指针并将已有 index 写入 out_index。
@@ -1800,6 +1813,13 @@ size_t am_vocab_find(am_allocator_t *alloc,am_vocab_t *vocab, wchar_t *word);
 //           若不存在，则尝试在vocab->words尾部插入word，成功则更新length字段并将新 index 写入 out_index，返回新的 vocab 指针。
 // 注意：插入过程可能触发扩容并重新分配vocab对象本身，因此调用者必须使用返回的指针替换原有容器对象指针。
 am_vocab_t *am_vocab_insert(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *word, size_t *out_index);
+
+// 长度感知版本：插入 word 的前 len 个字符构成的词（不要求 NUL 结尾）。
+am_vocab_t *am_vocab_insert_n(am_allocator_t *alloc, am_vocab_t *vocab, const wchar_t *word, size_t len, size_t *out_index);
+
+// 截断词典到 new_length：释放尾部词条并同步重建索引。
+// 容量远大于实际长度时可能压缩到新对象，因此返回的指针必须替换原 vocab 指针；失败时返回原指针。
+am_vocab_t *am_vocab_truncate(am_allocator_t *alloc, am_vocab_t *vocab, size_t new_length);
 
 // 根据index获取词
 // 实现提示：直接返回vocab->words[index]
@@ -1889,6 +1909,11 @@ am_heap_t *am_heap_deep_load(am_allocator_t *container_alloc, am_allocator_t *ob
 int32_t am_heap_has_handle(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, am_handle_t handle);
 
 am_handle_t am_heap_alloc_handle(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap);
+
+// 分配把柄并直接写入初值：等价于 alloc_handle 后立刻 set，但只做一次 map 插入。
+// 注意：失败时不会释放 value；调用者仍需按原有所有权规则处理。
+am_handle_t am_heap_alloc_with_value(am_allocator_t *container_alloc, am_allocator_t *obj_alloc,
+                                      am_heap_t *heap, am_value_t value);
 
 // 不仅删除entry，还要穿透free对应的堆对象（被GC调用）。
 // 释放成功返回 0；handle 不存在或 heap/table 为空返回 -1。
@@ -2176,9 +2201,12 @@ extern "C" {
 typedef struct am_scope_binding_t {
     am_varid_t  varid;
     am_value_t  value;
+    am_varid_t  renamed_varid; // ARN 后的新 varid；SIZE_MAX 表示尚未生成
 } am_scope_binding_t;
 
 // 环境帧（支持扩容）
+struct am_scope_index_t;
+
 typedef struct am_scope_t {
     am_object_t base;
 
@@ -2187,6 +2215,7 @@ typedef struct am_scope_t {
     am_handle_t current_lambda_handle;
     size_t capacity;
     size_t length;
+    struct am_scope_index_t *index; // 变量绑定索引：小表为 NULL 时线性查找，大表用开放寻址
     am_scope_binding_t bindings[]; // 柔性数组，按顺序逐个插入
 } am_scope_t;
 
@@ -2205,6 +2234,13 @@ uint8_t *am_scope_dump(am_allocator_t *alloc, am_scope_t *scope, size_t *size);
 
 // 查询是否存在变量绑定。存在返回 0，不存在或 scope 为 NULL 返回 -1。
 int32_t am_scope_has_var(am_allocator_t *alloc, am_scope_t *scope, am_varid_t variable);
+
+// 查询某个绑定变量在 ARN 后对应的新 varid。未找到绑定或尚未生成时返回 SIZE_MAX。
+am_varid_t am_scope_get_renamed_varid(am_allocator_t *alloc, am_scope_t *scope, am_varid_t variable);
+
+// 登记某个绑定变量在 ARN 后对应的新 varid。成功返回 0，未找到绑定返回 -1。
+int32_t am_scope_set_renamed_varid(am_allocator_t *alloc, am_scope_t *scope,
+                                    am_varid_t variable, am_varid_t renamed_varid);
 
 // 新增一个变量绑定。若已存在相同变量，则返回NULL表示失败。
 // 如涉及扩容，返回新闭包对象指针；否则返回原指针。扩容失败返回NULL。
@@ -2376,8 +2412,8 @@ extern "C" {
 #define AM_TOKEN_TYPE_UNEXPECTED (99)  // 意料之外的token
 
 typedef struct am_token_t {
-    am_object_t base;
-
+    // 说明：token 不是 am_object_t，不进入 heap，也不参与模块转储。
+    //       原实现含一个未使用的 am_object_t base（16B），已移除以缩小 token 数组。
     size_t  index;   // token首字符在code中的偏移
     size_t  length;  // token长度(字符数)
     int32_t type;    // token类型
@@ -2418,9 +2454,17 @@ static inline int is_num_char(wchar_t c) {
 
 /* ===== 主Lexer函数 ===== */
 
+// token 缓冲容量不足的负面返回值：调用方扩容后从源码起点重试。
+// 注意：它必须与普通词法错误（-1）区分。
+#define AM_LEXER_ERR_CAPACITY (-2)
+
 // 对 code 进行词法分析，结果写入 tokens 数组。
-// 返回 token 数量；出错返回 -1。
-int32_t am_lexer(wchar_t *code, am_token_t *tokens);
+// token_capacity 为 tokens 数组可容纳的 token 数；容量不足时返回 AM_LEXER_ERR_CAPACITY，
+// 调用方应扩容 tokens 后重新调用（词法器会从源码起点重新扫描）。
+// 返回 token 数量；普通词法错误返回 -1。
+// 说明：旧二参数接口无法得知 tokens 容量，而 '{' 一个字符会产生两个 token（LB + 虚拟 begin），
+//       存在越界写风险；因此改为显式传入容量。
+int32_t am_lexer(wchar_t *code, am_token_t *tokens, size_t token_capacity);
 
 // 安全获取 token 文本（处理虚拟 token）。
 // 注意：返回指向静态缓冲区的指针，非线程安全。
@@ -2519,6 +2563,10 @@ extern "C" {
 #define AM_VM_OP_set_slot                 (65)
 #define AM_VM_OP_call_slot                (66)
 #define AM_VM_OP_tailcall_slot            (67)
+// 动态调用：操作数为实参个数 argc。栈布局 [target, arg1..argN]（argN 在栈顶），
+// VM 把 target 从实参下方取出后调用，避免 η 变换临时 λ。
+#define AM_VM_OP_call_dyn                 (68)
+#define AM_VM_OP_tailcall_dyn             (69)
 
 
 // 全局内置变量
@@ -2993,7 +3041,9 @@ typedef struct am_compiler_ctx_t {
                               // 用途：peephole 删除指令时不得删除跳转目标，否则跳转会落空
     size_t label_counter; // 用于生成标签枚举值的计数器
     am_map_t *value_label_mapping; // Map<am_value_t(any), am_value_t(label)> 从任何类型的索引TPV到标签TPV的映射
-    am_map_t *label_iaddr_mapping; // Map<am_value_t(label), am_value_t(iaddr)> 从label值到iaddr值的映射
+    // label -> iaddr 直接数组索引：label id 由 label_counter 连续生成，比通用 map 更快
+    am_iaddr_t *label_iaddr;
+    size_t label_iaddr_capacity;
     am_list_t *while_tag_stack; // while块的标签跟踪栈：用于处理break/continue
     size_t unique_id_counter; // 用于生成唯一枚举值的计数器
     // 【P1】λ 代码区间记录：掌握编译期就知道的每一个 λ 的指令区间（帧分析的输入）
@@ -3003,6 +3053,13 @@ typedef struct am_compiler_ctx_t {
     size_t current_lambda_region; // 当前正在编译的区间下标；SIZE_MAX = 无
     am_iaddr_t offset; // 生成的IL代码在目标进程ilcode中的起始偏移量
     am_iaddr_t ret;    // 程序执行完毕后跳转返回的目标iaddr；为0时则使用halt结束
+    am_handle_t top_lambda_handle; // 顶层lambda节点把柄缓存：编译期只解析一次，避免每个lambda都做全堆扫描
+    am_map_t *tailcall_set;        // 尾调用节点把柄集合（惰性构建）：把am_list_find线性查找改为O(1)哈希查找
+    // 每 varid 的编译期分类缓存：builtin 下标（-1 表示非内建）与 native 标记。
+    // 长度在 am_compile_all 入口一次性建立；编译期新增的临时 varid 走字符串回退路径。
+    int16_t *var_builtin_idx;
+    uint8_t *var_is_native;
+    size_t var_cache_len;
 } am_compiler_ctx_t;
 
 

@@ -6,7 +6,7 @@
  *           按依赖顺序合并；局部 #include 已剔除；
  *           跨文件重名的 static 符号已按 “<文件基名>__<原名>” 规则改名。
  *           不含 am_host.c / am_native_*.c / am_highlight.c / am_repl.c 等宿主相关实现。
- * 生成时间：2026-11-25 11:55:18 +0800
+ * 生成时间：2026-11-29 12:36:18 +0800
  * ============================================================================ */
 
 #include "animac_core.h"
@@ -2736,6 +2736,14 @@ size_t am_strindex_get_all(am_allocator_t *alloc, am_strindex_t *obj, wchar_t *s
     return am_strindex_collect_values(obj, hash, values, n_values);
 }
 
+
+size_t am_strindex_get_all_by_hash(am_allocator_t *alloc, am_strindex_t *obj, uint32_t hash,
+                                   am_value_t *values, size_t n_values) {
+    (void)alloc;
+    if (!obj) return SIZE_MAX;
+    return am_strindex_collect_values(obj, hash, values, n_values);
+}
+
 // 插入新键值对。对输入的字符串计算hash，插入(key=hash,handle)时，直接根据hash找到对应的桶，如果被占用，则往后寻找第一个空桶插入。
 // 当负载因子（含墓碑）超过 75% 时自动扩容。
 // 返回新的对象指针；失败返回 NULL。调用者必须使用返回的指针替换原有指针。
@@ -2876,6 +2884,125 @@ size_t am_strindex_capacity(am_allocator_t *alloc, am_strindex_t *obj) {
 
 
 // ===============================================================================
+// 字符串内容索引（纯加速结构）
+// 说明：words[] 的顺序即 varid/symbol id，必须保持稳定，不能排序；因此另建一个
+//       “字符串 → words 下标”的开放寻址索引。索引不参与 dump/load，加载端重建即可。
+// ===============================================================================
+
+typedef struct am_vocab_index_t {
+    size_t cap;    // 物理槽位数（2 的幂）
+    size_t length;
+    size_t *slots; // 槽位值为 words 下标 + 1；0 表示空
+} am_vocab_index_t;
+
+static uint64_t am_vocab_hash_n(const wchar_t *word, size_t len) {
+    uint64_t h = 1469598103934665603ULL; // FNV-1a 64-bit offset basis
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(uint32_t)word[i];
+        h *= 1099511628211ULL;           // FNV-1a 64-bit prime
+    }
+    return h;
+}
+
+// 比较 stored（NUL 结尾）与 word 的前 len 个字符是否完全相等。
+static int32_t am_vocab_word_equals(const wchar_t *stored, const wchar_t *word, size_t len) {
+    if (!stored) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (stored[i] != word[i]) return 0;
+    }
+    return stored[len] == L'\0';
+}
+
+static am_vocab_index_t *am_vocab_index_create(am_allocator_t *alloc, size_t expected) {
+    if (expected > SIZE_MAX / 2) return NULL;
+
+    am_vocab_index_t *idx = (am_vocab_index_t *)am_malloc(alloc, sizeof(am_vocab_index_t));
+    if (!idx) return NULL;
+
+    size_t cap = 16;
+    while (cap < expected * 2) cap <<= 1;
+
+    idx->slots = (size_t *)am_malloc(alloc, cap * sizeof(size_t));
+    if (!idx->slots) {
+        am_free(alloc, idx);
+        return NULL;
+    }
+    memset(idx->slots, 0, cap * sizeof(size_t));
+    idx->cap = cap;
+    idx->length = 0;
+    return idx;
+}
+
+static void am_vocab_index_destroy(am_allocator_t *alloc, am_vocab_index_t *idx) {
+    if (!idx) return;
+    if (idx->slots) am_free(alloc, idx->slots);
+    am_free(alloc, idx);
+}
+
+static int32_t am_vocab_index_rehash(am_allocator_t *alloc, am_vocab_index_t *idx,
+                                     wchar_t **words) {
+    if (idx->cap > SIZE_MAX / 2) return -1;
+    size_t new_cap = idx->cap * 2;
+    size_t *new_slots = (size_t *)am_malloc(alloc, new_cap * sizeof(size_t));
+    if (!new_slots) return -1;
+    memset(new_slots, 0, new_cap * sizeof(size_t));
+
+    size_t mask = new_cap - 1;
+    size_t count = 0;
+    for (size_t i = 0; i < idx->cap; i++) {
+        size_t entry = idx->slots[i];
+        if (entry == 0) continue;
+        size_t wi = entry - 1;
+        size_t pos = (size_t)am_vocab_hash_n(words[wi], wcslen(words[wi])) & mask;
+        while (new_slots[pos] != 0) pos = (pos + 1) & mask;
+        new_slots[pos] = entry;
+        count++;
+    }
+
+    am_free(alloc, idx->slots);
+    idx->slots = new_slots;
+    idx->cap = new_cap;
+    idx->length = count;
+    return 0;
+}
+
+static size_t am_vocab_index_find(am_vocab_index_t *idx, wchar_t **words,
+                                  const wchar_t *word, size_t len) {
+    if (!idx) return SIZE_MAX;
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)am_vocab_hash_n(word, len) & mask;
+    while (idx->slots[pos] != 0) {
+        size_t wi = idx->slots[pos] - 1;
+        if (am_vocab_word_equals(words[wi], word, len)) return wi;
+        pos = (pos + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+
+// 返回 0 表示新插入，1 表示已存在，-1 表示内存分配失败（索引保持原状）。
+static int32_t am_vocab_index_put(am_allocator_t *alloc, am_vocab_index_t *idx,
+                                  wchar_t **words, size_t word_index,
+                                  const wchar_t *word, size_t len) {
+    if (!idx || word_index == SIZE_MAX) return -1;
+
+    if ((idx->length + 1) * 4 > idx->cap * 3) {
+        if (am_vocab_index_rehash(alloc, idx, words) != 0) return -1;
+    }
+
+    size_t mask = idx->cap - 1;
+    size_t pos = (size_t)am_vocab_hash_n(word, len) & mask;
+    while (idx->slots[pos] != 0) {
+        size_t wi = idx->slots[pos] - 1;
+        if (am_vocab_word_equals(words[wi], word, len)) return 1;
+        pos = (pos + 1) & mask;
+    }
+    idx->slots[pos] = word_index + 1;
+    idx->length++;
+    return 0;
+}
+
+
+// ===============================================================================
 // 内部辅助函数
 // ===============================================================================
 
@@ -2889,6 +3016,7 @@ static am_vocab_t *am_vocab_resize(am_allocator_t *alloc, am_vocab_t *vocab, siz
     new_vocab->base = vocab->base;
     new_vocab->capacity = new_capacity;
     new_vocab->length = vocab->length;
+    new_vocab->index = vocab->index; // 索引独立分配，随 vocab 迁移
 
     if (vocab->length > 0) {
         memcpy(new_vocab->words, vocab->words, vocab->length * sizeof(wchar_t *));
@@ -2922,6 +3050,11 @@ am_vocab_t *am_vocab_create(am_allocator_t *alloc, size_t capacity) {
     vocab->base.type = AM_OBJECT_TYPE_VOCAB;
     vocab->capacity = capacity;
     vocab->length = 0;
+    vocab->index = am_vocab_index_create(alloc, capacity);
+    if (!vocab->index) {
+        am_free(alloc, vocab);
+        return NULL;
+    }
 
     return vocab;
 }
@@ -2936,6 +3069,7 @@ int32_t am_vocab_destroy(am_allocator_t *alloc, am_vocab_t *vocab) {
     for (size_t i = 0; i < vocab->length; i++) {
         if (vocab->words[i]) am_free(alloc, vocab->words[i]);
     }
+    am_vocab_index_destroy(alloc, vocab->index);
     am_free(alloc, vocab);
     return 0;
 }
@@ -2962,6 +3096,10 @@ am_vocab_t *am_vocab_copy(am_allocator_t *alloc, am_vocab_t *vocab) {
             return NULL;
         }
         wcscpy(copy->words[i], vocab->words[i]);
+        if (am_vocab_index_put(alloc, copy->index, copy->words, i, copy->words[i], len) != 0) {
+            am_vocab_destroy(alloc, copy);
+            return NULL;
+        }
     }
 
     return copy;
@@ -3056,6 +3194,9 @@ am_vocab_t *am_vocab_load(am_allocator_t *alloc, uint8_t *buffer, size_t offset)
         word[(size_t)len] = L'\0';
         vocab->words[i] = word;
         vocab->length++;
+        if (am_vocab_index_put(alloc, vocab->index, vocab->words, i, word, (size_t)len) != 0) {
+            goto fail;
+        }
     }
 
     return vocab;
@@ -3070,23 +3211,38 @@ fail:
 // 基本操作
 // ===============================================================================
 
-size_t am_vocab_find(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *word) {
-    (void)alloc;
-    if (!vocab || !word) return SIZE_MAX;
+// 线性查找（索引降级/不存在时使用）。
+static size_t am_vocab_linear_find(am_vocab_t *vocab, const wchar_t *word, size_t len) {
     for (size_t i = 0; i < vocab->length; i++) {
-        if (vocab->words[i] && wcscmp(vocab->words[i], word) == 0) {
-            return i;
-        }
+        if (vocab->words[i] && am_vocab_word_equals(vocab->words[i], word, len)) return i;
     }
     return SIZE_MAX;
 }
 
 
-am_vocab_t *am_vocab_insert(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *word, size_t *out_index) {
+size_t am_vocab_find_n(am_allocator_t *alloc, am_vocab_t *vocab, const wchar_t *word, size_t len) {
+    (void)alloc;
+    if (!vocab || !word) return SIZE_MAX;
+    if (vocab->index) return am_vocab_index_find(vocab->index, vocab->words, word, len);
+    return am_vocab_linear_find(vocab, word, len);
+}
+
+
+size_t am_vocab_find(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *word) {
+    if (!word) return SIZE_MAX;
+    return am_vocab_find_n(alloc, vocab, word, wcslen(word));
+}
+
+
+am_vocab_t *am_vocab_insert_n(am_allocator_t *alloc, am_vocab_t *vocab,
+                              const wchar_t *word, size_t len, size_t *out_index) {
     if (!vocab || !word) return NULL;
     if (out_index) *out_index = SIZE_MAX;
+    if (len == SIZE_MAX) return NULL;
 
-    size_t existing = am_vocab_find(alloc, vocab, word);
+    size_t existing = vocab->index
+        ? am_vocab_index_find(vocab->index, vocab->words, word, len)
+        : am_vocab_linear_find(vocab, word, len);
     if (existing != SIZE_MAX) {
         if (out_index) *out_index = existing;
         return vocab;
@@ -3094,10 +3250,10 @@ am_vocab_t *am_vocab_insert(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *w
 
     /* 先复制待插入的字符串：如果这里分配失败，不会破坏原 vocab。
      * 注意：必须在扩容前完成，因为 am_vocab_grow_if_needed 会释放旧 vocab。 */
-    size_t len = wcslen(word);
     wchar_t *word_copy = (wchar_t *)am_malloc(alloc, (len + 1) * sizeof(wchar_t));
     if (!word_copy) return NULL;
-    wcscpy(word_copy, word);
+    memcpy(word_copy, word, len * sizeof(wchar_t));
+    word_copy[len] = L'\0';
 
     am_vocab_t *new_vocab = am_vocab_grow_if_needed(alloc, vocab);
     if (!new_vocab) {
@@ -3105,10 +3261,88 @@ am_vocab_t *am_vocab_insert(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *w
         return NULL;
     }
 
-    new_vocab->words[new_vocab->length] = word_copy;
-    if (out_index) *out_index = new_vocab->length;
+    size_t new_index = new_vocab->length;
+    new_vocab->words[new_index] = word_copy;
+
+    if (new_vocab->index) {
+        int32_t put_rc = am_vocab_index_put(alloc, new_vocab->index, new_vocab->words,
+                                             new_index, word_copy, len);
+        if (put_rc == 1) {
+            // 理论上不会发生（前面已查过）；保险起见回滚本次 words 槽位。
+            new_vocab->words[new_index] = NULL;
+            size_t dup = am_vocab_index_find(new_vocab->index, new_vocab->words, word, len);
+            am_free(alloc, word_copy);
+            if (out_index) *out_index = dup;
+            return new_vocab;
+        }
+        if (put_rc < 0) {
+            // 索引扩容失败：丢弃索引，后续退回线性查找；词条本身仍然插入成功。
+            am_vocab_index_destroy(alloc, new_vocab->index);
+            new_vocab->index = NULL;
+        }
+    }
+
     new_vocab->length++;
+    if (out_index) *out_index = new_index;
     return new_vocab;
+}
+
+
+// 用现有 words[] 重建索引；失败时销毁索引，退回线性查找。
+static void am_vocab_rebuild_index(am_allocator_t *alloc, am_vocab_t *vocab) {
+    if (!vocab || !vocab->index) return;
+
+    memset(vocab->index->slots, 0, vocab->index->cap * sizeof(size_t));
+    vocab->index->length = 0;
+
+    for (size_t i = 0; i < vocab->length; i++) {
+        if (!vocab->words[i]) continue;
+        if (am_vocab_index_put(alloc, vocab->index, vocab->words, i,
+                               vocab->words[i], wcslen(vocab->words[i])) != 0) {
+            am_vocab_index_destroy(alloc, vocab->index);
+            vocab->index = NULL;
+            return;
+        }
+    }
+}
+
+
+am_vocab_t *am_vocab_truncate(am_allocator_t *alloc, am_vocab_t *vocab, size_t new_length) {
+    if (!vocab) return NULL;
+    if (new_length >= vocab->length) return vocab;
+
+    for (size_t i = new_length; i < vocab->length; i++) {
+        if (vocab->words[i]) {
+            am_free(alloc, vocab->words[i]);
+            vocab->words[i] = NULL;
+        }
+    }
+    vocab->length = new_length;
+
+    // 容量远大于实际长度时压缩，避免 System.eval 反复增长后容量不回收。
+    if (new_length <= (SIZE_MAX - 8) / 2 &&
+        vocab->capacity > new_length * 2 + 8) {
+        am_vocab_t *new_vocab = am_vocab_create(alloc, new_length > 0 ? new_length : 4);
+        if (new_vocab) {
+            for (size_t i = 0; i < new_length; i++) {
+                new_vocab->words[i] = vocab->words[i];
+                vocab->words[i] = NULL;
+            }
+            new_vocab->length = new_length;
+            vocab->length = 0; // 旧对象不再拥有词条，避免 destroy 重复释放
+            am_vocab_destroy(alloc, vocab);
+            vocab = new_vocab;
+        }
+    }
+
+    am_vocab_rebuild_index(alloc, vocab);
+    return vocab;
+}
+
+
+am_vocab_t *am_vocab_insert(am_allocator_t *alloc, am_vocab_t *vocab, wchar_t *word, size_t *out_index) {
+    if (!word) return NULL;
+    return am_vocab_insert_n(alloc, vocab, word, wcslen(word), out_index);
 }
 
 
@@ -3678,7 +3912,8 @@ int32_t am_heap_has_handle(am_allocator_t *container_alloc, am_allocator_t *obj_
 }
 
 
-am_handle_t am_heap_alloc_handle(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap) {
+am_handle_t am_heap_alloc_with_value(am_allocator_t *container_alloc, am_allocator_t *obj_alloc,
+                                      am_heap_t *heap, am_value_t value) {
     (void)obj_alloc;
     if (!heap || !heap->table) return AM_HANDLE_NULL;
 
@@ -3686,12 +3921,17 @@ am_handle_t am_heap_alloc_handle(am_allocator_t *container_alloc, am_allocator_t
     g_heap_handle_counter = heap->handle_counter;
     am_value_t handle_val = am_make_value_of_handle(handle);
 
-    am_map_t *new_table = am_map_set(container_alloc, heap->table, handle_val, AM_VALUE_NULL);
+    am_map_t *new_table = am_map_set(container_alloc, heap->table, handle_val, value);
     if (!new_table) return AM_HANDLE_NULL;
     heap->table = new_table;
     heap->capacity = new_table->capacity;
 
     return handle;
+}
+
+
+am_handle_t am_heap_alloc_handle(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap) {
+    return am_heap_alloc_with_value(container_alloc, obj_alloc, heap, AM_VALUE_NULL);
 }
 
 
@@ -3759,41 +3999,23 @@ am_value_t am_heap_get(am_allocator_t *container_alloc, am_allocator_t *obj_allo
 
 
 int32_t am_heap_set(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, am_handle_t handle, am_value_t value) {
+    (void)container_alloc;
     if (!heap || !heap->table) return -1;
 
+    // 把柄必须遵循先申请后使用的原则：先定位槽位，不存在则拒绝。
+    // 把柄已存在时只需原地替换 value，不需要 contains + find + set_stable 三次查找。
     am_value_t handle_val = am_make_value_of_handle(handle);
-    // 把柄必须遵循先申请后使用的原则，不允许直接创建把柄
-    if (am_map_contains(container_alloc, heap->table, handle_val) < 0) {
-        return -1;
-    }
-
-    // 取出旧指针值并清空槽位，避免 map 接口用 container_alloc 释放对象
-    //（堆中对象由 obj_alloc 分配，所有权语义与 container_alloc 不同，
-    //  因此必须先取出旧指针，再交给 am_map_set_stable 替换，最后由 obj_alloc 释放）。
-    am_value_t old_ptr = AM_VALUE_NULL;
     size_t idx;
-    if (am_heap_find_slot(heap->table, handle_val, &idx) >= 0) {
-        am_value_t old = heap->table->slots[idx].value;
-        if (am_value_is_ptr(old)) {
-            old_ptr = old;
-            heap->table->slots[idx].value = AM_VALUE_NULL;
-        }
-    }
-
-    // 把柄已存在，仅做 value 替换，无需扩容；使用 am_map_set_stable 保证指针稳定。
-    if (am_map_set_stable(container_alloc, heap->table, handle_val, value) != 0) {
-        // 设置失败，恢复旧指针值，不释放对象
-        if (am_value_is_ptr(old_ptr)) {
-            size_t idx2;
-            if (am_heap_find_slot(heap->table, handle_val, &idx2) >= 0) {
-                heap->table->slots[idx2].value = old_ptr;
-            }
-        }
+    if (am_heap_find_slot(heap->table, handle_val, &idx) < 0) {
         return -1;
     }
 
-    if (am_value_is_ptr(old_ptr)) {
-        am_free(obj_alloc, am_value_to_ptr(old_ptr));
+    am_value_t old = heap->table->slots[idx].value;
+    heap->table->slots[idx].value = value;
+
+    // 旧值若为对象指针，由 obj_alloc 释放（容器 alloc 与对象 alloc 语义不同）。
+    if (am_value_is_ptr(old) && old != value) {
+        am_free(obj_alloc, am_value_to_ptr(old));
     }
     return 0;
 }
@@ -4373,6 +4595,148 @@ am_value_t *am_continuation_get_fstack(am_allocator_t *alloc, am_continuation_t 
 
 
 // ===============================================================================
+// 变量绑定索引（大表优化）
+// 说明：小规模 scope 保持原来的线性查找；长度达到阈值后才建立开放寻址索引，
+//       避免为大量小作用域引入额外的内存分配开销。
+// ===============================================================================
+
+#define AM_SCOPE_INDEX_THRESHOLD (16)
+
+typedef struct am_scope_index_t {
+    size_t cap;    // 物理槽位数（2 的幂）
+    size_t length;
+    size_t *slots; // 槽位值为 bindings 下标 + 1；0 表示空
+} am_scope_index_t;
+
+static size_t am_scope_index_hash(am_varid_t v) {
+    uint64_t x = (uint64_t)v + 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return (size_t)(x ^ (x >> 31));
+}
+
+static am_scope_index_t *am_scope_index_create(am_allocator_t *alloc, size_t expected) {
+    if (expected > (SIZE_MAX / 2)) return NULL;
+
+    am_scope_index_t *idx = (am_scope_index_t *)am_malloc(alloc, sizeof(am_scope_index_t));
+    if (!idx) return NULL;
+
+    size_t cap = 16;
+    while (cap < expected * 2) cap <<= 1;
+
+    idx->slots = (size_t *)am_malloc(alloc, cap * sizeof(size_t));
+    if (!idx->slots) {
+        am_free(alloc, idx);
+        return NULL;
+    }
+    memset(idx->slots, 0, cap * sizeof(size_t));
+    idx->cap = cap;
+    idx->length = 0;
+    return idx;
+}
+
+static void am_scope_index_destroy(am_allocator_t *alloc, am_scope_index_t *idx) {
+    if (!idx) return;
+    if (idx->slots) am_free(alloc, idx->slots);
+    am_free(alloc, idx);
+}
+
+static int32_t am_scope_index_rehash(am_allocator_t *alloc, am_scope_index_t *idx,
+                                     am_scope_t *scope) {
+    if (idx->cap > SIZE_MAX / 2) return -1;
+    size_t new_cap = idx->cap * 2;
+    size_t *new_slots = (size_t *)am_malloc(alloc, new_cap * sizeof(size_t));
+    if (!new_slots) return -1;
+    memset(new_slots, 0, new_cap * sizeof(size_t));
+
+    size_t mask = new_cap - 1;
+    size_t count = 0;
+    for (size_t i = 0; i < idx->cap; i++) {
+        size_t entry = idx->slots[i];
+        if (entry == 0) continue;
+        am_varid_t v = scope->bindings[entry - 1].varid;
+        size_t pos = am_scope_index_hash(v) & mask;
+        while (new_slots[pos] != 0) pos = (pos + 1) & mask;
+        new_slots[pos] = entry;
+        count++;
+    }
+
+    am_free(alloc, idx->slots);
+    idx->slots = new_slots;
+    idx->cap = new_cap;
+    idx->length = count;
+    return 0;
+}
+
+// 插入一个 binding 下标。返回 0 表示新插入，1 表示已存在，-1 表示内存分配失败（索引保持原状）。
+static int32_t am_scope_index_put(am_allocator_t *alloc, am_scope_index_t *idx,
+                                  am_scope_t *scope, size_t binding_index) {
+    if (!idx || binding_index == SIZE_MAX || binding_index >= scope->length) return -1;
+
+    am_varid_t v = scope->bindings[binding_index].varid;
+
+    if ((idx->length + 1) * 4 > idx->cap * 3) {
+        if (am_scope_index_rehash(alloc, idx, scope) != 0) return -1;
+    }
+
+    size_t mask = idx->cap - 1;
+    size_t pos = am_scope_index_hash(v) & mask;
+    while (idx->slots[pos] != 0) {
+        size_t bi = idx->slots[pos] - 1;
+        if (scope->bindings[bi].varid == v) return 1;
+        pos = (pos + 1) & mask;
+    }
+    idx->slots[pos] = binding_index + 1;
+    idx->length++;
+    return 0;
+}
+
+// 查找变量对应的 binding 下标；未找到返回 SIZE_MAX。
+static size_t am_scope_index_find(am_scope_index_t *idx, am_scope_t *scope, am_varid_t v) {
+    if (!idx) return SIZE_MAX;
+
+    size_t mask = idx->cap - 1;
+    size_t pos = am_scope_index_hash(v) & mask;
+    while (idx->slots[pos] != 0) {
+        size_t bi = idx->slots[pos] - 1;
+        if (scope->bindings[bi].varid == v) return bi;
+        pos = (pos + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+
+// 为已有 binding 建立索引。失败时保持 index == NULL（退回线性查找，不影响正确性）。
+static int32_t am_scope_build_index(am_allocator_t *alloc, am_scope_t *scope) {
+    if (!scope || scope->index) return 0;
+    if (scope->length < AM_SCOPE_INDEX_THRESHOLD) return 0;
+
+    am_scope_index_t *idx = am_scope_index_create(alloc, scope->length);
+    if (!idx) return -1;
+
+    for (size_t i = 0; i < scope->length; i++) {
+        if (am_scope_index_put(alloc, idx, scope, i) < 0) {
+            am_scope_index_destroy(alloc, idx);
+            return -1;
+        }
+    }
+
+    scope->index = idx;
+    return 0;
+}
+
+// 查找变量对应的 binding 下标；未找到返回 SIZE_MAX。
+static size_t am_scope_find_binding(am_allocator_t *alloc, am_scope_t *scope, am_varid_t v) {
+    (void)alloc;
+    if (!scope) return SIZE_MAX;
+    if (scope->index) return am_scope_index_find(scope->index, scope, v);
+    for (size_t i = 0; i < scope->length; i++) {
+        if (scope->bindings[i].varid == v) return i;
+    }
+    return SIZE_MAX;
+}
+
+
+// ===============================================================================
 // 内部辅助函数
 // ===============================================================================
 
@@ -4389,6 +4753,7 @@ static am_scope_t *am_scope_resize(am_allocator_t *alloc, am_scope_t *scope, siz
     new_scope->current_lambda_handle = scope->current_lambda_handle;
     new_scope->capacity = new_capacity;
     new_scope->length = scope->length;
+    new_scope->index = scope->index; // 索引对象独立分配，随 scope 迁移
 
     if (scope->length > 0) {
         memcpy(new_scope->bindings, scope->bindings, scope->length * sizeof(am_scope_binding_t));
@@ -4425,6 +4790,7 @@ am_scope_t *am_scope_create(am_allocator_t *alloc, am_handle_t parent_scope_hand
     scope->current_lambda_handle = current_lambda_handle;
     scope->capacity = capacity;
     scope->length = 0;
+    scope->index = NULL;
 
     return scope;
 }
@@ -4436,6 +4802,7 @@ am_scope_t *am_scope_create(am_allocator_t *alloc, am_handle_t parent_scope_hand
 
 int32_t am_scope_destroy(am_allocator_t *alloc, am_scope_t *scope) {
     if (!scope) return 0;
+    am_scope_index_destroy(alloc, scope->index);
     am_free(alloc, scope);
     return 0;
 }
@@ -4456,6 +4823,8 @@ am_scope_t *am_scope_copy(am_allocator_t *alloc, am_scope_t *scope) {
     if (scope->length > 0) {
         memcpy(copy->bindings, scope->bindings, scope->length * sizeof(am_scope_binding_t));
     }
+    // 索引是纯加速结构，重建失败时保持 NULL、退回线性查找即可。
+    (void)am_scope_build_index(alloc, copy);
     return copy;
 }
 
@@ -4477,12 +4846,25 @@ uint8_t *am_scope_dump(am_allocator_t *alloc, am_scope_t *scope, size_t *size) {
 // ===============================================================================
 
 int32_t am_scope_has_var(am_allocator_t *alloc, am_scope_t *scope, am_varid_t variable) {
-    (void)alloc;
+    return am_scope_find_binding(alloc, scope, variable) == SIZE_MAX ? -1 : 0;
+}
+
+
+am_varid_t am_scope_get_renamed_varid(am_allocator_t *alloc, am_scope_t *scope, am_varid_t variable) {
+    if (!scope) return SIZE_MAX;
+    size_t idx = am_scope_find_binding(alloc, scope, variable);
+    if (idx == SIZE_MAX) return SIZE_MAX;
+    return scope->bindings[idx].renamed_varid;
+}
+
+
+int32_t am_scope_set_renamed_varid(am_allocator_t *alloc, am_scope_t *scope,
+                                    am_varid_t variable, am_varid_t renamed_varid) {
     if (!scope) return -1;
-    for (size_t i = 0; i < scope->length; i++) {
-        if (scope->bindings[i].varid == variable) return 0;
-    }
-    return -1;
+    size_t idx = am_scope_find_binding(alloc, scope, variable);
+    if (idx == SIZE_MAX) return -1;
+    scope->bindings[idx].renamed_varid = renamed_varid;
+    return 0;
 }
 
 
@@ -4490,12 +4872,27 @@ am_scope_t *am_scope_add_var(am_allocator_t *alloc, am_scope_t *scope, am_varid_
     if (!scope) return NULL;
     if (am_scope_has_var(alloc, scope, variable) >= 0) return NULL;
 
+    // 长度达到阈值后建立索引；失败则保持线性查找，不影响正确性。
+    if (!scope->index && scope->length >= AM_SCOPE_INDEX_THRESHOLD) {
+        (void)am_scope_build_index(alloc, scope);
+    }
+
     scope = am_scope_grow_if_needed(alloc, scope);
     if (!scope) return NULL;
 
-    scope->bindings[scope->length].varid = variable;
-    scope->bindings[scope->length].value = value;
+    size_t binding_index = scope->length;
+    scope->bindings[binding_index].varid = variable;
+    scope->bindings[binding_index].value = value;
+    scope->bindings[binding_index].renamed_varid = SIZE_MAX;
     scope->length++;
+
+    if (scope->index) {
+        if (am_scope_index_put(alloc, scope->index, scope, binding_index) < 0) {
+            // 索引扩容失败：销毁索引，后续退回线性查找。
+            am_scope_index_destroy(alloc, scope->index);
+            scope->index = NULL;
+        }
+    }
 
     return scope;
 }
@@ -4530,26 +4927,46 @@ typedef struct frame_region_t {
     am_frame_desc_t *desc;
 } frame_region_t;
 
-static int32_t varid_set_add(am_allocator_t *alloc, am_varid_t **set, size_t *len, size_t *cap, am_varid_t v) {
-    for (size_t i = 0; i < *len; i++) {
-        if ((*set)[i] == v) return 0; // 已存在
-    }
+// 追加一个 varid（允许重复）；后续统一 sort + unique。
+static int32_t frame_varid_push(am_allocator_t *alloc, am_varid_t **arr, size_t *len, size_t *cap, am_varid_t v) {
     if (*len >= *cap) {
         size_t new_cap = *cap ? *cap * 2 : 16;
-        am_varid_t *p = (am_varid_t *)am_realloc(alloc, *set, new_cap * sizeof(am_varid_t));
+        am_varid_t *p = (am_varid_t *)am_realloc(alloc, *arr, new_cap * sizeof(am_varid_t));
         if (!p) return -1;
-        *set = p;
+        *arr = p;
         *cap = new_cap;
     }
-    (*set)[(*len)++] = v;
+    (*arr)[(*len)++] = v;
     return 0;
 }
 
-static int32_t varid_set_contains(am_varid_t *set, size_t len, am_varid_t v) {
-    for (size_t i = 0; i < len; i++) {
-        if (set[i] == v) return 0;
+static int frame_varid_cmp(const void *a, const void *b) {
+    am_varid_t x = *(const am_varid_t *)a;
+    am_varid_t y = *(const am_varid_t *)b;
+    return (x > y) - (x < y);
+}
+
+// 原地排序去重：用于 BOUND/REF/FV 集合。
+static void frame_varid_sort_unique(am_varid_t *arr, size_t *len) {
+    if (!arr || *len <= 1) return;
+    qsort(arr, *len, sizeof(am_varid_t), frame_varid_cmp);
+    size_t w = 1;
+    for (size_t i = 1; i < *len; i++) {
+        if (arr[i] != arr[w - 1]) arr[w++] = arr[i];
     }
-    return -1;
+    *len = w;
+}
+
+// 在已排序数组中二分查找；未找到返回 SIZE_MAX。
+static size_t frame_varid_find_sorted(const am_varid_t *arr, size_t len, am_varid_t v) {
+    size_t lo = 0, hi = len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (arr[mid] < v) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < len && arr[lo] == v) return lo;
+    return SIZE_MAX;
 }
 
 
@@ -4570,18 +4987,22 @@ static int32_t frame_collect_mutated(am_allocator_t *alloc, am_compiler_ctx_t *c
         if (op != AM_VM_OP_set && op != AM_VM_OP_capturecc) continue;
         am_value_t operand = ctx->ilcode[i].operand;
         if (!am_value_is_varid(operand)) continue;
-        if (varid_set_add(alloc, set, len, cap, am_value_to_varid(operand)) != 0) return -1;
+        if (frame_varid_push(alloc, set, len, cap, am_value_to_varid(operand)) != 0) return -1;
     }
+    frame_varid_sort_unique(*set, len);
     return 0;
 }
 
-// 在描述符中查找 varid 对应的槽位。找到返回槽号，否则返回 SIZE_MAX。
-static size_t frame_find_slot(am_frame_desc_t *d, am_varid_t varid, int32_t type) {
-    if (!d) return SIZE_MAX;
-    uint32_t nslots = d->nbound + d->nfree;
-    for (uint32_t s = 0; s < nslots; s++) {
-        if (d->slots[s].varid != varid) continue;
-        if ((d->slots[s].type & (uint32_t)type) != 0) return (size_t)s;
+// 在区间的 BOUND/FREE 集合中查找 varid 对应的槽号。
+// 槽位布局：slots[0..nbound) 为 BOUND，slots[nbound..nbound+nfv) 为 FREE。
+static size_t frame_region_find_slot(frame_region_t *r, am_varid_t varid, uint32_t type) {
+    if (!r) return SIZE_MAX;
+    if (type == AM_BINDING_BOUND) {
+        return frame_varid_find_sorted(r->bound, r->nbound, varid);
+    }
+    if (type == AM_BINDING_FREE) {
+        size_t idx = frame_varid_find_sorted(r->fv, r->nfv, varid);
+        return (idx == SIZE_MAX) ? SIZE_MAX : r->nbound + idx;
     }
     return SIZE_MAX;
 }
@@ -4601,9 +5022,12 @@ static void am_frame_rewrite_operands(am_compiler_ctx_t *ctx, am_frame_table_t *
 
     for (am_iaddr_t i = 0; i < ctx->icount; i++) {
         if (owner[i] == SIZE_MAX) continue;
-        size_t entry = regions[owner[i]].entry;
-        if (entry >= table->length) continue;
-        am_frame_desc_t *d = table->frames[entry];
+        frame_region_t *r = &regions[owner[i]];
+
+        // 描述符已在第 6 步移交给 table，regions[].desc 已置 NULL；
+        // 这里用 entry 从表里取描述符，槽位查找仍使用 regions 中保留的 bound/fv 数组。
+        if (r->entry >= table->length) continue;
+        am_frame_desc_t *d = table->frames[r->entry];
         if (!d || (d->flags & AM_FRAME_FLAG_OPAQUE)) continue;
 
         uint32_t op = ctx->ilcode[i].opcode;
@@ -4613,7 +5037,7 @@ static void am_frame_rewrite_operands(am_compiler_ctx_t *ctx, am_frame_table_t *
 
         switch (op) {
             case AM_VM_OP_store: {
-                size_t slot = frame_find_slot(d, varid, AM_BINDING_BOUND);
+                size_t slot = frame_region_find_slot(r, varid, AM_BINDING_BOUND);
                 if (slot == SIZE_MAX) break;
                 ctx->ilcode[i].opcode = AM_VM_OP_store_slot;
                 ctx->ilcode[i].operand = am_make_value_of_uint((am_uint_t)(slot << 2));
@@ -4621,7 +5045,7 @@ static void am_frame_rewrite_operands(am_compiler_ctx_t *ctx, am_frame_table_t *
                 break;
             }
             case AM_VM_OP_set: {
-                size_t slot = frame_find_slot(d, varid, AM_BINDING_BOUND);
+                size_t slot = frame_region_find_slot(r, varid, AM_BINDING_BOUND);
                 if (slot == SIZE_MAX) break;
                 ctx->ilcode[i].opcode = AM_VM_OP_set_slot;
                 ctx->ilcode[i].operand = am_make_value_of_uint((am_uint_t)(slot << 2));
@@ -4633,12 +5057,12 @@ static void am_frame_rewrite_operands(am_compiler_ctx_t *ctx, am_frame_table_t *
             case AM_VM_OP_tailcall: {
                 if (op != AM_VM_OP_load && am_ast_check_native_ref(ctx->ast, varid) == 0) break;
 
-                size_t slot = frame_find_slot(d, varid, AM_BINDING_BOUND);
+                size_t slot = frame_region_find_slot(r, varid, AM_BINDING_BOUND);
                 uint32_t flags = 0;
                 if (slot == SIZE_MAX) {
-                    slot = frame_find_slot(d, varid, AM_BINDING_FREE);
+                    slot = frame_region_find_slot(r, varid, AM_BINDING_FREE);
                     if (slot == SIZE_MAX) { n_gap++; break; }   // 分析缺口：保留 varid 走通用路径
-                    if (varid_set_contains(mutated, nmut, varid) == 0) break; // 可变：保留通用路径
+                    if (frame_varid_find_sorted(mutated, nmut, varid) != SIZE_MAX) break; // 可变：保留通用路径
                     flags = 1; // 自由变量快照
                 }
                 am_uint_t enc = (am_uint_t)((slot << 2) | flags);
@@ -4681,8 +5105,39 @@ static void am_frame_rewrite_operands(am_compiler_ctx_t *ctx, am_frame_table_t *
 static int32_t frame_link_parents(am_ast_t *ast, frame_region_t *regions, size_t count) {
     if (!ast) return 0;
 
+    am_allocator_t *alloc = ast->alloc;
+    am_map_t *by_handle = am_map_create(alloc, count * 2 + 8);
+
+    // map 分配失败时退回线性查找，保证正确性；只是慢。
+    if (!by_handle) {
+        for (size_t i = 0; i < count; i++) {
+            if (regions[i].handle == AM_HANDLE_NULL) continue;
+            am_value_t node_val = am_ast_get_node(ast, regions[i].handle);
+            if (!am_value_is_ptr(node_val)) continue;
+            am_object_t *obj = am_value_to_ptr(node_val);
+            if (obj->type != AM_OBJECT_TYPE_LIST) continue;
+            am_handle_t parent_lambda = am_ast_find_nearest_lambda_handle(ast, ((am_list_t *)obj)->parent);
+            if (parent_lambda == AM_HANDLE_NULL || parent_lambda == regions[i].handle) continue;
+            for (size_t j = 0; j < count; j++) {
+                if (regions[j].handle == parent_lambda) { regions[i].parent = j; break; }
+            }
+        }
+        return 0;
+    }
+
     for (size_t i = 0; i < count; i++) {
         if (regions[i].handle == AM_HANDLE_NULL) continue; // 临时 λ：父区间在编译期已记录
+        am_map_t *m = am_map_set(alloc, by_handle, am_make_value_of_handle(regions[i].handle),
+                                  am_make_value_of_uint((am_uint_t)i));
+        if (!m) {
+            am_map_destroy(alloc, by_handle);
+            return -1;
+        }
+        by_handle = m;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (regions[i].handle == AM_HANDLE_NULL) continue;
 
         am_value_t node_val = am_ast_get_node(ast, regions[i].handle);
         if (!am_value_is_ptr(node_val)) continue;
@@ -4692,14 +5147,11 @@ static int32_t frame_link_parents(am_ast_t *ast, frame_region_t *regions, size_t
         am_handle_t parent_lambda = am_ast_find_nearest_lambda_handle(ast, ((am_list_t *)obj)->parent);
         if (parent_lambda == AM_HANDLE_NULL || parent_lambda == regions[i].handle) continue;
 
-        // 由把柄找到对应区间
-        for (size_t j = 0; j < count; j++) {
-            if (regions[j].handle == parent_lambda) {
-                regions[i].parent = j;
-                break;
-            }
-        }
+        am_value_t pv = am_map_get(alloc, by_handle, am_make_value_of_handle(parent_lambda));
+        if (am_value_is_uint(pv)) regions[i].parent = (size_t)am_value_to_uint(pv);
     }
+
+    am_map_destroy(alloc, by_handle);
     return 0;
 }
 
@@ -4714,34 +5166,86 @@ static size_t frame_region_depth(frame_region_t *regions, size_t count, size_t i
     return d;
 }
 
-// 在给定区间内按 ilcode 收集 BOUND / REF 集合
-static int32_t frame_collect_sets(am_allocator_t *alloc, am_compiler_ctx_t *ctx,
-                                  frame_region_t *rgn, size_t *owner, size_t owner_of_tag) {
+typedef struct {
+    size_t idx;
+    size_t depth; // 排序键：按深度排序时是区间深度；按 entry 排序时是 entry
+} frame_order_t;
+
+static int frame_order_cmp_desc(const void *a, const void *b) {
+    const frame_order_t *x = (const frame_order_t *)a;
+    const frame_order_t *y = (const frame_order_t *)b;
+    if (x->depth != y->depth) return (x->depth < y->depth) ? 1 : -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+static int frame_order_cmp_asc(const void *a, const void *b) {
+    const frame_order_t *x = (const frame_order_t *)a;
+    const frame_order_t *y = (const frame_order_t *)b;
+    if (x->depth != y->depth) return (x->depth > y->depth) ? 1 : -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+// 按区间深度排序。desc=1 为子先父后（FV 传递），desc=0 为父先子后（槽位分配）。
+static frame_order_t *frame_order_build_depth(am_allocator_t *alloc, frame_region_t *regions,
+                                              size_t count, int desc) {
+    frame_order_t *o = (frame_order_t *)am_malloc(alloc, (count ? count : 1) * sizeof(frame_order_t));
+    if (!o) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        o[i].idx = i;
+        o[i].depth = frame_region_depth(regions, count, i);
+    }
+    qsort(o, count, sizeof(frame_order_t), desc ? frame_order_cmp_desc : frame_order_cmp_asc);
+    return o;
+}
+
+// 按 entry 降序排序，用于 owner 填充时内层区间优先。
+static frame_order_t *frame_order_build_entry(am_allocator_t *alloc, frame_region_t *regions,
+                                              size_t count) {
+    frame_order_t *o = (frame_order_t *)am_malloc(alloc, (count ? count : 1) * sizeof(frame_order_t));
+    if (!o) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        o[i].idx = i;
+        o[i].depth = (size_t)regions[i].entry;
+    }
+    qsort(o, count, sizeof(frame_order_t), frame_order_cmp_desc);
+    return o;
+}
+
+// 单遍遍历 ilcode，按 owner 把 BOUND/REF 追加到对应区间，最后统一 sort + unique。
+// 复杂度 O(I + Σ k log k)，不再对每个区间扫描整个 ilcode。
+static int32_t frame_collect_all_sets(am_allocator_t *alloc, am_compiler_ctx_t *ctx,
+                                      frame_region_t *regions, size_t count, size_t *owner) {
     for (am_iaddr_t i = 0; i < ctx->icount; i++) {
-        if (owner[i] != owner_of_tag) continue;
+        size_t r = owner[i];
+        if (r == SIZE_MAX || r >= count) continue;
+
         uint32_t op = ctx->ilcode[i].opcode;
         am_value_t operand = ctx->ilcode[i].operand;
+        if (!am_value_is_varid(operand)) continue;
+        am_varid_t v = am_value_to_varid(operand);
 
         switch (op) {
             case AM_VM_OP_store:
             case AM_VM_OP_capturecc:
-                if (am_value_is_varid(operand) &&
-                    varid_set_add(alloc, &rgn->bound, &rgn->nbound, &rgn->cbound,
-                                  am_value_to_varid(operand)) != 0) return -1;
+                if (frame_varid_push(alloc, &regions[r].bound, &regions[r].nbound,
+                                     &regions[r].cbound, v) != 0) return -1;
                 break;
             case AM_VM_OP_load:
             case AM_VM_OP_call:
             case AM_VM_OP_tailcall:
             case AM_VM_OP_set:
-                if (am_value_is_varid(operand) &&
-                    varid_set_add(alloc, &rgn->ref, &rgn->nref, &rgn->cref,
-                                  am_value_to_varid(operand)) != 0) return -1;
+                if (frame_varid_push(alloc, &regions[r].ref, &regions[r].nref,
+                                     &regions[r].cref, v) != 0) return -1;
                 break;
             default:
                 break;
         }
     }
-    (void)owner;
+
+    for (size_t r = 0; r < count; r++) {
+        frame_varid_sort_unique(regions[r].bound, &regions[r].nbound);
+        frame_varid_sort_unique(regions[r].ref, &regions[r].nref);
+    }
     return 0;
 }
 
@@ -4762,8 +5266,6 @@ am_frame_table_t *am_frame_analysis(am_compiler_ctx_t *ctx) {
     for (am_iaddr_t i = 0; i < ctx->icount; i++) owner[i] = SIZE_MAX;
 
     am_frame_table_t *table = NULL;
-    size_t *order = NULL;
-    size_t *slot_of = NULL;
 
     for (size_t i = 0; i < count; i++) {
         regions[i].entry = ctx->lambda_regions[i].entry;
@@ -4778,27 +5280,19 @@ am_frame_table_t *am_frame_analysis(am_compiler_ctx_t *ctx) {
     if (frame_link_parents(ctx->ast, regions, count) != 0) goto done;
 
     // 2. owner：区间可能嵌套（临时 λ 内嵌于所属 λ），按 entry 降序填充使内层优先
-    order = (size_t *)am_malloc(alloc, count * sizeof(size_t));
-    if (!order) goto done;
-    for (size_t i = 0; i < count; i++) order[i] = i;
-    // 插入排序（按 entry 降序；λ 数量小）
-    for (size_t i = 1; i < count; i++) {
-        size_t key = order[i];
-        size_t j = i;
-        while (j > 0 && regions[order[j - 1]].entry < regions[key].entry) {
-            order[j] = order[j - 1];
-            j--;
+    {
+        frame_order_t *by_entry = frame_order_build_entry(alloc, regions, count);
+        if (!by_entry) goto done;
+        for (size_t k = 0; k < count; k++) {
+            size_t r = by_entry[k].idx;
+            am_iaddr_t begin = regions[r].entry;
+            am_iaddr_t end = regions[r].end;
+            if (end > ctx->icount) end = ctx->icount;
+            for (am_iaddr_t i = begin; i < end; i++) {
+                if (owner[i] == SIZE_MAX) owner[i] = r;
+            }
         }
-        order[j] = key;
-    }
-    for (size_t k = 0; k < count; k++) {
-        size_t r = order[k];
-        am_iaddr_t begin = regions[r].entry;
-        am_iaddr_t end = regions[r].end;
-        if (end > ctx->icount) end = ctx->icount;
-        for (am_iaddr_t i = begin; i < end; i++) {
-            if (owner[i] == SIZE_MAX) owner[i] = r;
-        }
+        am_free(alloc, by_entry);
     }
 
     // 调试：打印区间划分与指令归属
@@ -4823,47 +5317,37 @@ am_frame_table_t *am_frame_analysis(am_compiler_ctx_t *ctx) {
         }
     }
 
-    // 3. 逐区间收集 BOUND / REF
-    for (size_t r = 0; r < count; r++) {
-        if (frame_collect_sets(alloc, ctx, &regions[r], owner, r) != 0) goto done;
-    }
+    // 3. 单遍收集 BOUND / REF
+    if (frame_collect_all_sets(alloc, ctx, regions, count, owner) != 0) goto done;
 
     // 4. FV 传递闭包：按深度降序（子先父后）计算
     //    FV(λ) = (REF(λ) \ BOUND(λ)) ∪ (⋃ 子 λ FV \ BOUND(λ))
     {
-        size_t *by_depth = (size_t *)am_malloc(alloc, count * sizeof(size_t));
+        frame_order_t *by_depth = frame_order_build_depth(alloc, regions, count, 1);
         if (!by_depth) goto done;
-        for (size_t i = 0; i < count; i++) by_depth[i] = i;
-        // 稳定排序：深度降序
-        for (size_t i = 1; i < count; i++) {
-            size_t key = by_depth[i];
-            size_t dk = frame_region_depth(regions, count, key);
-            size_t j = i;
-            while (j > 0 && frame_region_depth(regions, count, by_depth[j - 1]) < dk) {
-                by_depth[j] = by_depth[j - 1];
-                j--;
-            }
-            by_depth[j] = key;
-        }
 
         for (size_t k = 0; k < count; k++) {
-            size_t r = by_depth[k];
+            size_t r = by_depth[k].idx;
             // 4.1 先放入 REF \ BOUND
             for (size_t i = 0; i < regions[r].nref; i++) {
                 am_varid_t v = regions[r].ref[i];
-                if (varid_set_contains(regions[r].bound, regions[r].nbound, v) == 0) continue;
-                if (varid_set_add(alloc, &regions[r].fv, &regions[r].nfv, &regions[r].cfv, v) != 0) {
+                if (frame_varid_find_sorted(regions[r].bound, regions[r].nbound, v) != SIZE_MAX) continue;
+                if (frame_varid_push(alloc, &regions[r].fv, &regions[r].nfv, &regions[r].cfv, v) != 0) {
                     am_free(alloc, by_depth);
                     goto done;
                 }
             }
-            // 4.2 再把子 λ 的 FV 上提（已被本 λ 绑定的除外）
-            for (size_t c = 0; c < count; c++) {
-                if (regions[c].parent != r) continue;
-                for (size_t i = 0; i < regions[c].nfv; i++) {
-                    am_varid_t v = regions[c].fv[i];
-                    if (varid_set_contains(regions[r].bound, regions[r].nbound, v) == 0) continue;
-                    if (varid_set_add(alloc, &regions[r].fv, &regions[r].nfv, &regions[r].cfv, v) != 0) {
+
+            frame_varid_sort_unique(regions[r].fv, &regions[r].nfv);
+
+            // 4.2 子先父后：本 λ 的 FV 立即上提到父 λ（已被父绑定的除外）。
+            //     父 λ 尚未处理，其 fv 数组允许暂时重复，待父 λ 处理时统一 sort+unique。
+            size_t p = regions[r].parent;
+            if (p != SIZE_MAX && p < count) {
+                for (size_t i = 0; i < regions[r].nfv; i++) {
+                    am_varid_t v = regions[r].fv[i];
+                    if (frame_varid_find_sorted(regions[p].bound, regions[p].nbound, v) != SIZE_MAX) continue;
+                    if (frame_varid_push(alloc, &regions[p].fv, &regions[p].nfv, &regions[p].cfv, v) != 0) {
                         am_free(alloc, by_depth);
                         goto done;
                     }
@@ -4875,23 +5359,16 @@ am_frame_table_t *am_frame_analysis(am_compiler_ctx_t *ctx) {
 
     // 5. 分配槽位并解析 src（按深度升序：父先子后，保证父帧槽位已就绪）
     {
-        size_t *by_depth = (size_t *)am_malloc(alloc, count * sizeof(size_t));
+        frame_order_t *by_depth = frame_order_build_depth(alloc, regions, count, 0);
         if (!by_depth) goto done;
-        for (size_t i = 0; i < count; i++) by_depth[i] = i;
-        for (size_t i = 1; i < count; i++) {
-            size_t key = by_depth[i];
-            size_t dk = frame_region_depth(regions, count, key);
-            size_t j = i;
-            while (j > 0 && frame_region_depth(regions, count, by_depth[j - 1]) > dk) {
-                by_depth[j] = by_depth[j - 1];
-                j--;
-            }
-            by_depth[j] = key;
-        }
 
         for (size_t k = 0; k < count; k++) {
-            size_t r = by_depth[k];
+            size_t r = by_depth[k].idx;
             size_t nslots = regions[r].nbound + regions[r].nfv;
+            if (nslots > (SIZE_MAX - sizeof(am_frame_desc_t)) / sizeof(am_frame_slot_t)) {
+                am_free(alloc, by_depth);
+                goto done;
+            }
             size_t total = sizeof(am_frame_desc_t) + nslots * sizeof(am_frame_slot_t);
             am_frame_desc_t *d = (am_frame_desc_t *)am_malloc(alloc, total);
             if (!d) {
@@ -4920,14 +5397,15 @@ am_frame_table_t *am_frame_analysis(am_compiler_ctx_t *ctx) {
                 d->slots[base + i].src = AM_FRAME_SRC_NONE;
 
                 size_t p = regions[r].parent;
-                if (p == SIZE_MAX || !regions[p].desc) continue;
-                am_frame_desc_t *pd = regions[p].desc;
-                for (uint32_t s = 0; s < pd->nbound + pd->nfree; s++) {
-                    if (pd->slots[s].varid == v) {
-                        d->slots[base + i].src = s;
-                        break;
-                    }
+                if (p == SIZE_MAX || p >= count) continue;
+
+                // 父帧槽位布局与 regions[p] 的 bound/fv 数组一致；二分查找即可。
+                size_t src = frame_region_find_slot(&regions[p], v, AM_BINDING_BOUND);
+                if (src == SIZE_MAX) {
+                    size_t fidx = frame_varid_find_sorted(regions[p].fv, regions[p].nfv, v);
+                    if (fidx != SIZE_MAX) src = regions[p].nbound + fidx;
                 }
+                if (src != SIZE_MAX) d->slots[base + i].src = (uint32_t)src;
             }
             regions[r].desc = d;
         }
@@ -4963,8 +5441,6 @@ done:
         if (regions[i].fv) am_free(alloc, regions[i].fv);
         if (regions[i].desc) am_free(alloc, regions[i].desc);
     }
-    if (order) am_free(alloc, order);
-    if (slot_of) am_free(alloc, slot_of);
     am_free(alloc, owner);
     am_free(alloc, regions);
     return table;
@@ -5380,8 +5856,8 @@ static void update_pos(wchar_t c, int32_t *line, int32_t *column) {
 // 主Lexer函数
 // ===============================================================================
 
-int32_t am_lexer(wchar_t *code, am_token_t *tokens) {
-    if(!code || !tokens) return -1;
+int32_t am_lexer(wchar_t *code, am_token_t *tokens, size_t token_capacity) {
+    if(!code || !tokens || token_capacity == 0) return -1;
 
     int32_t pos = 0, tok_cnt = 0;
     int32_t line = 1, col = 0;
@@ -5389,6 +5865,7 @@ int32_t am_lexer(wchar_t *code, am_token_t *tokens) {
 
 #define EMIT(t_type, t_len, t_idx, t_id)    \
     do {                                    \
+        if((size_t)tok_cnt >= token_capacity) return AM_LEXER_ERR_CAPACITY; \
         am_token_t *t = &tokens[tok_cnt++]; \
         t->index = (t_idx);                 \
         t->length = (t_len);                \
@@ -5466,6 +5943,8 @@ int32_t am_lexer(wchar_t *code, am_token_t *tokens) {
 
             // 2.2 { 特殊转换: { -> ( + begin (虚拟token)
             if(c == L'{') {
+                // 需要连续写入 2 个 token（LB + 虚拟 begin），先一次性检查容量。
+                if((size_t)tok_cnt + 2 > token_capacity) return AM_LEXER_ERR_CAPACITY;
                 buf_line = line; buf_col = col;
                 EMIT(AM_TOKEN_TYPE_LB, 1, pos, SIZE_MAX);
 
@@ -6036,28 +6515,50 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
         }
     }
 
-    // var_top 迁移：将 importee 的顶级变量 varid 映射后追加到 importer，去重
+    // var_top 迁移：将 importee 的顶级变量 varid 映射后追加到 importer，去重。
+    // 用集合替代原来的 O(V²) 逐个线性比较；集合只在本次迁移内使用。
     if (importee->var_top) {
+        am_map_t *top_set = am_map_create(importer->alloc, 32);
+        if (!top_set) return -1;
+
+        size_t importer_top_len = importer->var_top ? importer->var_top->length : 0;
+        for (size_t i = 0; i < importer_top_len; i++) {
+            am_value_t v = am_list_get(importer->alloc, importer->var_top, i);
+            if (!am_value_is_varid(v)) continue;
+            am_map_t *m = am_map_set(importer->alloc, top_set, v,
+                                      am_make_value_of_boolean(1));
+            if (!m) {
+                am_map_destroy(importer->alloc, top_set);
+                return -1;
+            }
+            top_set = m;
+        }
+
         for (size_t i = 0; i < importee->var_top->length; i++) {
             am_value_t vv = am_list_get(importee->alloc, importee->var_top, i);
             if (!am_value_is_varid(vv)) continue;
             am_value_t mapped = am_map_get(importer->alloc, varid_merge_mapping, vv);
             if (!am_value_is_varid(mapped)) continue;
 
-            // 检查 importer->var_top 中是否已存在相同 varid
-            int duplicate = 0;
-            for (size_t j = 0; j < importer->var_top->length; j++) {
-                if (am_value_equal(am_list_get(importer->alloc, importer->var_top, j), mapped)) {
-                    duplicate = 1;
-                    break;
-                }
-            }
-            if (duplicate) continue;
+            if (am_map_contains(importer->alloc, top_set, mapped) == 0) continue;
 
             am_list_t *lst = am_list_push(importer->alloc, importer->var_top, mapped);
-            if (!lst) return -1;
+            if (!lst) {
+                am_map_destroy(importer->alloc, top_set);
+                return -1;
+            }
             importer->var_top = lst;
+
+            am_map_t *m = am_map_set(importer->alloc, top_set, mapped,
+                                      am_make_value_of_boolean(1));
+            if (!m) {
+                am_map_destroy(importer->alloc, top_set);
+                return -1;
+            }
+            top_set = m;
         }
+
+        am_map_destroy(importer->alloc, top_set);
     }
 
     // 预先收集 importee->nodes 中所有节点，便于多遍扫描
@@ -6454,20 +6955,32 @@ size_t am_build_symbol_vocabulary(am_ast_t *ast) {
         // if (t->index == SIZE_MAX) continue; // 跳过虚拟token
 
         if (t->type == AM_TOKEN_TYPE_KEYWORD) {
-            wchar_t *text = am_token_text_dup(t, ast->code);
-            if (!text) return 0;
-            size_t kw_idx = keyword_index(text);
-            free(text);
-            if (kw_idx != SIZE_MAX) {
-                t->id = kw_idx;
+            // 词法器在 FLUSH 中已把关键字在 AM_KEYWORDS 中的下标写入 t->id
+            // （虚拟的 begin token 同样如此），正常情况下无需再取文本比较。
+            // 这里仅对 t->id 缺失的异常输入做兜底，避免外部构造的 token 破坏解析。
+            if (t->id == SIZE_MAX) {
+                wchar_t *text = am_token_text_dup(t, ast->code);
+                if (!text) return 0;
+                size_t kw_idx = keyword_index(text);
+                free(text);
+                if (kw_idx != SIZE_MAX) {
+                    t->id = kw_idx;
+                }
             }
         }
         else if (t->type == AM_TOKEN_TYPE_SYMBOL) {
-            wchar_t *text = am_token_text_dup(t, ast->code);
-            if (!text) return 0;
-            size_t idx;
-            ast->symbol_vocab = am_vocab_insert(ast->alloc, ast->symbol_vocab, text, &idx);
-            free(text);
+            size_t idx = SIZE_MAX;
+            if (t->index != SIZE_MAX) {
+                // 直接在源码区间上插入，避免为每个 symbol token 分配临时缓冲区。
+                ast->symbol_vocab = am_vocab_insert_n(ast->alloc, ast->symbol_vocab,
+                                                       &ast->code[t->index], t->length, &idx);
+            } else {
+                // 虚拟 token 兜底（当前词法器不会产生虚拟 SYMBOL token）。
+                wchar_t *text = am_token_text_dup(t, ast->code);
+                if (!text) return 0;
+                ast->symbol_vocab = am_vocab_insert(ast->alloc, ast->symbol_vocab, text, &idx);
+                free(text);
+            }
             if (!ast->symbol_vocab || idx == SIZE_MAX) return 0;
             t->id = idx;
         }
@@ -6599,36 +7112,35 @@ am_value_t am_ast_get_node(am_ast_t *ast, am_handle_t handle) {
 am_handle_t am_ast_make_lambda_node(am_ast_t *ast, am_handle_t parent) {
     if (!ast || !ast->nodes) return AM_HANDLE_NULL;
 
-    am_handle_t handle = am_heap_alloc_handle(ast->alloc, ast->alloc, ast->nodes);
-    if (handle == AM_HANDLE_NULL) return AM_HANDLE_NULL;
-
-    am_list_t *lambda = am_list_create(ast->alloc, 32, AM_LIST_TYPE_LAMBDA, parent);
-    if (!lambda) {
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        return AM_HANDLE_NULL;
-    }
+    am_list_t *lambda = am_list_create(ast->alloc, 4, AM_LIST_TYPE_LAMBDA, parent);
+    if (!lambda) return AM_HANDLE_NULL;
 
     // Lambda表结构：children[0] = 'lambda, children[1] = 参数数量(uint)
-    lambda = am_list_push(ast->alloc, lambda, AM_VALUE_KW_lambda);
-    if (!lambda) {
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        return AM_HANDLE_NULL;
-    }
-    lambda = am_list_push(ast->alloc, lambda, am_make_value_of_uint(0));
-    if (!lambda) {
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        return AM_HANDLE_NULL;
-    }
-
-    if (am_heap_set(ast->alloc, ast->alloc, ast->nodes, handle, am_make_value_of_ptr((am_object_t *)lambda)) != 0) {
+    am_list_t *next = am_list_push(ast->alloc, lambda, AM_VALUE_KW_lambda);
+    if (!next) {
         am_list_destroy(ast->alloc, lambda);
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
+        return AM_HANDLE_NULL;
+    }
+    lambda = next;
+
+    next = am_list_push(ast->alloc, lambda, am_make_value_of_uint(0));
+    if (!next) {
+        am_list_destroy(ast->alloc, lambda);
+        return AM_HANDLE_NULL;
+    }
+    lambda = next;
+
+    // 一次插入把柄与初值，省去 alloc_handle + heap_set 的第二次 map 查找。
+    am_handle_t handle = am_heap_alloc_with_value(ast->alloc, ast->alloc, ast->nodes,
+                                                   am_make_value_of_ptr((am_object_t *)lambda));
+    if (handle == AM_HANDLE_NULL) {
+        am_list_destroy(ast->alloc, lambda);
         return AM_HANDLE_NULL;
     }
 
     am_list_t *lst = am_list_push(ast->alloc, ast->lambda_handles, am_make_value_of_handle(handle));
     if (!lst) {
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
+        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle); // 同时释放 lambda
         return AM_HANDLE_NULL;
     }
     ast->lambda_handles = lst;
@@ -6646,18 +7158,13 @@ am_handle_t am_ast_make_slist_node(am_ast_t *ast, am_handle_t parent, int32_t ty
         return AM_HANDLE_NULL;
     }
 
-    am_handle_t handle = am_heap_alloc_handle(ast->alloc, ast->alloc, ast->nodes);
-    if (handle == AM_HANDLE_NULL) return AM_HANDLE_NULL;
+    am_list_t *lst = am_list_create(ast->alloc, 4, type, parent);
+    if (!lst) return AM_HANDLE_NULL;
 
-    am_list_t *lst = am_list_create(ast->alloc, 32, type, parent);
-    if (!lst) {
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        return AM_HANDLE_NULL;
-    }
-
-    if (am_heap_set(ast->alloc, ast->alloc, ast->nodes, handle, am_make_value_of_ptr((am_object_t *)lst)) != 0) {
+    am_handle_t handle = am_heap_alloc_with_value(ast->alloc, ast->alloc, ast->nodes,
+                                                   am_make_value_of_ptr((am_object_t *)lst));
+    if (handle == AM_HANDLE_NULL) {
         am_list_destroy(ast->alloc, lst);
-        am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
         return AM_HANDLE_NULL;
     }
 
@@ -6708,14 +7215,19 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
     uint32_t hash = am_strindex_hash_string(text);
 
     // 在 strindex 中查找候选 handle
-    size_t n_candidates = am_strindex_get_all(ast->alloc, ast->strindex, text, NULL, 0);
+    size_t n_candidates = am_strindex_get_all_by_hash(ast->alloc, ast->strindex, hash, NULL, 0);
     if (n_candidates > 0) {
+        if (n_candidates == SIZE_MAX || n_candidates > SIZE_MAX / sizeof(am_value_t)) {
+            free(text);
+            return AM_HANDLE_NULL;
+        }
         am_value_t *candidates = (am_value_t *)malloc(n_candidates * sizeof(am_value_t));
         if (!candidates) {
             free(text);
             return AM_HANDLE_NULL;
         }
-        size_t got = am_strindex_get_all(ast->alloc, ast->strindex, text, candidates, n_candidates);
+        size_t got = am_strindex_get_all_by_hash(ast->alloc, ast->strindex, hash,
+                                                  candidates, n_candidates);
 
         for (size_t i = 0; i < got; i++) {
             am_handle_t cand_h = am_value_to_handle(candidates[i]);
@@ -6770,7 +7282,8 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
     }
 
     // 登记到 strindex。注意 strindex_set 可能扩容并改变指针。
-    am_strindex_t *new_si = am_strindex_set(ast->alloc, ast->strindex, text, am_make_value_of_handle(handle));
+    am_strindex_t *new_si = am_strindex_set_raw(ast->alloc, ast->strindex, hash,
+                                                 am_make_value_of_handle(handle));
     if (new_si) {
         ast->strindex = new_si;
     }
@@ -7205,10 +7718,12 @@ am_varid_t am_ast_make_unique_variable(am_ast_t *ast, am_varid_t varid, am_handl
 
     size_t old_len = ast->var_vocab->length;
     size_t new_varid;
-    ast->var_vocab = am_vocab_insert(ast->alloc, ast->var_vocab, new_name, &new_varid);
+    am_vocab_t *new_vocab = am_vocab_insert_n(ast->alloc, ast->var_vocab, new_name,
+                                               (size_t)n, &new_varid);
     am_free(ast->alloc, new_name);
 
-    if (!ast->var_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    if (!new_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    ast->var_vocab = new_vocab;
     // 新变量加入时，同步在 var_type 中追加默认类型
     if (new_varid == old_len) {
         am_list_t *vt = am_list_push(ast->alloc, ast->var_type,
@@ -7243,10 +7758,12 @@ am_varid_t am_ast_make_unique_module_alias(am_ast_t *ast, am_varid_t alias_varid
 
     size_t old_len = ast->var_vocab->length;
     size_t new_varid;
-    ast->var_vocab = am_vocab_insert(ast->alloc, ast->var_vocab, new_name, &new_varid);
+    am_vocab_t *new_vocab = am_vocab_insert_n(ast->alloc, ast->var_vocab, new_name,
+                                               (size_t)n, &new_varid);
     am_free(ast->alloc, new_name);
 
-    if (!ast->var_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    if (!new_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    ast->var_vocab = new_vocab;
 
     // 设置 var_type 为 AM_VAR_TYPE_IMPORT_ALIAS
     if (new_varid == old_len) {
@@ -7289,10 +7806,12 @@ am_varid_t am_ast_make_unique_import_ref(am_ast_t *ast, am_varid_t import_ref_va
 
     size_t old_len = ast->var_vocab->length;
     size_t new_varid;
-    ast->var_vocab = am_vocab_insert(ast->alloc, ast->var_vocab, new_name, &new_varid);
+    am_vocab_t *new_vocab = am_vocab_insert_n(ast->alloc, ast->var_vocab, new_name,
+                                               (size_t)n, &new_varid);
     am_free(ast->alloc, new_name);
 
-    if (!ast->var_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    if (!new_vocab || new_varid == SIZE_MAX) return SIZE_MAX;
+    ast->var_vocab = new_vocab;
 
     // 设置 var_type 为 AM_VAR_TYPE_IMPORT_REF
     if (new_varid == old_len) {
@@ -7809,13 +8328,14 @@ static int32_t add_body_to_top_lambda(parser_ctx_t *ctx, am_value_t body) {
 }
 
 
-static am_varid_t ensure_varid(parser_ctx_t *ctx, wchar_t *word) {
-    if (!ctx || !ctx->ast || !ctx->ast->var_vocab || !ctx->ast->var_type) return SIZE_MAX;
-    size_t idx = am_vocab_find(ctx->ast->alloc, ctx->ast->var_vocab, word);
+static am_varid_t ensure_varid_n(parser_ctx_t *ctx, const wchar_t *word, size_t len) {
+    if (!ctx || !ctx->ast || !ctx->ast->var_vocab || !ctx->ast->var_type || !word) return SIZE_MAX;
+    size_t idx = am_vocab_find_n(ctx->ast->alloc, ctx->ast->var_vocab, word, len);
     if (idx != SIZE_MAX) return (am_varid_t)idx;
     size_t old_len = ctx->ast->var_vocab->length;
-    ctx->ast->var_vocab = am_vocab_insert(ctx->ast->alloc, ctx->ast->var_vocab, word, &idx);
-    if (!ctx->ast->var_vocab || idx == SIZE_MAX) return SIZE_MAX;
+    am_vocab_t *new_vocab = am_vocab_insert_n(ctx->ast->alloc, ctx->ast->var_vocab, word, len, &idx);
+    if (!new_vocab || idx == SIZE_MAX) return SIZE_MAX;
+    ctx->ast->var_vocab = new_vocab;
     // 新变量加入时，同步在 var_type 中追加默认类型
     if (idx == old_len) {
         am_list_t *vt = am_list_push(ctx->ast->alloc, ctx->ast->var_type,
@@ -7824,6 +8344,12 @@ static am_varid_t ensure_varid(parser_ctx_t *ctx, wchar_t *word) {
         ctx->ast->var_type = vt;
     }
     return (am_varid_t)idx;
+}
+
+
+static am_varid_t ensure_varid(parser_ctx_t *ctx, wchar_t *word) {
+    if (!word) return SIZE_MAX;
+    return ensure_varid_n(ctx, word, wcslen(word));
 }
 
 
@@ -7837,14 +8363,20 @@ static am_symbol_t ensure_symbol(parser_ctx_t *ctx, wchar_t *word) {
 }
 
 
-static int is_global_builtin_variable(const wchar_t *text) {
+static int is_global_builtin_variable_n(const wchar_t *text, size_t len) {
     if (!text) return 0;
     for (size_t i = 0; i < AM_GLOBAL_BUILTIN_VAR_NUM; i++) {
-        if (AM_GLOBAL_BUILTIN_VAR[i] && wcscmp(text, AM_GLOBAL_BUILTIN_VAR[i]) == 0) {
-            return 1;
-        }
+        const wchar_t *kw = AM_GLOBAL_BUILTIN_VAR[i];
+        if (!kw) continue;
+        if (wcsncmp(text, kw, len) == 0 && kw[len] == L'\0') return 1;
     }
     return 0;
+}
+
+
+static int is_global_builtin_variable(const wchar_t *text) {
+    if (!text) return 0;
+    return is_global_builtin_variable_n(text, wcslen(text));
 }
 
 
@@ -8364,16 +8896,19 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
 
         case AM_TOKEN_TYPE_SYMBOL: {
             if (state == AM_PARSER_STATE_UNQUOTE) {
-                // 解除引用：去掉前导单引号，作为变量
-                wchar_t *text = token_text_dup(tok, ctx->ast->code);
-                if (!text) {
-                    parser_set_error(ctx, L"out of memory");
+                // 解除引用：去掉前导单引号，作为变量。
+                // 直接在源码区间上操作，避免为每个 token 分配临时缓冲区。
+                if (tok->index == SIZE_MAX) {
+                    parser_set_error(ctx, L"invalid symbol token");
                     return index;
                 }
-                wchar_t *var_text = text;
-                while (*var_text == L'\'') var_text++;
-                am_varid_t varid = ensure_varid(ctx, var_text);
-                free(text);
+                const wchar_t *var_text = &ctx->ast->code[tok->index];
+                size_t var_len = tok->length;
+                while (var_len > 0 && *var_text == L'\'') {
+                    var_text++;
+                    var_len--;
+                }
+                am_varid_t varid = ensure_varid_n(ctx, var_text, var_len);
                 if (varid == SIZE_MAX) {
                     parser_set_error(ctx, L"failed to create varid");
                     return index;
@@ -8435,17 +8970,18 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
                     value = am_make_value_of_symbol((am_symbol_t)tok->id);
                 }
                 else {
-                    wchar_t *var_text = token_text_dup(tok, ctx->ast->code);
-                    if (!var_text) {
-                        parser_set_error(ctx, L"out of memory");
+                    // 直接在源码区间上注册变量，避免为每个标识符 token 分配临时缓冲区。
+                    if (tok->index == SIZE_MAX) {
+                        parser_set_error(ctx, L"invalid identifier token");
                         return index;
                     }
+                    const wchar_t *var_text = &ctx->ast->code[tok->index];
+                    size_t var_len = tok->length;
 
                     // 按需将实际变量注册到 var_vocab；quote/quasiquote 中的标识符
                     // 在前面已被转换为 symbol，不会走到这里，因此不会污染 var_vocab。
-                    am_varid_t varid = ensure_varid(ctx, var_text);
+                    am_varid_t varid = ensure_varid_n(ctx, var_text, var_len);
                     if (varid == SIZE_MAX) {
-                        free(var_text);
                         parser_set_error(ctx, L"failed to create varid");
                         return index;
                     }
@@ -8456,34 +8992,28 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
                     if (special_app != AM_PARSER_SPECIAL_APP_NONE) {
                         if (am_list_set(ctx->ast->alloc, ctx->ast->var_type, (size_t)varid,
                                         am_make_value_of_uint(AM_VAR_TYPE_OLD)) != 0) {
-                            free(var_text);
                             parser_set_error(ctx, L"failed to set var_type");
                             return index;
                         }
                         value = am_make_value_of_varid(varid);
-                        free(var_text);
                     }
                     // EXT_REF 格式（前缀.后缀）保持原形，不参与 Alpha-renaming
                     else if (am_ast_check_ext_ref(ctx->ast, varid) == 0) {
                         if (am_list_set(ctx->ast->alloc, ctx->ast->var_type, (size_t)varid,
                                         am_make_value_of_uint(AM_VAR_TYPE_EXT_REF)) != 0) {
-                            free(var_text);
                             parser_set_error(ctx, L"failed to set var_type");
                             return index;
                         }
                         value = am_make_value_of_varid(varid);
-                        free(var_text);
                     }
                     // 全局内置变量不做 Alpha-renaming
-                    else if (is_global_builtin_variable(var_text)) {
+                    else if (is_global_builtin_variable_n(var_text, var_len)) {
                         value = am_make_value_of_varid(varid);
-                        free(var_text);
                     }
                     else {
                         // 普通变量：解析阶段保持原 varid，var_type 保持 OLD，
                         // Alpha-renaming 在后续独立的 ARN 阶段完成
                         value = am_make_value_of_varid(varid);
-                        free(var_text);
                     }
                 }
             }
@@ -8713,14 +9243,9 @@ static int32_t arn_create_scopes(parser_ctx_t *ctx, arn_lambda_collect_t *lambda
         am_scope_t *scope = am_scope_create(ast->alloc, parent_scope, parent_lambda, lambda_handle, 16);
         if (!scope) return -1;
 
-        am_handle_t scope_handle = am_heap_alloc_handle(ast->alloc, ast->alloc, ast->nodes);
+        am_handle_t scope_handle = am_heap_alloc_with_value(ast->alloc, ast->alloc, ast->nodes,
+                                                             am_make_value_of_ptr((am_object_t *)scope));
         if (scope_handle == AM_HANDLE_NULL) {
-            am_scope_destroy(ast->alloc, scope);
-            return -1;
-        }
-
-        if (am_heap_set(ast->alloc, ast->alloc, ast->nodes, scope_handle,
-                        am_make_value_of_ptr((am_object_t *)scope)) != 0) {
             am_scope_destroy(ast->alloc, scope);
             return -1;
         }
@@ -8761,7 +9286,8 @@ static int32_t arn_add_lambda_params_to_scope(parser_ctx_t *ctx, am_handle_t lam
         am_value_t param = am_list_get(ast->alloc, lst, 2 + i);
         if (!am_value_is_varid(param)) continue;
 
-        am_scope_t *new_scope = am_scope_add_var(ast->alloc, scope, am_value_to_varid(param), AM_VALUE_NULL);
+        am_varid_t old_varid = am_value_to_varid(param);
+        am_scope_t *new_scope = am_scope_add_var(ast->alloc, scope, old_varid, AM_VALUE_NULL);
         if (!new_scope) return -1;
 
         if (new_scope != scope) {
@@ -8771,6 +9297,12 @@ static int32_t arn_add_lambda_params_to_scope(parser_ctx_t *ctx, am_handle_t lam
             }
             scope = new_scope;
         }
+
+        // 在注册绑定时就确定 ARN 新名字：同一 (varid, lambda) 只生成一次，
+        // 后续每次变量出现直接查缓存，避免重复 swprintf + 词典查找。
+        am_varid_t renamed = am_ast_make_unique_variable(ast, old_varid, lambda_handle);
+        if (renamed == SIZE_MAX) return -1;
+        if (am_scope_set_renamed_varid(ast->alloc, scope, old_varid, renamed) != 0) return -1;
     }
 
     return 0;
@@ -8840,8 +9372,9 @@ static int32_t arn_add_defines_to_scope(parser_ctx_t *ctx, arn_define_collect_t 
 
         am_scope_t *scope = (am_scope_t *)am_value_to_ptr(scope_val);
 
-        am_scope_t *new_scope = am_scope_add_var(ast->alloc, scope,
-                                                  defines->entries[i].varid, AM_VALUE_NULL);
+        am_varid_t old_varid = defines->entries[i].varid;
+        am_handle_t lambda_handle = defines->entries[i].lambda_handle;
+        am_scope_t *new_scope = am_scope_add_var(ast->alloc, scope, old_varid, AM_VALUE_NULL);
         if (!new_scope) return -1;
 
         if (new_scope != scope) {
@@ -8851,6 +9384,11 @@ static int32_t arn_add_defines_to_scope(parser_ctx_t *ctx, arn_define_collect_t 
             }
             scope = new_scope;
         }
+
+        // 同参数：注册绑定时预生成 ARN 新名字，后续出现直接查缓存。
+        am_varid_t renamed = am_ast_make_unique_variable(ast, old_varid, lambda_handle);
+        if (renamed == SIZE_MAX) return -1;
+        if (am_scope_set_renamed_varid(ast->alloc, scope, old_varid, renamed) != 0) return -1;
     }
 
     return 0;
@@ -8868,6 +9406,17 @@ static int arn_should_skip_var_type(am_ast_t *ast, am_varid_t varid) {
             t == AM_VAR_TYPE_IMPORT_REF ||
             t == AM_VAR_TYPE_NATIVE_REF ||
             t == AM_VAR_TYPE_EXT_REF);
+}
+
+
+// 由 lambda 把柄取对应的 scope 对象；不存在返回 NULL。
+static am_scope_t *arn_get_scope(am_ast_t *ast, am_handle_t lambda_handle) {
+    if (lambda_handle == AM_HANDLE_NULL) return NULL;
+    am_handle_t scope_handle = am_ast_get_scope(ast, lambda_handle);
+    if (scope_handle == AM_HANDLE_NULL) return NULL;
+    am_value_t scope_val = am_ast_get_node(ast, scope_handle);
+    if (!am_value_is_ptr(scope_val)) return NULL;
+    return (am_scope_t *)am_value_to_ptr(scope_val);
 }
 
 
@@ -8905,10 +9454,23 @@ static void arn_rename_varid(parser_ctx_t *ctx, am_handle_t node_handle, am_list
         return;
     }
 
-    am_varid_t new_varid = am_ast_make_unique_variable(ast, old_varid, lambda_handle);
+    am_scope_t *scope = arn_get_scope(ast, lambda_handle);
+    am_varid_t new_varid = SIZE_MAX;
+
+    // 绑定变量在注册 scope 时已预生成新名字；命中则直接复用，
+    // 未命中（例如分析缺口）再生成并回填缓存。
+    if (scope) new_varid = am_scope_get_renamed_varid(ast->alloc, scope, old_varid);
+
     if (new_varid == SIZE_MAX) {
-        parser_set_error(ctx, L"failed to create unique variable");
-        return;
+        new_varid = am_ast_make_unique_variable(ast, old_varid, lambda_handle);
+        if (new_varid == SIZE_MAX) {
+            parser_set_error(ctx, L"failed to create unique variable");
+            return;
+        }
+        if (scope && am_scope_set_renamed_varid(ast->alloc, scope, old_varid, new_varid) != 0) {
+            parser_set_error(ctx, L"failed to cache renamed variable");
+            return;
+        }
     }
 
     if (am_list_set(ast->alloc, lst, index, am_make_value_of_varid(new_varid)) != 0) {
@@ -9439,14 +10001,40 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     if (!alloc || !code || !absolute_path) return NULL;
 
     // 词法分析
-    size_t max_tokens = wcslen(code) + 1;
-    am_token_t *tokens = (am_token_t *)am_calloc(alloc, max_tokens * sizeof(am_token_t));
+    // token 数量不再按字符数直接分配上界：'{' 会额外产生一个虚拟 begin token，最坏情况下
+    // token 数约为字符数的 2 倍；而大字符串字面量又会使“按字符数分配”浪费几十 MB。
+    // 这里按“平均每 4 个字符一个 token”做初始估计，并限制在 [256, 16384]；
+    // 容量不足时 am_lexer 返回 AM_LEXER_ERR_CAPACITY，扩容后从源码起点重试（几何增长）。
+    // 使用 am_malloc 而非 am_calloc：token 的所有字段由 lexer 的 EMIT 赋值，无需清零。
+    size_t code_len = wcslen(code);
+    size_t token_capacity = code_len / 4 + 64;
+    if (token_capacity < 256) token_capacity = 256;
+    if (token_capacity > 16384) token_capacity = 16384;
+    if (token_capacity > SIZE_MAX / sizeof(am_token_t)) return NULL;
+
+    am_token_t *tokens = (am_token_t *)am_malloc(alloc, token_capacity * sizeof(am_token_t));
     if (!tokens) return NULL;
 
-    int32_t count = am_lexer(code, tokens);
-    if (count < 0) {
-        am_free(alloc, tokens);
-        return NULL;
+    int32_t count;
+    for (;;) {
+        count = am_lexer(code, tokens, token_capacity);
+        if (count >= 0) break;
+
+        if (count != AM_LEXER_ERR_CAPACITY ||
+            token_capacity > SIZE_MAX / 2 / sizeof(am_token_t)) {
+            am_free(alloc, tokens);
+            return NULL;
+        }
+
+        size_t new_capacity = token_capacity * 2;
+        am_token_t *new_tokens = (am_token_t *)am_realloc(alloc, tokens,
+                                                          new_capacity * sizeof(am_token_t));
+        if (!new_tokens) {
+            am_free(alloc, tokens);
+            return NULL;
+        }
+        tokens = new_tokens;
+        token_capacity = new_capacity;
     }
 
     // 创建 AST
@@ -9775,13 +10363,9 @@ static int macro_register_lambda_scope(am_macro_expand_ctx_t *ctx, am_handle_t l
     am_scope_t *scope = am_scope_create(ctx->ast->alloc, parent_scope_h, parent_lambda, lambda_h, 16);
     if (!scope) return -1;
 
-    am_handle_t scope_h = am_heap_alloc_handle(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes);
+    am_handle_t scope_h = am_heap_alloc_with_value(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes,
+                                                    am_make_value_of_ptr((am_object_t *)scope));
     if (scope_h == AM_HANDLE_NULL) {
-        am_scope_destroy(ctx->ast->alloc, scope);
-        return -1;
-    }
-    if (am_heap_set(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, scope_h,
-                    am_make_value_of_ptr((am_object_t *)scope)) != 0) {
         am_scope_destroy(ctx->ast->alloc, scope);
         return -1;
     }
@@ -12333,16 +12917,20 @@ am_ast_t *am_link(am_ast_t *main_ast, wchar_t *base_dir,
         am_free(ctx->alloc, sorted);
     }
 
-    // 模块合并会改变 AST 结构，需要重新进行整体的尾位置分析
-    if (am_parser_tail_call_analysis(global_ast) != 0) {
-        linker_ctx_destroy(ctx);
-        return NULL;
-    }
+    // 单模块时 am_parse 已完成尾位置分析，且不存在 import 外部引用；
+    // 只有真正合并过模块才需要重跑这两趟整体分析。
+    if (ctx->module_counter > 1) {
+        // 模块合并会改变 AST 结构，需要重新进行整体的尾位置分析
+        if (am_parser_tail_call_analysis(global_ast) != 0) {
+            linker_ctx_destroy(ctx);
+            return NULL;
+        }
 
-    // 对合并后的AST执行外部引用解析
-    if (am_linker_import_ref_resolution(global_ast, base_dir) != 0) {
-        linker_ctx_destroy(ctx);
-        return NULL;
+        // 对合并后的AST执行外部引用解析
+        if (am_linker_import_ref_resolution(global_ast, base_dir) != 0) {
+            linker_ctx_destroy(ctx);
+            return NULL;
+        }
     }
 
     // AST 解析得到的所有对象都是静态（永生）对象
@@ -12437,28 +13025,108 @@ static am_uint_t compiler_lambda_param_count(am_list_t *lambda) {
 
 
 static int32_t compiler_is_tailcall(am_compiler_ctx_t *ctx, am_handle_t handle) {
-    if (!ctx || !ctx->ast || !ctx->ast->tailcall_handles) return -1;
-    size_t idx = am_list_find(ctx->ast->alloc, ctx->ast->tailcall_handles,
-                               am_make_value_of_handle(handle), 0);
-    return (idx != SIZE_MAX) ? 0 : -1;
+    if (!ctx || !ctx->ast) return -1;
+
+    // 惰性构建"尾调用节点把柄集合"：只在第一次查询时扫描一次 tailcall_handles，
+    // 之后每个 application 的尾调用判定都是 O(1) 哈希查找，避免 O(应用数 × 尾调用数) 的线性扫描。
+    if (!ctx->tailcall_set) {
+        am_map_t *set = am_map_create(ctx->ast->alloc, 32);
+        if (!set) return -1;
+
+        if (ctx->ast->tailcall_handles) {
+            for (size_t i = 0; i < ctx->ast->tailcall_handles->length; i++) {
+                am_value_t hv = am_list_get(ctx->ast->alloc, ctx->ast->tailcall_handles, i);
+                if (!am_value_is_handle(hv)) continue;
+                am_map_t *new_set = am_map_set(ctx->ast->alloc, set, hv,
+                                               am_make_value_of_boolean(1));
+                if (!new_set) {
+                    am_map_destroy(ctx->ast->alloc, set);
+                    return -1;
+                }
+                set = new_set;
+            }
+        }
+        ctx->tailcall_set = set;
+    }
+
+    return am_map_contains(ctx->ast->alloc, ctx->tailcall_set,
+                            am_make_value_of_handle(handle)) == 0 ? 0 : -1;
+}
+
+
+// 建立每 varid 的 builtin 下标 / native 标记缓存。
+// 说明：字符串查内建名是 37 次 wcscmp、native 判定还要拆前缀查词典；
+//       这些分类在编译期间对同一 varid 是不变的，因此只在入口做一次。
+static void compiler_build_var_cache(am_compiler_ctx_t *ctx) {
+    if (!ctx || !ctx->ast || !ctx->ast->var_vocab) return;
+
+    size_t n = ctx->ast->var_vocab->length;
+    if (n == 0) return;
+
+    int16_t *builtin = (int16_t *)am_malloc(ctx->ast->alloc, n * sizeof(int16_t));
+    uint8_t *is_native = (uint8_t *)am_malloc(ctx->ast->alloc, n * sizeof(uint8_t));
+    if (!builtin || !is_native) {
+        if (builtin) am_free(ctx->ast->alloc, builtin);
+        if (is_native) am_free(ctx->ast->alloc, is_native);
+        return; // 缓存失败：全部走字符串回退路径
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        wchar_t *name = am_vocab_get(ctx->ast->alloc, ctx->ast->var_vocab, &i);
+        size_t bi = name ? am_ast_find_builtin_var_index(name) : SIZE_MAX;
+        builtin[i] = (bi == SIZE_MAX) ? (int16_t)-1 : (int16_t)bi;
+
+        int native = 0;
+        am_value_t tv = (ctx->ast->var_type && i < ctx->ast->var_type->length)
+                            ? am_list_get(ctx->ast->alloc, ctx->ast->var_type, i)
+                            : AM_VALUE_UNDEFINED;
+        if (am_value_is_uint(tv) && am_value_to_uint(tv) == AM_VAR_TYPE_NATIVE_REF) {
+            native = 1;
+        }
+        if (!native && ctx->ast->natives &&
+            am_map_contains(ctx->ast->alloc, ctx->ast->natives, am_make_value_of_varid(i)) == 0) {
+            native = 1; // native 库名本身（如 Math）
+        }
+        if (!native && name && wcschr(name, L'.') &&
+            am_ast_check_native_ref(ctx->ast, (am_varid_t)i) == 0) {
+            native = 1; // 兼容未被类型标记的 dotted native ref
+        }
+        is_native[i] = (uint8_t)(native ? 1 : 0);
+    }
+
+    ctx->var_builtin_idx = builtin;
+    ctx->var_is_native = is_native;
+    ctx->var_cache_len = n;
 }
 
 
 static int32_t compiler_is_native_ref(am_compiler_ctx_t *ctx, am_value_t v) {
     if (!am_value_is_varid(v)) return -1;
-    return am_ast_check_native_ref(ctx->ast, am_value_to_varid(v));
+    am_varid_t varid = am_value_to_varid(v);
+    if (ctx && ctx->var_cache_len && (size_t)varid < ctx->var_cache_len) {
+        return ctx->var_is_native[varid] ? 0 : -1;
+    }
+    return am_ast_check_native_ref(ctx->ast, varid);
+}
+
+
+// 返回 varid 对应的 builtin 下标；非内建或缓存未命中返回 -1。
+static int32_t compiler_builtin_index_for_varid(am_compiler_ctx_t *ctx, am_varid_t varid) {
+    if (!ctx || !ctx->ast || !ctx->ast->var_vocab) return -1;
+    if (ctx->var_builtin_idx && (size_t)varid < ctx->var_cache_len) {
+        return ctx->var_builtin_idx[varid];
+    }
+    wchar_t *name = am_vocab_get(ctx->ast->alloc, ctx->ast->var_vocab, &varid);
+    if (!name) return -1;
+    size_t idx = am_ast_find_builtin_var_index(name);
+    if (idx == SIZE_MAX) return -1;
+    return (int32_t)idx;
 }
 
 
 static int32_t compiler_builtin_opcode_for_varid(am_compiler_ctx_t *ctx, am_varid_t varid) {
-    if (!ctx || !ctx->ast || !ctx->ast->var_vocab) return -1;
-    wchar_t *name = am_vocab_get(ctx->ast->alloc, ctx->ast->var_vocab, &varid);
-    if (!name) return -1;
-
-    // 通过 AM_GLOBAL_BUILTIN_VAR 查找 builtin 下标，再通过 AM_BUILTIN_OPCODE_MAP 取得 opcode。
-    // 这样 compiler 与 parser 对 builtin 的认知保持一致。
-    size_t idx = am_ast_find_builtin_var_index(name);
-    if (idx == SIZE_MAX) return -1;
+    int32_t idx = compiler_builtin_index_for_varid(ctx, varid);
+    if (idx < 0) return -1;
     return AM_BUILTIN_OPCODE_MAP[idx];
 }
 
@@ -12469,11 +13137,8 @@ static int32_t compiler_builtin_opcode_for_varid(am_compiler_ctx_t *ctx, am_vari
 // 被 ARN 换名的同名形参（如 (lambda (+) ...)）带模块/作用域前缀，不会误判。
 // 实现说明：返回非负数为固定元数；返回-1 表示不是内建变量（元数不受本表约束）。
 static int32_t compiler_builtin_arity_for_varid(am_compiler_ctx_t *ctx, am_varid_t varid) {
-    if (!ctx || !ctx->ast || !ctx->ast->var_vocab) return -1;
-    wchar_t *name = am_vocab_get(ctx->ast->alloc, ctx->ast->var_vocab, &varid);
-    if (!name) return -1;
-    size_t idx = am_ast_find_builtin_var_index(name);
-    if (idx == SIZE_MAX) return -1;
+    int32_t idx = compiler_builtin_index_for_varid(ctx, varid);
+    if (idx < 0) return -1;
     return AM_BUILTIN_ARITY_MAP[idx];
 }
 
@@ -12507,14 +13172,6 @@ static int32_t compiler_is_break_continue(am_value_t v, int *is_break) {
         return 0;
     }
     return -1;
-}
-
-
-static int32_t compiler_varid_name_equals(am_compiler_ctx_t *ctx, am_varid_t varid, const wchar_t *name) {
-    if (!ctx || !ctx->ast || !ctx->ast->var_vocab) return -1;
-    wchar_t *vname = am_vocab_get(ctx->ast->alloc, ctx->ast->var_vocab, &varid);
-    if (!vname) return -1;
-    return wcscmp(vname, name) == 0 ? 0 : -1;
 }
 
 
@@ -12719,13 +13376,37 @@ static am_value_t am_compiler_make_label(am_compiler_ctx_t *ctx, am_value_t inde
 }
 
 
+// 确保 label_iaddr 数组容量至少为 need（新增槽位初始化为 SIZE_MAX，表示尚未定位）。
+static int32_t compiler_ensure_label_iaddr_capacity(am_compiler_ctx_t *ctx, size_t need) {
+    if (!ctx) return -1;
+    if (ctx->label_iaddr_capacity >= need) return 0;
+
+    size_t new_cap = ctx->label_iaddr_capacity ? ctx->label_iaddr_capacity : 16;
+    while (new_cap < need) new_cap *= 2;
+
+    am_iaddr_t *p = (am_iaddr_t *)am_realloc(ctx->ast->alloc, ctx->label_iaddr,
+                                              new_cap * sizeof(am_iaddr_t));
+    if (!p) return -1;
+    ctx->label_iaddr = p;
+    for (size_t i = ctx->label_iaddr_capacity; i < new_cap; i++) {
+        ctx->label_iaddr[i] = SIZE_MAX;
+    }
+    ctx->label_iaddr_capacity = new_cap;
+    return 0;
+}
+
+
 // 功能说明：标签定位——为标签指定iaddr。
-// 实现说明：标签的功能是指代指令序列中的位置。定位指的是将某个标签TPV与已知的iaddr（过去和当前的iaddr，不可能预知未来的iaddr）进行绑定，将标签->iaddr的映射关系，登记到label_iaddr_mapping中。编译过程中，标签的构造和定位，未必是同时发生的，但必须遵守先构造后定位的原则。成功返回0，失败返回-1。
+// 实现说明：标签 id 由 label_counter 连续生成，因此 label -> iaddr 直接用数组索引，
+//           避免每次定位/解析都做一次通用哈希查找。成功返回0，失败返回-1。
 static int32_t am_compiler_locate_label(am_compiler_ctx_t *ctx, am_value_t index_value, am_iaddr_t iaddr) {
-    if (!ctx || !ctx->value_label_mapping || !ctx->label_iaddr_mapping) return -1;
+    if (!ctx || !ctx->value_label_mapping) return -1;
 
     am_value_t label = am_map_get(ctx->ast->alloc, ctx->value_label_mapping, index_value);
     if (!am_value_is_label(label)) return -1;
+
+    am_label_t label_id = am_value_to_label(label);
+    if (compiler_ensure_label_iaddr_capacity(ctx, (size_t)label_id + 1) != 0) return -1;
 
     // 记录该位置是跳转目标（peephole 不得删除跳转目标处的指令）
     // 注意：locate_label 的 iaddr 指向“即将发射的下一条指令”，即刚过去的 icount，
@@ -12733,22 +13414,18 @@ static int32_t am_compiler_locate_label(am_compiler_ctx_t *ctx, am_value_t index
     if (compiler_ensure_ilcode_capacity(ctx, iaddr + 1) != 0) return -1;
     ctx->ilcode_posflags[iaddr] |= AM_ILCODE_POSFLAG_TARGET;
 
-    am_map_t *new_map = am_map_set(ctx->ast->alloc, ctx->label_iaddr_mapping,
-                                    label, am_make_value_of_iaddr(iaddr));
-    if (!new_map) return -1;
-    ctx->label_iaddr_mapping = new_map;
+    ctx->label_iaddr[label_id] = iaddr;
     return 0;
 }
 
 
-// 功能说明：标签解析——通过标签TPV，获取对应的iaddr。
-// 实现说明：在AST全部编译完成后，编译器收集到全部的label及其与iaddr的映射关系，此时即可通过label_iaddr_mapping，将所有的label解析并成绝对的iaddr。成功返回iaddr，失败返回SIZE_MAX。
+// 功能说明：标签解析——通过标签TPV，获取对应的iaddr。成功返回iaddr，失败返回SIZE_MAX。
 static am_iaddr_t am_compiler_parse_label_to_iaddr(am_compiler_ctx_t *ctx, am_value_t label) {
-    if (!ctx || !ctx->label_iaddr_mapping || !am_value_is_label(label)) return SIZE_MAX;
+    if (!ctx || !ctx->label_iaddr || !am_value_is_label(label)) return SIZE_MAX;
 
-    am_value_t iaddr_val = am_map_get(ctx->ast->alloc, ctx->label_iaddr_mapping, label);
-    if (!am_value_is_iaddr(iaddr_val)) return SIZE_MAX;
-    return am_value_to_iaddr(iaddr_val);
+    size_t label_id = (size_t)am_value_to_label(label);
+    if (label_id >= ctx->label_iaddr_capacity) return SIZE_MAX;
+    return ctx->label_iaddr[label_id];
 }
 
 
@@ -12792,27 +13469,27 @@ static am_varid_t am_compiler_make_temp_varid(am_compiler_ctx_t *ctx, wchar_t *n
 // ===============================================================================
 
 static int32_t compile_value(am_compiler_ctx_t *ctx, am_value_t v);
-static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_complex_application(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t is_tail);
+static int32_t compile_effect(am_compiler_ctx_t *ctx, am_value_t v);
+static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
 static int32_t compile_lambda(am_compiler_ctx_t *ctx, am_handle_t handle);
 static int32_t compile_callcc(am_compiler_ctx_t *ctx, am_handle_t handle);
 static int32_t compile_dynamicwind(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_begin(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_define(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_set(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_while(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle);
-static int32_t compile_or(am_compiler_ctx_t *ctx, am_handle_t handle);
+static int32_t compile_begin(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_define(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_set(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_while(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
+static int32_t compile_or(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop);
 static int32_t compile_quasiquote(am_compiler_ctx_t *ctx, am_handle_t handle);
 
 
 // ===============================================================================
 // λ 代码区间记录（P1：帧分析的输入）
-// 说明：编译器的 λ 编译是“平铺”的（每个 λ 独立成块，内嵌只发生在 η 变换的临时 λ 上），
-//       因此这里只负责把“哪些指令属于哪个 λ”记下来；词法父子关系由帧分析从 AST 的
-//       scope 信息里取。
+// 说明：编译器的 λ 编译是“平铺”的（每个 λ 独立成块）。复杂调用已改用 call_dyn，
+//       不再生成 η 变换临时 λ；这里只负责记录真实 λ 的指令区间，词法父子关系由
+//       帧分析从 AST 的 parent 链接取得。
 // ===============================================================================
 
 static size_t compiler_region_begin(am_compiler_ctx_t *ctx, am_handle_t handle,
@@ -12847,6 +13524,40 @@ static void compiler_region_end(am_compiler_ctx_t *ctx, size_t idx) {
 // 值编译
 // ===============================================================================
 
+// 判断一个表达式是否是编译期可确定真假的条件。
+// 返回：1 = 常量真；0 = 常量假；-1 = 不确定/不可作为条件。
+// 说明：Animac 与 Scheme 一致，只有 #f 为假；字面量、quote/string/lambda 字面量为真。
+//       变量可能未定义（需运行期报错），应用可能产生副作用，因此不折叠。
+static int32_t compiler_const_truth(am_compiler_ctx_t *ctx, am_value_t v) {
+    if (v == AM_VALUE_FALSE) return 0;
+
+    int32_t vt = compiler_value_type(v);
+    if (vt == AM_COMPILER_VALUE_TYPE_HANDLE) {
+        int32_t kind = compiler_node_kind(ctx, am_value_to_handle(v));
+        if (kind == AM_COMPILER_NODE_KIND_LAMBDA ||
+            kind == AM_COMPILER_NODE_KIND_QUOTE ||
+            kind == AM_COMPILER_NODE_KIND_STRING) {
+            return 1;
+        }
+        return -1;
+    }
+    if (vt == AM_COMPILER_VALUE_TYPE_VARID) return -1;
+    if (vt == AM_COMPILER_VALUE_TYPE_SYMBOL) {
+        int is_break;
+        if (compiler_is_break_continue(v, &is_break) == 0) return -1;
+        return 1;
+    }
+    if (vt == AM_COMPILER_VALUE_TYPE_NUMBER ||
+        vt == AM_COMPILER_VALUE_TYPE_BOOLEAN ||
+        vt == AM_COMPILER_VALUE_TYPE_NULL ||
+        vt == AM_COMPILER_VALUE_TYPE_UNDEFINED ||
+        vt == AM_COMPILER_VALUE_TYPE_WCHAR) {
+        return 1;
+    }
+    return -1;
+}
+
+
 // 编译条件表达式（predicate）：handle application需要求值，其余直接push或load
 static int32_t compile_predicate(am_compiler_ctx_t *ctx, am_value_t v) {
     if (!ctx) return -1;
@@ -12855,7 +13566,7 @@ static int32_t compile_predicate(am_compiler_ctx_t *ctx, am_value_t v) {
     if (vt == AM_COMPILER_VALUE_TYPE_HANDLE) {
         int32_t kind = compiler_node_kind(ctx, am_value_to_handle(v));
         if (kind == AM_COMPILER_NODE_KIND_APPLICATION) {
-            return compile_application(ctx, am_value_to_handle(v));
+            return compile_application(ctx, am_value_to_handle(v), 0);
         }
         return emit_instruction(ctx, AM_VM_OP_push, v);
     }
@@ -12903,7 +13614,7 @@ static int32_t compile_value(am_compiler_ctx_t *ctx, am_value_t v) {
                 return compile_quasiquote(ctx, h);
             case AM_COMPILER_NODE_KIND_APPLICATION:
             case AM_COMPILER_NODE_KIND_UNQUOTE:
-                return compile_application(ctx, h);
+                return compile_application(ctx, h, 0);
             case AM_COMPILER_NODE_KIND_UNQUOTE_SPLICING:
                 // unquote-splicing 节点只能作为 quasiquote 的直接子节点被 compile_quasiquote 处理；
                 // 出现在其他位置（如独立求值、函数参数等）属于编译错误
@@ -12947,75 +13658,81 @@ static int32_t compile_value(am_compiler_ctx_t *ctx, am_value_t v) {
 }
 
 
+// 编译一个“结果被丢弃”的表达式：净栈效应 0。
+// 设计：纯值（字面量/quote/字符串/lambda 字面量/native/builtin 引用）直接不发射；
+//       变量 load 保留（未定义变量仍须报错），随后 pop；应用交给 compile_application(drop=1)。
+static int32_t compile_effect(am_compiler_ctx_t *ctx, am_value_t v) {
+    if (!ctx) return -1;
+
+    int32_t vt = compiler_value_type(v);
+    if (vt == AM_COMPILER_VALUE_TYPE_HANDLE) {
+        am_handle_t h = am_value_to_handle(v);
+        int32_t kind = compiler_node_kind(ctx, h);
+        switch (kind) {
+            case AM_COMPILER_NODE_KIND_LAMBDA:
+            case AM_COMPILER_NODE_KIND_QUOTE:
+            case AM_COMPILER_NODE_KIND_STRING:
+                return 0; // 纯值，丢弃即可，无需建立闭包/压栈
+            case AM_COMPILER_NODE_KIND_QUASIQUOTE:
+                if (compile_quasiquote(ctx, h) != 0) return -1;
+                return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
+            case AM_COMPILER_NODE_KIND_APPLICATION:
+            case AM_COMPILER_NODE_KIND_UNQUOTE:
+                return compile_application(ctx, h, 1);
+            case AM_COMPILER_NODE_KIND_UNQUOTE_SPLICING:
+                fwprintf(stderr, L"[Compiler] 编译错误: unquote-splicing 仅允许出现在 quasiquote 内\n");
+                return -1;
+            default:
+                return -1;
+        }
+    }
+
+    if (vt == AM_COMPILER_VALUE_TYPE_SYMBOL) {
+        int is_break;
+        if (compiler_is_break_continue(v, &is_break) == 0) {
+            am_value_t cond_tag, end_tag;
+            if (while_tag_stack_top(ctx, &cond_tag, &end_tag) != 0) return -1;
+            return emit_instruction(ctx, AM_VM_OP_goto, is_break ? end_tag : cond_tag);
+        }
+        return 0; // 裸 symbol 值丢弃
+    }
+
+    if (vt == AM_COMPILER_VALUE_TYPE_VARID) {
+        if (compiler_is_native_ref(ctx, v) == 0) return 0;
+        am_varid_t varid = am_value_to_varid(v);
+        if (compiler_builtin_opcode_for_varid(ctx, varid) >= 0) return 0;
+        if (emit_instruction(ctx, AM_VM_OP_load, v) != 0) return -1;
+        return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
+    }
+
+    if (vt == AM_COMPILER_VALUE_TYPE_NUMBER ||
+        vt == AM_COMPILER_VALUE_TYPE_BOOLEAN ||
+        vt == AM_COMPILER_VALUE_TYPE_NULL ||
+        vt == AM_COMPILER_VALUE_TYPE_UNDEFINED ||
+        vt == AM_COMPILER_VALUE_TYPE_WCHAR) {
+        return 0;
+    }
+
+    return -1;
+}
+
+
+// 编译一个必须留下恰好 1 个值的位置；零效应形式补 push #undefined。
+static int32_t compile_value_complete(am_compiler_ctx_t *ctx, am_value_t v) {
+    int32_t produces = compiler_check_produces_value(ctx, v);
+    if (compile_value(ctx, v) != 0) return -1;
+    if (produces != 0) {
+        return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
+    }
+    return 0;
+}
+
+
 // ===============================================================================
 // Application 编译
 // ===============================================================================
 
-static int32_t compile_complex_application(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t is_tail) {
-    am_value_t node_val = am_ast_get_node(ctx->ast, handle);
-    if (!am_value_is_ptr(node_val)) return -1;
-    am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
-    if (node->length == 0) return 0;
-
-    size_t n = node->length;
-    size_t uid = ctx->unique_id_counter;
-    ctx->unique_id_counter += 2;
-
-    am_value_t apply_begin_idx  = am_make_value_of_uint(uid);
-    am_value_t temp_lambda_idx  = am_make_value_of_uint(uid + 1);
-
-    am_value_t apply_begin_label  = am_compiler_make_label(ctx, apply_begin_idx);
-    am_value_t temp_lambda_label  = am_compiler_make_label(ctx, temp_lambda_idx);
-
-    // goto apply_begin
-    if (emit_instruction(ctx, AM_VM_OP_goto, apply_begin_label) != 0) return -1;
-
-    // 临时lambda标签
-    if (am_compiler_locate_label(ctx, temp_lambda_idx, ctx->icount) != 0) return -1;
-
-    // 登记临时 λ 的代码区间（帧分析用）：区间 = [此处, apply_begin 位置)
-    size_t temp_region = compiler_region_begin(ctx, AM_HANDLE_NULL, (uint32_t)n, AM_FRAME_FLAG_TEMP);
-    if (temp_region == SIZE_MAX) return -1;
-    // 临时 λ 的帧只含自己的形参，不引入自由变量；其运行时父闭包 = 所在闭包
-
-    // 按逆序存储形式参数
-    for (size_t i = n; i-- > 0;) {
-        am_varid_t p = am_compiler_make_temp_varid(ctx, L"TEMP_LAMBDA_PARAM", temp_lambda_label, i);
-        if (p == SIZE_MAX) return -1;
-        if (emit_instruction(ctx, AM_VM_OP_store, am_make_value_of_varid(p)) != 0) return -1;
-    }
-
-    // 加载参数1..n-1
-    for (size_t i = 1; i < n; i++) {
-        am_varid_t p = am_compiler_make_temp_varid(ctx, L"TEMP_LAMBDA_PARAM", temp_lambda_label, i);
-        if (p == SIZE_MAX) return -1;
-        if (emit_instruction(ctx, AM_VM_OP_load, am_make_value_of_varid(p)) != 0) return -1;
-    }
-
-    // 尾调用参数0（被调用函数）
-    am_varid_t p0 = am_compiler_make_temp_varid(ctx, L"TEMP_LAMBDA_PARAM", temp_lambda_label, 0);
-    if (p0 == SIZE_MAX) return -1;
-    if (emit_instruction(ctx, AM_VM_OP_tailcall, am_make_value_of_varid(p0)) != 0) return -1;
-
-    // return
-    if (emit_instruction(ctx, AM_VM_OP_return, AM_VALUE_UNDEFINED) != 0) return -1;
-
-    // apply_begin标签
-    if (am_compiler_locate_label(ctx, apply_begin_idx, ctx->icount) != 0) return -1;
-    compiler_region_end(ctx, temp_region);
-
-    // 编译实参
-    for (size_t i = 0; i < n; i++) {
-        if (compile_value(ctx, am_list_get(ctx->ast->alloc, node, i)) != 0) return -1;
-    }
-
-    // 调用临时lambda
-    uint32_t call_opcode = (is_tail == 0) ? AM_VM_OP_tailcall : AM_VM_OP_call;
-    return emit_instruction(ctx, call_opcode, temp_lambda_label);
-}
-
-
-static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13035,24 +13752,35 @@ static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle) {
         if (sym == am_value_to_symbol(AM_VALUE_KW_let_syntax))     return 0;
         if (sym == am_value_to_symbol(AM_VALUE_KW_letrec_syntax))  return 0;
         if (sym == am_value_to_symbol(AM_VALUE_KW_syntax_rules))   return 0;
-        if (sym == am_value_to_symbol(AM_VALUE_KW_begin))   return compile_begin(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_define))  return compile_define(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_set))     return compile_set(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_cond))    return compile_cond(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_if))      return compile_if(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_while))   return compile_while(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_and))     return compile_and(ctx, handle);
-        if (sym == am_value_to_symbol(AM_VALUE_KW_or))      return compile_or(ctx, handle);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_begin))   return compile_begin(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_define))  return compile_define(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_set))     return compile_set(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_cond))    return compile_cond(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_if))      return compile_if(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_while))   return compile_while(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_and))     return compile_and(ctx, handle, drop);
+        if (sym == am_value_to_symbol(AM_VALUE_KW_or))      return compile_or(ctx, handle, drop);
     }
 
-    // 首项是待求值的Application，需要进行η变换。
-    // 说明：不能先编译参数、再把首项求值结果存入全局/闭包级临时变量，然后 call 该变量。
-    // 因为 call/cc 捕获的续体会保存当时的闭包/栈状态，若函数值放在可变的临时变量里，
-    // 续体恢复后会读到错误的函数值；而η变换将函数与实参作为临时lambda的参数（局部绑定），
-    // 每次调用都生成新的闭包，续体捕获的是正确的参数绑定，从而保证 yinyang 等用例正确。
+    // 首项是待求值的 Application：先把运算符求值为栈上的值，再依次求值实参，
+    // 最后用 call_dyn/tailcall_dyn 调用。VM 在 C 层把运算符从实参下方取出，
+    // 不需要 η 变换的临时 λ / store / load / return；运算符与实参始终是不可变栈值，
+    // call/cc 恢复时不会读到被覆盖的临时变量。
     if (am_value_is_handle(first) &&
         compiler_node_kind(ctx, am_value_to_handle(first)) == AM_COMPILER_NODE_KIND_APPLICATION) {
-        return compile_complex_application(ctx, handle, is_tail);
+        if (compile_value(ctx, first) != 0) return -1;
+        for (size_t i = 1; i < node->length; i++) {
+            if (compile_value(ctx, am_list_get(ctx->ast->alloc, node, i)) != 0) return -1;
+        }
+        uint32_t dyn_opcode = (is_tail == 0) ? AM_VM_OP_tailcall_dyn : AM_VM_OP_call_dyn;
+        if (emit_instruction(ctx, dyn_opcode,
+                            am_make_value_of_uint((am_uint_t)(node->length - 1))) != 0) {
+            return -1;
+        }
+        if (drop && dyn_opcode == AM_VM_OP_call_dyn) {
+            return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
+        }
+        return 0;
     }
 
     // 首项是合法的可调用项，包括变量、Native、Builtin、Lambda
@@ -13067,16 +13795,19 @@ static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle) {
             // 必须在编译实参与生成代码之前拒绝——VM 指令不会自检元数，只会静默污染操作数栈。
             if (compiler_check_builtin_arity(ctx, first_varid, node->length - 1) != 0) return -1;
 
-            // 特殊Builtin：call/cc
-            if (compiler_varid_name_equals(ctx, first_varid, L"call/cc") == 0) {
-                return compile_callcc(ctx, handle);
+            // 特殊Builtin：call/cc（下标 34）与 dynamic-wind（下标 36）。
+            // 使用编译期 varid 分类缓存，避免每次应用都做字符串比较。
+            int32_t builtin_idx = compiler_builtin_index_for_varid(ctx, first_varid);
+            if (builtin_idx == 34) {
+                if (compile_callcc(ctx, handle) != 0) return -1;
+                return drop ? emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) : 0;
             }
-            // 特殊Builtin：dynamic-wind
-            if (compiler_varid_name_equals(ctx, first_varid, L"dynamic-wind") == 0) {
-                return compile_dynamicwind(ctx, handle);
+            if (builtin_idx == 36) {
+                if (compile_dynamicwind(ctx, handle) != 0) return -1;
+                return drop ? emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) : 0;
             }
 
-            builtin_opcode = compiler_builtin_opcode_for_varid(ctx, first_varid);
+            builtin_opcode = (builtin_idx >= 0) ? AM_BUILTIN_OPCODE_MAP[builtin_idx] : -1;
         }
 
         // 处理参数列表
@@ -13087,8 +13818,21 @@ static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle) {
         // 一般Builtin：对应特定VM指令
         if (builtin_opcode >= 0) {
             if (emit_instruction(ctx, (uint32_t)builtin_opcode, AM_VALUE_UNDEFINED) != 0) return -1;
-            // 语句型内建（display/newline/push/set_item!/read/write/fork）：指令执行后不留下值，
-            // 补偿弹残留并 push #undefined，使调用形式净 +1（单值纪律）
+            int32_t residue = compiler_statement_builtin_residue(builtin_opcode);
+            if (drop) {
+                // 语句位置：弹掉指令执行后仍残留在栈上的参数（如 write 的 2 个参数），
+                // 但不补 push #undefined。
+                for (int32_t k = 0; k < residue; k++) {
+                    if (emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) != 0) return -1;
+                }
+                if (residue < 0) {
+                    // 表达式型内建：指令自身净 +1，丢弃结果
+                    return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
+                }
+                return 0;
+            }
+            // 值位置：语句型内建（display/newline/push/set_item!/read/write/fork）补偿弹残留并
+            // push #undefined，使调用形式净 +1（单值纪律）
             return compiler_emit_statement_builtin_compensation(ctx, builtin_opcode);
         }
 
@@ -13096,13 +13840,19 @@ static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle) {
 
         if (am_value_is_handle(first) &&
             compiler_node_kind(ctx, am_value_to_handle(first)) == AM_COMPILER_NODE_KIND_LAMBDA) {
-            return emit_instruction(ctx, call_opcode, am_compiler_make_label(ctx, first));
+            if (emit_instruction(ctx, call_opcode, am_compiler_make_label(ctx, first)) != 0) return -1;
         }
         else if (am_value_is_varid(first)) {
-            return emit_instruction(ctx, call_opcode, first);
+            if (emit_instruction(ctx, call_opcode, first) != 0) return -1;
+        }
+        else {
+            return -1;
         }
 
-        return -1;
+        if (drop && call_opcode == AM_VM_OP_call) {
+            return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
+        }
+        return 0;
     }
 
     return -1;
@@ -13123,7 +13873,8 @@ static int32_t compile_lambda(am_compiler_ctx_t *ctx, am_handle_t handle) {
 
     // 登记 λ 代码区间（帧分析用）
     uint32_t region_flags = 0;
-    am_handle_t top_hd = am_ast_get_top_lambda_node_handle(ctx->ast);
+    // 顶层 λ 把柄已在 am_compile_all 入口解析并缓存，此处不再做全堆扫描。
+    am_handle_t top_hd = ctx->top_lambda_handle;
     if (top_hd != AM_HANDLE_NULL && top_hd == handle) region_flags |= AM_FRAME_FLAG_TOP;
     size_t region = compiler_region_begin(ctx, handle, (uint32_t)compiler_lambda_param_count(node),
                                           region_flags);
@@ -13146,15 +13897,13 @@ static int32_t compile_lambda(am_compiler_ctx_t *ctx, am_handle_t handle) {
     }
     for (size_t i = body_begin; i < node->length; i++) {
         am_value_t child = node->children[i];
-        int32_t produces = compiler_check_produces_value(ctx, child);
-        if (compile_value(ctx, child) != 0) return -1;
         if (i < node->length - 1) {
-            // 除最后一个子表达式外，其余表达式的结果都pop掉
-            if (produces == 0 && emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) != 0) return -1;
+            // 非末尾表达式按“结果丢弃”编译：净栈效应 0，不再 push 后再 pop
+            if (compile_effect(ctx, child) != 0) return -1;
         }
-        else if (produces != 0) {
-            // 末尾子表达式是零效应形式（不产生值），补 push #undefined 维持单值纪律
-            if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
+        else {
+            // 末尾表达式必须留下 1 个值作为函数返回值
+            if (compile_value_complete(ctx, child) != 0) return -1;
         }
     }
 
@@ -13229,7 +13978,7 @@ static int32_t compile_dynamicwind(am_compiler_ctx_t *ctx, am_handle_t handle) {
 }
 
 
-static int32_t compile_define(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_define(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13248,13 +13997,14 @@ static int32_t compile_define(am_compiler_ctx_t *ctx, am_handle_t handle) {
         if (compile_value(ctx, right) != 0) return -1;
     }
 
-    // store 之后补 push #undefined：define 作为语句形式，其值统一为 #undefined（净 +1）
     if (emit_instruction(ctx, AM_VM_OP_store, left) != 0) return -1;
+    if (drop) return 0;
+    // 值位置：define 作为语句形式，其值统一为 #undefined（净 +1）
     return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
 }
 
 
-static int32_t compile_set(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_set(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13273,40 +14023,41 @@ static int32_t compile_set(am_compiler_ctx_t *ctx, am_handle_t handle) {
         if (compile_value(ctx, right) != 0) return -1;
     }
 
-    // set 之后补 push #undefined：set! 作为语句形式，其值统一为 #undefined（净 +1）
     if (emit_instruction(ctx, AM_VM_OP_set, left) != 0) return -1;
+    if (drop) return 0;
+    // 值位置：set! 作为语句形式，其值统一为 #undefined（净 +1）
     return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
 }
 
 
 // 编译begin节点：依次求值并保留最后一个表达式的结果
 // 单值纪律：非末尾子表达式的结果立即pop；空begin产出 #undefined（净 +1）
-static int32_t compile_begin(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_begin(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
     if (node->length <= 1) {
+        if (drop) return 0;
         return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
     }
 
     for (size_t i = 1; i < node->length; i++) {
         am_value_t child = am_list_get(ctx->ast->alloc, node, i);
-        int32_t produces = compiler_check_produces_value(ctx, child);
-        if (compile_value(ctx, child) != 0) return -1;
         if (i < node->length - 1) {
-            // 除最后一个子表达式外，其余表达式的结果都pop掉
-            if (produces == 0 && emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) != 0) return -1;
+            if (compile_effect(ctx, child) != 0) return -1;
         }
-        else if (produces != 0) {
-            // 末尾子表达式是零效应形式（不产生值），补 push #undefined 维持单值纪律
-            if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
+        else if (drop) {
+            if (compile_effect(ctx, child) != 0) return -1;
+        }
+        else {
+            if (compile_value_complete(ctx, child) != 0) return -1;
         }
     }
     return 0;
 }
 
 
-static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13367,7 +14118,12 @@ static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle) {
             }
         }
 
-        if (compile_value(ctx, branch) != 0) return -1;
+        if (drop) {
+            if (compile_effect(ctx, branch) != 0) return -1;
+        }
+        else {
+            if (compile_value_complete(ctx, branch) != 0) return -1;
+        }
 
         if (is_else) {
             // else 子句恒命中：落空路径不可达，无需补值，直接定位 end
@@ -13378,9 +14134,10 @@ static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle) {
         if (emit_instruction(ctx, AM_VM_OP_goto, end_lbl) != 0) return -1;
 
         if (i == n - 1) {
-            // 落空路径：全部谓词为假且无 else，cond 的值统一为 #undefined
+            // 落空路径：全部谓词为假且无 else。
+            // 值位置补 #undefined；语句位置无需任何值。
             if (am_compiler_locate_label(ctx, miss_lbl_idx, ctx->icount) != 0) return -1;
-            if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
+            if (!drop && emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
             return am_compiler_locate_label(ctx, end_lbl_idx, ctx->icount);
         }
     }
@@ -13389,7 +14146,7 @@ static int32_t compile_cond(am_compiler_ctx_t *ctx, am_handle_t handle) {
 }
 
 
-static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13397,6 +14154,20 @@ static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle) {
 
     am_value_t predicate = am_list_get(ctx->ast->alloc, node, 1);
     am_value_t true_branch = am_list_get(ctx->ast->alloc, node, 2);
+
+    // 常量条件折叠：只编译被选中的分支，省去 predicate 求值与跳转。
+    int32_t const_truth = compiler_const_truth(ctx, predicate);
+    if (const_truth >= 0) {
+        int32_t take_true = (const_truth != 0);
+        if (!take_true && node->length <= 3) {
+            // 单臂 if 且条件为假：没有 true 分支，也没有 false 分支
+            if (drop) return 0;
+            return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
+        }
+        am_value_t branch = take_true ? true_branch : am_list_get(ctx->ast->alloc, node, 3);
+        if (drop) return compile_effect(ctx, branch);
+        return compile_value_complete(ctx, branch);
+    }
 
     size_t uid = ctx->unique_id_counter;
     ctx->unique_id_counter += 2;
@@ -13410,16 +14181,30 @@ static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle) {
     if (node->length > 3) {
         am_value_t false_branch = am_list_get(ctx->ast->alloc, node, 3);
         if (emit_instruction(ctx, AM_VM_OP_iftrue, true_label) != 0) return -1;
-        if (compile_value(ctx, false_branch) != 0) return -1;
+        if (drop) {
+            if (compile_effect(ctx, false_branch) != 0) return -1;
+        }
+        else {
+            if (compile_value_complete(ctx, false_branch) != 0) return -1;
+        }
         if (emit_instruction(ctx, AM_VM_OP_goto, end_label) != 0) return -1;
         if (am_compiler_locate_label(ctx, true_label_idx, ctx->icount) != 0) return -1;
-        if (compile_value(ctx, true_branch) != 0) return -1;
+        if (drop) {
+            if (compile_effect(ctx, true_branch) != 0) return -1;
+        }
+        else {
+            if (compile_value_complete(ctx, true_branch) != 0) return -1;
+        }
+    }
+    else if (drop) {
+        // 语句位置的单臂 if：假分支直接跳到 end，不需要 #undefined 与额外 goto。
+        if (emit_instruction(ctx, AM_VM_OP_iffalse, end_label) != 0) return -1;
+        if (compile_effect(ctx, true_branch) != 0) return -1;
     }
     else {
-        // 单臂 if（缺省假分支）：假分支路径压入 #undefined（其值原为“未规定”，统一为 #undefined），
-        // 使两个分支的栈效应均为 +1。此处复用 true_label 作为“假分支落入”标签。
+        // 值位置单臂 if：假分支路径压入 #undefined，使两个分支净效应均为 +1。
         if (emit_instruction(ctx, AM_VM_OP_iffalse, true_label) != 0) return -1;
-        if (compile_value(ctx, true_branch) != 0) return -1;
+        if (compile_value_complete(ctx, true_branch) != 0) return -1;
         if (emit_instruction(ctx, AM_VM_OP_goto, end_label) != 0) return -1;
         if (am_compiler_locate_label(ctx, true_label_idx, ctx->icount) != 0) return -1;
         if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
@@ -13429,11 +14214,17 @@ static int32_t compile_if(am_compiler_ctx_t *ctx, am_handle_t handle) {
 }
 
 
-static int32_t compile_while(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_while(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
     if (node->length < 3) return -1;
+
+    // 条件恒假：循环体永不执行，值位置仍保证 +1。
+    if (compiler_const_truth(ctx, am_list_get(ctx->ast->alloc, node, 1)) == 0) {
+        if (drop) return 0;
+        return emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED);
+    }
 
     size_t uid = ctx->unique_id_counter;
     ctx->unique_id_counter += 2;
@@ -13447,24 +14238,24 @@ static int32_t compile_while(am_compiler_ctx_t *ctx, am_handle_t handle) {
     if (am_compiler_locate_label(ctx, cond_label_idx, ctx->icount) != 0) return -1;
     if (compile_predicate(ctx, am_list_get(ctx->ast->alloc, node, 1)) != 0) return -1;
     if (emit_instruction(ctx, AM_VM_OP_iffalse, end_label) != 0) return -1;
-    // 循环体每个表达式的结果都立即丢弃（pop），消灭逐迭代的栈累积；
-    // break/continue 编译为 goto，不产生值，无需 pop
+    // 循环体每个表达式按“结果丢弃”编译，消灭逐迭代的栈累积；
+    // break/continue 编译为 goto，不产生值。
     for (size_t i = 2; i < node->length; i++) {
         am_value_t child = am_list_get(ctx->ast->alloc, node, i);
-        int32_t produces = compiler_check_produces_value(ctx, child);
-        if (compile_value(ctx, child) != 0) return -1;
-        if (produces == 0 && emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED) != 0) return -1;
+        if (compile_effect(ctx, child) != 0) return -1;
     }
     if (emit_instruction(ctx, AM_VM_OP_goto, cond_label) != 0) return -1;
     if (am_compiler_locate_label(ctx, end_label_idx, ctx->icount) != 0) return -1;
-    // while 作为语句形式，其值统一为 #undefined（原为“未规定”），净 +1
-    if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
+    if (!drop) {
+        // 值位置：while 作为语句形式，其值统一为 #undefined，净 +1
+        if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_UNDEFINED) != 0) return -1;
+    }
 
     return while_tag_stack_pop(ctx);
 }
 
 
-static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13482,6 +14273,11 @@ static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle) {
         if (emit_instruction(ctx, AM_VM_OP_iffalse, false_label) != 0) return -1;
     }
 
+    if (drop) {
+        // 语句位置：结果丢弃，短路为假时直接到达 false_label，无需 true/false 常量与 goto。
+        return am_compiler_locate_label(ctx, false_label_idx, ctx->icount);
+    }
+
     if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_TRUE) != 0) return -1;
     if (emit_instruction(ctx, AM_VM_OP_goto, end_label) != 0) return -1;
     if (am_compiler_locate_label(ctx, false_label_idx, ctx->icount) != 0) return -1;
@@ -13490,7 +14286,7 @@ static int32_t compile_and(am_compiler_ctx_t *ctx, am_handle_t handle) {
 }
 
 
-static int32_t compile_or(am_compiler_ctx_t *ctx, am_handle_t handle) {
+static int32_t compile_or(am_compiler_ctx_t *ctx, am_handle_t handle, int32_t drop) {
     am_value_t node_val = am_ast_get_node(ctx->ast, handle);
     if (!am_value_is_ptr(node_val)) return -1;
     am_list_t *node = (am_list_t *)am_value_to_ptr(node_val);
@@ -13506,6 +14302,11 @@ static int32_t compile_or(am_compiler_ctx_t *ctx, am_handle_t handle) {
     for (size_t i = 1; i < n; i++) {
         if (compile_value(ctx, am_list_get(ctx->ast->alloc, node, i)) != 0) return -1;
         if (emit_instruction(ctx, AM_VM_OP_iftrue, true_label) != 0) return -1;
+    }
+
+    if (drop) {
+        // 语句位置：结果丢弃，短路为真时直接到达 true_label，无需 true/false 常量与 goto。
+        return am_compiler_locate_label(ctx, true_label_idx, ctx->icount);
     }
 
     if (emit_instruction(ctx, AM_VM_OP_push, AM_VALUE_FALSE) != 0) return -1;
@@ -13529,7 +14330,7 @@ static int32_t compile_quasiquote(am_compiler_ctx_t *ctx, am_handle_t handle) {
             int32_t kind = compiler_node_kind(ctx, am_value_to_handle(child));
             if (kind == AM_COMPILER_NODE_KIND_APPLICATION ||
                 kind == AM_COMPILER_NODE_KIND_UNQUOTE) {
-                if (compile_application(ctx, am_value_to_handle(child)) != 0) return -1;
+                if (compile_application(ctx, am_value_to_handle(child), 0) != 0) return -1;
             }
             else if (kind == AM_COMPILER_NODE_KIND_UNQUOTE_SPLICING) {
                 // ,@X：取其唯一子节点，按 unquote 内容语义编译，再发射 splice 指令打包，
@@ -13544,7 +14345,7 @@ static int32_t compile_quasiquote(am_compiler_ctx_t *ctx, am_handle_t handle) {
                     int32_t ikind = compiler_node_kind(ctx, am_value_to_handle(inner));
                     if (ikind == AM_COMPILER_NODE_KIND_APPLICATION ||
                         ikind == AM_COMPILER_NODE_KIND_UNQUOTE) {
-                        if (compile_application(ctx, am_value_to_handle(inner)) != 0) return -1;
+                        if (compile_application(ctx, am_value_to_handle(inner), 0) != 0) return -1;
                     }
                     else {
                         if (emit_instruction(ctx, AM_VM_OP_push, inner) != 0) return -1;
@@ -13707,6 +14508,9 @@ static int32_t compiler_stack_effect(am_compiler_ctx_t *ctx, am_iaddr_t iaddr) {
             return 1;  // 截回 base 后压回保存的结果
         case AM_VM_OP_wind:
             return 0;
+        case AM_VM_OP_call_dyn:
+        case AM_VM_OP_tailcall_dyn:
+            return 0; // 实参个数由分析器从 operand 精确读取
         default:
             return 0;
     }
@@ -13715,13 +14519,13 @@ static int32_t compiler_stack_effect(am_compiler_ctx_t *ctx, am_iaddr_t iaddr) {
 
 static int32_t compiler_depth_add_entry(am_allocator_t *alloc, compiler_depth_entry_t **entries,
                                          size_t *count, size_t *capacity,
+                                         uint8_t *seen, size_t icount,
                                          am_iaddr_t iaddr, size_t init_depth) {
-    if (iaddr == SIZE_MAX) return 0;
+    if (iaddr == SIZE_MAX || iaddr >= icount) return 0;
 
-    // 去重
-    for (size_t i = 0; i < *count; i++) {
-        if ((*entries)[i].iaddr == iaddr) return 0;
-    }
+    // 用 iaddr 直接索引去重：每个入口只加入一次，避免 O(入口数²) 的线性去重。
+    if (seen[iaddr]) return 0;
+    seen[iaddr] = 1;
 
     if (*count >= *capacity) {
         size_t new_cap = *capacity ? *capacity * 2 : 16;
@@ -13745,31 +14549,45 @@ typedef struct {
 } compiler_depth_frame_t;
 
 
-// 使用显式栈的迭代 DFS，避免循环体净压栈导致 C 调用栈溢出。
-static void compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, size_t init_depth,
-                                   size_t *best_depth, size_t *global_max) {
-    if (!ctx || entry >= ctx->icount) return;
+// 显式 DFS 栈：按需增长。相比固定 icount*4，避免为小控制流预留几十 MB。
+static int32_t compiler_depth_grow(am_compiler_ctx_t *ctx, compiler_depth_frame_t **stack,
+                                   size_t *capacity) {
+    size_t new_cap = *capacity ? *capacity * 2 : 64;
+    if (new_cap <= *capacity) return -1;
+    compiler_depth_frame_t *p = (compiler_depth_frame_t *)am_realloc(
+        ctx->ast->alloc, *stack, new_cap * sizeof(compiler_depth_frame_t));
+    if (!p) return -1;
+    *stack = p;
+    *capacity = new_cap;
+    return 0;
+}
 
-    compiler_depth_frame_t *stack = (compiler_depth_frame_t *)am_malloc(
-        ctx->ast->alloc, ctx->icount * 4 * sizeof(compiler_depth_frame_t));
-    if (!stack) return;
 
-    size_t stack_capacity = ctx->icount * 4;
+static int32_t compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, size_t init_depth,
+                                      size_t *best_depth, size_t *global_max,
+                                      compiler_depth_frame_t **pstack, size_t *pstack_capacity,
+                                      uint32_t *stamp, uint32_t gen) {
+    if (!ctx || entry >= ctx->icount) return 0;
+
     size_t stack_top = 0;
-    stack[stack_top].iaddr = entry;
-    stack[stack_top].depth = init_depth;
+    if (*pstack_capacity == 0 && compiler_depth_grow(ctx, pstack, pstack_capacity) != 0) {
+        return -1;
+    }
+    (*pstack)[stack_top].iaddr = entry;
+    (*pstack)[stack_top].depth = init_depth;
     stack_top++;
 
     while (stack_top > 0) {
-        compiler_depth_frame_t frame = stack[--stack_top];
+        compiler_depth_frame_t frame = (*pstack)[--stack_top];
         am_iaddr_t iaddr = frame.iaddr;
         size_t depth = frame.depth;
 
         if (iaddr >= ctx->icount) continue;
-        if (best_depth[iaddr] != SIZE_MAX && depth <= best_depth[iaddr]) continue;
+        if (stamp[iaddr] == gen && depth <= best_depth[iaddr]) continue;
         // 防止循环体净压栈导致无限展开：深度超过指令数时停止跟随该路径
         if (depth > ctx->icount + 16) continue;
 
+        stamp[iaddr] = gen;
         best_depth[iaddr] = depth;
         if (depth > *global_max) *global_max = depth;
 
@@ -13784,13 +14602,14 @@ static void compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, size
             next_depth = (depth >= abs_effect) ? depth - abs_effect : 0;
         }
 
-        // 辅助宏：将后继状态压栈
+        // 辅助宏：将后继状态压栈；仅在栈满时扩容，失败则向上返回 -1。
         #define DEPTH_PUSH(addr, d) do { \
-            if (stack_top < stack_capacity) { \
-                stack[stack_top].iaddr = (addr); \
-                stack[stack_top].depth = (d); \
-                stack_top++; \
+            if (stack_top >= *pstack_capacity) { \
+                if (compiler_depth_grow(ctx, pstack, pstack_capacity) != 0) return -1; \
             } \
+            (*pstack)[stack_top].iaddr = (addr); \
+            (*pstack)[stack_top].depth = (d); \
+            stack_top++; \
         } while (0)
 
         switch (op) {
@@ -13831,6 +14650,19 @@ static void compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, size
                 DEPTH_PUSH(iaddr + 1, cont_depth);
                 break;
             }
+            case AM_VM_OP_call_dyn: {
+                // 栈布局 [target, arg1..argN]；target 也被消费，故后继深度 = 深度 - argc。
+                size_t argc = am_value_is_uint(ctx->ilcode[iaddr].operand)
+                                  ? (size_t)am_value_to_uint(ctx->ilcode[iaddr].operand)
+                                  : 0;
+                size_t cont_depth = (next_depth > argc) ? (next_depth - argc) : 0;
+                DEPTH_PUSH(iaddr + 1, cont_depth);
+                break;
+            }
+            case AM_VM_OP_tailcall_dyn: {
+                // 尾调用不返回，停止当前路径
+                break;
+            }
             case AM_VM_OP_tailcall: {
                 // 尾调用不返回，停止当前路径
                 break;
@@ -13848,7 +14680,7 @@ static void compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, size
         #undef DEPTH_PUSH
     }
 
-    am_free(ctx->ast->alloc, stack);
+    return 0;
 }
 
 
@@ -13860,8 +14692,13 @@ size_t am_compiler_opstack_depth_analysis(am_compiler_ctx_t *ctx) {
     size_t entry_count = 0;
     size_t entry_capacity = 0;
 
+    uint8_t *seen = (uint8_t *)am_calloc(ctx->ast->alloc, ctx->icount);
+    if (!seen) return SIZE_MAX;
+
     // 程序入口
-    if (compiler_depth_add_entry(ctx->ast->alloc, &entries, &entry_count, &entry_capacity, 0, 0) != 0) {
+    if (compiler_depth_add_entry(ctx->ast->alloc, &entries, &entry_count, &entry_capacity,
+                                  seen, ctx->icount, 0, 0) != 0) {
+        am_free(ctx->ast->alloc, seen);
         am_free(ctx->ast->alloc, entries);
         return SIZE_MAX;
     }
@@ -13886,14 +14723,16 @@ size_t am_compiler_opstack_depth_analysis(am_compiler_ctx_t *ctx) {
             }
 
             if (compiler_depth_add_entry(ctx->ast->alloc, &entries, &entry_count, &entry_capacity,
-                                          iaddr, (size_t)n_param) != 0) {
+                                          seen, ctx->icount, iaddr, (size_t)n_param) != 0) {
+                am_free(ctx->ast->alloc, seen);
                 am_free(ctx->ast->alloc, entries);
                 return SIZE_MAX;
             }
         }
     }
 
-    // 临时 lambda 入口（η 变换等编译器生成的临时 lambda）
+    // 兼容入口：扫描 call/tailcall 指向 store 串的目标（旧版 η 临时 λ 形态）。
+    // 当前编译器已用 call_dyn 取代 η 变换，通常不会命中；保留以兼容历史模块/扩展。
     for (am_iaddr_t i = 0; i < ctx->icount; i++) {
         uint32_t op = ctx->ilcode[i].opcode;
         if (op != AM_VM_OP_call && op != AM_VM_OP_tailcall) continue;
@@ -13911,29 +14750,144 @@ size_t am_compiler_opstack_depth_analysis(am_compiler_ctx_t *ctx) {
         }
 
         if (compiler_depth_add_entry(ctx->ast->alloc, &entries, &entry_count, &entry_capacity,
-                                      target, n_param) != 0) {
+                                      seen, ctx->icount, target, n_param) != 0) {
+            am_free(ctx->ast->alloc, seen);
             am_free(ctx->ast->alloc, entries);
             return SIZE_MAX;
         }
     }
 
+    am_free(ctx->ast->alloc, seen);
+
+    if (ctx->icount > SIZE_MAX / sizeof(size_t) ||
+        ctx->icount > SIZE_MAX / sizeof(uint32_t)) {
+        am_free(ctx->ast->alloc, entries);
+        return SIZE_MAX;
+    }
+
     size_t *best_depth = (size_t *)am_malloc(ctx->ast->alloc, ctx->icount * sizeof(size_t));
-    if (!best_depth) {
+    uint32_t *stamp = (uint32_t *)am_calloc(ctx->ast->alloc, ctx->icount * sizeof(uint32_t));
+
+    // 初始 DFS 栈：小程序仍按 icount*4 一次分配到位（与阶段 1 行为一致，避免 realloc 抖动）；
+    // 大 IL 上限 4096 帧（64KB），之后按需增长，避免固定 icount*4 的几十 MB 峰值。
+    size_t stack_capacity = (ctx->icount > 1024) ? 4096 : ctx->icount * 4;
+    if (stack_capacity < 64) stack_capacity = 64;
+    compiler_depth_frame_t *stack = (compiler_depth_frame_t *)am_malloc(
+        ctx->ast->alloc, stack_capacity * sizeof(compiler_depth_frame_t));
+    if (!stack) stack_capacity = 0; // 失败则退回按需增长
+
+    if (!best_depth || !stamp) {
+        am_free(ctx->ast->alloc, best_depth);
+        am_free(ctx->ast->alloc, stamp);
+        am_free(ctx->ast->alloc, stack);
         am_free(ctx->ast->alloc, entries);
         return SIZE_MAX;
     }
 
     for (size_t i = 0; i < entry_count; i++) {
-        for (am_iaddr_t j = 0; j < ctx->icount; j++) {
-            best_depth[j] = SIZE_MAX;
+        uint32_t gen = (uint32_t)(i + 1);
+        if (gen == 0) {
+            // generation 回绕（理论上的超大程序）：清空 stamp 后重新开始。
+            memset(stamp, 0, ctx->icount * sizeof(uint32_t));
+            gen = 1;
         }
-        compiler_depth_search(ctx, entries[i].iaddr, entries[i].init_depth, best_depth, &global_max);
+        if (compiler_depth_search(ctx, entries[i].iaddr, entries[i].init_depth,
+                                  best_depth, &global_max,
+                                  &stack, &stack_capacity, stamp, gen) != 0) {
+            am_free(ctx->ast->alloc, stack);
+            am_free(ctx->ast->alloc, stamp);
+            am_free(ctx->ast->alloc, best_depth);
+            am_free(ctx->ast->alloc, entries);
+            return SIZE_MAX;
+        }
     }
 
+    am_free(ctx->ast->alloc, stack);
+    am_free(ctx->ast->alloc, stamp);
     am_free(ctx->ast->alloc, best_depth);
     am_free(ctx->ast->alloc, entries);
 
     return global_max > 0 ? global_max : 1;
+}
+
+
+// 轻量 IL 后处理：
+//   删除跳到“下一条实际保留指令”的冗余 goto（控制流等价，不依赖静态可达性）。
+// 删除后同步重映射 label_iaddr 与 λ 代码区间，保证后续栈深分析和帧分析看到一致的 iaddr。
+static int32_t compiler_optimize_ilcode(am_compiler_ctx_t *ctx) {
+    if (!ctx || ctx->icount == 0) return 0;
+
+    am_allocator_t *alloc = ctx->ast->alloc;
+    size_t old_count = (size_t)ctx->icount;
+    uint8_t *keep = (uint8_t *)am_calloc(alloc, old_count);
+    size_t *new_pos = (size_t *)am_malloc(alloc, (old_count + 1) * sizeof(size_t));
+    if (!keep || !new_pos) {
+        am_free(alloc, keep);
+        am_free(alloc, new_pos);
+        return -1;
+    }
+
+    // 说明：不删除“无条件转移之后的不可达指令”——一等续体可以恢复到任意捕获点，
+    //       静态不可达分析在 call/cc 下不成立。这里只做控制流等价的冗余 goto 删除。
+    for (size_t i = 0; i < old_count; i++) keep[i] = 1;
+
+    // 2. 冗余 goto：目标恰好是下一条仍保留的指令，且 goto 自身不是跳转目标。
+    for (size_t i = 0; i < old_count; i++) {
+        if (!keep[i] || ctx->ilcode[i].opcode != AM_VM_OP_goto) continue;
+        if (ctx->ilcode_posflags[i] & AM_ILCODE_POSFLAG_TARGET) continue;
+
+        am_iaddr_t target = am_compiler_parse_label_to_iaddr(ctx, ctx->ilcode[i].operand);
+        if (target == SIZE_MAX) continue;
+
+        size_t next = i + 1;
+        while (next < old_count && !keep[next]) next++;
+        if (target == next) keep[i] = 0;
+    }
+
+    // 前缀映射：new_pos[old] = old 之前（不含）保留下来的指令数。
+    size_t new_count = 0;
+    new_pos[0] = 0;
+    for (size_t i = 0; i < old_count; i++) {
+        if (keep[i]) new_count++;
+        new_pos[i + 1] = new_count;
+    }
+
+    if (new_count == old_count) {
+        am_free(alloc, keep);
+        am_free(alloc, new_pos);
+        return 0;
+    }
+
+    // 原地压缩 ilcode / posflags。
+    size_t w = 0;
+    for (size_t i = 0; i < old_count; i++) {
+        if (!keep[i]) continue;
+        ctx->ilcode[w] = ctx->ilcode[i];
+        ctx->ilcode_posflags[w] = ctx->ilcode_posflags[i];
+        w++;
+    }
+    ctx->icount = (am_iaddr_t)new_count;
+
+    // 标签位置（包含指向 icount 末尾边界的标签）按边界前缀映射。
+    for (size_t id = 0; id < ctx->label_iaddr_capacity; id++) {
+        am_iaddr_t old = ctx->label_iaddr[id];
+        if (old == SIZE_MAX) continue;
+        if ((size_t)old > old_count) continue;
+        ctx->label_iaddr[id] = (am_iaddr_t)new_pos[old];
+    }
+
+    // λ 区间入口/终点同步映射。
+    for (size_t i = 0; i < ctx->lambda_region_count; i++) {
+        am_lambda_region_t *r = &ctx->lambda_regions[i];
+        if ((size_t)r->entry <= old_count) r->entry = (am_iaddr_t)new_pos[r->entry];
+        size_t end = (size_t)r->end;
+        if (end > old_count) end = old_count;
+        r->end = (am_iaddr_t)new_pos[end];
+    }
+
+    am_free(alloc, keep);
+    am_free(alloc, new_pos);
+    return 0;
 }
 
 
@@ -13950,6 +14904,12 @@ int32_t am_compile_all(am_compiler_ctx_t *ctx) {
         top_lambda = am_ast_get_top_lambda_node_handle(ctx->ast);
     }
     if (top_lambda == AM_HANDLE_NULL) return -1;
+
+    // 缓存顶层 λ 把柄，供 compile_lambda 判定 AM_FRAME_FLAG_TOP 使用。
+    ctx->top_lambda_handle = top_lambda;
+
+    // 建立每 varid 的 builtin/native 分类缓存（失败则全部走字符串回退路径）。
+    compiler_build_var_cache(ctx);
 
     if (emit_instruction(ctx, AM_VM_OP_call,
                         am_compiler_make_label(ctx, am_make_value_of_handle(top_lambda))) != 0) {
@@ -13979,6 +14939,7 @@ int32_t am_compile_all(am_compiler_ctx_t *ctx) {
         if (compile_lambda(ctx, am_value_to_handle(h)) != 0) return -1;
     }
 
+    if (compiler_optimize_ilcode(ctx) != 0) return -1;
     return 0;
 }
 
@@ -14073,14 +15034,20 @@ am_compiler_ctx_t *am_compiler_ctx_create(am_ast_t *ast) {
     ctx->lambda_region_count = 0;
     ctx->lambda_region_capacity = 0;
     ctx->current_lambda_region = SIZE_MAX;
+    ctx->top_lambda_handle = AM_HANDLE_NULL;
+    ctx->tailcall_set = NULL;
+    ctx->var_builtin_idx = NULL;
+    ctx->var_is_native = NULL;
+    ctx->var_cache_len = 0;
+    ctx->label_iaddr = NULL;
+    ctx->label_iaddr_capacity = 0;
 
     ctx->value_label_mapping = am_map_create(ast->alloc, 64);
-    ctx->label_iaddr_mapping = am_map_create(ast->alloc, 64);
     ctx->while_tag_stack = am_list_create(ast->alloc, 16, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
     ctx->offset = 0;
     ctx->ret = 0;
 
-    if (!ctx->value_label_mapping || !ctx->label_iaddr_mapping || !ctx->while_tag_stack) {
+    if (!ctx->value_label_mapping || !ctx->while_tag_stack) {
         am_compiler_ctx_destroy(ctx);
         return NULL;
     }
@@ -14099,8 +15066,11 @@ void am_compiler_ctx_destroy(am_compiler_ctx_t *ctx) {
     if (ctx->ilcode_posflags) am_free(alloc, ctx->ilcode_posflags);
     if (ctx->lambda_regions) am_free(alloc, ctx->lambda_regions);
     if (ctx->value_label_mapping) am_map_destroy(alloc, ctx->value_label_mapping);
-    if (ctx->label_iaddr_mapping) am_map_destroy(alloc, ctx->label_iaddr_mapping);
+    if (ctx->label_iaddr) am_free(alloc, ctx->label_iaddr);
     if (ctx->while_tag_stack) am_list_destroy(alloc, ctx->while_tag_stack);
+    if (ctx->tailcall_set) am_map_destroy(alloc, ctx->tailcall_set);
+    if (ctx->var_builtin_idx) am_free(alloc, ctx->var_builtin_idx);
+    if (ctx->var_is_native) am_free(alloc, ctx->var_is_native);
     am_free(alloc, ctx);
 }
 /* ===== end:   src/am_compiler.c ===== */
@@ -19177,6 +20147,35 @@ static int32_t op_tailcall(am_runtime_t *rt, am_process_t *proc, am_value_t oper
 }
 
 
+// 动态调用：栈布局 [target, arg1..argN]（argN 在栈顶）。
+// 把 target 从实参下方取出，参数保持原顺序留在栈上，然后按普通 call/tailcall 目标调用。
+static int32_t op_call_dyn(am_runtime_t *rt, am_process_t *proc, am_value_t operand,
+                           am_iaddr_t return_target) {
+    if (!am_value_is_uint(operand)) return -1;
+    size_t argc = (size_t)am_value_to_uint(operand);
+
+    size_t used = (size_t)(proc->opstack_top - proc->opstack);
+    if (used < argc + 1) {
+        am_runtime_error(rt, L"[Runtime] call_dyn: 操作数栈不足\n");
+        return -1;
+    }
+
+    am_value_t *base = proc->opstack_top - (argc + 1);
+    am_value_t target = base[0];
+    if (argc > 0) {
+        memmove(base, base + 1, argc * sizeof(am_value_t));
+    }
+    proc->opstack_top--;
+
+    return op_call_target(rt, proc, target, return_target);
+}
+
+
+static int32_t op_tailcall_dyn(am_runtime_t *rt, am_process_t *proc, am_value_t operand) {
+    return op_call_dyn(rt, proc, operand, SIZE_MAX);
+}
+
+
 static int32_t op_callnative(am_runtime_t *rt, am_process_t *proc, am_value_t operand) {
     (void)rt;
     if (!proc || !proc->var_vocab) return -1;
@@ -20012,19 +21011,22 @@ static int32_t op_duplicate(am_runtime_t *rt, am_process_t *proc, am_value_t ope
 // evalcleanup：System.eval 执行结束后的清理指令
 // ===============================================================================
 
-typedef struct {
-    am_handle_t first_handle;
-    am_handle_t last_handle;
-} eval_unmark_ctx_t;
+// 清除本次 eval 新增把柄的 static 标记。
+// 说明：eval 新增把柄是 [first_handle, last_handle] 的连续区间（handle_counter 自增），
+//       直接按区间查询即可，不再 am_heap_iter 扫描整个 proc heap。
+static void eval_unmark_static_range(am_process_t *proc, am_handle_t first_handle,
+                                     am_handle_t last_handle) {
+    if (!proc || !proc->heap || first_handle > last_handle) return;
 
-
-static void eval_unmark_static_cb(am_handle_t handle, am_value_t value, void *user_data) {
-    eval_unmark_ctx_t *ctx = (eval_unmark_ctx_t *)user_data;
-    if (handle < ctx->first_handle || handle > ctx->last_handle) return;
-    if (!am_value_is_ptr(value)) return;
-    am_object_t *obj = am_value_to_ptr(value);
-    if (am_object_check_static(obj) == 0) {
-        am_object_set_static(obj, -1);
+    for (am_handle_t hd = first_handle; ; hd++) {
+        am_value_t value = am_heap_get(proc->vm_alloc, proc->heap_alloc, proc->heap, hd);
+        if (am_value_is_ptr(value)) {
+            am_object_t *obj = am_value_to_ptr(value);
+            if (am_object_check_static(obj) == 0) {
+                am_object_set_static(obj, -1);
+            }
+        }
+        if (hd == last_handle) break; // 防止 last_handle == SIZE_MAX 时回绕
     }
 }
 
@@ -20051,31 +21053,9 @@ static void eval_shrink_var_type(am_process_t *proc, size_t old_len) {
 static void eval_shrink_var_vocab(am_process_t *proc, size_t old_len) {
     if (!proc || !proc->var_vocab) return;
 
-    // 释放 eval 引入的所有尾部 var_vocab 条目，保持 var_vocab / var_type 同步
-    while (proc->var_vocab->length > old_len) {
-        size_t idx = proc->var_vocab->length - 1;
-        wchar_t *word = proc->var_vocab->words[idx];
-        if (word) {
-            am_free(proc->vm_alloc, word);
-            proc->var_vocab->words[idx] = NULL;
-        }
-        proc->var_vocab->length--;
-    }
-
-    if (proc->var_vocab->length == old_len && proc->var_vocab->capacity > old_len * 2 + 8) {
-        am_vocab_t *new_vocab = am_vocab_create(proc->vm_alloc,
-                                                old_len > 0 ? old_len : 4);
-        if (!new_vocab) return;
-
-        new_vocab->length = old_len;
-        for (size_t i = 0; i < old_len; i++) {
-            new_vocab->words[i] = proc->var_vocab->words[i];
-            proc->var_vocab->words[i] = NULL;
-        }
-        proc->var_vocab->length = 0;
-        am_vocab_destroy(proc->vm_alloc, proc->var_vocab);
-        proc->var_vocab = new_vocab;
-    }
+    // 释放 eval 引入的所有尾部 var_vocab 条目，保持 var_vocab / var_type 同步。
+    // 统一走 am_vocab_truncate：它会同步重建索引，避免直接改 length 造成索引悬挂。
+    proc->var_vocab = am_vocab_truncate(proc->vm_alloc, proc->var_vocab, old_len);
 }
 
 
@@ -20162,12 +21142,9 @@ static int32_t op_evalcleanup(am_runtime_t *rt, am_process_t *proc, am_value_t o
         proc->ilcode_length = old_ilen;
     }
 
-    // 3. 清除 eval 引入的静态对象标记，使它们可以被后续 GC 回收
-    if (first_handle <= last_handle) {
-        eval_unmark_ctx_t ctx = { first_handle, last_handle };
-        am_heap_iter(proc->vm_alloc, proc->heap_alloc, proc->heap,
-                     eval_unmark_static_cb, &ctx);
-    }
+    // 3. 清除 eval 引入的静态对象标记，使它们可以被后续 GC 回收。
+    //    只扫描本次 eval 新增的把柄区间，避免每次 eval 全堆扫描（O(heap) → O(eval 节点数)）。
+    eval_unmark_static_range(proc, first_handle, last_handle);
 
     // 4. 清理 eval 引入的 ILTEMP 临时变量（只在尾部且类型为 ILTEMP 时收缩）
     eval_cleanup_var_tables(proc, old_var_len);
@@ -21272,6 +22249,8 @@ int32_t am_runtime_op_dispatch(am_runtime_t *rt, am_process_t *proc, uint32_t op
         case AM_VM_OP_call:        return op_call(rt, proc, operand);
         case AM_VM_OP_callnative:  return op_callnative(rt, proc, operand);
         case AM_VM_OP_tailcall:    return op_tailcall(rt, proc, operand);
+        case AM_VM_OP_call_dyn:    return op_call_dyn(rt, proc, operand, proc->PC + 1);
+        case AM_VM_OP_tailcall_dyn:return op_call_dyn(rt, proc, operand, SIZE_MAX);
         case AM_VM_OP_return:      return op_return(rt, proc, operand);
         case AM_VM_OP_capturecc:   return op_capturecc(rt, proc, operand);
         case AM_VM_OP_iftrue:      return op_iftrue(rt, proc, operand);
@@ -22355,6 +23334,8 @@ const char *am_debug_opcode_name(uint32_t opcode) {
         case AM_VM_OP_call:        return "call";
         case AM_VM_OP_callnative:  return "callnative";
         case AM_VM_OP_tailcall:    return "tailcall";
+        case AM_VM_OP_call_dyn:    return "call_dyn";
+        case AM_VM_OP_tailcall_dyn:return "tailcall_dyn";
         case AM_VM_OP_return:      return "return";
         case AM_VM_OP_capturecc:   return "capturecc";
         case AM_VM_OP_iftrue:      return "iftrue";

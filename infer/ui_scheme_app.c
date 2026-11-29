@@ -599,10 +599,12 @@ int32_t ui_scheme_app_list_event_handler(Key_Event *key_event, Global_State *glo
 #define MB_ILCACHE_DIR            "data/ilcache"
 #define MB_ILCACHE_MAGIC          "AMILCH01"   // 8 字节
 #define MB_ILCACHE_FORMAT         1u
-#define MB_ILCACHE_ABI            6u   // 手工维护：同步 vendor / 改本地库注册表后 +1（6：(native Music) 新增 PCM 源接口）
+#define MB_ILCACHE_ABI            7u   // 手工维护：同步 vendor / 改本地库注册表后 +1（7：vendor 同步至 Animac 4d03dae——
+                                       //     编译前端三阶段优化 + VALUE/EFFECT 双模式代码生成 + call_dyn/tailcall_dyn(68/69)；
+                                       //     旧缓存的 IL/帧描述符由旧前端产出，升级后统一失效重编）
+                                       // 6 = (native Music) 新增 pcm_open/pcm_write/pcm_play/pcm_stop/pcm_ready/pcm_filled
                                        // 2 = (native Touch) 新增 wheel_available/wheel_enable/wheel
                                        // 5 = 移除 (native Bird)（鸟鸣合成改回 Scheme 侧，播放复用 Music）
-                                       // 6 = (native Music) 新增 pcm_open/pcm_write/pcm_play/pcm_stop/pcm_ready/pcm_filled
                                        // 3 = (native Net) 新增网络本地库（post/get/line/state/...）
 #define MB_ILCACHE_HDR            32u  // 头长度（之后紧接来源清单，再之后是 payload）
 #define MB_ILCACHE_MAX_MODULES    96u
@@ -677,6 +679,10 @@ static uint32_t ilc_abi(void) {
     h ^= (uint32_t)AM_VM_OP_halt;
     h ^= (uint32_t)AM_VM_OP_wind << 8;
     h ^= (uint32_t)AM_VM_OP_dynamicwind_done << 16;
+    // 2026-11 起编译器会发射 call_dyn/tailcall_dyn（68/69，取代 η 临时 λ）；
+    // 把它们并入哨兵：今后再增删指令，即使忘了 bump 手工号也会整体失效。
+    h ^= (uint32_t)AM_VM_OP_call_dyn * 31u;
+    h ^= (uint32_t)AM_VM_OP_tailcall_dyn * 37u;
     return h;
 }
 
