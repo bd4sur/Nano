@@ -1,8 +1,19 @@
-;@id=genetic
-;@title=演化算法四模式
-;@version=2026-11-29
 ;; ============================================================================
-;; 演化算法演示（Genetic Algorithm）—— 灵机应用程序：四种"基因组 → 图像"的编码
+;; 演化算法（Genetic Algorithm）：“基因组 → 图像”的六档编码
+;; —— 《演化算法》合集 app/evolution.scm 的「图像演化」页
+;;
+;; 本文件原本是独立 App（app/genetic.scm）。2026-11-30 与 app/tsp.scm 合并为一个
+;; App《演化算法》（app/evolution.scm）后**降格为库**：
+;;   · 不再自己装定时器、不再刷屏、不再管退出按钮与时间片——节拍/推屏/退出由宿主
+;;     App 负责（与 app/lib/alife_*.scm 被 app/emergence.scm 并入后的分工完全相同）；
+;;   · 对外入口：init / tick / draw / budget / steps / feed_key
+;;     （键盘由宿主统一分发——(Key.take_press) 只能被一方取走；触屏（模式钮、
+;;      「重新演化」按钮）仍由本库自己采样）；
+;;   · 屏幕自适应（≥320×240）：页眉 / 图像 / 按钮带 / 页签栏四条带，128×128 的
+;;     图像按**整数倍** MS 放大块内居中（见"画布与布局"段）；
+;;   · 「退出」按钮归宿主，画在**右上角**；本库的模式钮在它左侧（同一页眉行）；
+;;   · 「重新演化」用通用按钮控件（app/lib/button.scm）画在页签栏之上的按钮带里，
+;;     不再是"一行文字 + 一条隐形热区"。
 ;;
 ;; 右上角切换钮（或 g/G）**循环六档**：16×16 → 32×32 → 64×64 → 三角 → 频域 → 四叉树。
 ;; 前三档是 C 版 ui_genetic.h 的逐格基因（原实现原样保留，三通道各自一个伊甸园）；
@@ -113,11 +124,12 @@
 ;;    C 版是每帧 10 代 × 三通道 + 每帧推屏。
 ;;    顺带实测：绘制本身几乎不占算力——DRAW_EVERY 取 24 / 64 / 128（8 / 3 / 1.5 帧/秒）
 ;;    时 16×16 档都是 ≈290~300 代/秒（VM 才是瓶颈）。取 24 是为了画面够跟手。
-;; ③ **输入采样与计算解耦**：触摸/按键每**代**采样一次（≈10 ms 粒度），而不是每帧一次。
+;; ③ **输入采样与计算解耦**：触摸每**代**采样一次（≈10 ms 粒度），而不是每帧一次。
 ;;    (native Touch) 的边沿是电平采样差分派生的，一拍 >~100 ms 时一次 ~150 ms 的点按
 ;;    会被整段漏掉（见 am_native_Touch.h）；把采样塞进计算循环内部即可彻底避免。
-;;    退出走灵机 App 的统一出口（app/lib/exit.scm：右上角「退出」按钮 + 硬 A/ESC 弹宿主
-;;    全局确认框），而不是 C 版直接切回游戏菜单。字体按需求统一用 12px 抗锯齿。
+;;    键盘不在这里：宿主 App 每拍取一次按下沿并经 feed_key 转发（键沿是锁存的，不会丢）。
+;;    退出走灵机 App 的统一出口（宿主 app/lib/exit.scm：底部页签栏右下的「退出」按钮 +
+;;    硬 A/ESC 弹宿主全局确认框），而不是 C 版直接切回游戏菜单。字体统一用 12px 抗锯齿。
 ;;
 ;; ## 其它
 ;;   · 内联图与 C 版 image_rgb888 逐字节相同（64×64 RGB888，12288 个分量），加载时按
@@ -130,39 +142,54 @@
 ;;     '() 是模块级静态槽 → 空表一律 (cdr (cons 0 '())) 现造；cond 每子句一个表达式。
 ;; ============================================================================
 
+;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Touch / App 本地库。
+;; 注意：本库**不** import exit.scm——退出按钮归宿主 App（页签栏右下角）。
 (native Gfx)
 (native Math)
 (native String)
-(native System)
 (native Touch)
-(native Key)
-(native App)
-(import EX "app/lib/exit.scm")   ; 硬 A/ESC + 右上角按钮 → 宿主全局退出确认框
 (import BTN "app/lib/button.scm") ; 通用按钮控件（右上角模式钮：三种网格 + 三种新编码）
 
-;; ---- 画布与布局 -------------------------------------------------------------
+;; ---- 画布与布局（自适应任意 ≥320×240 的屏幕）--------------------------------
+;; 四条横向带（自上而下）：
+;;   ① 页眉     y 0..HEADER_H      （"图像演化 | 代数:N | e:N"；右上角是宿主画的
+;;                                  「退出」按钮 + 本页的模式钮）
+;;   ② 图像     剩余高度里**按整数倍 MS 放大并居中**的 128×128 图
+;;   ③ 按钮带   y BAND_Y..TAB_Y    （「重新演化」通用按钮，水平居中）
+;;   ④ 页签栏   y TAB_Y..SH        （宿主画）
+;; 图像按整数倍放大是硬要求：格子边界、逐格填充都是整数像素，非整数倍会出现
+;; 宽窄不一的块（蒙版上最显眼）。MS = max(1, floor(min(W/128, 图像可用高/128)))。
 
-(define SW (Gfx.width))                    ; 画布宽（320）
-(define SH (Gfx.height))                   ; 画布高（240）
+;; 本解释器没有 min/max（manual.md），且顶层 define 的初值按书写顺序求值，
+;; 故这两个小工具放在**用到它们的语句之前**（下面"小工具"段不再重复定义）。
+(define mini (lambda (a b) (if (< a b) a b)))
+(define maxi (lambda (a b) (if (> a b) a b)))
 
-(define IMG_W 128)                         ; 合成图边长（与 C 版 64×2 相同）
-;; 三档基因网格（右上角按钮循环切换）：边长 16 / 32 / 64 → 基因数 256 / 1024 / 4096。
+(define SW (Gfx.width))                    ; 画布宽（≥320）
+(define SH (Gfx.height))                   ; 画布高（≥240）
+
+(define IMG_W 128)                         ; 合成图的**逻辑**边长（与 C 版 64×2 相同）
+;; 三档基因网格（模式钮循环切换）：边长 16 / 32 / 64 → 基因数 256 / 1024 / 4096。
 ;; 每格在屏幕上的像素边界由 (build-grid) 算成边界表 bx/by（GRID+1 项），因此不要求整除 128。
 (define grids   '(16 32 64))
 (define GRID 16)                           ; 当前网格边长（由 load-grid 设置）
 (define N 256)                             ; 当前单通道基因数（GRID²）
 (define bx (cdr (cons 0 '())))
 (define by (cdr (cons 0 '())))
-(define OX (Math.floor (/ (- SW IMG_W) 2)))   ; 图像左上角 x（居中）
-(define OY (Math.floor (/ (- SH IMG_W) 2)))   ; 图像左上角 y（居中）
-
 (define HEADER_H 12)                       ; 页眉高（同 C 版 gfx_draw_rectangle(...,12,...)）
-(define FOOT_BAND 24)                      ; 底部"点此重新演化"热区（同 ui_app.c 的 STATE_GENETIC）
+(define TAB_H 18)                          ; 宿主 app/evolution.scm 页签栏高度（两边必须一致）
+(define TAB_Y (- SH TAB_H))
+(define BAND_H 26)                         ; 页签栏之上的按钮带（16px 按钮 + 上下各 5px）
+(define BAND_Y (- TAB_Y BAND_H))
+(define IMG_AREA_H (- BAND_Y HEADER_H))    ; 图像可用高
+(define MS (maxi 1 (Math.floor (mini (/ SW IMG_W) (/ IMG_AREA_H IMG_W)))))
+(define IMG_PX (* IMG_W MS))               ; 图像实际像素边长（= 128×MS）
+(define OX (Math.floor (/ (- SW IMG_PX) 2)))                 ; 图像左上角 x（居中）
+(define OY (+ HEADER_H (Math.floor (/ (- IMG_AREA_H IMG_PX) 2))))  ; y（块内居中）
 
 ;; ---- 计算/绘制节拍（见头部 ②③）--------------------------------------------
 
-(define TIMESLICE 1250000)                 ; 本 App 的解释器时间片上限（默认 312500 的 4 倍）
-(define TICK_MS 16)                        ; 定时器间隔；实际节拍由"一拍算 BATCH 代"决定
+(define budget 1250000)                    ; 本页需要的单帧时间片（宿主的 (App.set_timeslice budget) 取它）
 (define BATCH 6)                           ; 每拍推进的完整代数（逐格档 = 三通道各一代）
 (define DRAW_EVERY 24)                     ; 每多少代画一帧（逐格档 24、新编码档 8，见 load-*）
 (define STAT_EVERY 1000)                   ; 每多少代打一行诊断（GENETIC stat ...）
@@ -238,8 +265,7 @@
 (define out-total 0.0)                     ; 求值输出：适应度总和
 (define out-best 0)                        ; 求值输出：最优个体下标
 (define out-max 0.0)                       ; 求值输出：最优适应度
-(define tick-timer 0)
-(define down-x 0) (define down-y 0)        ; 本次点按的按下位置（松手时判定热区）
+(define dirty 1)                           ; 画面脏标记（见 take_dirty）
 
 ;; 当前重构分辨率（逐格档 = GRID；三角 32 / 频域 16 / 四叉树 64）与像素边界表 bx/by
 (define RES 16)
@@ -264,6 +290,9 @@
 
 ;; 右上角的模式切换钮（几何在启动块里设；样式与「退出」钮同一套深色系）
 (define gbtn (BTN.new))
+;; 按钮带里的「重新演化」（通用按钮控件；几何见启动块）
+(define rbtn (BTN.new))
+(define RBTN_W 72)                         ; 按钮宽（4 个全角字 48px + 两侧内边距）
 
 ;; ---- 随机数 ---------------------------------------------------------------
 ;; (Math.random) 返回 [0,1) 且由宿主按时间播种，够用且无需自造 LCG。
@@ -271,10 +300,8 @@
 
 (define rnd-int (lambda (n) (Math.floor (* n (Math.random)))))
 
-;; ---- 小工具（本解释器没有 min/max/let/list/append）----------------------------
+;; ---- 小工具（本解释器没有 let/list/append；min/max 已在布局段定义）------------
 
-(define mini (lambda (a b) (if (< a b) a b)))
-(define maxi (lambda (a b) (if (> a b) a b)))
 (define clampf (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
 ;; 整表拷贝：cons/cdr 是 C 侧 memcpy，两条 VM 指令就完成一次拷贝（各 App 通用手法）
 (define copy-list (lambda (l) (cdr (cons 0 l))))
@@ -1373,12 +1400,12 @@
     (define gy 0) (define gx 0) (define k 0)
     (define x0 0) (define x1 0) (define y0 0) (define y1 0)
     (while (< gy RES) {
-      (set! y0 (+ OY (get_item by gy)))
-      (set! y1 (+ OY (get_item by (+ gy 1))))
+      (set! y0 (+ OY (* MS (get_item by gy))))
+      (set! y1 (+ OY (* MS (get_item by (+ gy 1)))))
       (set! gx 0)
       (while (< gx RES) {
-        (set! x0 (+ OX (get_item bx gx)))
-        (set! x1 (+ OX (get_item bx (+ gx 1))))
+        (set! x0 (+ OX (* MS (get_item bx gx))))
+        (set! x1 (+ OX (* MS (get_item bx (+ gx 1)))))
         (set! k (+ (* gy RES) gx))
         (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
                        (get_item buf-r k) (get_item buf-g k) (get_item buf-b k))
@@ -1418,12 +1445,12 @@
     (define k 0)
     (define x0 0) (define x1 0) (define y0 0) (define y1 0)
     (while (< gy RES) {
-      (set! y0 (+ OY (get_item by gy)))
-      (set! y1 (+ OY (get_item by (+ gy 1))))
+      (set! y0 (+ OY (* MS (get_item by gy))))
+      (set! y1 (+ OY (* MS (get_item by (+ gy 1)))))
       (set! gx 0)
       (while (< gx RES) {
-        (set! x0 (+ OX (get_item bx gx)))
-        (set! x1 (+ OX (get_item bx (+ gx 1))))
+        (set! x0 (+ OX (* MS (get_item bx gx))))
+        (set! x1 (+ OX (* MS (get_item bx (+ gx 1)))))
         (set! k (+ (* gy RES) gx))
         (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
                        (get_item gr k) (get_item gg k) (get_item gb k))
@@ -1440,14 +1467,26 @@
     (Gfx.clear)
     (if (== KIND 0) (draw-image) (draw-genome))   ; 逐格档画三通道精英；新编码画缓冲
     (Gfx.fill_rect 0 0 SW HEADER_H 39 39 39)
-    (Gfx.draw_text (String.concat "演化算法 | 代数:" (String.concat (String.atom_to_string gen)
+    (Gfx.draw_text (String.concat "图像演化 | 代数:" (String.concat (String.atom_to_string gen)
                     (String.concat " | e:" (String.atom_to_string (Math.round (err-best))))))
                    0 0 255 255 255)
-    (Gfx.draw_text_centered 1 "点此重新演化" (Math.floor (/ SW 2)) (- SH 12) 255 255 255 1)
-    (EX.draw_button)
-    (BTN.draw_state gbtn (BTN.armed gbtn))   ; 右上角模式钮（16×16/32×32/64×64/三角/频域/四叉树）
-    (Gfx.refresh)
+    (BTN.draw_state rbtn (BTN.armed rbtn))   ; 按钮带里的「重新演化」（通用按钮控件）
+    (BTN.draw_state gbtn (BTN.armed gbtn))   ; 页眉右上角的模式钮（16×16/32×32/64×64/三角/频域/四叉树）
+    (set! dirty 1)                       ; 告诉宿主"画面变了，需要重画页签栏 + 推屏"
   }))
+
+;; 只重绘（切页回来 / 模态框关闭后的补帧）；推屏由宿主 App 统一做
+(define draw
+  (lambda () (draw-frame)))
+
+;; 本拍是否画过（读后清零）。宿主据此决定要不要重画页签栏并推屏：本页按代数节流绘制
+;; （每 DRAW_EVERY 代一帧），故大多数拍返回 0——这样页数虽只有十几帧/秒，画面不会每帧
+;; 白推一次；与 evo_tsp.scm 的同名入口同一契约（那边每拍都画，恒为 1）。
+(define take_dirty
+  (lambda () {
+    (define d dirty)
+    (set! dirty 0)
+    d}))
 
 ;; ---- 装载：逐格档（16/32/64）→ 参考向量 / 种群 / 算子参数 --------------------
 ;; 说明：各档各自独立演化，**切过去就是重新撒种**（不保留上一次的进度），与"重新演化"同义；
@@ -1580,26 +1619,24 @@
     (draw-frame)
   }))
 
-(define handle-keys
-  (lambda () {
-    (define k 0)
-    (set! k (Key.take_press))
-    (while (not (== k 0)) {
-      (if (or (== k 13) (== k 100) (== k 68)) (restart) #f)
-      (if (or (== k 103) (== k 71)) (cycle-mode) #f)   ; g/G：切换模式（六档循环）
-      (set! k (Key.take_press)) })
+;; 键盘：宿主 App 把本拍未消费的按下沿逐个转发进来（见 app/evolution.scm 的 read_key；
+;; (Key.take_press) 是"取走即清零"的锁存，只能由一方消费）。
+;;   13 / 100 / 68 = Enter / d / D → 重新演化（同 C 版 NANO_KEY_enter 与"D 重新演化"）
+;;   103 / 71      = g / G         → 模式钮六档循环
+(define feed_key
+  (lambda (k) {
+    (if (or (== k 13) (or (== k 100) (== k 68))) (restart) #f)
+    (if (or (== k 103) (or (== k 71))) (cycle-mode) #f)
   }))
 
-;; 点按热区：按下记起点、松手时判定（与 C 版"松手沿 + touch_down_y"同一口径，
-;; 手指滑出条带即取消）。落在右上角「退出」按钮内的一下手势已被 (EX.check) 吞掉。
-(define handle-touch
+;; 「重新演化」按钮：用通用按钮控件（app/lib/button.scm）——它自己做"电平 → 边沿"
+;; 判定、自己吞掉按下/松开沿、自己维护按下高亮，并把"按下落在按钮内、又在按钮内松开"
+;; 作为一次点按返回 #t（按住后划出按钮即取消，与其它 App 的按钮同一口径）。
+;; 比原来的"文字 + 一条 22px 热区"好在：有可见边界与按下反馈；且不再需要
+;; press-seen 那层兜底——控件只认自己吞过的那一手，别人的松开沿与它无关。
+(define handle-button
   (lambda () {
-    (if (Touch.take_press)
-        { (set! down-x (Touch.x)) (set! down-y (Touch.y)) }
-        #f)
-    (if (Touch.take_release)
-        (if (>= down-y (- SH FOOT_BAND)) (restart) #f)
-        #f)
+    (if (BTN.track rbtn) (restart) #f)
   }))
 
 ;; ---- 一代：逐格档 = 三通道各一代；新编码档 = 联合种群的一代 ----------------
@@ -1628,26 +1665,28 @@
   }))
 
 ;; ---- 每一拍：连续算 BATCH 代，输入每代采样，绘制按代数节流 --------------------
-;; 顺序（每代）：退出检查（硬 A/ESC + 右上角按钮）→ 键 → 触摸 → 一代（逐格档 = 三通道各
-;; 一代；新编码档 = 联合种群的一代）；
-;; 拍尾若距上次绘制已过 DRAW_EVERY 代，则整屏重绘 + 推屏。
-;; 为什么输入塞在代循环里：一拍要算 BATCH 代（数十 ms），触摸边沿靠电平差分派生，
+;; 顺序（每代）：模式钮 → 「重新演化」按钮 → 一代（逐格档 = 三通道各一代；新编码档 =
+;; 联合种群的一代）；拍尾若距上次绘制已过 DRAW_EVERY 代，则整屏重绘（推屏由宿主做）。
+;; 退出检查（(EX.check)）与键盘不在这里：宿主每拍各做一次（键盘经 feed_key 转发）。
+;; 为什么触屏采样塞在代循环里：一拍要算 BATCH 代（数十 ms），触摸边沿靠电平差分派生，
 ;; 采样粒度必须远小于一次点按（~150 ms）——每代一次（≈10 ms）就完全够了。
 
 (define tick
   (lambda () {
     (define i 0)
     (while (< i BATCH) {
-      (EX.check)
       (handle-mode)
-      (handle-keys)
-      (handle-touch)
+      (handle-button)
       (step-one)
       (set! i (+ i 1)) })
     (if (>= (- gen draw-gen) DRAW_EVERY)
         { (draw-frame) (set! draw-gen gen) }
         #f)
   }))
+
+;; 已推进的代数（宿主切页时打诊断行，e2e 据此断言"切页不重置状态"）
+(define steps
+  (lambda () gen))
 
 ;; ---- 内联参考图 -------------------------------------------------------------
 ;; 与 infer/ui_genetic.h 的 image_rgb888 逐字节相同的 64×64 RGB888 数据（每行 24 个
@@ -2167,25 +2206,37 @@
   137 246 128 137 246 128 137 246 128 137 246 128 137 246 128 137 246 128 137 246 128 137 246 128
 ))
 
-;; ---- 启动 ------------------------------------------------------------------
-;; ① 降采样参考图、随机撒种三个伊甸园（并做首次完整求值，给精英缓存一个初始值）；
-;; ② 登记"留下/恢复"后的重绘函数；
-;; ③ 画首屏 → 时间片提到上限 → 装上 16ms 定时器（实际节拍 = BATCH 代的耗时）。
-(EX.install_with draw-frame)
+;; ---- 启动（由宿主 App 调一次）-----------------------------------------------
+;; ① 模式切换钮的几何与样式（**页眉内**右上角，x=212..264：宿主把「退出」按钮画在
+;;    底部页签栏的右下角 x=270..316，两者不再抢右上角那 108px）；
+;; ② 降采样参考图、随机撒种三个伊甸园（并做首次完整求值，给精英缓存一个初始值）；
+;; ③ 画首屏。时间片（budget）与定时器都归宿主 App（app/evolution.scm）。
+(define init
+  (lambda () {
+    (BTN.set_font gbtn 1)
+    (BTN.set_text_color gbtn 225 228 235)
+    (BTN.set_bg gbtn 60 62 74)
+    (BTN.set_active_bg gbtn 116 172 226)
+    (BTN.set_border gbtn 120 124 140)
+    (BTN.set_radius gbtn 4)
+    (BTN.set_pos gbtn (- SW 108) 2)         ; 页眉右上角、宿主「退出」钮左侧（320 屏 = 212）
+    (BTN.set_size gbtn 52 16)
+    (BTN.set_label gbtn "16×16")
+    ;; 「重新演化」钮：按钮带里水平居中
+    (BTN.set_font rbtn 1)
+    (BTN.set_text_color rbtn 225 228 235)
+    (BTN.set_bg rbtn 60 62 74)
+    (BTN.set_active_bg rbtn 116 172 226)
+    (BTN.set_border rbtn 120 124 140)
+    (BTN.set_radius rbtn 4)
+    (BTN.set_pos rbtn (Math.floor (/ (- SW RBTN_W) 2))
+                    (+ BAND_Y (Math.floor (/ (- BAND_H 16) 2))))
+    (BTN.set_size rbtn RBTN_W 16)
+    (BTN.set_label rbtn "重新演化")
+    (load-mode 0)                           ; 建参考向量/种群/边界表 → 画首屏（16×16 档）
+  }))
 
-;; 模式切换钮的几何与样式（右上角，紧挨着「退出」钮左侧；标签随模式变，
-;; 退出钮 46 宽占 x=270..316，本钮 52 宽占 x=212..264，中间留 6px）
-(BTN.set_font gbtn 1)
-(BTN.set_text_color gbtn 225 228 235)
-(BTN.set_bg gbtn 60 62 74)
-(BTN.set_active_bg gbtn 116 172 226)
-(BTN.set_border gbtn 120 124 140)
-(BTN.set_radius gbtn 4)
-(BTN.set_pos gbtn (- SW 108) 2)         ; 320-108 = 212
-(BTN.set_size gbtn 52 16)
-(BTN.set_label gbtn "16×16")
-
-(load-mode 0)                           ; 建参考向量/种群/边界表 → 画首屏（16×16 档）
-
-(App.set_timeslice TIMESLICE)
-(set! tick-timer (System.set_interval TICK_MS tick))
+;; ---- 本库作为库被 import 时**不做任何事**（不装定时器、不刷屏、不初始化）------
+;;   旧版独立 App 在这一行的位置是 (EX.install_with draw-frame) / 一串 BTN.set_* /
+;;   (load-mode 0) / (App.set_timeslice TIMESLICE) / (set! _timer (System.set_interval ...))。
+;;   现在这些职责全归宿主 app/evolution.scm。

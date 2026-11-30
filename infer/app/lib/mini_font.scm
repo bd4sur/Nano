@@ -45,6 +45,8 @@
 ;;   (MF.draw_centered "123" 160 100 200 200 200); 以 (160,100) 为**中心**
 ;;   (MF.draw_right "34" 316 224 255 255 255)    ; 右对齐到 x=316
 ;;   (MF.width "PEK")  (MF.height)               ; 排版度量（墨迹宽 / 行高）
+;;   (MF.draw_s "PEK" 120 64 255 255 255 2)      ; **整数倍放大**（每像素画成 s×s）
+;;   (MF.width_s "PEK" 2)                        ; 放大后的墨迹宽
 ;; ============================================================================
 
 (native Gfx)
@@ -263,3 +265,59 @@
 (define draw_right
   (lambda (str rx y r g b)
     (draw str (- rx (width str)) y r g b)))
+
+;; ---- 整数倍放大（大屏用）----------------------------------------------------
+;; 小屏（320×240）上 3×5 已经够小；屏幕更大时若仍按 3×5 画，标签会缩成"针尖"。
+;; 于是给一个**整数倍**绘制：字模里每个点亮像素画成 s×s 的方块（s=1 退化为
+;; Gfx.draw_point，与 (MF.draw) 完全等价）。几何全部乘 s，字形比例不变。
+;; 为什么不做任意缩放：大屏适配要求"取整放大"（见 app/evolution.scm 的说明）——
+;; 整数倍不会产生半像素、不会让 3×5 的字形糊成一团。
+
+(define draw_char_s
+  (lambda (code x y r g b s) {
+    (define idx (glyph_index code))
+    (define gi (if (< idx 0) 36 idx))
+    (define pi (get_item pixmaps gi))
+    (define n (length pi))
+    (define k 0)
+    (while (< k n) {
+      (if (== s 1)
+          (Gfx.draw_point (+ x (get_item pi k)) (+ y (get_item pi (+ k 1))) r g b)
+          (Gfx.fill_rect (+ x (* s (get_item pi k))) (+ y (* s (get_item pi (+ k 1))))
+                         s s r g b))
+      (set! k (+ k 2))
+    })
+    (* s (get_item advances gi))
+  }))
+
+;; (MF.draw_s str x y r g b s) : Number —— 同 (MF.draw)，但整行按 s 倍放大
+;; （左上角对齐；\n 换行时 y 前进 s×(height+1)）。返回 s 倍的总推进宽度。
+(define draw_s
+  (lambda (str x y r g b s) {
+    (define n (String.length str))
+    (define i 0)
+    (define code 0)
+    (define px x)
+    (define py y)
+    (define adv 0)
+    (define total 0)
+    (while (< i n) {
+      (set! code (String.charCodeAt i str))
+      (if (== code 10)
+          {
+            (set! px x)
+            (set! py (+ py (* s (+ line_h 1))))
+          }
+          {
+            (set! adv (draw_char_s code px py r g b s))
+            (set! px (+ px adv))
+            (set! total (+ total adv))
+          })
+      (set! i (+ i 1))
+    })
+    total
+  }))
+
+;; (MF.width_s str s) : Number —— 放大 s 倍后的墨迹宽度
+(define width_s
+  (lambda (str s) (* s (width str))))

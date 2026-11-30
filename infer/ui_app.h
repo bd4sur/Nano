@@ -21,7 +21,8 @@ extern "C" {
 #define STATE_ASR_RUNNING       (21)
 #define STATE_GENETIC           (23)
 // 编号 24 已退役：原 C 版旅行商问题（STATE_GENETIC_TSP / ui_tsp.h）已移除，TSP 仅保留
-// Scheme 实现（app/tsp.scm，经“灵机应用程序”入口启动）。保留编号空缺避免冲突。
+// Scheme 实现（现为 app/evolution.scm《演化算法》的「旅行商」页，经“灵机应用程序”入口
+// 启动）。保留编号空缺避免冲突。
 #define STATE_README            (25)
 // 编号 26 已退役：原 C 版 Bad Apple（STATE_BADAPPLE）已移除，Bad Apple 仅保留
 // Scheme 实现（app/badapple.scm，经“灵机应用程序”入口启动）。保留编号空缺避免冲突。

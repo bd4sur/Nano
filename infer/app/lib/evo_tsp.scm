@@ -1,8 +1,22 @@
-;@id=tsp
-;@title=旅行商问题
-;@version=2026-11-17
 ;; ============================================================================
-;; 遗传算法求解旅行商问题（TSP）—— Nano「灵机应用程序」Scheme App
+;; 遗传算法求解旅行商问题（TSP）—— 《演化算法》合集 app/evolution.scm 的「旅行商」页
+;;
+;; 本文件原本是独立 App（app/tsp.scm）。2026-11-30 与 app/genetic.scm 合并成一个
+;; App《演化算法》（app/evolution.scm）后**降格为库**：
+;;   · 不再自己装定时器、不再刷屏、不再管退出按钮与时间片——节拍/推屏/退出由宿主
+;;     App 负责（与 app/lib/alife_*.scm 被 app/emergence.scm 并入后的分工完全相同）；
+;;   · 对外只有这些入口：
+;;       init      —— 一次性初始化（投影/代价矩阵/种群/首帧）
+;;       tick      —— 推进一拍（演化一代 + 整屏重绘）；内部可能被抢占拆到多帧
+;;       draw      —— 只重绘整屏、不改状态（切页回来/模态框关闭后补帧）
+;;       budget    —— 本页需要的单帧时间片（宿主切到本页时 (App.set_timeslice budget)）
+;;       steps     —— 已演化代数（宿主切页时打诊断行）
+;;       feed_key  —— 收到一个按下沿的键码（键盘由宿主 App 统一分发；只认 Enter）
+;;   触屏不由宿主导流：本库自己在 tick 里取触点（宿主只吞掉落在页签栏里的那一下），
+;;   因为"点地图 = 重新撒种"本来就是本页的语义。
+;;
+;; 版面（320×240）：整体上移一点以让出底部 18px 页签栏（宿主画页签 + 「退出」按钮，
+;; TAB_H=18，见下方常量）。除此之外画面布局与原独立 App 逐像素同构。
 ;;
 ;; 历史参考：原本另有一份 C 版实现（infer/ui_tsp.h + 状态机 STATE_GENETIC_TSP，已
 ;; 于 2026-11-27 彻底退场，只留 git 历史）。本文件现在就是 TSP 的**唯一实现**：同一套
@@ -13,8 +27,8 @@
 ;;   · 顶栏        y 0..13   深灰底 (39,39,39) + 12px 抗锯齿白字
 ;;   · 地图        y 14..209 经纬度线性投影（lon 85..130、lat 18..48，左右各留 6px）
 ;;   · 曲线        y 216..237 深灰底 (20,20,20) + 绿色折线（最近 300 代最优距离）
-;;   城市点 红实心圆 r=2；城市名 3×5 超小字体（app/lib/mini_font.scm）；
-;;   回路 抗锯齿蓝线（用浮点屏幕坐标，避免整数截断产生的纯水平/垂直段）。
+;;   城市点 青色实心圆 r=2；城市名 3×5 超小字体（app/lib/mini_font.scm）；
+;;   回路 抗锯齿**黄**线（用浮点屏幕坐标，避免整数截断产生的纯水平/垂直段）。
 ;;
 ;; 超小字体为什么要单独成库：C 版用 graphics.c 的 gfx_draw_textline_mini（3×5
 ;; 位图字模）画 34 个城市三字码与曲线读数。Scheme 侧把同一套字模封装成
@@ -85,10 +99,10 @@
 ;;      变异概率同时按"每代变异个体数"折算（500×0.01 ≈ 5 → 100×0.05 = 5）。
 ;;
 ;; 交互：
-;;   · 演化自动进行（每帧一代）；每帧整屏重绘 + 推屏；
+;;   · 演化自动进行（每帧一代）；每帧整屏重绘（推屏由宿主 App 做）；
 ;;   · **点地图**（或实体键盘 Enter）重新撒种、从第 0 代重新演化 —— 对应 C 版的
-;;     D/Enter 键；画面左下角有 "TAP=NEW" 提示；
-;;   · 右上角「退出」（app/lib/exit.scm）+ 硬 A/ESC → 宿主全局退出确认框。
+;;     D/Enter 键；地图左下角有 "TAP=NEW" 提示；
+;;   · 右上角「退出」按钮与硬 A/ESC 归宿主 App（app/evolution.scm 的 (EX.check)）。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术恒二参数（多元乘法会被编译器吃掉左值）；
 ;;   无 let/list/map/apply；cond 每子句单个表达式；while 循环体不是独立词法区域
@@ -96,14 +110,14 @@
 ;;   native 绘图过程是语句型（弹参后压 1 个 #undefined，语句位置由编译器弹出）。
 ;; ============================================================================
 
+;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Touch / App 本地库。
+;; 注意：本库**不** import exit.scm——退出按钮归宿主 App（页签栏右下角）；
+;; 键盘也由宿主统一分发（(Key.take_press) 只能被一方取走，见 evolution.scm）。
 (native Gfx)
 (native Math)
 (native String)
-(native System)
 (native Touch)
-(native Key)
 (native App)
-(import EX "app/lib/exit.scm")        ; 硬 A/ESC / 右上角按钮 → 全局退出确认框
 (import MF "app/lib/mini_font.scm")   ; 3×5 超小字体（城市三字码、曲线读数）
 
 ;; ---- 城市数据：34 个中国主要城市（经度 纬度，与 C 版 tsp_map 逐项一致） -----
@@ -142,14 +156,43 @@
 (define HIST    300)   ; 距离曲线保留的代数（C 版 TSP_HISTORY_SIZE）
 (define POP (if (String.equals (App.platform) "m5esp") 60 100))
 
-;; ---- 画面布局（与 C 版常量一致） -------------------------------------------
+;; ---- 画面布局（自适应任意 ≥320×240 的屏幕；底部让出 TAB_H 给宿主页签栏）------
+;; 三条横向带（自上而下）：
+;;   ① 顶栏       y 0..HDR_H        （距离/代数读数；「退出」按钮由宿主画在右上角）
+;;   ② 地图       剩余高度里**按整数倍 MS 放大并居中**的一块（见下）
+;;   ③ 距离曲线   y CURVE_TOP..(SH-TAB_H)
+;; 地图的**逻辑尺寸**与 C 版/原 App 一致：320×178（经度 85..130、纬度 18..48 线性
+;; 投影到这块画布上）。屏幕更大时整块按整数倍放大（MS=max(1, floor(min(W/320,
+;; 可用高/178)))）并居中——整数倍是硬要求：城市点半径、线宽、标签字号都要跟着
+;; 取整，非整数倍会把 3×5 的标注糊成半透明噪点。
+;; TAB_H：宿主 app/evolution.scm 底部页签栏的高度（18，两边必须一致）。
+
+;; 本解释器没有 min/max（manual.md），且顶层 define 的初值按书写顺序求值，
+;; 故这两个小工具放在**用到它们的语句之前**。
+(define mini (lambda (a b) (if (< a b) a b)))
+(define maxi (lambda (a b) (if (> a b) a b)))
 
 (define SW (Gfx.width))
+(define SH (Gfx.height))
 (define HDR_H 14)
-(define MAP_TOP 14.0)
-(define MAP_BOTTOM 210.0)
-(define CURVE_TOP 216)
+(define TAB_H 18)
 (define CURVE_H 22)
+(define CURVE_TOP (- (- SH TAB_H) CURVE_H))
+(define MAP_LW 320.0)        ; 地图逻辑宽（C 版 tsp_map 的 320）
+(define MAP_LH 178.0)        ; 地图逻辑高（C 版 14..192 的 178）
+(define MAP_AREA_H (- CURVE_TOP HDR_H))
+(define MS (maxi 1 (Math.floor (mini (/ SW MAP_LW) (/ MAP_AREA_H MAP_LH)))))
+(define MW (Math.floor (* MAP_LW MS)))      ; 地图实际像素宽（= 320×MS）
+(define MH (Math.floor (* MAP_LH MS)))      ; 地图实际像素高（= 178×MS）
+(define MX (Math.floor (/ (- SW MW) 2)))    ; 地图左上角（水平居中）
+(define MY (+ HDR_H (Math.floor (/ (- MAP_AREA_H MH) 2))))  ; 垂直居中
+(define MR (maxi 1 (* 2 MS)))               ; 城市点半径（原 2px × MS）
+(define MWID (* 1.0 MS))                    ; 回路线宽（浮点：draw_line_aa 的 width）
+
+;; 本页需要的单帧时间片（宿主切到本页时调 (App.set_timeslice budget)）。
+;; 一拍 = 一代（演化 ≈2ms + 整屏绘制 ≈1ms + 输入检查 ≈1ms）；取 300000 仍有数倍
+;; 余量，宿主把该值夹在默认值（312500）的 1/10 ~ 4 倍之间。
+(define budget 300000)
 
 ;; ---- 状态 ------------------------------------------------------------------
 ;; 种群是"个体列表的列表"：个体 = 长度 N 的基因列表。要点：
@@ -226,7 +269,9 @@
 
 ;; ---- 初始化：屏幕投影 / 代价矩阵 -------------------------------------------
 
-;; 经纬度 → 屏幕坐标（与 C 版 tsp_lonlat_to_screen_f 同一投影）
+;; 经纬度 → 屏幕坐标（与 C 版 tsp_lonlat_to_screen_f 同一投影，只是多乘一次 MS）
+;; 先算**逻辑坐标**（0..319 × 0..177，与原 App 逐像素同构），再乘整数倍 MS 并加上
+;; 地图原点 (MX,MY)。左右各留 6px、上不留下边留 1px 的钳位同样按逻辑坐标做。
 (define init-screen
   (lambda () {
     (define i 0)
@@ -239,14 +284,14 @@
     (while (< i N) {
       (set! lon (get_item city-ll (* i 2)))
       (set! lat (get_item city-ll (+ (* i 2) 1)))
-      (set! px (+ 6.0 (/ (* (- lon 85.0) (- SW 12)) 45.0)))
-      (set! py (+ MAP_TOP (/ (* (- 48.0 lat) (- MAP_BOTTOM MAP_TOP)) 30.0)))
+      (set! px (+ 6.0 (/ (* (- lon 85.0) (- MAP_LW 12.0)) 45.0)))
+      (set! py (/ (* (- 48.0 lat) MAP_LH) 30.0))
       (if (< px 0.0) (set! px 0.0) #f)
-      (if (> px (- SW 7.0)) (set! px (- SW 7.0)) #f)
-      (if (< py MAP_TOP) (set! py MAP_TOP) #f)
-      (if (> py (- MAP_BOTTOM 1.0)) (set! py (- MAP_BOTTOM 1.0)) #f)
-      (push cx px)
-      (push cy py)
+      (if (> px (- MAP_LW 7.0)) (set! px (- MAP_LW 7.0)) #f)
+      (if (< py 0.0) (set! py 0.0) #f)
+      (if (> py (- MAP_LH 1.0)) (set! py (- MAP_LH 1.0)) #f)
+      (push cx (+ MX (Math.floor (* px MS))))
+      (push cy (+ MY (Math.floor (* py MS))))
       (set! i (+ i 1))
     })
   }))
@@ -591,7 +636,8 @@
       2 1 255 255 255)
   }))
 
-;; 地图：城市点（红）→ 城市名（超小字体）→ 最优回路（抗锯齿蓝线，加色模式）
+;; 地图：城市点（青 0,255,255）→ 城市名（超小字体）→ 最优回路（抗锯齿黄线
+;; 255,255,0，加色模式：黑底上即纯黄；压过青点时相加成白色高光）
 ;; 绘制顺序与 C 版一致：路径画在标签之上。
 ;; **画的是哪个个体**：与 C 版一致——上一代评估得到的 best-id 去索引**新一代**
 ;; 种群（该槽位是轮盘赌子代）。因此回路每帧都在小幅变化（"瞬时个体"），
@@ -602,15 +648,17 @@
     (define i 0)
     (define a 0)
     (define c 0)
+    ;; 城市点半径 2px × MS（原 2px）；标签偏移 3px × MS；回路线宽 1.0 × MS
     (while (< i N) {
-      (Gfx.fill_circle (get_item cx i) (get_item cy i) 2 255 0 0)
+      (Gfx.fill_circle (get_item cx i) (get_item cy i) MR 0 255 255)
       (set! i (+ i 1))
     })
     (set! i 0)
     (while (< i N) {
-      ;; 半透明白（C 版 mode=127）→ 黑底上等价于中灰；用超小字体库绘制
-      (MF.draw (get_item city-name i)
-               (+ (get_item cx i) 3) (+ (get_item cy i) 3) 127 127 127)
+      ;; 半透明白（C 版 mode=127）→ 黑底上等价于中灰；用超小字体库绘制（按 MS 放大）
+      (MF.draw_s (get_item city-name i)
+                 (+ (get_item cx i) (* 3 MS)) (+ (get_item cy i) (* 3 MS))
+                 127 127 127 MS)
       (set! i (+ i 1))
     })
     (set! i 1)
@@ -618,15 +666,15 @@
       (set! a (get_item ind (- i 1)))
       (set! c (get_item ind i))
       (Gfx.draw_line_aa (get_item cx a) (get_item cy a)
-                        (get_item cx c) (get_item cy c) 1.0 0 0 255)
+                        (get_item cx c) (get_item cy c) MWID 255 255 0)
       (set! i (+ i 1))
     })
     (set! a (get_item ind (- N 1)))
     (set! c (get_item ind 0))
     (Gfx.draw_line_aa (get_item cx a) (get_item cy a)
-                      (get_item cx c) (get_item cy c) 1.0 0 0 255)
-    ;; 左下角操作提示（地图西南角没有城市，正好空着）
-    (MF.draw "TAP=NEW" 6 196 96 96 96)
+                      (get_item cx c) (get_item cy c) MWID 255 255 0)
+    ;; 左下角操作提示（地图西南角没有城市，正好空着；贴着地图块左下角）
+    (MF.draw_s "TAP=NEW" (+ MX (* 6 MS)) (+ MY (- MH (* 12 MS))) 96 96 96 MS)
   }))
 
 ;; 距离曲线：最近 HIST 代的最优路径长度（绿折线）+ 当前值（超小字体白字）
@@ -690,30 +738,42 @@
     (draw-header)
     (draw-map)
     (draw-curve)
+    (set! dirty 1)          ; 告诉宿主"画面变了，需要重画页签栏 + 推屏"
   }))
+
+;; 本拍是否画过（读后清零）。宿主据此决定要不要重画页签栏并推屏——本页每拍都画，
+;; 所以恒为 1；与 evo_genetic.scm 的同名入口同一契约（那边是每 DRAW_EVERY 代才置 1）。
+(define take_dirty
+  (lambda () {
+    (define d dirty)
+    (set! dirty 0)
+    d}))
 
 ;; ============================================================================
 ;; 交互与主循环
 ;; ============================================================================
 
-;; 是否有"重新演化"请求：实体键盘 Enter，或点在地图区（触屏）。
-;; 必须在 (EX.check) 之后调用——落在右上角「退出」按钮上的那一次按下/松开
-;; 已被 exit.scm 吞掉，不会误触发重开。
+;; 是否有"重新演化"请求：实体键盘 Enter（由宿主 App 经 feed_key 转发，见文件末尾
+;; 的 restart-req 标志），或点在地图块里（触屏，本库自己采样）。命中范围就是地图的
+;; 实际矩形（居中后左右可能留黑边：那部分不算）。
+;; 落在页签栏/「退出」按钮上的那一次按下/松开已被宿主吞掉，不会误触发重开。
 (define restart-requested
   (lambda () {
     (define hit 0)
-    (define k 0)
-    (set! k (Key.take_press))
-    (while (not (== k 0)) {
-      (if (== k 13) (set! hit 1) #f)   ; NANO_KEY_enter
-      (set! k (Key.take_press))
-    })
+    (define tx 0)
+    (define ty 0)
+    (if (== restart-req 1) { (set! restart-req 0) (set! hit 1) } #f)
     (if (Touch.is_available)
         {
           (if (Touch.take_press)
-              (if (and (>= (Touch.y) MAP_TOP) (< (Touch.y) MAP_BOTTOM))
-                  (set! hit 1)
-                  #f)
+              {
+                (set! tx (Touch.x))
+                (set! ty (Touch.y))
+                (if (and (and (>= tx MX) (< tx (+ MX MW)))
+                         (and (>= ty MY) (< ty (+ MY MH))))
+                    (set! hit 1)
+                    #f)
+              }
               #f)
           (Touch.take_release)
         }
@@ -721,52 +781,57 @@
     hit
   }))
 
-;; 每帧一拍：退出检查 → 重开（如请求）→ **演化一代** → 整屏重绘 → 推屏。
-;; 推屏时机由本程序控制（宿主不主动推屏）：算与画同一拍，画面每帧刷新。
+;; 每拍一步：重开（如请求）→ **演化一代** → 整屏重绘。
+;; 推屏与时间片由宿主 App 负责（宿主每拍画完页签栏后 (Gfx.refresh)）。
 ;;
 ;; **一拍只演一代**（与 C 版 ui_app_tsp_refresh 的逐帧节奏一致）：宿主每轮事件
 ;; 循环只触发一个定时器回调 = 每帧一拍，于是"代"与"帧"一一对应（60Hz 屏 =
 ;; 60 代/秒），画面呈现的永远是**这一代的瞬时状态**，不会因一拍跑多代而跳过
-;; 中间状态。单拍成本实测 ≈4ms（3~5ms：演化 ≈2ms + 整屏绘制 ≈1ms + 推屏/输入
-;; 检查 ≈1ms），60Hz/120Hz 帧预算内都留足余量（见文件头第 6 条）。
+;; 中间状态。单拍成本实测 ≈4ms（3~5ms：演化 ≈2ms + 整屏绘制 ≈1ms + 输入检查
+;; ≈1ms），60Hz/120Hz 帧预算内都留足余量（见文件头第 6 条）。
 (define tick
   (lambda () {
-    (EX.check)
-    (if (== (restart-requested) 1) (reset) #f)
+    ;; 退出按钮/返回请求由宿主 App 每拍 (EX.check)；本库不碰
+    (if (== (restart-requested) 1)
+        { (display "TSP restart") (newline)   ; 诊断行（e2e 断言"点地图/Enter 重开"生效）
+          (reset) }
+        #f)
     (evolve)
     (draw)
-    (EX.draw_button)
-    (Gfx.refresh)
   }))
 
-;; ---- 启动 ------------------------------------------------------------------
+;; 键盘：宿主 App 把本拍未消费的按下沿逐个转发进来（见 app/evolution.scm 的
+;; read_key）。只认 Enter（13 = NANO_KEY_enter）= 重新撒种，与 C 版 D/Enter 同义。
+(define restart-req 0)
+(define dirty 1)             ; 画面脏标记（见 take_dirty）
+(define feed_key
+  (lambda (k)
+    (if (== k 13) (set! restart-req 1) #f)))
 
-;; 时间片：**按最坏一拍 ×1.3 设**，不要按上限给。时间片是解释器唯一的让出点——
-;; 给少了这一拍会被抢占、跨两帧才画完（画面顿，见 doc/AGENTS.md 2026-11-14 踩坑 2），
-;; 给多了则一拍万一超时就独占主线程很久才让出（直接掉帧）。上一版实测"一拍 2 代"
-;; ≈100k 条 VM 指令，本版一拍只演一代（约其一半）；取 300000 仍有 6 倍余量：
-;; 正常拍用不到一半，异常拍也能很快被抢占、下一帧照常上屏。宿主把该值夹在默认值
-;; 1/10 ~ 4 倍。
-(App.set_timeslice 300000)
+;; 已演化代数（宿主切页时打诊断行，e2e 据此断言"切页不重置状态"）
+(define steps
+  (lambda () gen))
 
-(init-cost)
-(set! tmpl (make-fill N -1))
-(set! seq (make-seq N))
-(set! cum (make-fill POP 0.0))
-(set! used (make-fill N 0))
-(set! history (make-fill HIST 0.0))
-(init-screen)
+;; ---- 启动（由宿主 App 调一次）-----------------------------------------------
+;; 时间片由宿主按 (budget) 申请（**按最坏一拍 ×1.3 设**，不要按上限给）：
+;; 时间片是解释器唯一的让出点——给少了这一拍会被抢占、跨两帧才画完（画面顿，见
+;; doc/AGENTS.md 2026-11-14 踩坑 2），给多了则一拍万一超时就独占主线程很久才让出
+;; （直接掉帧）。本版一拍只演一代（≈50k 条 VM 指令），budget=300000 有 6 倍余量。
+(define init
+  (lambda () {
+    (init-cost)
+    (set! tmpl (make-fill N -1))
+    (set! seq (make-seq N))
+    (set! cum (make-fill POP 0.0))
+    (set! used (make-fill N 0))
+    (set! history (make-fill HIST 0.0))
+    (init-screen)
+    (reset)
+    (evolve)
+    (draw)
+  }))
 
-(reset)
-(evolve)
-(draw)
-(EX.draw_button)
-(Gfx.refresh)
-
-;; 每帧一拍：间隔 1ms = "每轮事件循环跑一次"（与 app/gol.scm 同一手法）。
-;; 宿主每轮只对同一进程触发一个定时器回调，故这就是 60fps 的帧节拍。
-(set! _timer (System.set_interval 1 tick))
-
-;; ---- 退出：硬 A/ESC / 右上角按钮 → 全局确认框（见 app/lib/exit.scm）-------
-;; 每拍已整屏重绘，无需登记重绘函数（(EX.install) 即可擦掉确认框残影）。
-(EX.install)
+;; ---- 本库作为库被 import 时**不做任何事**（不装定时器、不刷屏、不初始化）----
+;;   旧版独立 App 在这一行的位置是 (App.set_timeslice 300000) / 一串初始化语句 /
+;;   (set! _timer (System.set_interval 1 tick)) / (EX.install)。现在这些职责全归
+;;   宿主 app/evolution.scm。

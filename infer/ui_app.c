@@ -449,7 +449,8 @@ void init_game_menu(Key_Event *key_event, Global_State *global_state) {
         // 原“黄金矿工”入口已移除：C 版（STATE_GOLDMINER / ui_goldminer.c）退场，
         // 黄金矿工仅保留 Scheme 实现（app/goldminer.scm，经“灵机应用程序”入口启动）
         // 原“遗传算法求解旅行商问题”入口已移除：C 版（STATE_GENETIC_TSP / ui_tsp.h）
-        // 退场，TSP 仅保留 Scheme 实现（app/tsp.scm，经“灵机应用程序”入口启动）
+        // 退场，TSP 仅保留 Scheme 实现（现为 app/evolution.scm《演化算法》的「旅行商」
+        // 页，经“灵机应用程序”入口启动）
         // 原“日历”入口已移除：C 版（STATE_CALENDAR / ui_calendar.c）退场，日历仅保留
         // Scheme 实现（app/calendar.scm，经“灵机应用程序”入口启动）
         // 原“体积云”入口已移除：C 版体积云演示 App 已删除，体积云现为（cloud.c）
@@ -480,7 +481,7 @@ int32_t game_menu_item_action(Key_Event *ke, Global_State *gs, Widget_Menu_State
         case 2: return STATE_RIPPLE;
         case 3: return STATE_WATER;
         // 原 case 1（STATE_GOLDMINER）已移除：C 版黄金矿工退场，仅保留 app/goldminer.scm
-        // 原 case 2（STATE_GENETIC_TSP）已移除：C 版 TSP 退场，仅保留 app/tsp.scm
+        // 原 case 2（STATE_GENETIC_TSP）已移除：C 版 TSP 退场，仅保留 app/evolution.scm
         // 原 case 6: 原“日历”入口已移除（C 版退场，日历仅保留 Scheme 实现 app/calendar.scm）
         // 原 case 7: 原“体积云”入口已移除（STATE_CLOUD 已删除，体积云改为纯渲染库）
         // 原“曼德博集”/“生命游戏Scheme”入口已并入“灵机应用程序”（case 0）
