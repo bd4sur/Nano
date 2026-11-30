@@ -1,6 +1,20 @@
 # make -f luckfox.mk pod -j16
+# make -f luckfox.mk pod LCD=320x240 -j16   # 可选：320x240 档（逻辑 320x240，2 倍放大居中）
 # Luckfox-Pico-86-Panel（RV1106G3，720x720 屏幕，buildroot/uClibc 系统）
 # 与 mp135.mk 的 pod 目标一致，仅将显示 HAL 替换为 framebuffer 实现。
+#
+# 显示档位 LCD（可选，默认 720x720 = 既有分辨率与缩放尺度）：
+#   LCD=720x720：逻辑 360x360（platform.h），FB_UPSCALE=2 整 2 倍放大后满屏 720x720；
+#                触屏按 720 物理量程做逆变换（TOUCH_SCALE=2），产物 bin/nano_pod_luckfox
+#   LCD=320x240：逻辑 320x240（platform.h 的 NANO_POD_LUCKFOX_320X240 分支），
+#                同样 FB_UPSCALE=2 整 2 倍放大为 640x480 后居中于 720x720 面板
+#                （左右黑边 40px、上下黑边 120px）；触屏同规律对齐：
+#                TOUCH_SCALE=2 + 物理量程 720 => 逻辑 = (物理 - 黑边)/2（黑边即
+#                (720-640)/2=40、(720-480)/2=120），画外触点视为未按下；
+#                产物 bin/nano_pod_luckfox_320x240
+# 两档仅差编译宏与产物名，HAL 与平台无关层零改动。
+
+LCD ?= 720x720
 
 TOOLCHAIN_DIR := toolchains/arm-rockchip830-linux-uclibcgnueabihf
 SYSROOT       := $(abspath $(TOOLCHAIN_DIR)/arm-rockchip830-linux-uclibcgnueabihf/sysroot)
@@ -34,17 +48,37 @@ ANIMAC_HOST_SRCS := am_native_Gfx.c am_native_Time.c am_native_Diag.c \
                     ui_scheme_app.c luckfox_am_native_String.c
 ANIMAC_HOST_HEADERS := $(wildcard $(ANIMAC_HOST_SRCS:.c=.h))
 
+ifeq ($(LCD),320x240)
+    # 320x240 档：逻辑屏 320x240，整 2 倍放大为 640x480 居中显示；触屏按同规律对齐。
+    # 两处居中偏移都由 HAL 既有公式自行得出（无需额外适配文件）：
+    #   显示：(720 - 320*2)/2 = 40、(720 - 240*2)/2 = 120
+    #   触屏：(720 - 320*2)/2 = 40、(720 - 240*2)/2 = 120（TOUCH_PHYS 为面板原始量程）
+    LCD_DEFS       := -DNANO_POD_LUCKFOX_320X240 -DFB_UPSCALE=2 \
+                      -DTOUCH_SCALE=2 -DTOUCH_PHYS_WIDTH=720 -DTOUCH_PHYS_HEIGHT=720
+    LCD_SUFFIX     := _320x240
+    LCD_EXTRA_SRCS :=
+    LCD_LDFLAGS    :=
+else
+    # 默认 720x720 档：逻辑 360x360、2 倍放大满屏、触屏按 720 物理量程逆变换
+    LCD_DEFS       := -DFB_UPSCALE=2 \
+                      -DTOUCH_SCALE=2 -DTOUCH_PHYS_WIDTH=720 -DTOUCH_PHYS_HEIGHT=720
+    LCD_SUFFIX     :=
+    LCD_EXTRA_SRCS :=
+    LCD_LDFLAGS    :=
+endif
+
 # 设备 framebuffer 节点为 /dev/fb0（720x720, 32bpp），覆盖 HAL 默认的 /dev/fb1；
 # FB_SWAP_RB：修正面板红蓝互换（详见 hal_display_framebuffer_linux.c 注释），仅本机型定义；
-# FB_UPSCALE=2：逻辑 360x360（platform.h 中 NANO_POD_LUCKFOX 分支）整 2 倍放大，恰好满屏 720x720；
-# TOUCH_SCALE=2 + 物理量程 720x720：触屏坐标做逆变换（p/2，偏移为 0），与逻辑坐标对齐
+# FB_UPSCALE / SCREEN_WIDTH / SCREEN_HEIGHT / 触屏量程：按上面 LCD 档位选（详见文件头）；
 # uClibc 的宽格式输出遇非 ASCII 会退化为 "Invalid wide format string."。
 # 强制包含现有兼容层，覆盖 ui_scheme_app 之外的 Animac 核心及全部宿主翻译单元。
 # _GNU_SOURCE 须先于强制包含生效，否则 features.h 会提前封口，丢失 CPU_ZERO/CPU_SET。
-CCFLAGS = -D_GNU_SOURCE -DAM_NATIVE_MAX_LIBS=32 -I$(EXTRA_ROOT)/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DFB_DEVICE='"/dev/fb0"' -DFB_SWAP_RB=1 -DFB_UPSCALE=2 -DTOUCH_SCALE=2 -DTOUCH_PHYS_WIDTH=720 -DTOUCH_PHYS_HEIGHT=720 -I$(ANIMAC_INC) -I$(ANIMAC_DIR) -include nano_wfmt.h
-LDFLAGS = -L$(EXTRA_ROOT)/lib --sysroot=$(SYSROOT) -lm
+CCFLAGS = -D_GNU_SOURCE -DAM_NATIVE_MAX_LIBS=32 -I$(EXTRA_ROOT)/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DFB_DEVICE='"/dev/fb0"' -DFB_SWAP_RB=1 $(LCD_DEFS) -I$(ANIMAC_INC) -I$(ANIMAC_DIR) -include nano_wfmt.h
+LDFLAGS = -L$(EXTRA_ROOT)/lib --sysroot=$(SYSROOT) -lm $(LCD_LDFLAGS)
 
 BIN_DIR := bin
+# 产物名随档位区分（默认档保持既有名字，便于既有开机脚本事原样使用）
+BIN     := $(BIN_DIR)/nano_pod_luckfox$(LCD_SUFFIX)
 
 all: $(BIN_DIR) pod
 
@@ -52,9 +86,9 @@ $(BIN_DIR):
 	mkdir -p $@
 
 # Nano-Pod：电子鹦鹉笼（Luckfox-Pico-86-Panel），显示走 /dev/fb0 framebuffer
-pod: $(BIN_DIR)/nano_pod_luckfox
-$(BIN_DIR)/nano_pod_luckfox: $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
-                        $(ANIMAC_HOST_SRCS) $(ANIMAC_HOST_HEADERS) nano_wfmt.h \
+pod: $(BIN)
+$(BIN): $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
+                        $(LCD_EXTRA_SRCS) $(ANIMAC_HOST_SRCS) $(ANIMAC_HOST_HEADERS) nano_wfmt.h \
                         main.c \
                         hal_fs_linux.c \
                         hal_ram_linux.c \
@@ -110,4 +144,4 @@ $(BIN_DIR)/nano_pod_luckfox: $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_n
 	$(CC) -DNANO_POD_MP135 -DNANO_POD_LUCKFOX -DNANO_UI_SPLIT_EVENT_LOOP $(CCFLAGS) $(filter-out $(ANIMAC_DIR)/am_native_String.c,$(filter %.c,$^)) -o $@ $(LDFLAGS) -ltinyalsa -ldl -lpthread
 
 clean:
-	rm -f $(BIN_DIR)/nano_pod_luckfox
+	rm -f $(BIN_DIR)/nano_pod_luckfox $(BIN_DIR)/nano_pod_luckfox_320x240

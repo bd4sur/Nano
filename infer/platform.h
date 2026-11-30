@@ -569,8 +569,16 @@ uint8_t platform_get_master_volume(void);
     // Luckfox-Pico-86-Panel：720x720 面板按逻辑 360x360 运行，
     // 显示 HAL 以 FB_UPSCALE=2 整 2 倍放大后恰好满屏（无黑边）。
     // 仅 luckfox.mk 定义 NANO_POD_LUCKFOX；其余 NANO_POD_MP135 配置项与本块共用。
+    // NANO_POD_LUCKFOX_320X240：可选的 320x240 档（逻辑屏 320x240，显示侧 2 倍放大居中）。
+    // 同样只由 luckfox.mk 定义（make -f luckfox.mk pod LCD=320x240），
+    // 默认档（不定义）保持 360x360 + FB_UPSCALE=2 的既有分辨率与缩放尺度。
+#if defined(NANO_POD_LUCKFOX_320X240)
+    #define SCREEN_WIDTH  (320)
+    #define SCREEN_HEIGHT (240)
+#else
     #define SCREEN_WIDTH  (360)
     #define SCREEN_HEIGHT (360)
+#endif
     // 默认背光 100%（覆盖全局默认 204，见本文件末尾 NANO_DEFAULT_BRIGHTNESS）
     #define NANO_DEFAULT_BRIGHTNESS (255)
 #else
