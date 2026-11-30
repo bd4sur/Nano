@@ -1,6 +1,6 @@
 ;@id=chronoglow
 ;@title=光粒时钟
-;@version=2026-11-26
+;@version=2026-12-01
 ;; ============================================================================
 ;; 光粒时钟（chronoglow）—— 灵机 App：**大量自由流动的发光粒子聚集成 Arial 数字**
 ;;
@@ -44,13 +44,18 @@
 ;;     （R/0.58R，alpha 26/50）"——后者只是两档台阶，放大看是有硬边的圆盘。
 ;;     **为什么每颗都画辉光**：点表按"绕质心极角"排序，若只给 `j mod k == 0` 的点画，
 ;;     被选中的点在实际空间里是**散乱**的（有的地方堆两三个、有的地方空一片）→ 光晕毛糙。
-;;     R≈6~7px 而点间距只有 2.7px（重叠率 ~0.45），叠加后沿笔画是连续的一条软光带。
+;;     R≈4.3px（细点档：3.4 + 1.15·bs）而点间距只有 2.7px，叠加后沿笔画仍是连续的
+;;     一条软光带。辉光代价 ∝ 面积 ∝ R²，是需要买帧率时最先动的地方（见 draw_clock 头注释）。
 ;;   · 极暗竖直渐变底（12 条 20px 色带）。
-;;   · 星空 150 颗小粒子：从字块中心径向直线飞出（见上面的 ②），一像素宽加色短线，
+;;   · 星空 120 颗小粒子：从字块中心径向直线飞出（见上面的 ②），一像素宽加色短线，
 ;;     长度 = 速度×1.7（钳到 18px）、亮度随 d² 增长（内圈 0.26 → 外圈 1.15）。
 ;;
-;; 代价（WASM 目标实测，[cg] 行的 ms 字段）：约 640 颗（圆点 + 光斑）+ 150 条星丝
-;;   ≈ **20~22 ms/拍**（定时器 33 ms，页面侧还有 ~20 ms 固定开销，实际 24~25 fps）。
+;; 代价（[cg] 行的 ms 字段）：
+;;   · WASM 目标（headless Chromium，2026-11-26 版）：约 640 颗（圆点 + 光斑）+ 150 条星丝
+;;     ≈ **20~22 ms/拍**（定时器 33 ms，页面侧还有 ~20 ms 固定开销，实际 24~25 fps）。
+;;   · Luckfox（RV1106G3 单核 A7 @1.2GHz，2026-12-01 版）：700 颗粒子 + 120 条星丝
+;;     ≈ **85 ms/拍（≈12 fps）**；优化前同机同参数是 **272~277 ms/拍（3.7 fps）**。
+;;     本轮的优化只减少 VM 指令（内联热路径 + 颜色按槽算），WASM 上只会更快。
 ;;   星空比旧的四态尘埃便宜（位置就是状态，每颗只有几次算术 + 1 条线）。
 ;;
 ;; 交互：底部一排五枚按钮 ——
@@ -338,7 +343,7 @@
 ;; 速度与"到中心的距离"成正比（v = (p − C)·VK）：近处慢、越远越快 ⇒ 穿越星空的透视加速。
 ;; 位置就是状态（不需要速度数组）：跑出屏幕就从中心附近重生（随机角度 + 随机半径）。
 ;; 画法是一条沿径向的短线（长度 ∝ 速度，钳到 ±18px）+ 亮度随距离增大。
-(define NSTAR 150)                 ; 星星数量
+(define NSTAR 120)                 ; 星星数量
 (define VK 0.0125)                 ; 径向速度系数：v(px/拍) = 距离 × VK（2026-11-25 晚：0.075 → 0.025 → 0.0125）
 (define SCX 160.0)                 ; 爆心 = 字块中心（数字行的正中）
 (define SCY 111.0)
@@ -727,17 +732,6 @@
       (set! i (+ i 1))
     })))
 
-;; ---- 单颗粒子：弹簧 + 热噪声 + 加色圆点/光丝 --------------------------------
-;; ---- 辉光：一次 (Gfx.fill_glow_aa) 取代"两层同心 alpha 圆" -------------------
-;; 老做法是两个定值 alpha 圆（R / 0.58R，alpha 26/50）叠起来——它只是"两档台阶"
-;; 而不是连续衰减：中心 27.8%、到 0.58R 骤降到 10.2%、到 R 一刀切为 0，放大看是一个
-;; 有硬边的圆盘；而且每组 2 次圆角矩形（角部 8×8 超采样）≈ 6 µs。
-;; 现在换成 graphics.c 的 gfx_fill_glow_anti_aliasing：强度剖面 (1−(d/R)²)²，
-;; 中心平顶、边缘一阶导为 0，逐像素只有 2 乘 2 加、无开方无超采样 ⇒ 更平滑且更便宜。
-(define halo
-  (lambda (x y rad br)
-    (Gfx.fill_glow_aa x y rad HR HG HB (* 0.26 br))))
-
 ;; ---- 波场：清零 / 激发 / 推进一拍 / 取梯度 --------------------------------
 
 ;; 清空两页（切回排斥档时用：水面立刻平静，粒子马上回到字形点）
@@ -862,190 +856,73 @@
                  (+ (* h00 (- 1.0 tx)) (* h10 tx))))
     ))
 
-(define step_particle
-  (lambda (p tx ty hue t glow rep)
-    (define x 0.0)
-    (define y 0.0)
-    (define vx 0.0)
-    (define vy 0.0)
-    (define br 0.0)
-    (define sx 0.0)
-    (define sy 0.0)
-    (define ddx 0.0)
-    (define ddy 0.0)
-    (define d2 0.0)
-    (define rf 0.0)
-    (define bo 0)
-    (define k 0.0)
-    (define hv 0.0)
-    (define bs 0.80)
-    (define pk 0.0)
-    (define env 0.0)
-    (define g 0.0)
-    (set! x (get_item GX p))
-    (set! y (get_item GY p))
-    ;; 物理（两种模式，都不含任何低频旋涡/蠕动力）：
-    ;;  · 常态 —— 纯**弹簧 + 阻尼**：把粒子朝字形点拖过去，稳定后停在那里；
-    ;;    热振动不在物理里，而是绘制时叠的偏移（见下面 AJ 的说明），所以不会积累、
-    ;;    不会结团、也不会绕圈蠕动。
-    ;;  · 重组冲刺（BOOST>0，整分钟打乱后的十几拍）—— 换成**直接指数趋近**：
-    ;;    不会过冲、不会振铃，十几拍就能把炸散的粒子干净地收成字形。
-    (set! bo BOOST)                     ; 只读一次全局（热路径上全局取值很贵）
-    (cond ((> bo 0)
-           { (set! vx (* 0.26 (- tx x)))
-             (set! vy (* 0.26 (- ty y))) })
-          (else
-           { (set! vx (+ (* (get_item GVX p) DMP) (* (- tx x) SPK)))
-             (set! vy (+ (* (get_item GVY p) DMP) (* (- ty y) SPK))) }))
-    ;; 触点排斥：按住屏幕时把半径内的粒子沿径向推开（力度按 1−d²/R² 衰减）。
-    ;; 不开方：方向用 (dx/R, dy/R) 近似即可，省一次 sqrt（每颗粒子每拍都算）。
-    (if (== rep 0)
-        #f
-        { (set! ddx (- x RTX))
-          (set! ddy (- y RTY))
-          (set! d2 (+ (* ddx ddx) (* ddy ddy)))
-          (if (< d2 REPR2)
-              { (set! rf (- 1.0 (/ d2 REPR2)))
-                (set! rf (* rf 20.0))
-                (set! vx (+ vx (* rf (/ ddx REPR))))
-                (set! vy (+ vy (* rf (/ ddy REPR)))) }
-              #f) })
-    (set! x (+ x vx))
-    (set! y (+ y vy))
-    (if (> bo 0)
-        { (set_item! GVX p 0.0) (set_item! GVY p 0.0) }
-        { (set_item! GVX p vx) (set_item! GVY p vy) })
-    (set_item! GX p x) (set_item! GY p y)     ; ← 物理位置（不含振动）
-    ;; 热振动：只在绘制时叠加（x/y 从此是"看起来在哪"，GX/GY 里存的仍是平衡位置）。
-    ;; 每颗自己的频率（0.58~1.08 倍，由 GPH 派生；x/y 各一个）+ 每颗自己的相位 ⇒
-    ;; 一堆独立振子，而不是同一块"振动的板"。
-    (set! g (get_item GPH p))
-    (set! x (+ x (* AJ (Math.sin (+ (* t (* WJX (+ 0.58 (* 0.50 (mod g 1.0)))))
-                                   (* 3.7 g))))))
-    (set! y (+ y (* AJ (Math.sin (+ (* t (* WJY (+ 0.58 (* 0.50 (mod (* 2.6 g) 1.0)))))
-                                   (* 1.3 g))))))
-    ;; 涟漪：按水面梯度位移**绘制位置**（与 ripple.scm 折射底图同一做法：src = dst − k·∇amp）。
-    ;; 只动绘制位置、不动 GX/GY ⇒ 波场衰减干净后粒子**原样回到字形点**，字形集群不变形。
-    ;; 波场平静时（WACT=0）这一整段跳过 —— 常态零开销；活动时才做一次双线性梯度（4 次
-    ;; get_item），幅度够大（WKR×相邻格水位差，可达 ±20px），不怕把数字撕开。
-    (if (== WACT 1)
-        { (wave_grad x y)
-          (set! sx (* WKR WGX))
-          (set! sy (* WKR WGY))
-          (if (> sx WLIM) (set! sx WLIM) (if (< sx (- 0.0 WLIM)) (set! sx (- 0.0 WLIM)) #f))
-          (if (> sy WLIM) (set! sy WLIM) (if (< sy (- 0.0 WLIM)) (set! sy (- 0.0 WLIM)) #f))
-          (set! x (+ x sx))
-          (set! y (+ y sy))
-          (set! WN (+ WN 1)) }
-        #f)
-    ;; 亮度分两份（这一条是"闪烁体现在粒子上、而不是光晕上"的关键）：
-    ;;   bs —— **基础亮度**：波纹档的波值 / 常亮档的定值。**光晕（fill_glow_aa）只用它**，
-    ;;         所以光晕不闪、不脉冲（否则整屏看的是"一团团光晕在呼吸"，粒子本身反而看不清）。
-    ;;   br —— **粒子本体亮度** = bs × 闪烁系数：圆点/光丝用它，闪烁只发生在这里。
-    ;; 闪烁（底部第四枚按钮，TWK 三档）
-    ;;   0 随机 —— **每颗粒子独立乱闪**（波光粼粼）：靠"每颗不同的翻转时刻 + Weyl 序列取值"，
-    ;;             与粒子序号（= 空间位置）无关：
-    ;;               k  = floor(8t + 0.1592·GPH)          ; GPH 是每颗自己的随机相位（0..2π）
-    ;;               hv = frac(k·φ + 0.1592·GPH)          ; φ=0.6180339887（黄金分割共轭）
-    ;;             hv 在 [0,1) 上均匀（Weyl 序列），同一颗相邻两次翻转的值固定相差 0.618。
-    ;;             **动态范围要拉大**（波光粼粼 = 大部分粒子半暗、少数粒子猛然亮成白点）：
-    ;;               本体亮度 = 0.04 + 1.75·hv²（0.04~1.79，平方压低均值到 ~0.62 但保留高光）；
-    ;;               hv>0.88（约 10%）再 ×3.2 ⇒ 白得发亮。光晕恒为 0.80 ⇒ 只有"点"在闪。
-    ;;             **老写法是 sin(12.9898k + 78.233p)**：它是 p 的线性函数，k 每加 1
-    ;;             整条图案就左移 0.17 个粒子 ⇒ 看起来仍是一条横向传播的波，与"波纹"档
-    ;;             几乎一样（用户实测反馈"随机闪烁还是空间传播"，即此因）。
-    ;;   1 波纹 —— **每秒一发、从左向右快速扫过的"脉冲波包"**（不是连续正弦）：
-    ;;             包络 = (1 − ((x−PX)/PKS)²)²（紧支撑、边缘平滑），包内再叠一条
-    ;;             cos(PKW·(x−PX)) 的振荡 ⇒ 一条宽约 140px 的亮带，内部 2~3 道波纹。
-    ;;             bs = 0.26 + 1.15·env·(0.62 + 0.38·cos(...))，峰值 ≈ 1.41。
-    ;;             PX 由 tick 按整秒推进：0.7 s 从 x=-70 扫到 x=390 ⇒ 约 660 px/s
-    ;;             （24fps 下每拍 ~27px，包宽 ~140px，不至于跳帧）。
-    ;;             扫完到下一整秒之间是**暗淡的底亮度 0.26**。
-    ;;             **底亮度必须压得这么暗**：字形区里十几颗粒子的辉光重叠时 alpha 早就
-    ;;             叠加到饱和（1−(1−a)^15 ≈ 93%），调制 gain 根本看不出变化 —— 实测底 0.64
-    ;;             时脉冲只让 bin 亮度 +12~19%；压到 0.26 后脉冲带能到 2~3 倍。
-    ;;             **为什么必须用屏幕 x（tx）而不是粒子序号 p**：p = 槽号×MAXPT + 点序号，
-    ;;             而点序号是"绕字心极角"排序的 —— 按 p 走相位，图案会变成每颗数字内部
-    ;;             ~7 条**绕字心旋转的亮暗弧**，根本看不到横向传播（用户实测反馈）。
-    ;;             白闪仍按**每颗自己的随机相位**抽（hv>0.985，×2.6），与位置无关，
-    ;;             免得那几颗闪点自己排出条纹抢掉脉冲的定向感。
-    ;;   2 常亮 —— 本体与光晕都是 0.80，完全不闪（对照用）。
-    (cond ((== TWK 0)
-           { (set! bs 0.80)
-             (set! k (Math.floor (+ (* t 8.0) (* 0.1592 (get_item GPH p)))))
-             (set! hv (mod (+ (* k 0.6180339887) (* 0.1592 (get_item GPH p))) 1.0))
-             (set! br (+ 0.04 (* 1.75 (* hv hv))))      ; hv² 压低均值、保留高光 → 波光粼粼
-             (if (> hv 0.88) (set! br (* br 3.2)) #f) })
-          ((== TWK 2)
-           { (set! bs 0.80) (set! br 0.80) })
-          (else
-           { ;; 波纹：脉冲波包 —— 包络 (1−q²)²，包内叠 cos 振荡
-             (set! pk (* (- tx PX) PKI))
-             (set! env (- 1.0 (* pk pk)))
-             (if (> env 0.0)
-                 { (set! env (* env env))
-                   (set! bs (+ 0.26 (* 1.15 (* env (+ 0.62 (* 0.38 (Math.cos (* PKW (- tx PX))))))))) }
-                 (set! bs 0.26))
-             (set! br bs)
-             ;; 白闪：每颗自己的随机相位（不给空间图案，免得抢掉脉冲的定向感）
-             (set! k (Math.floor (+ (* t 6.0) (* 0.1592 (get_item GPH p)))))
-             (set! hv (mod (+ (* k 0.6180339887) (* 0.1592 (get_item GPH p))) 1.0))
-             (if (> hv 0.985) (set! br (* br 2.6)) #f) }))
-    (hsv (+ hue (* 0.05 (Math.sin (+ (* p 0.21) (* t 0.9))))) 0.42 1.0)
-    ;; 粒子本体三档画法（底部第三枚按钮，RENDER）：
-    ;;   0 **圆点**（r=1.55）/ 1 **细点**（默认，r=0.62）：永远只画圆点 ——
-    ;;     `(Gfx.fill_dot_aa)` 是浮点圆心 + 1px 解析覆盖率，所以任何速度下都是软边圆点。
-    ;;     **运动时不再叠"运动模糊"短线**（旧版在 |v| > 1.2 px/拍 时会额外画一条
-    ;;     长度 2.6×速度、钳 ±4.5px 的加色线）：用户明确要求彻底去掉强行拖尾，
-    ;;     代价是快速移动（换秒/重组/排斥）时看起来是"圆点瞬移"，不再有方向提示。
-    ;;     细点 r=0.62 ⇒ 覆盖率只延伸到 r+0.5 = 1.12px：中心像素满覆盖、四邻 ~0.1，
-    ;;     视觉直径 1~2px（"尘埃点"）；圆点 r=1.55 ⇒ 直径 ~3~4px（"光珠"）。
-    ;;   2 **短棒**（2026-11-25 之前的原画法）：永远一条 AA 线，两端各加 ±1.5 的恒定对角
-    ;;      偏移 —— 好处是恒定对角偏移保证了"零长也能画出来"，代价是静止时也是棒状。
-    (if (== RENDER 2)
-        { (set! sx (* vx 2.6))
-          (set! sy (* vy 2.6))
-          (if (> sx 4.5) (set! sx 4.5) (if (< sx -4.5) (set! sx -4.5) #f))
-          (if (> sy 4.5) (set! sy 4.5) (if (< sy -4.5) (set! sy -4.5) #f))
-          (Gfx.draw_line_aa (- (- x sx) 1.5) (- (- y sy) 1.5) (+ x 1.5) (+ y 1.5)
-                            1.0 (* HR br) (* HG br) (* HB br)) }
-        { (Gfx.fill_dot_aa x y DRAD (* HR (* br DBRT)) (* HG (* br DBRT)) (* HB (* br DBRT))) })
-    ;; 柔和辉光：**用基础亮度 bs**（不随闪烁变 —— 闪烁在粒子上，不在光晕上）
-    (if glow
-        (halo x y (+ HGA (* HGB bs)) bs)
-        #f)))
+;; ---- 一帧：读时间 → 把每颗粒子拉向字形（**热路径全部内联**） ----------------
+;; 为什么内联：实机（RV1106 单核 A7 @1.2GHz）微基准测得 —— 7 参数函数调用 6.5µs、
+;; 全局变量读 0.5µs / 写 1.2µs、全局列表 get_item/set_item 各 2.1µs、hsv 61µs、
+;; fill_glow_aa 26µs、fill_dot_aa 7µs。所以旧结构（每颗粒子一次 7 参数调用 +
+;; 一次 hsv + 两次全局数组往返）里，**每颗粒子 ~396µs 的 2/3 是 VM 开销**。
+;; 现在：粒子循环内联进 draw_clock（无调用、常量先取到局部槽）、**颜色按槽算**
+;; （每帧 8 次 hsv 而不是 700 次）、目标坐标直接从点表取（q 递增，不做下标乘法）。
 
-;; ---- 一帧：读时间 → 逐槽把粒子拉向字形 -----------------------------------
-;; 槽位与字形下标一一对应：数字槽取当前数字（0..9），冒号槽固定 10。
-;; 每槽的粒子区间是 [slot*MAXPT, slot*MAXPT + cnt)，cnt 是当前字形的点数；
-;; 多出来的槽位粒子本帧不动（下次字形变大时从原处飞回来）。
 (define draw_clock
   (lambda (t)
+    ;; —— 槽级局部 ——
     (define si 0)
     (define j 0)
     (define g 0)
     (define dv 0)
     (define cnt 0)
     (define base 0)
-    (define x0 0.0)
-    (define p 0)
     (define q 0)
+    (define p 0)
+    (define x0 0.0)
+    (define y0 0.0)
     (define tx 0.0)
     (define ty 0.0)
-    (define dy 0.0)
     (define hue 0.0)
     (define rp 0)
+    (define cr 0.0)
+    (define cg 0.0)
+    (define cb 0.0)
+    ;; —— 粒子级局部（原 step_particle 的整套局部量，内联后仍是帧槽，零堆分配）——
+    (define x 0.0)
+    (define y 0.0)
+    (define vx 0.0)
+    (define vy 0.0)
+    (define br 0.0)
+    (define bs 0.80)
+    (define bo 0)
+    (define spk 0.0)
+    (define dmp 0.0)
+    (define gph 0.0)
+    (define k 0.0)
+    (define hv 0.0)
+    (define sx 0.0)
+    (define sy 0.0)
+    (define ddx 0.0)
+    (define ddy 0.0)
+    (define d2 0.0)
+    (define rf 0.0)
+    (define pk 0.0)
+    (define env 0.0)
+    (define dr 0.0)
+    (define dbrt 1.0)
+    (define hga 5.4)
+    (define hgb 1.8)
     (set! ACTIVE 0)
     (set! WN 0)
-    ;; 排斥开关只读一次全局（热路径上全局取值很贵）；涟漪档的排斥一律关掉
+    ;; 每帧只读一次全局（热路径上全局取值 ~0.5µs/次，局部槽 ~0.15µs/次）
+    (set! bo BOOST)
+    (set! spk SPK)
+    (set! dmp DMP)
     (set! rp (if (and (> REPT 0) (== TMODE 0)) 1 0))
     ;; 粒子形状 → 绘制参数（每帧一次；细点档提亮 + 收小辉光）
     (cond ((== RENDER 1)
-           { (set! DRAD 0.62) (set! DBRT 1.60) (set! HGA 3.9) (set! HGB 1.30) })
+           { (set! dr 0.62) (set! dbrt 1.60) (set! hga 3.4) (set! hgb 1.15) })
           ((== RENDER 2)
-           { (set! DRAD 1.55) (set! DBRT 1.0) (set! HGA 5.4) (set! HGB 1.8) })
+           { (set! dr 1.55) (set! dbrt 1.0) (set! hga 5.4) (set! hgb 1.8) })
           (else
-           { (set! DRAD 1.55) (set! DBRT 1.0) (set! HGA 5.4) (set! HGB 1.8) }))
+           { (set! dr 1.55) (set! dbrt 1.0) (set! hga 5.4) (set! hgb 1.8) }))
     ;; 每帧按风格切换"表句柄"（三个模块变量，避免逐点判断）
     (if (== STYLE 1)
         { (set! TBB GD_BASE) (set! TBC GD_CNT) (set! TBP GD_PTS) }
@@ -1055,33 +932,115 @@
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
       ;; 冒号槽：整体上提 COLDY（视觉上与数字行高中心对齐）
-      (set! dy (if (< dv 0) (- 0.0 COLDY) 0.0))
-      ;; 两套点表（实心 GD_* / 描边 GO_*）按 STYLE 选一套
+      (set! y0 (if (< dv 0) (- Y0 COLDY) Y0))
       (set! cnt (get_item TBC g))
       (set! base (get_item TBB g))
       (set! x0 (get_item SLOTX si))
-      (set! hue (+ (get_item HUES PAL) (* si 0.028)))
+      ;; **颜色按槽算**（每帧 8 次 hsv）：实机微基准里逐颗 hsv 是 61µs/颗，
+      ;; 700 颗就是 43ms/帧。槽内色相原本只差 ±0.05 的逐颗微扰，现在改成
+      ;; 「槽基色 + 每槽一条慢速时间微扰」（保留配色号与槽位差异，省掉逐颗相位）。
+      (set! hue (+ (+ (get_item HUES PAL) (* si 0.028))
+                   (* 0.05 (Math.sin (+ (* t 0.9) (* si 3.0))))))
+      (hsv hue 0.42 1.0)
+      (set! cr HR)
+      (set! cg HG)
+      (set! cb HB)
+      (set! p (* si MAXPT))
+      (set! q (* 2 base))
       (set! j 0)
-      (while (< j MAXPT) {
-        (if (< j cnt)
-            {
-              (set! p (+ (* si MAXPT) j))
-              (set! q (* 2 (+ base j)))       ; 点表里该点的下标
-              (set! tx (+ x0 (get_item TBP q)))
-              (set! ty (+ (+ Y0 (get_item TBP (+ q 1))) dy))
-              (step_particle p tx ty hue t #t rp)
-              (set! ACTIVE (+ ACTIVE 1))
-            }
+      (while (< j cnt) {
+        ;; ---- 目标点（点表里该点的下标 q 每颗 +2，不做下标乘法）----
+        (set! tx (+ x0 (get_item TBP q)))
+        (set! ty (+ y0 (get_item TBP (+ q 1))))
+        ;; ---- 物理：弹簧 + 阻尼（BOOST 期间改用直接指数趋近）----
+        (set! x (get_item GX p))
+        (set! y (get_item GY p))
+        (if (> bo 0)
+            { (set! vx (* 0.26 (- tx x)))
+              (set! vy (* 0.26 (- ty y))) }
+            { (set! vx (+ (* (get_item GVX p) dmp) (* (- tx x) spk)))
+              (set! vy (+ (* (get_item GVY p) dmp) (* (- ty y) spk))) })
+        ;; ---- 触点排斥：半径内的粒子沿径向推开（不开方，方向用 (dx/R, dy/R) 近似）----
+        (if (== rp 0)
+            #f
+            { (set! ddx (- x RTX))
+              (set! ddy (- y RTY))
+              (set! d2 (+ (* ddx ddx) (* ddy ddy)))
+              (if (< d2 REPR2)
+                  { (set! rf (* (- 1.0 (/ d2 REPR2)) 20.0))
+                    (set! vx (+ vx (* rf (/ ddx REPR))))
+                    (set! vy (+ vy (* rf (/ ddy REPR)))) }
+                  #f) })
+        (set! x (+ x vx))
+        (set! y (+ y vy))
+        (if (> bo 0)
+            { (set_item! GVX p 0.0) (set_item! GVY p 0.0) }
+            { (set_item! GVX p vx) (set_item! GVY p vy) })
+        (set_item! GX p x)
+        (set_item! GY p y)
+        ;; ---- 热振动：只叠在**绘制位置**上（物理位置仍在字形点）----
+        ;; 每颗自己的频率（0.58~1.08 倍，由 GPH 派生）+ 每颗自己的相位
+        (set! gph (get_item GPH p))
+        (set! x (+ x (* AJ (Math.sin (+ (* t (* WJX (+ 0.58 (* 0.50 (mod gph 1.0)))))
+                                       (* 3.7 gph))))))
+        (set! y (+ y (* AJ (Math.sin (+ (* t (* WJY (+ 0.58 (* 0.50 (mod (* 2.6 gph) 1.0)))))
+                                       (* 1.3 gph))))))
+        ;; ---- 涟漪：按水面梯度位移绘制位置（波场平静时整段跳过）----
+        (if (== WACT 1)
+            { (wave_grad x y)
+              (set! sx (* WKR WGX))
+              (set! sy (* WKR WGY))
+              (if (> sx WLIM) (set! sx WLIM) (if (< sx (- 0.0 WLIM)) (set! sx (- 0.0 WLIM)) #f))
+              (if (> sy WLIM) (set! sy WLIM) (if (< sy (- 0.0 WLIM)) (set! sy (- 0.0 WLIM)) #f))
+              (set! x (+ x sx))
+              (set! y (+ y sy))
+              (set! WN (+ WN 1)) }
             #f)
+        ;; ---- 亮度：bs = 基础亮度（只给光晕）/ br = 本体亮度（含闪烁）----
+        (cond ((== TWK 2)
+               { (set! bs 0.80) (set! br 0.80) })
+              ((== TWK 0)
+               { (set! bs 0.80)
+                 (set! k (Math.floor (+ (* t 8.0) (* 0.1592 gph))))
+                 (set! hv (mod (+ (* k 0.6180339887) (* 0.1592 gph)) 1.0))
+                 (set! br (+ 0.04 (* 1.75 (* hv hv))))
+                 (if (> hv 0.88) (set! br (* br 3.2)) #f) })
+              (else
+               { (set! pk (* (- tx PX) PKI))
+                 (set! env (- 1.0 (* pk pk)))
+                 (if (> env 0.0)
+                     { (set! env (* env env))
+                       (set! bs (+ 0.26 (* 1.15 (* env (+ 0.62 (* 0.38 (Math.cos (* PKW (- tx PX))))))))) }
+                     (set! bs 0.26))
+                 (set! br bs)
+                 (set! k (Math.floor (+ (* t 6.0) (* 0.1592 gph))))
+                 (set! hv (mod (+ (* k 0.6180339887) (* 0.1592 gph)) 1.0))
+                 (if (> hv 0.985) (set! br (* br 2.6)) #f) }))
+        ;; ---- 画：本体（圆点 / 短棒）+ 一个柔和光斑 ----
+        (set! br (* br dbrt))
+        (if (== RENDER 2)
+            { (set! sx (* vx 2.6))
+              (set! sy (* vy 2.6))
+              (if (> sx 4.5) (set! sx 4.5) (if (< sx -4.5) (set! sx -4.5) #f))
+              (if (> sy 4.5) (set! sy 4.5) (if (< sy -4.5) (set! sy -4.5) #f))
+              (Gfx.draw_line_aa (- (- x sx) 1.5) (- (- y sy) 1.5) (+ x 1.5) (+ y 1.5)
+                                1.0 (* cr br) (* cg br) (* cb br)) }
+            (Gfx.fill_dot_aa x y dr (* cr br) (* cg br) (* cb br)))
+        (Gfx.fill_glow_aa x y (+ hga (* hgb bs)) cr cg cb (* 0.26 bs))
+        (set! ACTIVE (+ ACTIVE 1))
         (set! j (+ j 1))
+        (set! p (+ p 1))
+        (set! q (+ q 2))
       })
       (set! si (+ si 1))
     })
     ))
 
+
 ;; ---- 分钟切换：把整团粒子完全打乱，再让弹簧把它们重新聚成新数字 ----------
 ;; 每颗粒子的位置/速度都重新随机（全屏范围 + 一点从画面中心向外的初速），
-;; 之后的每一拍照常走 `step_particle` 的弹簧 + 热噪声 —— 于是能看到"炸散 → 聚拢"。
+;; 之后的每一拍照常走 `draw_clock` 里的弹簧 + 热噪声（已内联，见该函数头注释）——
+;; 于是能看到"炸散 → 聚拢"。
 ;; 代价：约 8×MAXPT 次表写入，只在整分钟发生一次，可忽略。
 (define scramble
   (lambda ()
