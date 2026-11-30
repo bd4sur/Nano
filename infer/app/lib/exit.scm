@@ -168,18 +168,51 @@
       (BTN.set_size btn btn_w btn_h)
     }))
 
+;; 显示 / 隐藏（2026-12-01 新增；默认显示，其它 App 一行不用改）。
+;;   (EX.set_shown 0) —— 隐藏右上角按钮：不画、把宿主热区清零、并把按钮矩形挪到屏幕外。
+;;     矩形"挪到屏幕外"而不是只置一个标志，是为了让 (BTN.track) 的**电平记账照常跑**
+;;     （p_prev 仍会更新）：否则"隐藏期间手指按在按钮位置、正好在重新显示的那一刻"会
+;;     被当成一次上升沿而武装，松手就弹退出框。隐藏期间 track 永不命中也不吞沿，
+;;     所以 App 自己照常收到那次触摸。
+;;   (EX.check) 隐藏时仍照常处理硬 A/ESC 与恢复（只有按钮命中判定被跳过）。
+;; shown = **当前生效**的显示状态（画/命中都用它）；want = 期望状态。
+;; 区别只有一处：`(EX.set_shown 1)` 若正好发生在"手指还按着"的时候（= 正是这一下触摸
+;; 把按钮唤出来的），要**等手指抬起**再真正生效 —— 否则 (BTN.track) 会把这一下的按下沿
+;; 当成"按在退出按钮上"而武装，松手就弹退出框（而且宿主热区也会当场被登记上）。
+;; 隐藏是立即生效的（不需要等手指）。
+(define shown 1)
+(define want 1)
+
+;; 隐藏/待显示时把矩形挪到屏幕外：让 (BTN.track) 的电平记账照常跑，但永不命中、也不吞沿。
+(define hide_rect
+  (lambda ()
+    {
+      (BTN.set_pos btn 0.0 -1000.0)
+      (BTN.set_size btn 1.0 1.0)
+      (App.set_exit_button 0 0 0 0)
+      #t }))
+
+(define set_shown
+  (lambda (v)
+    {
+      (set! want v)
+      (if (== v 0) { (set! shown 0) (hide_rect) (BTN.reset btn) } #f)
+      #t }))
+
 ;; 统一的「退出」按钮（深底 + 细描边 + 12px 字，与各 App 的 HUD 同色系）。
 ;; 按住期间画激活底色（BTN.armed），松手即走退出流程。
 (define draw_button
   (lambda ()
-    (if (Touch.is_available)
-        {
-          (sync_rect)
-          (BTN.draw_state btn (BTN.armed btn))
-          ;; 把热区登记给宿主：点按由宿主在**触摸边沿**上判定，慢节奏 App 也不会漏
-          (App.set_exit_button (BTN.x_of btn) (BTN.y_of btn) btn_w btn_h)
-        }
-        (App.set_exit_button 0 0 0 0))))
+    (if (== shown 0)
+        (App.set_exit_button 0 0 0 0)
+        (if (Touch.is_available)
+            {
+              (sync_rect)
+              (BTN.draw_state btn (BTN.armed btn))
+              ;; 把热区登记给宿主：点按由宿主在**触摸边沿**上判定，慢节奏 App 也不会漏
+              (App.set_exit_button (BTN.x_of btn) (BTN.y_of btn) btn_w btn_h)
+            }
+            (App.set_exit_button 0 0 0 0)))))
 
 ;; 指定位置画按钮（少数把整屏用满的 App 用；同时更新命中判定用的矩形）
 (define draw_button_at
@@ -238,8 +271,13 @@
       (if (App.back_requested) (do_exit) #f)
       ;; 按钮命中/点按交给控件：(BTN.track) 内部做电平→边沿判定，按下落在按钮内即
       ;; 武装并吞掉按下沿，在按钮内松手返回 #t 并吞掉松开沿（与旧实现逐条一致）。
+      ;; 待显示 → 手指已抬起才生效（见 set_shown 的说明）
+      (if (and (== want 1) (== shown 0) (not (Touch.is_pressed)))
+          { (set! shown 1) (sync_rect) (BTN.reset btn) }
+          (if (== shown 0) (hide_rect) #f))
       ;; 先 sync_rect：不画按钮的 App（fallingsand/forkqueue/waterpool）也要用当前几何。
-      (sync_rect)
+      ;; 隐藏态**不**同步：矩形要留在屏幕外（见 set_shown 的说明）。
+      (if (== shown 1) (sync_rect) #f)
       (if (BTN.track btn) (do_exit) #f)
     }))
 

@@ -46,7 +46,8 @@
 ;;     被选中的点在实际空间里是**散乱**的（有的地方堆两三个、有的地方空一片）→ 光晕毛糙。
 ;;     R≈4.3px（细点档：3.4 + 1.15·bs）而点间距只有 2.7px，叠加后沿笔画仍是连续的
 ;;     一条软光带。辉光代价 ∝ 面积 ∝ R²，是需要买帧率时最先动的地方（见 draw_clock 头注释）。
-;;   · 极暗竖直渐变底（12 条 20px 色带）。
+;;   · 背景：**整屏纯黑**（2026-12-01 按需求去掉了原来的"极暗竖直渐变"色带；
+;;     纯黑底也让加色辉光/星丝最透）。每拍 `Gfx.clear` 是必需的（加色绘制会拖尾）。
 ;;   · 星空 120 颗小粒子：从字块中心径向直线飞出（见上面的 ②），一像素宽加色短线，
 ;;     长度 = 速度×1.7（钳到 18px）、亮度随 d² 增长（内圈 0.26 → 外圈 1.15）。
 ;;
@@ -58,7 +59,17 @@
 ;;     本轮的优化只减少 VM 指令（内联热路径 + 颜色按槽算），WASM 上只会更快。
 ;;   星空比旧的四态尘埃便宜（位置就是状态，每颗只有几次算术 + 1 条线）。
 ;;
-;; 交互：底部一排五枚按钮 ——
+;;
+;; 版面（2026-12-01）：**任意尺寸自适应**（≥320×240 都适用，不写死 320×240）——
+;;   启动时读 (Gfx.width)/(Gfx.height)，数字块按"宽 ≤88%、高 ≤62%"取小缩放（`SC`）后
+;;   **整块居中**；点半径/辉光半径按 `min(SC,2.6)` 一起放大（大屏上点距变大、点也得变大，
+;;   否则数字会显得空洞）；星空爆心 = 画面中心、重生半径按短边比例、亮度按 `0.875·SW`
+;;   归一；涟漪波场横向固定 32 格（格边 = SW/32），每步代价不随屏幕变大。
+;;   实测：320×240 SC≈1.00（与旧版面一致）、360×360（本机 720×720 面板的逻辑档）SC≈1.13、
+;;   640×480 SC≈2.0，三种尺寸下数字都居中、按钮铺满底边。
+;;
+;; 交互：底部一排五枚按钮（**默认隐藏**：任一触摸让它们出现 10 秒，按住期间续期，
+;; 超时自动隐藏；右上角「退出」按钮同步显隐 —— 于是"平时只剩数字和星空"）——
 ;;   ① 实心 / 描边（两套字形点表）
 ;;   ② 配色1..6（6 套色相）
 ;;   ③ 细点（默认，fill_dot_aa r=0.62，直径 1~2px）/ 圆点（r=1.55，直径 ~3~4px）
@@ -76,7 +87,7 @@
 ;; 点按画面其它地方 = 按当前扰动模式处理；右上角「退出」（app/lib/exit.scm）。
 ;; 诊断行（每 30 拍）：[cg] pts=<活跃点数> ms=<本拍时长> pal=<配色号> style=<字形风格>
 ;;   rep=<排斥剩余拍数> tmd=<0 排斥 / 1 涟漪> wav=<全场最大水面振幅> wn=<本拍被位移的粒子数>
-;;   rnd=<0 圆点 / 1 细点 / 2 短棒> twk=<0 随机 / 1 波纹 / 2 常亮>
+;;   rnd=<0 圆点 / 1 细点 / 2 短棒> twk=<0 随机 / 1 波纹 / 2 常亮> vis=<0 按钮隐藏 / 1 显示>
 ;; 另有换秒事件行：[cg] sec=<秒>（每秒一行，给 e2e 当"同秒取帧"的时间原点）
 ;; 验收口径（探针 tools/e2e/browser，见 doc/AGENTS.md）：
 ;;   · 波纹：把数字行按 20px 分 16 bin，逐帧看哪个 bin 最亮 —— 亮带应每秒从左扫到右
@@ -345,20 +356,36 @@
 ;; 画法是一条沿径向的短线（长度 ∝ 速度，钳到 ±18px）+ 亮度随距离增大。
 (define NSTAR 120)                 ; 星星数量
 (define VK 0.0125)                 ; 径向速度系数：v(px/拍) = 距离 × VK（2026-11-25 晚：0.075 → 0.025 → 0.0125）
-(define SCX 160.0)                 ; 爆心 = 字块中心（数字行的正中）
-(define SCY 111.0)
+;; ---- 版面：**任意尺寸自适应**（2026-12-01）----------------------------------
+;; 不再写死 320×240：启动时读 (Gfx.width)/(Gfx.height) 算一套版面，数字块整块居中。
+;;   SW/SH   逻辑画布尺寸
+;;   SC      数字块缩放：同时满足"宽 ≤ 88% 屏宽"和"高 ≤ 62% 屏高"（后者给底部按钮条留位），
+;;           取两者较小值 ⇒ 320×240 上 ≈1.0（与旧版面一致）、360×360 上 ≈1.13、640×480 上 ≈2.0
+;;   X0/Y0   数字块（按设计尺寸 CLKW×GD_H 缩放后）的左上角
+;;   SCX/SCY 画面中心 = 星空爆心 = 数字块中心
+;;   DRA/DRB 星空重生半径范围（按短边比例，随屏幕大小走）
+(define SW 320.0)
+(define SH 240.0)
+(define SC 1.0)
+(define SCX 160.0)
+(define SCY 120.0)
+(define DRA 10.0)
+(define DRB 56.0)
+(define RS 1.0)                     ; 绘制半径缩放（= min(SC, 2.6)；大屏上点/辉光的相对大小才一致）
 (define SK 1.7)                    ; 拖尾长度 = 速度 × SK（px）
 (define SKMAX 18.0)                ; 拖尾上限（px）
 (define SB0 0.26)                  ; 内圈亮度（刚出中心时很暗）
-(define SB1 0.95)                  ; 亮度随 r² 增长的量（d²/280² 归一化）
-(define SI2 0.0000128)             ; = 1/280²：d² 归一化
+(define SB1 0.95)                  ; 亮度随 r² 增长的量（d²/(0.875·SW)² 归一化）
+(define SI2 0.0000128)             ; = 1/(0.875·SW)²：d² 归一化（启动时重算）
 (define MAXPT 0)                   ; 单字最多点数（= 每个槽的粒子容量，启动时算）
-(define Y0 88.0)                   ; 数字上边缘的屏幕 y
+(define Y0 88.0)                   ; 数字上边缘的屏幕 y（启动时按居中重算）
 ;; 冒号：字形自带的墨迹偏下（Arial 的冒号点靠近基线），这里整体上提 COLDY 让它在
 ;; 数字行高（GD_H）里视觉居中；两侧各留 COLMG 的边距，免得贴着相邻数字。
-(define COLDY 6.0)                 ; 冒号上提量（px）
-(define COLMG 4.0)                 ; 冒号左右边距（px）
+;; 两个量都是**设计尺寸 px**（em=66 那套），实际绘制时乘缩放 SC。
+(define COLDY 6.0)                 ; 冒号上提量（设计 px）
+(define COLMG 4.0)                 ; 冒号左右边距（设计 px）
 (define X0 0.0)                    ; 左起第一个数字笔位的屏幕 x（启动时按总宽居中）
+(define min2 (lambda (a b) (if (< a b) a b)))
 
 ;; 8 个槽：数字 0 1 冒号 2 3 冒号 4 5 —— 冒号槽固定用字形下标 10
 (define SLOTD '(0 1 -1 2 3 -1 4 5))     ; 槽 → 数字下标（-1 = 冒号）
@@ -443,10 +470,12 @@
 ;; 格边 10px（32×24 格）：ripple.scm 是 4px/80×60 = 4800 格，实测每步 18.5ms，
 ;; 这里放不下（本 App 常态已用掉 ~22ms / 33ms）。768 格约 3ms/步，且波前每拍跨
 ;; 一格 ⇒ 10px/拍 ≈ 240px/s，与之前的手写环速度（200px/s）观感相当。
-(define WCELL 10)                  ; 格边长（px）：320/10 = 32、240/10 = 24
-(define WGW 32)                    ; 横向格数
-(define WGH 24)                    ; 纵向格数
-(define WPAGE (* WGW WGH))         ; 单页元素数（768）
+;; 格边长与格数都按屏幕算（启动时）：横向固定 32 格 ⇒ 320px 上格边 10px（与旧版一致）、
+;; 640px 上 20px；纵向格数由屏高决定。格数总量恒定在 ~32×(32·H/W)，涟漪每步的代价不随屏幕变大。
+(define WCELL 10)
+(define WGW 32)
+(define WGH 24)
+(define WPAGE 768)                 ; 单页元素数（启动时 = WGW × WGH）
 (define WATT 0.0625)               ; 每拍衰减 1/16（ripple.scm 是 1/32，本 App 拍频更慢，取快一倍）
 (define WSRC 520.0)                ; 震源振幅（触点落点 3×3 格累加）
 (define WCLAMP 1200.0)             ; 单格振幅上限：按住连发时振幅会一格格往上堆，夹住免得发散
@@ -463,17 +492,17 @@
 (define WGY 0.0)
 (define WMAXA 0.0)                 ; 本拍全场最大 |amp|（诊断 + 静场判定）
 (define WN 0)                      ; 本拍发生位移的粒子数（诊断用）
-;; 底部五枚按钮（左上角 + 尺寸，一排五个，左右各留 8px、间距 4px）：
+;; 底部五枚按钮（**按屏宽自适应**：左右各 8px、四道 4px 间距，平分剩余宽度，贴底 8px）：
 ;;   ① 实心/描边  ② 配色1..6  ③ 圆点/细点/短棒  ④ 波纹/随机/常亮  ⑤ 排斥/涟漪
-;; 标签一律压到 2~3 个字符（12px 字模 = 每汉字 12px）：
-;;   58 + 54 + 58 + 58 + 60 + 4×4 间距 + 2×8 边距 = 320px（正好铺满）。
-;; 原先是 4 枚按钮 + 带类目前缀的 5 字标签（“样式·实心”等，宽 76），加第五枚后总宽
-;; 76×3 + 58 + 间距 = 312 已顶到边，只能统一改成短标签。
-(define B1X 8.0)   (define B1Y 212.0) (define B1W 58.0) (define B1H 20.0)
-(define B2X 70.0)  (define B2Y 212.0) (define B2W 54.0) (define B2H 20.0)
-(define B3X 128.0) (define B3Y 212.0) (define B3W 58.0) (define B3H 20.0)
-(define B4X 190.0) (define B4Y 212.0) (define B4W 58.0) (define B4H 20.0)
-(define B5X 252.0) (define B5Y 212.0) (define B5W 60.0) (define B5H 20.0)
+;; 标签一律压到 2~3 个字符（12px 字模 = 每汉字 12px）。320 宽时每枚 ≈57.6px（与旧版一致）。
+;; **默认隐藏**：任一触摸让它们出现 10 秒（按住期间持续续期），超时自动隐藏 —— 见 BTMR。
+(define BW 58.0) (define BY 212.0) (define BH 20.0)
+(define B1X 8.0)   (define B2X 70.0)  (define B3X 128.0) (define B4X 190.0) (define B5X 252.0)
+;; 按钮可见性：BTMR = 剩余可见秒数（>0 才画、才接受点按）；
+;; VISP/EXVIS 记录上一帧的可见状态，只在翻转时通知 exit.scm（避免每帧改按钮状态）。
+(define BTMR 0.0)
+(define VISP 0)
+(define EXVIS 0)
 ;; 重组冲刺（打乱后短暂改用直接指数趋近，十几拍把粒子干净地收成字形）
 (define BOOST 0)                   ; >0 = 正处于"重组冲刺"的剩余拍数
 (define SPK 0.26)                  ; 弹簧系数：把粒子拉回平衡位置（字形点）的刚度
@@ -531,13 +560,27 @@
           ((< _hi 5.0) { (set! HR (* _w 255.0)) (set! HG (* _p 255.0)) (set! HB (* v 255.0)) })
           (else       { (set! HR (* v 255.0)) (set! HG (* _p 255.0)) (set! HB (* _q 255.0)) }))))
 
-;; ---- 启动：算槽位与粒子容量 ----------------------------------------------
+;; ---- 启动：按实际画布算版面（缩放/居中/按钮/波场），再算槽位与粒子容量 ----------
 (define build_layout
   (lambda ()
     (define i 0)
     (define x 0.0)
     (define w 0.0)
-    ;; 单字容量 = 全部字形里的最大点数
+    (define nw 0)
+    (define nh 0)
+    (define sd 0.0)
+    ;; ---- 画布 ----
+    (set! nw (Gfx.width))
+    (set! nh (Gfx.height))
+    (if (> nw 0.0) (set! SW nw) #f)
+    (if (> nh 0.0) (set! SH nh) #f)
+    (set! SCX (/ SW 2.0))
+    (set! SCY (/ SH 2.0))
+    (set! sd (min2 SW SH))
+    (set! DRA (* 0.03 sd))
+    (set! DRB (* 0.18 sd))
+    (set! SI2 (/ 1.0 (* (* 0.875 SW) (* 0.875 SW))))
+    ;; ---- 单字容量 = 全部字形里的最大点数 ----
     (set! MAXPT 0)
     (set! i 0)
     (while (< i NGLYPH) {
@@ -545,19 +588,48 @@
       (if (> (get_item GO_CNT i) MAXPT) (set! MAXPT (get_item GO_CNT i)) #f)
       (set! i (+ i 1))
     })
-    ;; 总宽 = 6 个数字 + 2 个冒号（冒号两侧各加 COLMG 边距），水平居中
+    ;; ---- 数字块：设计总宽 = 6 个数字 + 2 个冒号（冒号两侧各加 COLMG 边距）----
     (set! w (+ (* 6.0 GD_ADV) (* 2.0 (+ GD_CADV (* 2.0 COLMG)))))
-    (set! X0 (/ (- 320.0 w) 2.0))
-    (set! CLKW w)
+    ;; 缩放：宽 ≤88%、高 ≤62%（下方留按钮条），取小；再夹到 [0.35, 6] 免得极小/极大屏失控
+    (set! SC (min2 (/ (* SW 0.88) w) (/ (* SH 0.62) GD_H)))
+    (if (< SC 0.35) (set! SC 0.35) #f)
+    (if (> SC 6.0) (set! SC 6.0) #f)
+    ;; 点半径 / 辉光半径跟缩放走（否则大屏上"点距变大、点不变大"，数字会显得空洞）
+    (set! RS (min2 SC 2.6))
+    ;; 整块居中（水平居中 + 垂直居中）
+    (set! CLKW (* SC w))
+    (set! X0 (/ (- SW CLKW) 2.0))
+    (set! Y0 (/ (- SH (* SC GD_H)) 2.0))
+    ;; ---- 8 个槽的笔位 x（设计坐标 × SC）----
     (set! SLOTX (cons 0.0 '())) (pop SLOTX)
     (set! x X0)
     (set! i 0)
     (while (< i 8) {
       (if (== (get_item SLOTD i) -1)
-          { (push SLOTX (+ x COLMG)) (set! x (+ (+ x GD_CADV) (* 2.0 COLMG))) }
-          { (push SLOTX x) (set! x (+ x GD_ADV)) })
+          { (push SLOTX (+ x (* SC COLMG)))
+            (set! x (+ x (* SC (+ GD_CADV (* 2.0 COLMG))))) }
+          { (push SLOTX x)
+            (set! x (+ x (* SC GD_ADV))) })
       (set! i (+ i 1))
-    })))
+    })
+    ;; ---- 底部按钮条：五等分 + 左右 8px + 四道 4px 间距 ----
+    (set! BH 20.0)
+    (set! BW (/ (- (- SW 16.0) 16.0) 5.0))
+    (set! BY (- SH (+ 8.0 BH)))
+    (set! B1X 8.0)
+    (set! B2X (+ (+ B1X BW) 4.0))
+    (set! B3X (+ (+ B2X BW) 4.0))
+    (set! B4X (+ (+ B3X BW) 4.0))
+    (set! B5X (+ (+ B4X BW) 4.0))
+    ;; ---- 涟漪波场：横向固定 32 格，格边与纵向格数按屏幕算 ----
+    (set! WCELL (Math.floor (/ SW 32.0)))
+    (if (< WCELL 6.0) (set! WCELL 6.0) #f)
+    (set! WGW (Math.floor (/ (+ SW (- WCELL 1.0)) WCELL)))
+    (set! WGH (Math.floor (/ (+ SH (- WCELL 1.0)) WCELL)))
+    (if (< WGW 8.0) (set! WGW 8.0) #f)
+    (if (< WGH 8.0) (set! WGH 8.0) #f)
+    (set! WPAGE (* WGW WGH))
+    ))
 
 (define build_particles
   (lambda ()
@@ -569,8 +641,8 @@
     (define i 0)
     (define n (* 8 MAXPT))          ; 8 个槽（6 数字 + 2 冒号）× 单字容量
     (while (< i n) {
-      (push GX (* (Math.random) 320.0))
-      (push GY (* (Math.random) 240.0))
+      (push GX (* (Math.random) SW))
+      (push GY (* (Math.random) SH))
       (push GVX 0.0)
       (push GVY 0.0)
       (push GPH (* (Math.random) 6.2832))
@@ -583,7 +655,7 @@
     (define aa 0.0)
     (set! i 0)
     (while (< i NSTAR) {
-      (set! ra (* 260.0 (Math.sqrt (Math.random))))     ; r ∈ [0, 260]
+      (set! ra (* (* 0.81 SW) (Math.sqrt (Math.random))))  ; r ∈ [0, 0.81·SW]
       (set! aa (* (Math.random) 6.2832))
       (push DX (+ SCX (* ra (Math.cos aa))))
       (push DY (+ SCY (* ra (Math.sin aa))))
@@ -615,22 +687,11 @@
     (set_item! DIG 4 (Math.floor (/ ss 10.0)))
     (set_item! DIG 5 (Math.floor (mod ss 10.0)))))
 
-;; ---- 背景：极暗竖直渐变 + 秒进度光带 --------------------------------------
+;; ---- 背景：整屏清黑（2026-12-01 按需求去掉原来的"极暗竖直渐变"色带）---------
+;; 粒子是加色绘制，必须每帧重铺底（否则会拖尾）；纯黑也能让辉光/星丝的颜色最"透"。
 (define draw_bg
   (lambda (t)
-    (define i 0)
-    (define k 0.0)
-    (Gfx.clear)
-    ;; 12 条 20px 色带做极暗渐变（**不要**用大 fill_circle_aa：代价随面积走，且有硬边）
-    (set! i 0)
-    (while (< i 12) {
-      (set! k (/ (- (Math.abs (- (* i 20.0) 105.0)) 105.0) 105.0))
-      (set! k (* k k))
-      (Gfx.fill_rect 0.0 (* i 20.0) 320.0 20.0
-                     (+ 3.0 (* 9.0 k)) (+ 5.0 (* 13.0 k)) (+ 11.0 (* 24.0 k)))
-      (set! i (+ i 1))
-    })
-    ))
+    (Gfx.clear)))
 
 ;; ---- 底部两个按钮：样式（描边/实心）、配色 --------------------------------
 ;; 画法与 app/lib/exit.scm 的按钮同款：圆角底 + 1px 描边 + 居中 12px 字。
@@ -651,29 +712,29 @@
     (define b4on #f)
     (define b5on #f)
     (set! b1on (and PRESSED (== BHOLD 1)))
-    (if (== STYLE 1) (button B1X B1Y B1W B1H "实心" b1on)
-                     (button B1X B1Y B1W B1H "描边" b1on))
+    (if (== STYLE 1) (button B1X BY BW BH "实心" b1on)
+                     (button B1X BY BW BH "描边" b1on))
     (set! b2on (and PRESSED (== BHOLD 2)))
-    (cond ((== PAL 0) (button B2X B2Y B2W B2H "配色1" b2on))
-          ((== PAL 1) (button B2X B2Y B2W B2H "配色2" b2on))
-          ((== PAL 2) (button B2X B2Y B2W B2H "配色3" b2on))
-          ((== PAL 3) (button B2X B2Y B2W B2H "配色4" b2on))
-          ((== PAL 4) (button B2X B2Y B2W B2H "配色5" b2on))
-          (else       (button B2X B2Y B2W B2H "配色6" b2on)))
+    (cond ((== PAL 0) (button B2X BY BW BH "配色1" b2on))
+          ((== PAL 1) (button B2X BY BW BH "配色2" b2on))
+          ((== PAL 2) (button B2X BY BW BH "配色3" b2on))
+          ((== PAL 3) (button B2X BY BW BH "配色4" b2on))
+          ((== PAL 4) (button B2X BY BW BH "配色5" b2on))
+          (else       (button B2X BY BW BH "配色6" b2on)))
     ;; ③ 粒子形状：圆点 / 细点 / 短棒
     (set! b3on (and PRESSED (== BHOLD 3)))
-    (cond ((== RENDER 0) (button B3X B3Y B3W B3H "圆点" b3on))
-          ((== RENDER 1) (button B3X B3Y B3W B3H "细点" b3on))
-          (else          (button B3X B3Y B3W B3H "短棒" b3on)))
+    (cond ((== RENDER 0) (button B3X BY BW BH "圆点" b3on))
+          ((== RENDER 1) (button B3X BY BW BH "细点" b3on))
+          (else          (button B3X BY BW BH "短棒" b3on)))
     ;; ④ 闪烁：常亮（默认）/ 波纹 / 随机
     (set! b4on (and PRESSED (== BHOLD 4)))
-    (cond ((== TWK 0) (button B4X B4Y B4W B4H "随机" b4on))
-          ((== TWK 2) (button B4X B4Y B4W B4H "常亮" b4on))
-          (else       (button B4X B4Y B4W B4H "波纹" b4on)))
+    (cond ((== TWK 0) (button B4X BY BW BH "随机" b4on))
+          ((== TWK 2) (button B4X BY BW BH "常亮" b4on))
+          (else       (button B4X BY BW BH "波纹" b4on)))
     ;; ⑤ 触屏扰动：排斥 / 涟漪（标签即当前模式）
     (set! b5on (and PRESSED (== BHOLD 5)))
-    (cond ((== TMODE 1) (button B5X B5Y B5W B5H "涟漪" b5on))
-          (else         (button B5X B5Y B5W B5H "排斥" b5on)))))
+    (cond ((== TMODE 1) (button B5X BY BW BH "涟漪" b5on))
+          (else         (button B5X BY BW BH "排斥" b5on)))))
 
 (define in_rect
   (lambda (px py bx by bw bh)
@@ -707,9 +768,9 @@
       (set! vy (* (- y SCY) VK))
       (set! x (+ x vx))
       (set! y (+ y vy))
-      ;; 出界 → 回中心附近重生（角度随机、半径 10~56，避免全都挤在一点）
-      (if (or (< x -30.0) (> x 350.0) (< y -30.0) (> y 270.0))
-          { (set! ra (+ 10.0 (* (Math.random) 46.0)))
+      ;; 出界 → 回中心附近重生（角度随机、半径 DRA~DRB，避免全都挤在一点）
+      (if (or (< x -30.0) (> x (+ SW 30.0)) (< y -30.0) (> y (+ SH 30.0)))
+          { (set! ra (+ DRA (* (Math.random) (- DRB DRA))))
             (set! aa (* (Math.random) 6.2832))
             (set! x (+ SCX (* ra (Math.cos aa))))
             (set! y (+ SCY (* ra (Math.sin aa))))
@@ -932,7 +993,7 @@
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
       ;; 冒号槽：整体上提 COLDY（视觉上与数字行高中心对齐）
-      (set! y0 (if (< dv 0) (- Y0 COLDY) Y0))
+      (set! y0 (if (< dv 0) (- Y0 (* SC COLDY)) Y0))
       (set! cnt (get_item TBC g))
       (set! base (get_item TBB g))
       (set! x0 (get_item SLOTX si))
@@ -950,8 +1011,8 @@
       (set! j 0)
       (while (< j cnt) {
         ;; ---- 目标点（点表里该点的下标 q 每颗 +2，不做下标乘法）----
-        (set! tx (+ x0 (get_item TBP q)))
-        (set! ty (+ y0 (get_item TBP (+ q 1))))
+        (set! tx (+ x0 (* SC (get_item TBP q))))
+        (set! ty (+ y0 (* SC (get_item TBP (+ q 1)))))
         ;; ---- 物理：弹簧 + 阻尼（BOOST 期间改用直接指数趋近）----
         (set! x (get_item GX p))
         (set! y (get_item GY p))
@@ -1048,10 +1109,10 @@
     (define n (* 8 MAXPT))
     (set! p 0)
     (while (< p n) {
-      (set_item! GX p (* (Math.random) 320.0))
-      (set_item! GY p (* (Math.random) 240.0))
-      (set_item! GVX p (* 0.055 (- (get_item GX p) 160.0)))
-      (set_item! GVY p (* 0.055 (- (get_item GY p) 120.0)))
+      (set_item! GX p (* (Math.random) SW))
+      (set_item! GY p (* (Math.random) SH))
+      (set_item! GVX p (* 0.055 (- (get_item GX p) SCX)))
+      (set_item! GVY p (* 0.055 (- (get_item GY p) SCY)))
       (set! p (+ p 1))
     })
     ;; 进入"重组冲刺"：接下来 18 拍用直接指数趋近把粒子收成字形
@@ -1064,12 +1125,17 @@
     (define w0 0)
     (define mm 0)
     (define ss 0)
+    (define wasvis 0)
+    (define vis 0)
     (set! w0 (Diag.ms))
     (set! now (- w0 LASTMS))
     (set! LASTMS w0)
     (if (> now 200) (set! now 33) #f)
     (set! T (+ T (/ now 1000.0)))
     (if (> BOOST 0) (set! BOOST (- BOOST 1)) #f)
+    ;; ---- 按钮可见性倒计时（默认隐藏；触摸后显示 10 秒）----
+    (if (> BTMR 0.0) (set! BTMR (- BTMR (/ now 1000.0))) #f)
+    (if (< BTMR 0.0) (set! BTMR 0.0) #f)
     (EX.check)
     ;; ---- 触屏：按下沿先判按钮；不在按钮上则作为"排斥扰动" ----
     (set! RTX (Touch.x))
@@ -1079,30 +1145,39 @@
         { (set! GUARD (- GUARD 1)) (Touch.take_press) (Touch.take_release) }
         #f)
     (if (and (== GUARD 0) (Touch.take_press))
-        (cond ((in_rect RTX RTY B1X B1Y B1W B1H)
+        {
+        ;; 任何一次真实按下都让按钮重新出现 10 秒；`wasvis` 是**按下之前**的可见性：
+        ;; 按钮是"这一下按出来"的时候，这一下只用来显示，不再兼作按钮点击（否则会出现
+        ;; "看不见的时候乱点一下、13 秒后才发现样式被改了"）。
+        (set! wasvis (if (> BTMR 0.0) 1 0))
+        (set! BTMR 10.0)
+        (cond ((and (== wasvis 1) (in_rect RTX RTY B1X BY BW BH))
                { (set! BHOLD 1) (set! STYLE (Math.floor (mod (+ STYLE 1) 2))) })
-              ((in_rect RTX RTY B2X B2Y B2W B2H)
+              ((and (== wasvis 1) (in_rect RTX RTY B2X BY BW BH))
                { (set! BHOLD 2) (set! PAL (Math.floor (mod (+ PAL 1) 6))) })
-              ((in_rect RTX RTY B3X B3Y B3W B3H)
+              ((and (== wasvis 1) (in_rect RTX RTY B3X BY BW BH))
                { (set! BHOLD 3) (set! RENDER (Math.floor (mod (+ RENDER 1) 3))) })
-              ((in_rect RTX RTY B4X B4Y B4W B4H)
+              ((and (== wasvis 1) (in_rect RTX RTY B4X BY BW BH))
                { (set! BHOLD 4)
                  ;; 循环顺序（从默认的常亮出发）：常亮 → 波纹 → 随机 → 常亮 …
                  (set! TWK (if (== TWK 2) 1 (if (== TWK 1) 0 2))) })
-              ((in_rect RTX RTY B5X B5Y B5W B5H)
+              ((and (== wasvis 1) (in_rect RTX RTY B5X BY BW BH))
                { (set! BHOLD 5)
                  ;; 排斥 ⇄ 涟漪（标签即当前模式）；切换时把另一档的残留清干净：
                  ;; 切到涟漪就不再排斥，切回排斥就把在飞的水波收掉。
                  (set! TMODE (if (== TMODE 1) 0 1))
                  (if (== TMODE 1) (set! REPT 0) (wave_clear)) })
               (else { (set! BHOLD 0)
-                      ;; 不在按钮上：按当前模式给一次扰动（排斥 8 拍脉冲 / 涟漪落一次震源）
+                      ;; 不在按钮上（或按钮本就是隐藏的）：按当前模式给一次扰动
+                      ;; （排斥 8 拍脉冲 / 涟漪落一次震源）
                       (if (== TMODE 0) (set! REPT 8) (wave_drop RTX RTY)) }))
+        }
         #f)
     (if (Touch.take_release) (set! BHOLD 0) #f)
     ;; 按住（且不是按在按钮上）：排斥档持续排斥，松手后 REPT 递减到 0，弹簧自然收回粒子；
     ;; 涟漪档**每拍**都往触点落一次震源（ripple.scm 的 disturb 同款）⇒ 振幅累积成
     ;; 持续从指尖外扩的连续波纹，拖着手指数就是一路水花。
+    (if (and PRESSED (== GUARD 0)) (set! BTMR 10.0) #f)
     (if (and PRESSED (== BHOLD 0))
         (if (== TMODE 0)
             (if (== REPT 0) (set! REPT 8) #f)
@@ -1134,8 +1209,14 @@
     (draw_bg T)
     (draw_dust T)
     (draw_clock T)
-    (draw_buttons)
-    (EX.draw_button)
+    ;; 按钮默认隐藏：只有 BTMR>0 才画、才接受点按（见上面的按下沿判定）。
+    ;; 右上角「退出」按钮跟着一起显隐；(EX.set_shown 1) 在"手指还按着"时会自行延后到
+    ;; 抬手后再生效（避免"触摸唤出按钮"的那一下被当成按在退出按钮上）。
+    (set! vis (if (> BTMR 0.0) 1 0))
+    (if (not (== vis EXVIS)) { (set! EXVIS vis) (EX.set_shown vis) } #f)
+    (if (== vis 1) (draw_buttons) #f)
+    (if (== vis 1) (EX.draw_button) #f)
+    (if (not (== vis VISP)) { (set! VISP vis) } #f)
     (Gfx.refresh)
     (set! FRAMES (+ FRAMES 1))
     (set! ACC (+ ACC (- (Diag.ms) w0)))
@@ -1148,6 +1229,7 @@
           (display " tmd=") (display TMODE)
           (display " wav=") (display WMAXA) (display " wn=") (display WN)
           (display " rnd=") (display RENDER) (display " twk=") (display TWK)
+          (display " vis=") (display vis)
           (newline)
           (set! FRAMES 0)
           (set! ACC 0.0)
@@ -1158,6 +1240,7 @@
 (define _timer 0)
 
 (EX.install)
+(EX.set_shown 0)                   ; 退出按钮也默认隐藏（触摸后与底部按钮一起出现）
 (build_layout)
 (build_particles)
 (wave_init)
@@ -1166,6 +1249,5 @@
 (draw_bg 0.0)
 (draw_dust 0.0)
 (draw_clock 0.0)
-(EX.draw_button)
 (Gfx.refresh)
 (set! _timer (System.set_interval TICK_MS tick))
