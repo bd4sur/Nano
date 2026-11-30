@@ -14,6 +14,7 @@
 
 用法：
   python3 https_static_server.py [端口=9002] [目录=.]
+  （TLS 握手在工作线程内完成且带超时：单个卡住的客户端不会拖死整个服务，见下方 TLSServer）
 证书：默认使用 infer/bin/web_cert.pem + web_key.pem（tools/gen_web_cert.sh 生成，
 SAN 含本机全部 IP）；环境变量 NANO_TLS_CERT / NANO_TLS_KEY 可覆盖。
 """
@@ -145,10 +146,43 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_error(404)
 
 
-httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
+class TLSServer(http.server.ThreadingHTTPServer):
+    """TLS 握手放在**每连接的工作线程**里做，绝不占用 accept 循环。
+
+    坑（2026-12-01 实测被卡死过一次）：以前是 `httpd.socket = ctx.wrap_socket(httpd.socket)`，
+    即把**监听 socket** 包成 SSL。`ssl.SSLSocket.accept()` 会先在自己内部（同步）完成握手
+    才返回对端 socket，即 `wrap_socket(..., do_handshake_on_connect=True)`——于是握手发生在
+    `BaseServer._handle_request_noblock()` 里，也就是**主线程的 accept 循环中**，ThreadingMixIn
+    根本没机会把活派给工作线程。只要有客户端连上却不把握手做完，整个服务就停摆：
+      - 手机切 Wi-Fi / 休眠、丢包链路：ServerHello 一直重传（RTO 退避到 26s），线程卡在 recv；
+      - 用 http:// 打 https 端口、扫端口的脚本、半开连接：同样卡住。
+    停摆期间内核 accept 队列（默认 backlog=5）被塞满，新连接的 SYN 直接丢弃——
+    浏览器 / curl 就停在 "Trying <ip>:9002..." 无限等待（curl 报 000），服务看起来是"死了"。
+
+    修法：监听 socket 保持明文，`get_request()` 拿到裸 TCP 后由 `process_request()` 起的线程
+    进 `finish_request()` 里再 wrap_socket；握手加超时（不完成就丢，不拖累别人）。
+    """
+    request_queue_size = 128       # 默认 5 太小，浏览器会并发开多条连接
+    handshake_timeout = 10.0       # 单条连接握手超时（秒）
+
+    def __init__(self, addr, handler, ssl_ctx):
+        self.ssl_ctx = ssl_ctx
+        super().__init__(addr, handler)
+
+    def finish_request(self, request, client_address):
+        try:
+            request.settimeout(self.handshake_timeout)
+            tls = self.ssl_ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            sys.stderr.write("[https-static] %s - TLS handshake failed: %s\n" % (client_address[0], e))
+            return
+        tls.settimeout(None)       # 之后按 HTTP 语义走（/v1 反代自带 300s 超时）
+        super().finish_request(tls, client_address)
+
+
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(certfile=cert, keyfile=key)
-httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd = TLSServer(("0.0.0.0", port), Handler, ctx)
 print(f"[https-static] serving {os.path.abspath(web_dir)} on https://0.0.0.0:{port}/ (cert={cert})")
 if API_PROXY_KEY:
     print("[https-static] API key: injected server-side (NANO_API_KEY)")
