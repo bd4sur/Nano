@@ -70,6 +70,10 @@ extern "C" {
 //    (Rec.level)       : Number    —— 最近一帧的时域电平 0~255（−60dBFS…0dBFS，与
 //                                    (Audio.rms) 同一映射），供电平表用；无数据时为 0
 //    (Rec.wave k)      : Number    —— 最近一帧的第 k 个原始采样（int16，越界取 0），供波形用
+//    (Rec.peaks n)     : List      —— 把最近一帧（1152 采样）压成 n 个峰值（0~32767），
+//                                    供波形用；**画波形请用这个**，逐点 (Rec.wave) 在
+//                                    320 宽的屏幕上要 1000+ 次原生调用，会把每拍时间
+//                                    吃干（RV1106 单核上实测足以挤掉采集环的余量）
 //
 //  软失败约定（manual §1.1.1）：没有麦克风、尚未开始、数据没到位时一律不报错，
 //  以 #null / 0 表示，App 据此降级。
@@ -98,6 +102,9 @@ int32_t am_native_Rec_level(am_runtime_t *rt, am_process_t *proc);
 
 // (Rec.wave k:Number) : Number —— 最近一帧第 k 个采样
 int32_t am_native_Rec_wave(am_runtime_t *rt, am_process_t *proc);
+
+// (Rec.peaks n:Number) : List —— 最近一帧的 n 个峰值（每桶取 |采样| 最大值）
+int32_t am_native_Rec_peaks(am_runtime_t *rt, am_process_t *proc);
 
 #ifdef __cplusplus
 }

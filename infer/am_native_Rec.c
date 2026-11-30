@@ -66,7 +66,21 @@
 // 落盘钩子（弱符号：只有链入 hal_fs_persist_wasm.c 的 WASM 目标才有实现）
 #if defined(__GNUC__)
 extern void am_native_fs_on_write(const char *path, const uint8_t *data, size_t size) __attribute__((weak));
+// 非阻塞 mic_read（可选能力，弱符号；只有实现了它的平台才有：目前是 Luckfox）。
+// 为什么需要：本库的“取数—编码—落盘”跑在 Scheme 的 33ms 定时器里（单线程，无线程）。
+// 阻塞式 mic_read 为了凑满一帧会把整拍拖到音频时长（实测 106ms/拍，UI 只剩 9fps），
+// 而且“每拍最多 pump 4 帧”在阻塞语义下等于每拍贪到 4 帧≈100ms，把 93ms 的采集环
+// 一直踩在溢出边界。而非阻塞版只取“此刻已有的”，拍子由定时器决定。
+extern int32_t mic_read_now(int16_t *buffer, uint32_t samples) __attribute__((weak));
 #endif
+
+// 取一帧数据的统一入口：有非阻塞版就用非阻塞版（零头已由 s_pcm_fill 处理）
+static int32_t rec_mic_read(int16_t *buffer, uint32_t samples) {
+#if defined(__GNUC__)
+    if (mic_read_now) return mic_read_now(buffer, samples);
+#endif
+    return mic_read(buffer, samples);
+}
 
 // ===========================================================================
 // 引擎状态（进程级单例，与 (native Audio) / (native Music) 同一形态）
@@ -90,6 +104,14 @@ static double   *s_win = NULL;
 // 最近一帧原始采样（电平表/波形用）与电平
 static int16_t  *s_pcm = NULL;
 static int32_t  s_level = 0;
+// s_pcm 中已就绪的采样数（0..REC_FRAME-1）。mic_read 在部分平台（tinyalsa 系：
+// Luckfox / MP135 / ALSA）允许返回**不足一帧**的采样，且这些采样已经被消费；
+// WASM 的 mic_read 在不足一帧时返回 0 且不消费。旧实现一律 `n < REC_FRAME ⇒ return 0`，
+// 在 tinyalsa 平台上等于把已读出的采样直接丢掉，编码器的“上一帧+当前帧”连续性
+// 也被破坏（录音里听到 26ms 级别的碎裂）。故用一个偏移量把零头攒到下一拍。
+static int32_t  s_pcm_fill = 0;
+// (Rec.peaks) 的桶数上限（App 用 74）
+#define REC_PEAKS_MAX (128)
 
 // ===========================================================================
 // 操作数栈辅助（契约 N1/N6：弹完参数后压 1 值 + step 1 次）
@@ -232,6 +254,7 @@ static bool rec_alloc_workspace(void) {
     memset(s_prev, 0, REC_FRAME * sizeof(double));
     memset(s_cur, 0, REC_FRAME * sizeof(double));
     memset(s_pcm, 0, REC_FRAME * sizeof(int16_t));
+    s_pcm_fill = 0;
     return true;
 }
 
@@ -363,7 +386,13 @@ static void rec_update_level(void) {
     }
 }
 
-// 读一帧 → 编码 → 追加写文件。返回 1 = 编成一帧 / 0 = 数据不足（不消费）/ -1 = 硬错误。
+// 读一帧 → 编码 → 追加写文件。返回 1 = 编成一帧 / 0 = 数据不足 / -1 = 硬错误。
+//
+// “数据不足”指**把当前已就绪的采样全部吃掉之后**仍凑不满一帧（而不是“一次读不满就
+// 放弃”）：非阻塞 mic_read_now 每次最多给 period 帧（1024），一帧 1152 采样要读两次；
+// 如果这里只读一次就返回 0，pump 会把它当成“没数据”而提前收工，每拍只能吃掉一个
+// period（≈23ms）而音频按 33ms/拍 到达 —— 实机表现就是「×实时 0.7」：采集环
+// 持续溢出、录下来的内容丢了 ~30%。所以这里内部循环到“凑满一帧”或“真的没数据”为止。
 static int32_t rec_encode_frame(void) {
     int32_t n;
     int32_t nbytes;
@@ -372,11 +401,17 @@ static int32_t rec_encode_frame(void) {
 
     if (!s_state || s_fp == NULL || s_enc == NULL || s_pcm == NULL) return -1;
 
-    // 只取一帧：WASM 的 mic_read 在数据不足时立即返回 0 且**不消费**任何采样
-    //（见 hal_audio_in_wasm.c），ALSA 则阻塞至就绪或 100ms 超时。
-    n = mic_read(s_pcm, REC_FRAME);
-    if (n < 0) return -1;
-    if (n < REC_FRAME) return 0;
+    // 把零头攒成一帧：WASM 的 mic_read 在不足一帧时返回 0 且**不消费**；tinyalsa 系
+    // （Luckfox/MP135/ALSA）则允许返回部分采样（已消费）。两种语义统一按“已读出的
+    // 采样绝不丢弃”处理；有 mic_read_now（Luckfox）时用非阻塞版，只吃“已经到的”。
+    for (;;) {
+        n = rec_mic_read(s_pcm + s_pcm_fill, (uint32_t)(REC_FRAME - s_pcm_fill));
+        if (n < 0) return -1;
+        if (n == 0) return 0;              // 此刻没有更多数据：本拍到此为止
+        s_pcm_fill += n;
+        if (s_pcm_fill >= REC_FRAME) break; // 凑满一帧
+    }
+    s_pcm_fill = 0;
 
     rec_update_level();
 
@@ -476,6 +511,7 @@ int32_t am_native_Rec_start(am_runtime_t *rt, am_process_t *proc) {
     s_frames = 0;
     s_bytes = 0;
     s_level = 0;
+    s_pcm_fill = 0;
     s_state = 1;
 
     return rec_push_string(proc, s_rel);
@@ -552,6 +588,35 @@ int32_t am_native_Rec_wave(am_runtime_t *rt, am_process_t *proc) {
     return rec_push_int(proc, (int32_t)s_pcm[idx]);
 }
 
+// (Rec.peaks n) : List —— 把最近一帧（REC_FRAME 个采样）按 n 个桶取峰值（|v| 最大）。
+// 波形绘制的“每帧一次原生调用”版本：App 不再需要逐点 (Rec.wave)（74×15 = 1110 次）。
+int32_t am_native_Rec_peaks(am_runtime_t *rt, am_process_t *proc) {
+    int32_t n = 74;
+    int32_t i;
+    double vals[REC_PEAKS_MAX];
+    (void)rt;
+
+    if (!rec_pop_int(proc, &n)) return -1;
+    if (n < 1) n = 1;
+    if (n > REC_PEAKS_MAX) n = REC_PEAKS_MAX;
+    if (s_pcm == NULL) return rec_push_null(proc);
+
+    for (i = 0; i < n; i++) {
+        int32_t a = (int32_t)((int64_t)i * REC_FRAME / n);
+        int32_t b = (int32_t)((int64_t)(i + 1) * REC_FRAME / n);
+        int32_t peak = 0;
+        int32_t k;
+        if (b > REC_FRAME) b = REC_FRAME;
+        for (k = a; k < b; k++) {
+            int32_t v = (int32_t)s_pcm[k];
+            if (v < 0) v = -v;
+            if (v > peak) peak = v;
+        }
+        vals[i] = (double)peak;
+    }
+    return rec_push_number_list(proc, vals, n);
+}
+
 // ===========================================================================
 // 库注册表
 // ===========================================================================
@@ -564,6 +629,7 @@ static const am_native_func_entry_t am_native_Rec_funcs[] = {
     { L"stats", am_native_Rec_stats },
     { L"level", am_native_Rec_level },
     { L"wave",  am_native_Rec_wave },
+    { L"peaks", am_native_Rec_peaks },
 };
 
 const am_native_lib_entry_t am_native_Rec_lib = {

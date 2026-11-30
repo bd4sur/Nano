@@ -78,7 +78,8 @@
 (define WAVE_COLS 74)        ; 每列 4px（3px 柱 + 1px 缝）
 (define WAVE_STEP 4)
 (define WAVE_BAR 3)
-(define WAVE_PER_BAR 15)     ; 每列覆盖 15 个采样（74×15 = 1110 ≤ 1152）
+(define WAVE_PER_BAR 15)     ; 仅注释用：74 列 × 15 采样 ≈ 覆盖一帧 1152 采样
+                             ;（实际分桶在 C 侧 (Rec.peaks 74) 里做，避免逐点原生调用）
 
 (define METER_X 12)
 (define METER_Y 94)
@@ -467,13 +468,12 @@
 (define draw_viz
   (lambda ()
     (define i 0)
-    (define k 0)
-    (define s 0)
     (define pk 0)
     (define y_h 0)
     (define cy 0)
     (define half 0)
     (define bx 0)
+    (define wl '())
     (set! cy (+ VIZ_Y (Math.floor (/ VIZ_H 2))))
     (set! half (- (Math.floor (/ VIZ_H 2)) 2))
     ;; 底板 + 描边
@@ -486,17 +486,12 @@
     (Gfx.fill_rect (+ VIZ_X 3) (+ cy (Math.floor (/ half 2))) (- VIZ_W 6) 1
                    GRID_R GRID_G GRID_B)
     (Gfx.fill_rect (+ VIZ_X 3) cy (- VIZ_W 6) 1 20 46 46)
-    ;; 包络柱
+    ;; 包络柱：峰值由 C 侧一次算好（(Rec.peaks 74)），不要逐点 (Rec.wave)：
+    ;; 74×15 = 1110 次原生调用在单核 RV1106 上要吃掉数毫秒，正好与采集环的余量抢时间。
+    (set! wl (Rec.peaks WAVE_COLS))
     (while (< i WAVE_COLS)
       {
-        (set! pk 0)
-        (set! k 0)
-        (while (< k WAVE_PER_BAR)
-          {
-            (set! s (Math.abs (Rec.wave (+ (* i WAVE_PER_BAR) k))))
-            (if (> s pk) (set! pk s) #f)
-            (set! k (+ k 1))
-          })
+        (set! pk (if (null? wl) 0 (get_item wl i)))
         (set! y_h (amp_px pk half))
         (set! bx (+ (+ VIZ_X 1) (* i WAVE_STEP)))
         (Gfx.fill_rect bx (- cy y_h) WAVE_BAR (max2 1 (* 2 y_h))

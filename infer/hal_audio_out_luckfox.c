@@ -14,10 +14,17 @@
 // - RV1106 I2S0 控制器不支持单声道（channels=1 会被驱动拒绝），
 //   故设备以 2 声道打开，enqueue 时将单声道采样复制到 L/R 两声道
 //   （对外仍是契约规定的单声道接口；喇叭为单 PA，L/R 内容相同）；
-// - 该驱动环形缓冲上限仅 4096 帧（实测 period 2048×2；MP135 的 32768 帧
-//   配置在本机报 EINVAL），容不下 OFDM 整块（31680 采样），故 queue_free
-//   的空槽判据改为“pending 冲刷完 + 声卡至少释放一个 period”，
-//   由 pending buffer 承接块内剩余数据，随播放实时流入声卡。
+// - 该驱动环形缓冲上限仅 4096 帧（实测：period_size × period_count > 4096
+//   一律 EINVAL；period 本身最小可到 256）。故 period 取 512 × 8 = 4096 帧：
+//   缓冲总帧数与旧配置（2048 × 2）相同，但“可用空间”以 11.6ms（旧 46.4ms）
+//   为粒度更新，喂入判据不必再等半个环空出来（见下方 queue_free 注释）；
+// - 调用方（灵机 App）是 33ms 定时器喂一块 4096 采样的，块长恰好等于整个硬件
+//   环，单靠硬件环无法形成“双槽”余量，故本 HAL 在环前面加了一层软件 FIFO
+//   （AUDIO_OUT_FIFO_BLOCKS 块，默认 2 块 ≈ 186ms；与旧实现“环 + pending”的理论上限
+//   相同，因此 (Music.elapsed_ms) 与实听之间的超前量不会变大），enqueue 只往 FIFO 里拷，
+//   每次 queue_free 都把 FIFO 能塞进环的数据全部推下去。这样调用方只要
+//   “至少每 93ms（环容量）调一次 queue_free”，环就始终是满的；抖动预算
+//   从旧实现的 ~13ms 提升到 ~60ms（33ms 节拍 + 60ms 余量 ≈ 93ms）。
 //
 // 已实测：aplay 播放 440Hz 正弦，贴片麦克风端可清晰捕获（声学回环验证通过）。
 
@@ -28,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <tinyalsa/pcm.h>
 #include <tinyalsa/mixer.h>
 
@@ -40,25 +48,50 @@ static unsigned int audio_out_card(void) {
 
 static unsigned int audio_out_device(void) {
     const char *s = getenv("NANO_PCM_DEVICE");
+    if (s && s[0]) return (unsigned int)atoi(s);
+    // 与环境变量共用同一语义：默认 0
+    s = getenv("NANO_PCM_DEV");
     return (s && s[0]) ? (unsigned int)atoi(s) : 0;
 }
 
-// RV1106 acodec 驱动环形缓冲上限 4096 帧（实测），取 period 2048 × 2。
-// 大于 4096 帧的播放块（如 OFDM 一帧 31680 采样）由 pending buffer 承接，
-// 随播放实时流入声卡（见文件头注释）。
-#define AUDIO_OUT_PERIOD_FRAMES (2048) // 每个 period 的帧数
-#define AUDIO_OUT_PERIOD_COUNT  (2)
+// 驱动环形缓冲上限 4096 帧（实测）。period 取 512（11.6ms @44.1k）× 8。
+// period 越小，“可用空间”的更新粒度越细、起播门限越低，代价是每秒多几十次
+// 周期中断（512 帧 ≈ 86 次/秒），对单核 RV1106 可忽略。
+#define AUDIO_OUT_PERIOD_FRAMES (512)
+#define AUDIO_OUT_PERIOD_COUNT  (8)
+
+// 软件 FIFO 深度（以“一块 PCM”为单位）：2 块 ≈ 186ms @44.1k。
+// 只解决“块长 = 整个环”导致的半块等待问题，不承担跨线程缓冲职责。
+#define AUDIO_OUT_FIFO_BLOCKS   (2)
+// FIFO 最小容量（帧）：一个 4096 采样的块（与灵机 App 的 MUSIC_PCM_BLOCK 一致）。
+// OFDM 发射整块（31680 采样）按需扩容（见 audio_out_fifo_reserve）。
+#define AUDIO_OUT_FIFO_MIN      (4096)
 
 static struct pcm *s_pcm           = NULL;
 static uint32_t    s_buffer_frames = 0;    // 环形缓冲总帧数（period_size * period_count）
-static uint32_t    s_block_samples = 4096; // 最近一次 enqueue 的块长（queue_free 判据）
+static uint32_t    s_sample_rate   = 44100; // 当前采样率（诊断用）
+static uint32_t    s_block_samples = 4096; // 最近一次 enqueue 的块长（FIFO 空槽判据）
 static uint8_t     s_volume        = 16;
 static uint8_t     s_prev_volume   = 16;   // init 时保存，close 时恢复
-static int16_t    *s_gain_buf      = NULL; // 软件增益暂存缓冲
-static uint32_t    s_gain_buf_cap  = 0;    // s_gain_buf 容量（采样点）
-static int16_t    *s_pending       = NULL; // 未能及时写入声卡的剩余采样
-static uint32_t    s_pending_len   = 0;
-static uint32_t    s_pending_cap   = 0;
+
+// 软件 FIFO：int16 立体声帧（L,R 交错），线性队列（消费时 memmove）。
+// 之所以是“线性 + memmove”而不是环形：块长可变（4096 / 31680），线性队列扩容
+// 时无需处理回绕，代码更不容易出错；单次 memmove 最多几十 KB，约 3MB/s 量级。
+static int16_t    *s_fifo          = NULL;
+static uint32_t    s_fifo_cap      = 0;    // 容量（帧）
+static uint32_t    s_fifo_len      = 0;    // 已存帧数
+static uint32_t    s_fifo_max      = 0;    // 观测到的最大占用（诊断）
+
+// 欠载（XRUN）诊断：第一次入队后置位；环空且 FIFO 空即判定为一次欠载。
+// 只在排障时打印（限频），不影响正常路径。
+static int32_t     s_stream_started = 0;
+static uint32_t    s_xruns          = 0;
+static uint64_t    s_xrun_log_ms    = 0;
+// 余量诊断：每次 queue_free 采样一次“环里还剩多少帧空位”（越大表示越接近空环；
+// 驱动 swap 的是 avail=空位数，所以“环里还剩多少音频”= buffer - avail）
+static uint32_t    s_dbg_max_avail  = 0;
+static uint32_t    s_dbg_dry        = 0;    // “管道空（环空 + FIFO 空）”出现次数
+static int32_t     s_dbg_prev_dry   = 0;
 
 // 按名字设置整型 mixer 控件（控件不存在或设置失败仅告警，不致命）
 static void luckfox_mixer_set_int(struct mixer *mx, const char *name, int value) {
@@ -84,14 +117,83 @@ static void luckfox_acodec_playback_setup(void) {
     mixer_close(mx);
 }
 
-// 确保增益暂存缓冲至少能容纳 samples 个采样点；成功返回 0，失败返回 -1
-static int32_t audio_out_gain_buf_reserve(uint32_t samples) {
-    if (samples <= s_gain_buf_cap) return 0;
-    int16_t *new_buf = (int16_t *)platform_realloc(s_gain_buf, samples * sizeof(int16_t));
+static uint64_t audio_out_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+// 确保 FIFO 至少能容纳 frames 帧。仅允许在 FIFO 为空时改变容量（避免搬移已有数据）。
+// 成功返回 0，失败返回 -1。
+static int32_t audio_out_fifo_reserve(uint32_t frames) {
+    if (frames <= s_fifo_cap) return 0;
+    if (s_fifo_len != 0) return -1;
+
+    int16_t *new_buf = (int16_t *)platform_realloc(s_fifo, frames * 2 * sizeof(int16_t));
     if (!new_buf) return -1;
-    s_gain_buf = new_buf;
-    s_gain_buf_cap = samples;
+    s_fifo = new_buf;
+    s_fifo_cap = frames;
     return 0;
+}
+
+// 把 FIFO 里能塞进声卡的数据写入（非阻塞；EPIPE 由 tinyalsa 内部自动 prepare 重试）。
+// 每次只尝试一次写：环满时 pcm_writei 会返回 EAGAIN（部分写入则返回已写帧数），
+// 剩下的留在 FIFO 里，等调用方下次 queue_free/enqueue 时继续。
+// 返回本次写入的帧数。
+static uint32_t audio_out_push_fifo(void) {
+    int r;
+
+    if (!s_pcm || s_fifo_len == 0) return 0;
+    r = pcm_writei(s_pcm, s_fifo, s_fifo_len);
+    if (r <= 0) return 0;   // EAGAIN（环满）/ 其它错误：留在 FIFO，下次再试
+
+    s_stream_started = 1;
+    if ((uint32_t)r >= s_fifo_len) {
+        s_fifo_len = 0;
+    } else {
+        s_fifo_len -= (uint32_t)r;
+        memmove(s_fifo, s_fifo + (uint32_t)r * 2, (size_t)s_fifo_len * 2 * sizeof(int16_t));
+    }
+    return (uint32_t)r;
+}
+
+// 欠载诊断：流已起播、FIFO 已空、环也空 ⇒ 期间断过（XRUN 被 tinyalsa 自动恢复）。
+static void audio_out_check_xrun(void) {
+    unsigned int avail = 0;
+    struct timespec tstamp;
+
+    if (!s_pcm || !s_stream_started || s_fifo_len != 0) return;
+    if (pcm_get_htimestamp(s_pcm, &avail, &tstamp) < 0) return;
+
+    // 余量采样（环里的空位数：等于 s_buffer_frames 即环已空）
+    if (avail > s_dbg_max_avail) s_dbg_max_avail = avail;
+    if (avail >= s_buffer_frames) {
+        if (!s_dbg_prev_dry) { s_dbg_dry++; s_dbg_prev_dry = 1; }
+    } else {
+        s_dbg_prev_dry = 0;
+    }
+
+    if (avail < s_buffer_frames) return;
+
+    s_xruns++;
+    {
+        uint64_t now = audio_out_now_ms();
+        if (s_xruns <= 5 || (now - s_xrun_log_ms) >= 2000) {
+            s_xrun_log_ms = now;
+            printf("audio_out: underrun #%u (ring empty, fifo empty)\n", s_xruns);
+        }
+    }
+}
+
+// 排障汇总（音乐盒/百鸟园等 App 的每段音频结束时打一行；也供实机探针读取）
+void audio_out_debug_report(void) {
+    if (!s_pcm) return;
+    printf("audio_out: stats xruns=%u dry=%u min_ring_ms=%u max_gap_ms=%u fifo_peak_ms=%u\n",
+           s_xruns, s_dbg_dry,
+           (unsigned)((uint64_t)(s_buffer_frames - s_dbg_max_avail) * 1000u /
+                      (s_sample_rate ? s_sample_rate : 44100)),
+           (unsigned)((uint64_t)s_dbg_max_avail * 1000u / (s_sample_rate ? s_sample_rate : 44100)),
+           (unsigned)((uint64_t)s_fifo_max * 1000u / (s_sample_rate ? s_sample_rate : 44100)));
 }
 
 int32_t audio_out_init(uint32_t sample_rate, uint8_t volume) {
@@ -118,8 +220,9 @@ int32_t audio_out_init(uint32_t sample_rate, uint8_t volume) {
     config.period_size       = AUDIO_OUT_PERIOD_FRAMES;
     config.period_count      = AUDIO_OUT_PERIOD_COUNT;
     config.format            = PCM_FORMAT_S16_LE;
-    config.start_threshold   = AUDIO_OUT_PERIOD_FRAMES;   // 攒够一个 period 即起播
-    config.stop_threshold    = buf_frames;                // 欠载即停（XRUN）
+    // 攒够 2 个 period（≈23ms）即起播：起播延迟与“片头不足一块”都能兼顾
+    config.start_threshold   = AUDIO_OUT_PERIOD_FRAMES * 2;
+    config.stop_threshold    = buf_frames;                // 环全空才判 XRUN
     config.silence_threshold = 0;
 
     s_pcm = pcm_open(audio_out_card(), audio_out_device(),
@@ -136,104 +239,84 @@ int32_t audio_out_init(uint32_t sample_rate, uint8_t volume) {
     }
 
     pcm_prepare(s_pcm);
-    s_buffer_frames = config.period_size * config.period_count;
-    s_block_samples = 4096;
-    s_pending_len = 0;
+    s_buffer_frames = buf_frames;
+    s_sample_rate = sample_rate;
+    s_block_samples = AUDIO_OUT_FIFO_MIN;
+    s_stream_started = 0;
+    s_xruns = 0;
+    s_xrun_log_ms = 0;
+    s_dbg_max_avail = 0;
+    s_dbg_dry = 0;
+    s_dbg_prev_dry = 0;
+    s_fifo_max = 0;
+
+    // 软件 FIFO（首次 init 时分配；之后容量只增不减）
+    if (audio_out_fifo_reserve((uint32_t)AUDIO_OUT_FIFO_BLOCKS * AUDIO_OUT_FIFO_MIN) != 0) {
+        fprintf(stderr, "audio_out_init: fifo alloc failed (%u frames)\n",
+                (unsigned)(AUDIO_OUT_FIFO_BLOCKS * AUDIO_OUT_FIFO_MIN));
+        pcm_close(s_pcm);
+        s_pcm = NULL;
+        return -1;
+    }
+    s_fifo_len = 0;
 
     luckfox_acodec_playback_setup();
     return 0;
 }
 
-// 向声卡尽量写入 frames 帧立体声数据（非阻塞；XRUN 由 tinyalsa 自动恢复并重发手中数据）。
-// 返回实际写入的帧数；-1 表示不可恢复的错误。
-static int32_t audio_out_try_write(const int16_t *pcm, uint32_t frames) {
-    uint32_t written = 0;
-    while (written < frames) {
-        int r = pcm_writei(s_pcm, pcm + written * 2, frames - written);
-        if (r < 0) {
-            if (errno == EAGAIN) break; // 缓冲满：已尽力，返回已写入数
-            return -1;
-        }
-        written += (uint32_t)r;
-    }
-    return (int32_t)written;
-}
-
-// 将待写缓存冲刷进声卡。返回 0 表示已全部写入，1 表示仍有积压，-1 表示错误。
-static int32_t audio_out_flush_pending(void) {
-    if (s_pending_len == 0) return 0;
-    int32_t w = audio_out_try_write(s_pending, s_pending_len);
-    if (w < 0) return -1;
-    if (w > 0) {
-        memmove(s_pending, s_pending + w * 2, (s_pending_len - (uint32_t)w) * 2 * sizeof(int16_t));
-        s_pending_len -= (uint32_t)w;
-    }
-    return (s_pending_len == 0) ? 0 : 1;
-}
-
 int32_t audio_out_queue_free(void) {
     if (!s_pcm) return 0;
 
-    // 先冲刷待写缓存；仍有积压则视为无空槽（等价于 ESP32 槽位未播完）
-    if (audio_out_flush_pending() != 0) return 0;
+    // 每次都把 FIFO 推到环里：调用方（33ms 定时器）只在 queue_free 里给数据“开路”，
+    // 所以这一步不能只做一次。环满时 push 立即返回（EAGAIN）。
+    audio_out_push_fifo();
+    if (s_fifo_len > s_fifo_max) s_fifo_max = s_fifo_len;
+    audio_out_check_xrun();
 
-    // 查询环形缓冲可用空间（XRUN 状态下内核报告全空，下次写入时自动恢复）。
-    // 空槽判据：至少释放一个 period（本驱动缓冲上限 4096 帧，容不下 OFDM 整块，
-    // 故不能用“容得下整块”作判据，否则 31680 采样的块永远等不到空槽而死锁；
-    // 块内剩余数据由 pending buffer 承接，enqueue 后随播放实时流入声卡）。
-    uint32_t need = (s_block_samples < AUDIO_OUT_PERIOD_FRAMES)
-                  ? s_block_samples : AUDIO_OUT_PERIOD_FRAMES;
-    unsigned int avail = 0;
-    struct timespec tstamp;
-    if (pcm_get_htimestamp(s_pcm, &avail, &tstamp) < 0) return 0;
-
-    return (avail >= need) ? 1 : 0;
+    // 空槽判据：软件 FIFO 里还放得下一整个块（与调用方“双槽/乒乓”语义一致）。
+    // 不再用“环里空出 1 个 period”作判据——那样一次只能推半个环，且必须等
+    // pending 彻底冲干净才允许投下一块，稳态余量会被吃掉大半。
+    return ((s_fifo_cap - s_fifo_len) >= s_block_samples) ? 1 : 0;
 }
 
 int32_t audio_out_enqueue(const int16_t *pcm, uint32_t samples) {
     if (!pcm || samples == 0) return -1;
     if (!s_pcm) return -1;
-    if (s_pending_len > 0) return -2; // 上一块尚未完全入队：队列满（调用方应先查 queue_free）
 
-    // 软件增益（0~255 → 0.0~1.0 线性增益）+ 单声道复制到 L/R 两声道
-    int16_t *out = s_gain_buf;
-    if (audio_out_gain_buf_reserve(samples * 2) == 0) {
-        int32_t gain = s_volume;
-        for (uint32_t i = 0; i < samples; i++) {
-            int16_t v = (int16_t)((int32_t)pcm[i] * gain / 255);
-            s_gain_buf[i * 2]     = v;
-            s_gain_buf[i * 2 + 1] = v;
-        }
-    } else {
-        return -2; // 内存不足
+    // 大块（如 OFDM 整帧 31680 采样）按需扩容：只在 FIFO 空时才能改容量（不改动已有数据）。
+    // 正常调用路径会先查 queue_free（保证“放得下一整块”）；这里只是防御：
+    // 若某调用方没查就投一个比剩余空间大的块，FIFO 非空则拒收，不许写越界。
+    if (samples > s_fifo_cap - s_fifo_len) {
+        if (s_fifo_len != 0) return -2; // 队列满
+        if (audio_out_fifo_reserve(samples + AUDIO_OUT_FIFO_MIN) != 0) return -2;
     }
 
-    // 尽量写入声卡（samples 个单声道采样 = samples 帧立体声）；写不下的剩余
-    // 部分转入待写缓存（由 queue_free 冲刷）。整块必然被接受，与环形缓冲尺寸无关。
-    int32_t w = audio_out_try_write(out, samples);
-    if (w < 0) return -2;
-
-    uint32_t rem = samples - (uint32_t)w; // 剩余帧数
-    if (rem > 0) {
-        if (rem * 2 > s_pending_cap) {
-            int16_t *new_buf = (int16_t *)platform_realloc(s_pending, rem * 2 * sizeof(int16_t));
-            if (!new_buf) return -2; // 极端情况：内存不足，部分数据已入声卡，按失败处理
-            s_pending = new_buf;
-            s_pending_cap = rem * 2;
-        }
-        memcpy(s_pending, out + w * 2, rem * 2 * sizeof(int16_t));
-        s_pending_len = rem;
+    // 软件增益（0~255 → 0.0~1.0 线性增益）+ 单声道复制到 L/R 两声道，
+    // 直接写进 FIFO 尾部。注意：不再使用“先算出指针、再 realloc”的暂存缓冲，
+    // 避免 realloc 搬移后写出已释放内存（旧实现在首次 enqueue 时传 NULL 给
+    // pcm_writei，导致每首歌开头一块被 EFAULT 丢掉）。
+    int32_t gain = s_volume;
+    uint32_t i;
+    int16_t *dst = s_fifo + s_fifo_len * 2;
+    for (i = 0; i < samples; i++) {
+        int16_t v = (int16_t)(((int32_t)pcm[i] * gain) / 255);
+        dst[i * 2]     = v;
+        dst[i * 2 + 1] = v;
     }
+    s_fifo_len += samples;
+    if (s_fifo_len > s_fifo_max) s_fifo_max = s_fifo_len;
 
-    s_block_samples = samples; // 块长以帧计（queue_free 的 avail 判据同单位）
+    s_block_samples = samples; // 块长以帧计（queue_free 的空槽判据同单位）
+    audio_out_push_fifo();
     return 0;
 }
 
 void audio_out_stop(void) {
     if (!s_pcm) return;
-    pcm_stop(s_pcm);    // SNDRV_PCM_IOCTL_DROP：立即停止并丢弃缓冲中未播放的数据
-    pcm_prepare(s_pcm); // 复位，供后续重新入队
-    s_pending_len = 0;  // 清空待写缓存（对齐 ESP32“停止并清空队列”语义）
+    pcm_stop(s_pcm);      // SNDRV_PCM_IOCTL_DROP：立即停止并丢弃缓冲中未播放的数据
+    pcm_prepare(s_pcm);   // 复位，供后续重新入队
+    s_fifo_len = 0;       // 清空软件 FIFO（对齐 ESP32“停止并清空队列”语义）
+    s_stream_started = 0;
 }
 
 void audio_out_set_volume(uint8_t volume) {
@@ -263,21 +346,18 @@ uint8_t platform_get_master_volume(void) {
 }
 
 void audio_out_close(void) {
+    if (s_xruns || s_dbg_dry) audio_out_debug_report();
     audio_out_stop();
     if (s_pcm) {
         pcm_close(s_pcm);
         s_pcm = NULL;
     }
     s_volume = s_prev_volume; // 恢复进入前的音量（对齐 ESP32 语义）
-    if (s_gain_buf) {
-        free(s_gain_buf);
-        s_gain_buf = NULL;
-        s_gain_buf_cap = 0;
-    }
-    if (s_pending) {
-        free(s_pending);
-        s_pending = NULL;
-        s_pending_cap = 0;
-        s_pending_len = 0;
+    if (s_fifo) {
+        free(s_fifo);
+        s_fifo = NULL;
+        s_fifo_cap = 0;
+        s_fifo_len = 0;
+        s_fifo_max = 0;
     }
 }
