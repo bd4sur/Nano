@@ -19748,3 +19748,69 @@ cd webgui && python3 ../tools/https_static_server.py 9033 .
 ⑥「实现档」按钮（今天二轮加入，五钮改六钮平分宽）后该坐标落到了 ⑥ 上 —— 于是 5 条涟漪断言
 恒红（在**未修改**的 chronoglow 上同样 5 FAIL，与本次改动无关）。改为 `(237,222)` 并把按钮区
 像素统计范围改成 `x∈[214,260)`，修复后旧/新版本都是 24/24。
+
+------------------------------------
+
+# 2026-12-01（音乐盒列表页改用 `app/lib/menu_list.scm` 可复用菜单控件）
+
+需求：`infer/app/musicbox.scm` 的**音乐文件列表菜单**不再自己画，改用 lib 里已有的可复用
+滚动菜单控件 `infer/app/lib/menu_list.scm`。编译目标 = **WASM-GUI**（`build_wasm_gui.sh`
+产物 + 无头 Chromium 1248 / Playwright）。
+
+## 一、控件接管了什么 / App 还剩什么
+
+原列表页自绘了「高亮行 + 点按反算下标 + 拖动翻行（每 20px 一行）+ 右侧滚动条」，
+正是 menu_list 已经收敛掉的那套逻辑（dict / markdown / recorder 都在用）。
+
+- 条目：`(ML.item 文本 r g b 缩进 指示灯 选中r 选中g 选中b)`；文本 = `"序号  文件名"`
+  （序号并入文本，旧的单独序号列取消），超宽由控件按 12px 字模步进裁剪补 `…`；
+  指示灯 = **2（实心）标记正在播放的曲目**（控件画在文字左侧，替代原先右侧的强调色圆点）。
+- 拖动滚动（1:1 跟手）/ 轻点选中 / 视口裁剪 / 滚动条 / ↑↓ 逐条移动全部由控件负责；
+  `sel` / `offset` 两个模块变量删除，改由控件持有（`ML.sel_of` / `ML.scroll_of`）。
+- App 侧只留三件事：
+  1. **手势闸门** `list_arm`：起手点落在列表视口内才把触屏喂给控件（否则按住播放页的
+     按钮上下滑也会把列表拖着滚）——与 `app/recorder.scm` 同一道闸门；
+  2. **亚帧点按补报**：控件按触屏**电平**工作（`t_prev`），而本 App 的触屏入口是
+     `Touch.take_press/take_release` 边沿——按下与松开落在同一拍时控件看不到按下。
+     故 `list_live` 记录"控件是否见过按住电平"，没见过就用控件公开的 `(ML.tap_at y)`
+     命中算法补一次（同一张条目表、同一滚动位置；松手点仍须在视口内 = 旧的"拖出取消"）。
+  3. **条目表重建脏标记** `menu_stale`：控件没有"改单条条目"的接口，而指示灯随播放态变，
+     故 `cur`/`fail`/文件表一变就置脏，下一次画列表页时 `(ML.set_items …)` 整表重建
+     （保留选中与滚动，不把拖动中的位置弹回去）。
+- 返回列表（播放页「返回」）改为 `(ML.set_sel cur)`：高亮落在正在播放的那首且滚进视口；
+  被拉起（`App.launch_with`）换目录后 `(ML.reset …)` + `(ML.set_sel idx)`。
+- 配色不调 `(ML.set_colors)`：控件默认高亮色 40,50,68 与原 `HL_*` 常量同值，滚动条槽/滑块
+  与指示灯默认色也落在本 App 的深色调内（逐像素与旧版的高亮行一致）。顺带删掉因此失效的
+  `HL_*`、`max2`、`clip_text`、`draw_fit`。
+- 诊断行加 `sel=` / `scroll=`（`cur=x/N` 等既有字段不动，回归脚本的解析不受影响）。
+
+## 二、踩坑（必须记住）
+
+**行高只能在 `(ML.reset rows ROW_H)` 里设定**（控件没有单独 setter）。正常启动路径只走
+`(ML.set_items …)`，控件 `row_h` 就停在默认值 **15px** —— 于是 12 首 × 15 = 180 < 视口 208，
+`max_scroll` 恒为 0（**列表拖不动**），`tap_at` 也按 15px 反算（点第 3 行会打开第 5 首）。
+修法：启动时先 `(ML.reset (FSX.new_list) ROW_H)` 用空表把行高立起来，条目随后由
+`set_items` 填入。复现/验收判据：列表 12 首时拖动 140px → `scroll` 增大，且点 `LIST_Y+2*ROW_H`
+打开的 `cur` 等于 `floor(scroll/26)+2`。
+
+另：启动处显式 `(Gfx.set_font 1)` —— 宿主只在**冷启动**复位字模，resume 不复位，而本 App
+版面（行内居中、播放页 +2 墨迹补偿）与控件的字模度量都按 12px 抗锯齿。
+
+## 三、验证
+
+- `python3 tools/check_scm_arity.py app/musicbox.scm` → **0 处问题**。
+- 桌面无头宿主回归台 `APP=musicbox FRAMES=90 ./run_host_regress.sh` → `frames=90/90
+  refresh=1 err=none`；帧缓冲快照目视：行高 26、序号+文件名、首行高亮 + 指示灯在位。
+- 浏览器 `node tools/e2e/browser/regress_musicbox.js <url> chromium <out>` → **31/31 PASS**
+  （含：列表看到曲目、Enter 选曲播放、播放/暂停按住配色、进度拖动、切曲、音量、返回列表、
+  后台/恢复、退出关音频、无 pageerror）。
+- 临时探针（不入库，`/tmp/probe_mb_list.js`，MEMFS 自造 12 首 wav 撑出多屏）→ **10/10 PASS**：
+  初始 `sel=0 scroll=0`；拖动 140px 后 `scroll=82` 且**没有**误开曲目；点视口第 3 行打开
+  `cur=5/12`（= `floor(82/26)+2`，滚动偏移换算正确）；返回列表高亮 = 正在播放那首；
+  **亚帧点按**（DOWN+UP 同一拍）也能打开对应行；无 pageerror。
+- `regress_musicbox_launch.js`（filemgr → 拉起音乐盒）：其中 3 项为**既有失效**，与本次改动
+  无关 —— ①它仍按"主菜单 → ArrowRight → 灵机应用程序列表(79)"导航，而该状态已随主菜单
+  表驱动重构退场；②③宿主日志里的 App 名已本地化（`文件管理`/`音乐盒`），且它用
+  `startsWith('FMOPEN')` 统计误触，会把 `FMOPENERS …` 也算进去。用 `menu_nav.enterApp`
+  改写入口后其余链路全通（28 PASS）：拉起收到绝对路径参数、同目录 2 首、列表里点第 2 首
+  进坏文件错误页（`cur=1/2 fail=#t`）、返回链回 filemgr、`.mp3` 再次拉起。
