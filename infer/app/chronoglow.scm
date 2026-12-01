@@ -59,9 +59,13 @@
 ;;     → 本轮再压到 43 ms(23fps)。**粒子数一颗没减**，全部是"少一条 VM 指令"抠出来的。
 ;;
 ;; 2026-12-01 二轮（3.7→23 fps，纯 Scheme，粒子数不变）改了什么 —— 全是"减指令"：
-;;   ① 热振动改**共享正弦表**：每帧算 SNX/SNY 各 32 个 sin，粒子侧按"自己的相位格"查表
+;;   ① 热振动改**共享正弦表**：表在启动时算一次（sin/cos 各 NSN+1 格），粒子侧查表
 ;;      （原来每颗 2 次 Math.sin + 2 次 mod ≈23µs/颗；native 调用还要 malloc/宽字符查表，
 ;;      见 animac 的 op_callnative —— 每次 native 调用都有一次 am_malloc/free）。
+;;      **关键：查表不等于"同频"**。每颗都有自己的相位格 PHA[p] 与自己的推进步长
+;;      STP[p]（5..12 格/秒，表按 16 格/秒推进 ⇒ 频率 = STP/2 = 2.5~6 Hz，逐颗不同）。
+;;      只给不同初相、共用同一个 ω 的话，位移场 = 固定图案 × sin(ωt)，看起来就是
+;;      "整片一起呼吸/一块振动的板"（2026-12-01 用户实测指出过一次，已修）。
 ;;   ② 热路径上的**全局数组句柄提到局部槽**（实测"全局列表 get/set"2.1µs、"局部句柄"1.0µs，
 ;;      每颗 ~9 次 ⇒ 省 ~10µs/颗）；RENDER/TWK/WACT 也每帧一次读进局部。
 ;;   ③ **目标点缓存** TX/TY：数字/风格变化时重建（每秒一次），逐拍只 get_item 两次，
@@ -122,6 +126,11 @@
 ;;     判据：**位移区外缘（比值 ≥1.5 的最外环）随时间外扩** —— 实测 200ms 约 60px、
 ;;     420ms 约 92px（波场每拍跨一格 = 10px ⇒ ~240px/s）；排斥档的外缘始终 ≤80px
 ;;     （= 排斥半径 58px 的量级）且不随时间变。
+;;
+;; 解释器坑（本轮踩到）：**(get_item) 的浮点下标是四舍五入**，所以用
+;; `(mod 相位 32)` 当下标时，相位 31.5~31.99 会被取整成 **32** → 越界返回 #undefined
+;; → 紧接着的 `(* AJ #undefined)` 直接把进程打死。正弦表因此存 **NSN+1** 格
+;; （第 NSN 格 = 第 0 格回绕）。
 ;;
 ;; 解释器约束（manual.md + doc/AGENTS.md）：算术**恒二元**；无 list/let/map；
 ;; 局部量在 lambda 体首部一次声明、循环里 set!；只有 #f 是假（0 也是真）；
@@ -563,10 +572,18 @@
 ;; NSN 次 sin（64 次 ≈80µs，可忽略），粒子侧按"自己的相位格"查表：
 ;;   相位格 = (p × 步长) mod NSN   —— 步长 11/7 让相邻粒子的相位差正好散开
 ;;   （相同角频率、不同相位的一群振子，看起来就是各自乱颤；实测观感与原版一致）。
-(define NSN 32)
-(define SNX '())                   ; x 方向正弦表（长度 NSN，每帧重算）
-(define SNY '())                   ; y 方向正弦表
+(define NSN 32)                          ; 相位格数（表实际存 NSN+1 格）
+(define SNX '())                   ; sin(k·2π/32)：**与时间无关**，启动时建一次
+(define SNY '())                   ; cos(k·2π/32)：与 SNX 差 90°，两者合成"绕平衡点的小圈"
 (define SNSTEP 0.19634954084936207) ; 2π/NSN
+;; 每颗粒子自己的**相位格**（0..NSN-1，随机）与**步长**（每拍在相位表上前进几格）。
+;; 为什么必须有"每颗不同的步长"：只给不同初相等价于**所有粒子同频**——位移场是同一张
+;; 图案乘 sin(ωt)，看起来就是"整片一起呼吸/一块振动的板"，没有分子热运动的随机感
+;; （2026-12-01 用户实测指出过，原实现是靠"每颗 0.58~1.08× 的频率系数"避免的）。
+;; 现在：表不动，**索引每拍前进 STP[p] 格** ⇒ 频率 = STP[p] × (32/NSN) Hz = 3~6 Hz，
+;; 逐颗不同；仍然只有两次查表，没有逐颗三角函数。
+(define PHA '())                   ; 每颗的相位格（0..31）
+(define STP '())                   ; 每颗的步长（5..12 个相位格/秒 ⇒ 2.5~6 Hz）
 (define WJX 29.0)                  ; x 方向基准角频率（rad/s）≈ 4.6 Hz（8.0 → 6.4 → 4.6）
 (define WJY 35.2)                  ; y 方向基准角频率（rad/s）≈ 5.6 Hz（9.6 → 7.7 → 5.6）
 ;; **频率必须明显低于帧率的一半，否则混叠**：24fps 的奈奎斯特是 12Hz，但"看起来像平滑振动"
@@ -685,7 +702,12 @@
     (set! SNX (cons 0.0 '())) (pop SNX)
     (set! SNY (cons 0.0 '())) (pop SNY)
     (set! i 0)
-    (while (< i NSN) { (push SNX 0.0) (push SNY 0.0) (set! i (+ i 1)) })))
+    ;; 表存 **NSN+1** 格（第 NSN 格 = 第 0 格的回绕）：(get_item) 对浮点下标是
+    ;; **四舍五入**，相位 31.5~31.99 会取整成 32，只存 NSN 格就返回 #undefined。
+    (while (< i (+ NSN 1)) {
+      (push SNX (Math.sin (* (mod i NSN) SNSTEP)))
+      (push SNY (Math.cos (* (mod i NSN) SNSTEP)))
+      (set! i (+ i 1)) })))
 
 (define build_particles
   (lambda ()
@@ -694,6 +716,8 @@
     (set! GPH (cons 0.0 '())) (pop GPH)
     (set! GVX (cons 0.0 '())) (pop GVX)
     (set! GVY (cons 0.0 '())) (pop GVY)
+    (set! PHA (cons 0.0 '())) (pop PHA)
+    (set! STP (cons 0.0 '())) (pop STP)
     (set! TX (cons 0.0 '())) (pop TX)
     (set! TY (cons 0.0 '())) (pop TY)
     (while (< (length TX) (* 8 MAXPT)) { (push TX 0.0) (push TY 0.0) })
@@ -705,6 +729,11 @@
       (push GVX 0.0)
       (push GVY 0.0)
       (push GPH (* (Math.random) 6.2832))
+      ;; 相位格：0..31 随机；步长 5..12 ⇒ 频率 = 步长/2 = **2.5~6 Hz、8 档**（原实现的
+      ;; 逐颗频率是 2.7~5.0/3.2~6.0 Hz，量程一致）。关键是**逐颗不同**：
+      ;; 同频时位移场 = 固定图案 × sin(ωt)，看起来就是"整片一起呼吸"。
+      (push PHA (Math.floor (* (Math.random) 32.0)))
+      (push STP (+ 5.0 (Math.floor (* (Math.random) 8.0))))
       (set! i (+ i 1))
     })
     ;; 星空：初始半径按 sqrt 分布铺开（面积均匀），角度随机
@@ -1045,11 +1074,14 @@
     (define dotb 0.0)
     ;; 数组句柄提到局部槽：热路径里"全局列表 get/set"实测 ~2.1µs、局部句柄 ~1.0µs，
     ;; 每颗粒子有 ~9 次列表访问 ⇒ 提到局部每颗省 ~10µs。
+    (define tiv 0.0)
     (define gx '())
     (define gy '())
     (define gvx '())
     (define gvy '())
     (define gphl '())
+    (define phal '())
+    (define stpl '())
     (define txl '())
     (define tyl '())
     (define tbcl '())
@@ -1057,13 +1089,10 @@
     (define slxl '())
     (set! ACTIVE 0)
     (set! WN 0)
-    ;; 每帧重建正弦表（64 次 sin ≈0.08ms；粒子侧只查表）
-    (set! p 0)
-    (while (< p NSN) {
-      (set_item! SNX p (Math.sin (+ (* t WJX) (* p SNSTEP))))
-      (set_item! SNY p (Math.sin (+ (* t WJY) (* p SNSTEP))))
-      (set! p (+ p 1))
-    })
+    ;; 相位表的"时间推进量"：t 是秒，按 16 格/秒推进（1 格 = 1/32 周 ⇒ 频率 = 步长/2 Hz）。
+    ;; 因为 32（wrap 周期）是任意整数步长的整数倍，wrap 不会改变
+    ;; (相位 + 步长×推进量) mod 32 的结果，只是保住 float 精度。
+    (set! tiv (mod (* 16.0 t) NSN))   ; 16 格/秒 ⇒ 频率 = 步长/2 Hz
     ;; 每帧只读一次全局（热路径上全局取值 ~0.5µs/次，局部槽 ~0.15µs/次）
     (set! bo BOOST)
     (set! spk SPK)
@@ -1088,6 +1117,7 @@
         { (set! TBB GO_BASE) (set! TBC GO_CNT) (set! TBP GO_PTS) })
     ;; 再把所有热路径要用的列表句柄装进局部槽（每帧 7 次全局读，换掉逐颗的全局读）
     (set! gx GX) (set! gy GY) (set! gvx GVX) (set! gvy GVY) (set! gphl GPH)
+    (set! phal PHA) (set! stpl STP)
     (set! txl TX) (set! tyl TY) (set! tbcl TBC)
     (set! si 0)
     (while (< si 8) {
@@ -1149,9 +1179,10 @@
         (set_item! gy p y)
         ;; 每颗自己的随机相位：只有"随机/波纹"两个闪烁档要用（常亮档省掉这次列表读）
         (if (== ng 1) (set! gph (get_item gphl p)) #f)
-        ;; ---- 热振动：只叠在**绘制位置**上（物理位置仍在字形点），查共享正弦表 ----
-        ;; 两轴共用同一个相位格（表不同 ⇒ 波形仍然互不相关），省一次乘 + 一次 mod
-        (set! k (mod (* p 11) 32))
+        ;; ---- 热振动：只叠在**绘制位置**上（物理位置仍在字形点）----
+        ;; 每颗自己的相位格 PHA[p] + 自己的步长 STP[p]（3~6 Hz）：索引每拍前进 STP[p] 格，
+        ;; 于是**每颗的频率与相位都不同**（这正是"分子热运动"而不是"整片一起呼吸"的关键）。
+        (set! k (mod (+ (get_item phal p) (* tiv (get_item stpl p))) 32))
         (set! x (+ x (* AJ (get_item SNX k))))
         (set! y (+ y (* AJ (get_item SNY k))))
         ;; ---- 涟漪：按水面梯度位移绘制位置（波场平静时整段跳过）----
