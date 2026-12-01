@@ -7,13 +7,23 @@
 ;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Math / String / System / Touch 本地库
 ;;
 ;; 玩法：手指按住弹弓上的小鸟往左后方拉，松手弹出（拉的越远初速越大）；小鸟把
-;;   木箱/石块搭的塔敲塌、砸死所有绿猪即过关。三只鸟用完还没清场就失败。
+;;   木箱 / 石块 / **玻璃** 搭的塔敲塌、砸死所有绿猪即过关。每关一小串小鸟（3~4 只），
+;;   用完还没清场就失败。共 6 关（木石塔 → 三层塔 → 玻璃屋 → 双塔玻璃桥 → 石制要塞 →
+;;   高塔），过关自动进下一关（最后一关回到第 1 关），失败点按重试本关。
+;;
+;; 四种小鸟：红鸟（7px 6kg）、黄快鸟（5.5px 4kg ×1.28 初速）、黑大鸟（9.5px 11kg ×0.82）、
+;;   **炸弹鸟**（8.5px 7kg；发射后**点按任意处**即引爆，重击或落地也会自动炸）。
+;;   爆炸：半径 82px、中心冲量 3000、按 (1-d/R) 线性衰减，冲量折算成 J/m 累加进速度并
+;;   顺带判损伤（玻璃/木/石/猪按各自阈值），睡眠中的塔也会被炸醒炸散。
+;;
+;; 三种材质：木（M 0.42/恢复 0.16/碎阈值 200）、石（0.62/0.10/380）、**玻璃**
+;;   （0.18/0.06/120，最轻最滑最脆）。玻璃画成真半透明（见下方"绘制"注释）。
 ;;
 ;; ---------------------------------------------------------------------------
 ;; 物理：**自研二维刚体引擎**（不是"脚本动画"）
 ;;
 ;;   每只物体是一个刚体：位置 / 速度 / 朝向 / 角速度 / 质量 / 转动惯量，
-;;   形状为圆（鸟、猪）或矩形（木箱、石块、地面、墙）。
+;;   形状为圆（鸟、猪）或矩形（木箱、石块、玻璃、地面、墙）。
 ;;   每个物理子步（8ms）依次做：
 ;;     ① 半隐式欧拉积分：v += g·dt（重力 820 px/s²）、位置 += v·dt、角度 += ω·dt；
 ;;     ② 宽相：按 AABB 粗筛所有刚体对（O(N²)，N≈14 个物体，代价可忽略）；
@@ -31,8 +41,9 @@
 ;;   地面与左右墙也是刚体（质量为 0 的静态矩形），因此"箱子落地/靠墙"与
 ;;   "箱子叠箱子"走同一条代码路径，没有特殊分支。
 ;;
-;;   自测口径（gcc 无头宿主 + 真 WASM 浏览器）：初始塔静止不塌；拉满弓直线打左柱顶
-;;   能碎柱塌塔清场（一发过关）；弱弓三发打完仍未清场判负。
+;;   自测口径（gcc 无头宿主 + 真 WASM 浏览器）：6 关初始塔均静止不塌；前 4 关拉满弓
+;;   直线打左柱/玻璃柱能一发清场；第 5、6 关要靠炸弹鸟（点按引爆位置决定成败）；
+;;   弱弓发完仍未清场判负。
 ;;
 ;; ---------------------------------------------------------------------------
 ;; 解释器约束（manual.md，逐条遵守——这些点都踩过）：
@@ -96,6 +107,7 @@
 (define TY_PIG 2)
 (define TY_BIRD 3)
 (define TY_STATIC 4)
+(define TY_GLASS 5)             ; 玻璃：轻、滑、一撞就碎
 
 ;; 形状
 (define SH_CIRCLE 0)
@@ -107,14 +119,17 @@
 (define MU_PIG 0.45)
 (define MU_BIRD 0.40)
 (define MU_STATIC 0.60)
+(define MU_GLASS 0.18)
 (define RE_WOOD 0.16)
 (define RE_STONE 0.10)
 (define RE_PIG 0.25)
 (define RE_BIRD 0.35)
 (define RE_STATIC 0.28)
+(define RE_GLASS 0.06)
 (define TH_PIG 70.0)
 (define TH_WOOD 200.0)
 (define TH_STONE 380.0)
+(define TH_GLASS 120.0)         ; 玻璃最脆（木 200、石 380）
 (define TH_BIG 1000000000.0)
 
 ;; ============================================================================
@@ -126,16 +141,26 @@
 (define MAXPULL 46.0)           ; 最大拉伸（像素）
 (define LAUNCH_K 13.0)          ; 拉伸 → 初速（1/s）：46px → 598 px/s
 (define MINPULL 7.0)
-(define BIRDS_TOTAL 3)
 
-;; 三种鸟：半径 / 质量 / 初速倍率（红、黄快鸟、黑大鸟）
-(define BIRD_SPECS '(7.0 6.0 1.0  5.5 4.0 1.28  9.5 11.0 0.82))
+;; 四种鸟（每种 4 个数）：半径 / 质量 / 初速倍率 / 是否炸弹鸟
+;;   0 红鸟（7px 6kg）   1 黄快鸟（5.5px 4kg ×1.28）   2 黑大鸟（9.5px 11kg ×0.82）
+;;   3 炸弹鸟（8.5px 7kg，发射后点按引爆；重击/落地也会自动炸）
+(define BIRD_SPECS '(7.0 6.0 1.0 0.0
+                     5.5 4.0 1.28 0.0
+                     9.5 11.0 0.82 0.0
+                     8.5 7.0 0.98 1.0))
+
+;; 爆炸：半径 82px、中心冲量 3000（冲量按 (1-d/R) 线性衰减）、闪光时长 0.35s
+(define BLAST_R 82.0)
+(define BLAST_J 3000.0)
+(define BOOM_T 0.35)
+(define BOMB_HIT_DV 260.0)      ; 撞击时等效速度突变超过它 → 立即引爆
 
 ;; ============================================================================
 ;; 刚体：全部用平行列表（零分配，下标随机访问 O(1)）
 ;; ============================================================================
 
-(define NB 24)                  ;; 刚体槽位总数（0=鸟，1..3=静态地面/墙，其余=关卡物体）
+(define NB 28)                  ;; 刚体槽位总数（0=鸟，1..3=静态地面/墙，其余=关卡物体）
 
 (define b_x (cdr '(0)))         ;; 位置（中心）
 (define b_y (cdr '(0)))
@@ -249,6 +274,9 @@
     (if (== ty TY_BIRD)
         { (set_item! b_re i RE_BIRD) (set_item! b_mu i MU_BIRD)
           (set_item! b_th i TH_BIG) })
+    (if (== ty TY_GLASS)
+        { (set_item! b_re i RE_GLASS) (set_item! b_mu i MU_GLASS)
+          (set_item! b_th i TH_GLASS) })
     (if (== ty TY_STATIC)
         { (set_item! b_re i RE_STATIC) (set_item! b_mu i MU_STATIC)
           (set_item! b_th i TH_BIG) })
@@ -817,13 +845,23 @@
 (define level 0)
 (define pigs_left 0)
 (define birds_used 0)
-(define bird_idx 0)
+(define birds_total 3)          ;; 本关小鸟总数（关卡的鸟序列长度）
+(define bird_pos 0)             ;; 当前是序列里的第几只（0 起）
+(define bird_seq (cdr '(0)))    ;; 本关鸟序列（物种下标），build_level 里指向关卡数据
+(define bird_species 0)
 (define bird_state 0)           ;; 0=弹弓上 1=飞行中 2=等待下一只
 (define bird_x SLING_X)
 (define bird_y SLING_Y)
 (define bird_r 7.0)
 (define bird_m 5.0)
 (define bird_mult 1.0)
+(define bird_bomb 0)            ;; 1 = 炸弹鸟
+(define bird_armed 0)           ;; 1 = 已发射且尚未引爆
+(define bird_dv 0.0)            ;; 本子步鸟受到的等效速度突变（撞击引爆判据）
+(define boom_x 0.0)
+(define boom_y 0.0)
+(define boom_t 0.0)
+(define anim_t 0.0)             ;; 动画时钟（秒，引信闪烁等）
 (define aim 0)
 (define aim_a 0.0)
 (define fly_t 0.0)
@@ -843,44 +881,105 @@
 (define ft_t0 0)
 
 ;; ============================================================================
-;; 关卡数据（每组 5 个数：x y hx hy 类型；猪每组 3 个数：x y 半径）
+;; 关卡数据
+;;   · 箱子：每组 5 个数 x y hx hy 类型（0 木 / 1 石 / 5 玻璃）
+;;   · 猪：每组 3 个数 x y 半径
+;;   · 鸟：每关一串物种下标（0 红 / 1 黄快 / 2 黑大 / 3 炸弹）
+;;   尺寸都是"半宽/半高"，坐标取触地/触顶对齐（穿透 0），这样开局不会自己塌。
 ;; ============================================================================
 
-(define LV_B0
-  '(208.0 176.0 6.0 30.0 0.0
-    258.0 176.0 6.0 30.0 0.0
-    233.0 140.0 32.0 6.0 0.0
-    216.0 111.0 5.0 23.0 1.0
-    250.0 111.0 5.0 23.0 0.0
-    233.0 82.5 26.0 5.5 1.0))
+(define LV_COUNT 6)
 
-(define LV_P0
-  '(233.0 197.0 9.0
-    233.0 125.0 9.0
-    233.0 68.0 9.0))
+(define LV_BLOCKS
+  '(
+    ;; ---- 第 1 关：两层木石塔 ------------------------------------------------
+    (208.0 176.0 6.0 30.0 0.0
+     258.0 176.0 6.0 30.0 0.0
+     233.0 140.0 32.0 6.0 0.0
+     216.0 111.0 5.0 23.0 1.0
+     250.0 111.0 5.0 23.0 0.0
+     233.0 82.5 26.0 5.5 1.0)
 
-;; 第 2 关：三层塔（比第一关多一层，中段用石头）
-;;   底层木柱 (214/252, 12x44)：底 206、顶 162
-;;   一层平台木 (233, 157, 60x10)：底 162、顶 152
-;;   二层石柱 (220/246, 10x40)：底 152、顶 112
-;;   二层平台石 (233, 107, 52x10)：底 112、顶 102
-;;   三层木柱 (224/242, 10x34)：底 102、顶 68
-;;   三层平台木 (233, 63, 44x10)：底 68、顶 58
-(define LV_B1
-  '(214.0 184.0 6.0 22.0 0.0
-    252.0 184.0 6.0 22.0 0.0
-    233.0 157.0 30.0 5.0 0.0
-    220.0 132.0 5.0 20.0 1.0
-    246.0 132.0 5.0 20.0 1.0
-    233.0 107.0 26.0 5.0 1.0
-    224.0 85.0 5.0 17.0 0.0
-    242.0 85.0 5.0 17.0 0.0
-    233.0 63.0 22.0 5.0 0.0))
+    ;; ---- 第 2 关：三层塔（中段石头） ----------------------------------------
+    (214.0 184.0 6.0 22.0 0.0
+     252.0 184.0 6.0 22.0 0.0
+     233.0 157.0 30.0 5.0 0.0
+     220.0 132.0 5.0 20.0 1.0
+     246.0 132.0 5.0 20.0 1.0
+     233.0 107.0 26.0 5.0 1.0
+     224.0 85.0 5.0 17.0 0.0
+     242.0 85.0 5.0 17.0 0.0
+     233.0 63.0 22.0 5.0 0.0)
 
-(define LV_P1
-  '(233.0 197.0 9.0
-    233.0 143.0 9.0
-    233.0 49.0 9.0))
+    ;; ---- 第 3 关：玻璃屋（下层全玻璃，一撞就碎） ----------------------------
+    (212.0 181.0 6.0 25.0 5.0
+     254.0 181.0 6.0 25.0 5.0
+     233.0 151.0 28.0 5.0 5.0
+     222.0 129.0 5.0 17.0 0.0
+     244.0 129.0 5.0 17.0 0.0
+     233.0 107.0 24.0 5.0 0.0)
+
+    ;; ---- 第 4 关：双塔玻璃桥 ------------------------------------------------
+    (176.0 183.0 6.0 23.0 1.0
+     208.0 183.0 6.0 23.0 1.0
+     192.0 155.0 22.0 5.0 0.0
+     258.0 183.0 6.0 23.0 1.0
+     290.0 183.0 6.0 23.0 1.0
+     274.0 155.0 22.0 5.0 0.0
+     233.0 146.0 50.0 4.0 5.0)
+
+    ;; ---- 第 5 关：石制要塞（里面一只猪，屋顶上是玻璃棚） --------------------
+    (200.0 186.0 8.0 20.0 1.0
+     266.0 186.0 8.0 20.0 1.0
+     233.0 160.0 41.0 6.0 1.0
+     214.0 139.0 6.0 15.0 5.0
+     252.0 139.0 6.0 15.0 5.0
+     233.0 119.0 24.0 5.0 5.0)
+
+    ;; ---- 第 6 关：高塔（石基 + 玻璃腰 + 木顶，四只猪） ----------------------
+    (214.0 188.0 7.0 18.0 1.0
+     252.0 188.0 7.0 18.0 1.0
+     233.0 165.0 30.0 5.0 0.0
+     220.0 143.0 5.0 17.0 5.0
+     246.0 143.0 5.0 17.0 5.0
+     233.0 121.0 24.0 5.0 1.0
+     224.0 102.0 5.0 14.0 0.0
+     242.0 102.0 5.0 14.0 0.0
+     233.0 83.5 20.0 4.5 0.0)))
+
+(define LV_PIGS
+  '((233.0 197.0 9.0
+     233.0 125.0 9.0
+     233.0 68.0 9.0)
+
+    (233.0 197.0 9.0
+     233.0 143.0 9.0
+     233.0 49.0 9.0)
+
+    (233.0 197.0 9.0
+     233.0 137.0 9.0
+     233.0 93.0 9.0)
+
+    (192.0 141.0 9.0
+     274.0 141.0 9.0
+     233.0 133.0 9.0)
+
+    (233.0 197.0 9.0
+     233.0 145.0 9.0
+     233.0 105.0 9.0)
+
+    (233.0 197.0 9.0
+     233.0 151.0 9.0
+     233.0 107.0 9.0
+     233.0 70.0 9.0)))
+
+(define LV_BIRDS
+  '((0 0 1)
+    (0 0 1 3)
+    (0 0 1)
+    (0 0 1 3)
+    (0 0 1 3)
+    (0 1 3 0)))
 
 (define add_block
   (lambda (x y hx hy ty)
@@ -890,7 +989,9 @@
     (define found 0)
     (if (== ty TY_STONE)
         (set! mass (* 0.0045 area))
-        (set! mass (* 0.0022 area)))
+        (if (== ty TY_GLASS)
+            (set! mass (* 0.0026 area))
+            (set! mass (* 0.0022 area))))
     (while (and (< i NB) (== found 0)) {
       (if (== (get_item b_ac i) 0)
           { (set! found 1)
@@ -927,10 +1028,15 @@
 
 (define load_bird
   (lambda ()
-    (define base (* bird_idx 3))
+    (define sp (get_item bird_seq bird_pos))
+    (define base (* sp 4))
+    (set! bird_species sp)
     (set! bird_r (get_item BIRD_SPECS base))
     (set! bird_m (get_item BIRD_SPECS (+ base 1)))
     (set! bird_mult (get_item BIRD_SPECS (+ base 2)))
+    (set! bird_bomb (get_item BIRD_SPECS (+ base 3)))
+    (set! bird_armed 0)
+    (set! bird_dv 0.0)
     (set! bird_x SLING_X)
     (set! bird_y SLING_Y)
     (set! bird_state 0)
@@ -938,7 +1044,8 @@
     (set! calm_t 0.0)
     (set! fly_t 0.0)
     (set_item! b_ac BIRD_I 0)
-    (display "[angrybirds] bird loaded idx=") (display bird_idx)
+    (display "[angrybirds] bird loaded idx=") (display bird_pos)
+    (display " sp=") (display sp)
     (display " r=") (display bird_r)
     (display " used=") (display birds_used) (newline)))
 
@@ -952,7 +1059,10 @@
     (set! score 0)
     (set! score_shown -1)
     (set! birds_used 0)
-    (set! bird_idx 0)
+    (set! bird_pos 0)
+    (set! bird_armed 0)
+    (set! bird_dv 0.0)
+    (set! boom_t 0.0)
     (set! pigs_left 0)
     (set! mode 0)
     (set! overlay_t 0.0)
@@ -966,18 +1076,19 @@
     (set_body FLOOR_I (/ W 2.0) (+ GROUND_Y 300.0) 1200.0 300.0 SH_BOX 0.0 TY_STATIC)
     (set_body WALL_L -200.0 (/ H 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
     (set_body WALL_R (+ W 200.0) (/ H 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
-    ;; 关卡物体
-    (if (== lv 0)
-        { (add_from_list LV_B0 5)
-          (add_from_list LV_P0 3) }
-        { (add_from_list LV_B1 5)
-          (add_from_list LV_P1 3) })
+    ;; 关卡物体（箱子 + 猪）与小鸟序列
+    (add_from_list (get_item LV_BLOCKS lv) 5)
+    (add_from_list (get_item LV_PIGS lv) 3)
+    (set! bird_seq (get_item LV_BIRDS lv))
+    (set! birds_total (length bird_seq))
     (set! level_str (String.concat "关卡 "
-                    (String.atom_to_string (+ lv 1))))
+                    (String.concat (String.atom_to_string (+ lv 1))
+                                  (String.concat "/"
+                                    (String.atom_to_string LV_COUNT)))))
     (load_bird)
     (display "[angrybirds] level=") (display lv)
     (display " pigs=") (display pigs_left)
-    (display " birds=") (display BIRDS_TOTAL) (newline)))
+    (display " birds=") (display birds_total) (newline)))
 
 ;; ============================================================================
 ;; 物理推进
@@ -1047,6 +1158,7 @@
             ;; 把本子步收到的法向冲量折算成"等效速度突变"：被刚性支撑夹住的
             ;; 木柱净速度可能接近 0（冲量全部传给了地基），但它确实承受了冲击。
             (set! dv (* (get_item b_imp i) (get_item b_iv i)))
+            (if (== i BIRD_I) (set! bird_dv dv) #f)
             (if (> dv (get_item b_th i)) (destroy_body i) #f)
             (set_item! b_imp i 0.0) })
       (set! i (+ i 1)) })))
@@ -1080,9 +1192,74 @@
                         (spawn_burst x y 7 0)
                         (set! score (+ score 500))
                         (display "[angrybirds] wood broken") (newline) }
-                      #f)))
+                      (if (== ty TY_GLASS)
+                          {
+                            (spawn_burst x y 9 5)
+                            (set! score (+ score 300))
+                            (display "[angrybirds] glass broken") (newline) }
+                          #f))))
           (if (== ty TY_BIRD)
               (set! bird_state 2)) })))
+
+;; ============================================================================
+;; 炸弹鸟：引爆
+;; ============================================================================
+
+;; 以鸟的位置为中心施加径向冲量：冲量 J = BLAST_J·(1−d/R)²，对每个刚体折算成
+;; 速度增量 J/m 并顺带判损伤（等效速度突变 > 该物体阈值即摧毁）。被炸到的物体
+;; 全部唤醒（睡眠中的塔也会被炸散）。
+(define detonate
+  (lambda ()
+    (define i 0)
+    (define cx 0.0)
+    (define cy 0.0)
+    (define dx 0.0)
+    (define dy 0.0)
+    (define d 0.0)
+    (define f 0.0)
+    (define iv 0.0)
+    (define j 0.0)
+    (define dv 0.0)
+    (if (== bird_armed 1)
+        {
+          (set! bird_armed 0)
+          (set! cx (get_item b_x BIRD_I))
+          (set! cy (get_item b_y BIRD_I))
+          (set! boom_x cx)
+          (set! boom_y cy)
+          (set! boom_t BOOM_T)
+          (spawn_burst cx cy 24 4)
+          (set_item! b_ac BIRD_I 0)
+          (set! bird_state 2)
+          (set! wait_t 0.0)
+          (while (< i NB) {
+            (if (and (== (get_item b_ac i) 1) (> (get_item b_iv i) 0.0))
+                {
+                  (set! dx (- (get_item b_x i) cx))
+                  (set! dy (- (get_item b_y i) cy))
+                  (set! d (Math.sqrt (+ (* dx dx) (* dy dy))))
+                  (if (< d BLAST_R)
+                      {
+                        (set! iv (get_item b_iv i))
+                        (set! f (- 1.0 (/ d BLAST_R)))
+                        (if (< d 4.0)
+                            { (set! dx 0.0) (set! dy -1.0) }
+                            { (set! dx (/ dx d)) (set! dy (/ dy d)) })
+                        (set! j (* BLAST_J f))
+                        (wake_body i)
+                        (set_item! b_vx i (+ (get_item b_vx i) (* j (* dx iv))))
+                        (set_item! b_vy i (- (+ (get_item b_vy i) (* j (* dy iv)))
+                                             (* 0.35 (* j iv))))
+                        (set_item! b_w i (+ (get_item b_w i)
+                                            (* 8.0 (- (Math.random) 0.5))))
+                        (set! dv (* j iv))
+                        (if (> dv (get_item b_th i)) (destroy_body i) #f) }
+                      #f) }
+                #f)
+            (set! i (+ i 1)) })
+          (display "[angrybirds] boom at ") (display (Math.round cx))
+          (display ",") (display (Math.round cy)) (newline) }
+        #f)))
 
 ;; ============================================================================
 ;; 输入
@@ -1105,12 +1282,17 @@
     (if (and (not (== mode 0)) (> overlay_t 0.5) (== pressed 1) (== prev_touch 0))
         (if (or (< tx (- W 56)) (> ty 24))
             (if (== mode 1)
-                (build_level (mod (+ level 1) 2))
+                (build_level (mod (+ level 1) LV_COUNT))
                 (build_level level))
             #f)
         #f)
     (if (== mode 0)
         {
+          ;; 炸弹鸟在空中：任意点按（右上角「退出」按钮区域除外）即引爆
+          (if (and (== bird_state 1) (== bird_armed 1)
+                   (== pressed 1) (== prev_touch 0))
+              (if (or (< tx (- W 56)) (> ty 24)) (detonate) #f)
+              #f)
           ;; 抓住小鸟：按下点落在弹弓附近
           (if (and (== bird_state 0) (== aim 0) (== pressed 1) (== prev_touch 0))
               (if (< (dist2 tx ty bird_x bird_y) 1600.0)
@@ -1159,6 +1341,8 @@
     (set! fly_t 0.0)
     (set! calm_t 0.0)
     (set! birds_used (+ birds_used 1))
+    (set! bird_armed bird_bomb)
+    (set! bird_dv 0.0)
     (display "[angrybirds] shoot vx=") (display (Math.round (* dx k)))
     (display " vy=") (display (Math.round (* dy k)))
     (display " d=") (display (Math.round d)) (newline)))
@@ -1185,10 +1369,15 @@
                         (> (get_item b_y BIRD_I) (+ H 60.0)))
                     (set! calm_t 0.0)
                     (set! calm_t (+ calm_t dt)))
-                (if (or (> calm_t 0.7) (> fly_t 6.0)
-                        (> (get_item b_x BIRD_I) (+ W 30.0))
-                        (< (get_item b_x BIRD_I) -30.0)
-                        (> (get_item b_y BIRD_I) (+ H 50.0)))
+                ;; 炸弹鸟：撞狠了（等效速度突变 > 150）或落地静下来 0.2s 就炸
+                (if (and (== bird_armed 1) (== bird_bomb 1))
+                    (if (or (> bird_dv BOMB_HIT_DV) (> calm_t 0.2)) (detonate) #f)
+                    #f)
+                (if (and (== bird_state 1)
+                         (or (> calm_t 0.7) (> fly_t 6.0)
+                             (> (get_item b_x BIRD_I) (+ W 30.0))
+                             (< (get_item b_x BIRD_I) -30.0)
+                             (> (get_item b_y BIRD_I) (+ H 50.0))))
                     {
                       (set_item! b_ac BIRD_I 0)
                       (set! bird_state 2)
@@ -1197,9 +1386,9 @@
           (if (== bird_state 2)
               {
                 (set! wait_t (+ wait_t dt))
-                (if (and (> wait_t 0.9) (> pigs_left 0) (< birds_used BIRDS_TOTAL))
+                (if (and (> wait_t 0.9) (> pigs_left 0) (< birds_used birds_total))
                     {
-                      (set! bird_idx (+ bird_idx 1))
+                      (set! bird_pos (+ bird_pos 1))
                       (load_bird) }) }
               #f)
           ;; 胜负判定
@@ -1208,12 +1397,12 @@
                 (set! mode 1)
                 (set! overlay_t 0.0)
                 (set! score (+ score (* 10000
-                                        (if (> birds_used BIRDS_TOTAL)
+                                        (if (> birds_used birds_total)
                                             0
-                                            (- BIRDS_TOTAL birds_used)))))
+                                            (- birds_total birds_used)))))
                 (set! score_shown -1)
                 (display "[angrybirds] win score=") (display score) (newline) }
-              (if (and (>= birds_used BIRDS_TOTAL) (== bird_state 2) (> wait_t 0.9))
+              (if (and (>= birds_used birds_total) (== bird_state 2) (> wait_t 0.9))
                   {
                     (set! mode 2)
                     (set! overlay_t 0.0)
@@ -1270,61 +1459,128 @@
     (Gfx.fill_rect 0 (+ GROUND_Y 22) W 1 146 106 62)))
 
 ;; 旋转矩形（两枚三角形拼成；角度接近 0 时用更快的 fill_rect）
+;; ---------------------------------------------------------------------------
+;; 箱体绘制。**暂存量全部放模块级**：本机解释器对"函数内十几个局部 define + 嵌套块里
+;; set!"存在布局敏感的槽位错乱（见 doc/AGENTS.md 的 layout 敏感记录）。这里把
+;; draw_block 拆成几个短函数、状态走模块级变量——之前一整坨 20 个局部变量的写法
+;; 会出"玻璃走木箱分支、木箱干脆不画"这类诡异症状。
+;; ---------------------------------------------------------------------------
+(define dk_x 0.0)
+(define dk_y 0.0)
+(define dk_hx 0.0)
+(define dk_hy 0.0)
+(define dk_cu 1.0)
+(define dk_su 0.0)
+(define dk_ty 0)
+(define dk_r 186)
+(define dk_g 124)
+(define dk_b 62)
+(define dk_dr 118)
+(define dk_dg 70)
+(define dk_db 30)
+(define dk_x1 0.0)
+(define dk_y1 0.0)
+(define dk_x2 0.0)
+(define dk_y2 0.0)
+(define dk_x3 0.0)
+(define dk_y3 0.0)
+(define dk_x4 0.0)
+(define dk_y4 0.0)
+
+(define box_corners
+  (lambda ()
+    (set! dk_x1 (+ (+ dk_x (* dk_cu dk_hx)) (- 0 (* dk_su dk_hy))))
+    (set! dk_y1 (+ (+ dk_y (* dk_su dk_hx)) (* dk_cu dk_hy)))
+    (set! dk_x2 (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (- 0 (* dk_su dk_hy))))
+    (set! dk_y2 (+ (+ dk_y (- 0 (* dk_su dk_hx))) (* dk_cu dk_hy)))
+    (set! dk_x3 (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (* dk_su dk_hy)))
+    (set! dk_y3 (+ (+ dk_y (- 0 (* dk_su dk_hx))) (- 0 (* dk_cu dk_hy))))
+    (set! dk_x4 (+ (+ dk_x (* dk_cu dk_hx)) (* dk_su dk_hy)))
+    (set! dk_y4 (+ (+ dk_y (* dk_su dk_hx)) (- 0 (* dk_cu dk_hy))))))
+
+;; 两枚三角形拼出四边形 + 四条描边
+(define box_quad
+  (lambda (mode r g b dr dg db)
+    (Gfx.draw_triangle (Math.round dk_x1) (Math.round dk_y1)
+                       (Math.round dk_x2) (Math.round dk_y2)
+                       (Math.round dk_x3) (Math.round dk_y3) 0 r g b mode)
+    (Gfx.draw_triangle (Math.round dk_x1) (Math.round dk_y1)
+                       (Math.round dk_x3) (Math.round dk_y3)
+                       (Math.round dk_x4) (Math.round dk_y4) 0 r g b mode)
+    (Gfx.draw_line (Math.round dk_x1) (Math.round dk_y1) (Math.round dk_x2) (Math.round dk_y2) dr dg db)
+    (Gfx.draw_line (Math.round dk_x2) (Math.round dk_y2) (Math.round dk_x3) (Math.round dk_y3) dr dg db)
+    (Gfx.draw_line (Math.round dk_x3) (Math.round dk_y3) (Math.round dk_x4) (Math.round dk_y4) dr dg db)
+    (Gfx.draw_line (Math.round dk_x4) (Math.round dk_y4) (Math.round dk_x1) (Math.round dk_y1) dr dg db)))
+
+;; 玻璃高光：箱体局部坐标下的两点画一条亮线（左上角内侧的 L 形反光）
+(define glass_edge
+  (lambda (lx1 ly1 lx2 ly2)
+    (Gfx.draw_line_aa_mode
+       (+ (+ dk_x (* dk_cu lx1)) (- 0 (* dk_su ly1)))
+       (+ (+ dk_y (* dk_su lx1)) (* dk_cu ly1))
+       (+ (+ dk_x (* dk_cu lx2)) (- 0 (* dk_su ly2)))
+       (+ (+ dk_y (* dk_su lx2)) (* dk_cu ly2))
+       1.2 255 255 255 150)))
+
+(define glass_highlight
+  (lambda ()
+    (glass_edge (+ (- 0 dk_hx) 2.0) (+ (- 0 dk_hy) 2.0)
+                (* dk_hx 0.15) (+ (- 0 dk_hy) 2.0))
+    (glass_edge (+ (- 0 dk_hx) 2.0) (+ (- 0 dk_hy) 3.0)
+                (+ (- 0 dk_hx) 2.0) (* dk_hy 0.45))))
+
 (define draw_block
   (lambda (i)
-    (define x (get_item b_x i))
-    (define y (get_item b_y i))
-    (define hx (get_item b_hx i))
-    (define hy (get_item b_hy i))
-    (define cu (get_item b_cu i))
-    (define su (get_item b_su i))
-    (define ty (get_item b_ty i))
-    (define r 186)
-    (define g 124)
-    (define bl 62)
-    (define dr 118)
-    (define dg 70)
-    (define db 30)
-    (define x1 0.0)
-    (define y1 0.0)
-    (define x2 0.0)
-    (define y2 0.0)
-    (define x3 0.0)
-    (define y3 0.0)
-    (define x4 0.0)
-    (define y4 0.0)
-    (if (== ty TY_STONE)
-        {
-          (set! r 158) (set! g 166) (set! bl 176)
-          (set! dr 96) (set! dg 104) (set! db 118) })
-    (if (< (Math.abs su) 0.02)
-        {
-          (Gfx.fill_rect (Math.round (- x hx)) (Math.round (- y hy))
-                         (Math.round (* 2.0 hx)) (Math.round (* 2.0 hy)) r g bl)
-          (Gfx.draw_rect (Math.round (- x hx)) (Math.round (- y hy))
-                         (Math.round (* 2.0 hx)) (Math.round (* 2.0 hy)) dr dg db)
-          ;; 一条高光，木头/石头都有"厚板"的观感
-          (Gfx.fill_rect (Math.round (+ (- x hx) 2.0)) (Math.round (+ (- y hy) 2.0))
-                         (Math.round (- (* 2.0 hx) 4.0)) 1 (+ r 26) (+ g 26) (+ bl 24)) }
-        {
-          (set! x1 (+ (+ x (* cu hx)) (- 0 (* su hy))))
-          (set! y1 (+ (+ y (* su hx)) (* cu hy)))
-          (set! x2 (+ (+ x (- 0 (* cu hx))) (- 0 (* su hy))))
-          (set! y2 (+ (+ y (- 0 (* su hx))) (* cu hy)))
-          (set! x3 (+ (+ x (- 0 (* cu hx))) (* su hy)))
-          (set! y3 (+ (+ y (- 0 (* su hx))) (- 0 (* cu hy))))
-          (set! x4 (+ (+ x (* cu hx)) (* su hy)))
-          (set! y4 (+ (+ y (* su hx)) (- 0 (* cu hy))))
-          (Gfx.draw_triangle (Math.round x1) (Math.round y1)
-                             (Math.round x2) (Math.round y2)
-                             (Math.round x3) (Math.round y3) 0 r g bl 1)
-          (Gfx.draw_triangle (Math.round x1) (Math.round y1)
-                             (Math.round x3) (Math.round y3)
-                             (Math.round x4) (Math.round y4) 0 r g bl 1)
-          (Gfx.draw_line (Math.round x1) (Math.round y1) (Math.round x2) (Math.round y2) dr dg db)
-          (Gfx.draw_line (Math.round x2) (Math.round y2) (Math.round x3) (Math.round y3) dr dg db)
-          (Gfx.draw_line (Math.round x3) (Math.round y3) (Math.round x4) (Math.round y4) dr dg db)
-          (Gfx.draw_line (Math.round x4) (Math.round y4) (Math.round x1) (Math.round y1) dr dg db) })))
+    (set! dk_x (get_item b_x i))
+    (set! dk_y (get_item b_y i))
+    (set! dk_hx (get_item b_hx i))
+    (set! dk_hy (get_item b_hy i))
+    (set! dk_cu (get_item b_cu i))
+    (set! dk_su (get_item b_su i))
+    (set! dk_ty (get_item b_ty i))
+    ;; 木（默认）/ 石 / 玻璃 三套配色
+    (set! dk_r 186) (set! dk_g 124) (set! dk_b 62)
+    (set! dk_dr 118) (set! dk_dg 70) (set! dk_db 30)
+    (if (== dk_ty TY_STONE)
+        { (set! dk_r 158) (set! dk_g 166) (set! dk_b 176)
+          (set! dk_dr 96) (set! dk_dg 104) (set! dk_db 118) }
+        #f)
+    (if (== dk_ty TY_GLASS)
+        { (set! dk_r 110) (set! dk_g 200) (set! dk_b 232)
+          (set! dk_dr 56) (set! dk_dg 142) (set! dk_db 176) }
+        #f)
+    (box_corners)
+    (if (== dk_ty TY_GLASS)
+        (if (< (Math.abs dk_su) 0.02)
+            {
+              ;; 玻璃（轴对齐）：**真半透明**只能走 rounded_rect（填充类图元的 mode
+              ;; >=4 在底层退化成加色，只有 rounded_rect / 直线的 mode>=4 才是 alpha），
+              ;; 再叠一层亮边与左上角反光。
+              (Gfx.rounded_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
+                                (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+                                1 1 1 1 dk_r dk_g dk_b 168)
+              (Gfx.draw_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
+                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+                             dk_dr dk_dg dk_db)
+              (glass_highlight) }
+            {
+              ;; 玻璃（已倾斜）：填充类图元没有 alpha，改用浅色实底 + 亮边 + 反光
+              (box_quad 1 196 234 246 dk_dr dk_dg dk_db)
+              (glass_highlight) })
+        (if (< (Math.abs dk_su) 0.02)
+            {
+              ;; 轴对齐（绝大多数静止箱体）：走更快的 fill_rect
+              (Gfx.fill_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
+                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+                             dk_r dk_g dk_b)
+              (Gfx.draw_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
+                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+                             dk_dr dk_dg dk_db)
+              (Gfx.fill_rect (Math.round (+ (- dk_x dk_hx) 2.0))
+                             (Math.round (+ (- dk_y dk_hy) 2.0))
+                             (Math.round (- (* 2.0 dk_hx) 4.0)) 1
+                             (+ dk_r 26) (+ dk_g 26) (+ dk_b 24)) }
+            (box_quad 1 dk_r dk_g dk_b dk_dr dk_dg dk_db)))))
 
 (define draw_pig
   (lambda (i)
@@ -1357,6 +1613,7 @@
     (define by2 0.0)
     (if (== id 1) { (set! r 246) (set! g 196) (set! bl 56) } #f)
     (if (== id 2) { (set! r 62) (set! g 62) (set! bl 72) } #f)
+    (if (== id 3) { (set! r 68) (set! g 64) (set! bl 78) } #f)
     (Gfx.fill_circle_aa (Math.round cx) (Math.round cy) (Math.round rr) r g bl 1)
     (Gfx.fill_circle (Math.round (+ cx (* sa 2.0))) (Math.round (+ cy (* rr 0.35))) 
                      (Math.round (* rr 0.55)) (+ r 12) (+ g 46) (+ bl 46))
@@ -1372,7 +1629,20 @@
     (set! by2 (+ (+ cy (* sa (* rr 0.55))) (* (- 0 ca) (* rr 0.34))))
     (Gfx.draw_triangle (Math.round bx1) (Math.round by1)
                        (Math.round bx2) (Math.round by2)
-                       (Math.round tx) (Math.round ty) 0 250 176 48 1)))
+                       (Math.round tx) (Math.round ty) 0 250 176 48 1)
+    ;; 炸弹鸟：头上一根引信 + 闪烁的火花（点按即可引爆）
+    (if (== id 3)
+        {
+          (Gfx.draw_line (Math.round (+ cx (* rr 0.30))) (Math.round (- cy (* rr 0.92)))
+                         (Math.round (+ cx (* rr 0.52))) (Math.round (- cy (* rr 1.40)))
+                         150 140 120)
+          (Gfx.fill_circle (Math.round (+ cx (* rr 0.52)))
+                           (Math.round (- cy (* rr 1.42)))
+                           (Math.round (+ 2.0 (* 1.4 (Math.abs (Math.sin (* anim_t 18.0))))))
+                           255 196 72)
+          (Gfx.fill_circle (Math.round (+ cx (* rr 0.52)))
+                           (Math.round (- cy (* rr 1.42))) 1 255 250 220) }
+        #f)))
 
 ;; 弹弓（后叉 + 皮筋 + 前叉）
 (define draw_sling_back
@@ -1432,9 +1702,30 @@
             (if (== c 1) { (set! r 158) (set! g 166) (set! bl 176) } #f)
             (if (== c 2) { (set! r 118) (set! g 200) (set! bl 66) } #f)
             (if (== c 3) { (set! r 240) (set! g 120) (set! bl 120) } #f)
+            (if (== c 4) { (set! r 255) (set! g 186) (set! bl 70) } #f)
+            (if (== c 5) { (set! r 170) (set! g 232) (set! bl 248) } #f)
             (Gfx.fill_rect (Math.round (- (get_item p_x i) 1.5))
                            (Math.round (- (get_item p_y i) 1.5)) 3 3 r g bl) })
       (set! i (+ i 1)) })))
+
+;; 爆炸闪光：外圈迅速扩张的亮环 + 中心的橙色火球（0.35s 内淡出）
+(define draw_boom
+  (lambda ()
+    (define k 0.0)
+    (define rr 0)
+    (define g 0)
+    (if (> boom_t 0.0)
+        {
+          (set! k (/ boom_t BOOM_T))
+          (set! rr (Math.round (* BLAST_R (- 1.0 k))))
+          (Gfx.fill_circle_aa (Math.round boom_x) (Math.round boom_y)
+                              (Math.round (+ 2.0 (* 26.0 k))) 255 232 150 1)
+          (if (> rr 2)
+              {
+                (set! g (Math.round (* 210.0 k)))
+                (Gfx.draw_circle (Math.round boom_x) (Math.round boom_y) rr 255 g 90) }
+              #f) }
+        #f)))
 
 (define draw_hud
   (lambda ()
@@ -1452,7 +1743,7 @@
     ;; 剩余小鸟（未发射的）
     (set! i birds_used)
     (set! bx 182.0)
-    (while (< i BIRDS_TOTAL) {
+    (while (< i birds_total) {
       (Gfx.fill_circle_aa (Math.round bx) 10 5 230 72 64 1)
       (Gfx.fill_circle (Math.round (+ bx 2.0)) 8 1 255 255 255)
       (set! bx (+ bx 14.0))
@@ -1503,17 +1794,20 @@
     ;; 小鸟：弹弓上（未发射）或飞行中
     (if (== bird_state 0)
         {
+          ;; 注意参数顺序 (cx cy rr ang id)：弹弓上/拉弓时朝向 = 发射方向
           (if (== aim 1)
-              (draw_bird bird_x bird_y bird_r bird_idx
-                         (Math.atan2 (- SLING_Y bird_y) (- SLING_X bird_x)))
-              (draw_bird SLING_X SLING_Y bird_r bird_idx 0.0))
+              (draw_bird bird_x bird_y bird_r
+                         (Math.atan2 (- SLING_Y bird_y) (- SLING_X bird_x))
+                         bird_species)
+              (draw_bird SLING_X SLING_Y bird_r 0.0 bird_species))
           (if (== aim 1) (draw_aim) #f) }
         (if (== bird_state 1)
             (draw_bird (get_item b_x BIRD_I) (get_item b_y BIRD_I)
-                       bird_r (get_item b_a BIRD_I) bird_idx)
+                       bird_r (get_item b_a BIRD_I) bird_species)
             #f))
     (draw_sling_front)
     (draw_particles)
+    (draw_boom)
     (draw_hud)
     (draw_overlay)
     (EX.draw_button)))
@@ -1534,6 +1828,8 @@
     (if (> d DT_MAX_MS) (set! d DT_MAX_MS))
     (set! last_ts now)
     (set! dt (/ d 1000.0))
+    (set! anim_t (+ anim_t dt))
+    (if (> boom_t 0.0) (set! boom_t (- boom_t dt)) #f)
     (set! ft_t0 (Diag.ms))
     (input_update)
     (step_physics dt)
