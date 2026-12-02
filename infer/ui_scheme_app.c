@@ -29,6 +29,7 @@
 #include "am_native_App.h"
 #include "am_native_Chat.h"   // 鹦鹉笼端侧 LLM 推理引擎（(native Chat)）
 #include "am_native_Raster.h" // 水池软光栅后端（(native Raster)，见 app/waterpool_raster.scm）
+#include "am_native_Glass.h"  // 液态玻璃逐像素着色后端（(native Glass)，见 app/glass_fast.scm）
 #include "am_native_Music.h"  // 音乐播放引擎（(native Music)，见 app/musicbox.scm）
 #include "am_native_Audio.h"  // 音频采集 + 频谱分析（(native Audio)，见 app/spectrogram.scm）
 #include "am_native_Rec.h"    // 录音机：采集 + Aqua MP3 320kbps CBR 编码 + 落盘（(native Rec)，见 app/recorder.scm）
@@ -1296,6 +1297,12 @@ static int32_t app_instance_cold_start(Global_State *global_state) {
     // Raster：水池的 3D 软光栅**后端**（薄 C / 重 Scheme 版，见 app/waterpool_raster.scm）。
     // 只持帧缓冲/z-buffer/波场/焦散纹理/已上传网格；相机、几何、物理、交互、HUD 在 Scheme。
     am_runtime_register_native_lib(s_app->rt, &am_native_Raster_lib);
+    // Glass：液态玻璃的**逐像素着色后端**（薄 C / 重 Scheme，见 app/glass_fast.scm）。
+    // 只做"每像素 7 点 × 3 通道三线性采样 + 受光/薄雾/边缘 alpha + 与底图合成"的内层循环；
+    // 底图与 mip 链、七个参数、UI/面板/选图、物理与交互、诊断行全在 Scheme。
+    // 为什么必须搬：见 am_native_Glass.h —— 灵机逐指令 ≈72ns，而"逐像素一致"的着色器
+    // 每像素 ~1000 条 IL，纯 Scheme 的物理上限约 1.4fps。
+    am_runtime_register_native_lib(s_app->rt, &am_native_Glass_lib);
     // Music：音乐播放引擎（文件枚举 + WAV/MP3 解码 + 随机定位 + 扬声器喂入，见 am_native_Music.h）。
     // 解码与 PCM 全在 C 侧，Scheme 只拿进度/时长/状态；无音频设备时自动转"静音走带"。
     am_runtime_register_native_lib(s_app->rt, &am_native_Music_lib);

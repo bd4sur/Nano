@@ -17,7 +17,7 @@ AQUA_SRCS := vendor/aqua_mp3/aqua_encoder.c vendor/aqua_mp3/aqua_huff.c \
 ANIMAC_HOST_SRCS := am_native_Gfx.c am_native_Time.c am_native_Diag.c \
                     am_native_Touch.c am_native_Imu.c \
                     am_native_Key.c am_native_Fs.c am_native_Ui.c am_native_App.c nano_key_events.c \
-                    am_native_Chat.c am_native_Raster.c am_native_Music.c am_native_Audio.c \
+                    am_native_Chat.c am_native_Raster.c am_native_Glass.c am_native_Music.c am_native_Audio.c \
                     am_native_Rec.c am_native_Net.c $(AQUA_SRCS) \
                     ui_scheme_app.c
 

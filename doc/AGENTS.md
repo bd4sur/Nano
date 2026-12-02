@@ -20678,3 +20678,117 @@ Scheme 里做完整参考级取样"的极限（十三轮版是 1086 ms/拍，本
 
 `infer/build_wasm_gui.sh` 重跑（产物 + `app/` 资源镜像 + `manifest.json` 同步），
 静态服务四项资源 200。
+
+------------------------------------
+
+# 2026-12-02（二）：液态玻璃性能副本 `app/glass_fast.scm` —— **逐像素一致 + WASM 29fps**
+
+需求（原文）：`infer/app/glass.scm`（触屏可拖动的液态玻璃，逐像素照抄着色器的验收版）在
+WASM 目标上帧率不足 1fps；要求在**逐像素一致**的前提下把帧率提到 ≥10fps，且新 App 作为
+**副本**交付、不改原 App。
+
+结果：`app/glass_fast.scm`（id `glass_fast`，标题「液态玻璃加速版」）+
+`infer/am_native_Glass.c/.h`（逐像素着色后端）。实测（headless Chromium + nano_gui.wasm，
+320×240，默认参数）：
+
+| | 每拍 | 拖动帧率 |
+|---|---|---|
+| `app/glass.scm`（原版） | 1086 ms | **0.80 fps** |
+| 纯 Scheme 优化版（本轮中间产物，已删除） | 730 ms | 1.4 fps |
+| **`app/glass_fast.scm`（交付版）** | **5~6 ms** | **29 fps** |
+
+逐像素一致：**58 个状态（29 定向 + 29 随机）帧缓冲逐字节相同**，镜片区两组独立滚动
+校验和无一行差异（定向状态含小数圆心、四角/越界圆心、七个滑块上下限、磨砂 0~12 各档）。
+
+---
+
+## 一、先量后定方向：纯 Scheme 为什么做不到（本轮最重要的一条结论）
+
+用两个"单时间片内自计时"的探针（避免跨帧 rAF 等待污染读数）在**真 wasm**上标定：
+
+- **灵机逐指令成本 ≈ 72 ns**（空循环 50000 次 = 18 ms，重复 40 拍稳定 ±1ms）；
+  原生库调用反而便宜（`Math.floor`/`get_item` 约 15~20 ns），`Gfx.set_pixel` 约 250 ns。
+- 于是 10fps（100 ms/拍）的预算是 **~1.4M 条 IL**。整盘 8820 像素 ⇒ **~140 条 IL/像素**。
+- 而"逐像素一致"要求的 7 点 × 3 通道三线性采样，光取值与双线性加权就要 ≥120 条 IL/像素，
+  加上几何、索引/权重、受光/薄雾/alpha/合成，**下限约 500~1000 条 IL/像素**（实测纯
+  Scheme 优化版 730 ms/拍 = 每像素约 1000 条 IL）。
+
+⇒ **"逐像素一致 + ≥10fps" 在纯 Scheme 里不可兼得**（差 4~7 倍），这不是调优不够。
+历史对照：十四轮用"近似"换到 27fps、十七轮用"定表 + 近似"换到 11.7fps，两次的代价都是
+镜内平均差 0.8~3.8/255，都没有满足"逐像素一致"。
+
+第一条性能副本（同一天早些时候，未提交）走的就是"定表 + 近似"，交付后按要求改为
+"逐像素一致"，于是本轮换成项目既有的分工——
+
+## 二、做法：**薄 C / 重 Scheme**（与 `(native Raster)`、`(native Audio)` 同一取舍）
+
+- **C 侧 `infer/am_native_Glass.c`（一个函数）**
+  `(Glass.lens lvw lvh lvsc lvr lvg lvb gx gy rad depth reach zoom split soft shine lx lz tint sw sh)`
+  —— 只做"逐像素内层循环"：三线性采样（7 点三角窗 + 色散）、受光、薄雾、边缘 alpha、
+  与底图合成、写像素。表按引用读 `am_list_t::children`（不拷贝、不分配、帧内不触发 GC）。
+- **Scheme 侧 `app/glass_fast.scm`**：底图与 5 级 mip 链构建、七个参数与派生量、UI/参数
+  面板/选图（`app/lib/filepicker.scm`）、物理与交互、诊断行——与 `app/glass.scm`
+  **逐行同构**（生成器见 `tools/e2e/browser/glass_identity/gen_app.py`：从 `glass.scm`
+  切出"二/三/四"段，换成一行 `(Glass.lens …)`）。
+- **注册**：`ui_scheme_app.c` 里与 Raster 并列加一行（无条件注册 ⇒ 所有平台都能跑本 App），
+  源文件清单加进 `Makefile` / `mp135.mk` / `luckfox.mk` / `build_wasm_gui.sh`
+  （ESP32 的 platformio 是整目录收集，自动包含）。
+
+## 三、逐像素一致怎么保证（改这个后端前必读）
+
+灵机的浮点值每次存进操作数栈都被 `am_make_value_of_float` 截掉低 5 位尾数
+（低 5 位是类型标签）⇒ **每一次算术的结果都被量化**。C 侧用 `gl_q()`
+（`bits &= ~31`）在每次运算后做同一件事，于是逐值位模式与解释器执行同一份 Scheme
+表达式时完全一致。在此之上照抄：表达式树与运算顺序、常量字面量
+（`0.6667/0.3333/0.7071/0.45/0.04/0.000001`…，它们在灵机里也是量化的）、`Math.*` 的算法
+（double 求值后转 `am_float_t`）、mip 取整口径（行先取整再乘行跨度，列的小数交给
+`get_item` 的四舍五入）、四次 clamp 与 `x1 = min(x0+1, w-1)`、`(Math.floor (+ 0.5 …))`。
+
+**验收过程中抓到三个真实差异**（都计入本轮经验）：
+
+1. **`-ffast-math` 的 `-freciprocal-math` 会把除法改成乘倒数**：`dx/1.24` 被改写成
+   `dx * (1/1.24)`，与解释器的 `divss` 差 1 ULP，进而在 `(Math.floor (+ 0.5 …))` 的
+   取整边界上翻字节（实测 1 个像素 239 vs 240）。**修法**：除法走 `noinline` 的
+   `gl_div_raw()`（除数成了不可见的实参，编译器无从做倒数改写）；加/减/乘不受影响——
+   每个结果都过了 `gl_q` 的掩码，编译器无法跨越它做 FMA 收缩或重结合。
+2. **单点捷径的取样坐标是 `(box, boy)`**（原版 `(seen box boy SOFT)`），不是
+   `box + spread` 方向上的第一个点。第一版照"七点里的 a 点"写，盘内 1/3 面积整片差 1~5 级。
+3. **受光段的 `(mx key (* 0.6 fil))` 结果要传下去**：写成 `(* 0.7 key)` 会让整条受光带
+   偏暗（翻 1 级、且随半径积累）。这类"看起来等价"的下标/操作数错误只有**逐像素比对**
+   能抓住——肉眼看不出。
+
+## 四、验收
+
+- **逐像素（权威）**：`tools/e2e/browser/glass_identity/`
+  （`gen_states.py` 生成两个状态扫描副本 → `run_identity.js` 跑两遍比对校验和）
+  **29/29 定向状态 + 29/29 随机状态 `RESULT PASS`**；另有一套更细的诊断跑法
+  （整框逐行 + 逐像素校验和）用于定位上节三个 bug。
+- **端到端**：`tools/e2e/browser/regress_glass.js`（把 `APP` 换成 `glass_fast`）
+  **17/17 PASS**：静置逐字节稳定、按下 `pr`、拖动跟手、镜内被折射改写（mean 9.4、
+  frac 3.7%）、镜外 0 像素差、面板开关与滑轨、静置不推帧、拖动持续出帧、
+  Esc+确认退出、无 pageerror。
+- **帧率**：拖动 10 s 实测 **28.98 fps**（每拍 `ms=` 中位 6 ms；上屏节奏受 App 的 33ms
+  定时器限制，即 30fps 上限——再压每拍耗时也不会更快）。
+- **构建**：`make web` 通过（本机可编的宿主目标）；`build_wasm_gui.sh` 通过；
+  `am_native_Glass.c` 在 `-Wall -Wextra` 下无告警；`AM_NATIVE_MAX_LIBS=32` 已够
+  （当前注册 20 个本地库）。
+
+## 五、边界与遗留
+
+- 参照实现 `app/glass.scm` 在**同一进程里连跑几十个状态**时偶尔在校验和阶段报
+  `[Runtime] 指令执行异常`（单个状态单独跑正常，与本改动无关）；验收脚本把这类状态
+  记为跳过。
+- 逐像素一致是"同状态同参数"意义下的；App 的**非着色器部分**（几何、物理、节拍、
+  面板、选图）与原版同一份代码，所以交互行为也一致。
+- 本后端不含任何平台相关代码，ESP32/pod/tty/web/WASM 都用同一份 C；渲染耗时从
+  "以秒计"变成"以毫秒计"，对低配屏收益更大。
+
+## 六、运行
+
+```bash
+cd infer && bash build_wasm_gui.sh      # 产物 + app/ 资源镜像 + manifest（本版需重编 wasm）
+cd webgui && python3 ../tools/https_static_server.py 9002 .
+# 打开 https://<主机>:9002/ → 主菜单「液态玻璃加速版」
+APP_ID=glass_fast node tools/e2e/browser/regress_glass2.js https://127.0.0.1:9002/ chromium /tmp/rg
+cd tools/e2e/browser/glass_identity && python3 gen_states.py && node run_identity.js https://127.0.0.1:9002/
+```

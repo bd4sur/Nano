@@ -32,6 +32,10 @@ extern const am_native_lib_entry_t am_native_Gfx_lib;
 // 必须保证 gfx 指向有效的、已完成 gfx_init 的 Nano_GFX。
 void am_native_gfx_bind(Nano_GFX *gfx);
 
+// 取当前绑定的绘图目标（未绑定时返回 NULL）。供**其它**本地库的绘图后端使用
+// （例如 (native Glass) 的逐像素内层循环需要直接写帧缓冲）。
+Nano_GFX *am_native_gfx_get(void);
+
 // 复位「绘制设置」（字模 → 默认 12px 抗锯齿，裁剪 → 整屏）。
 // 宿主每次**冷启动**一个灵机 App（新建解释器运行时）时调用；与 am_native_gfx_bind
 // 分工明确：bind 管「画到哪」（宿主全局），reset 管「怎么画」（每个 App 一份）。

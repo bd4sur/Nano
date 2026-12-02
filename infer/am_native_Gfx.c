@@ -41,6 +41,10 @@ void am_native_gfx_bind(Nano_GFX *gfx) {
     s_gfx = gfx;
 }
 
+Nano_GFX *am_native_gfx_get(void) {
+    return s_gfx;
+}
+
 void am_native_gfx_reset(void) {
     s_font_id = GFX_DEFAULT_FONT_ID;
     // 裁剪矩形存在 Nano_GFX 里（graphics.h），同样是「每个 App 一份」的绘制设置，

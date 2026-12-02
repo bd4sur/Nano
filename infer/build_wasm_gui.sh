@@ -190,6 +190,7 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
     am_native_App.c \
     am_native_Chat.c \
     am_native_Raster.c \
+    am_native_Glass.c \
     am_native_Music.c \
     am_native_Audio.c \
     am_native_Rec.c \
