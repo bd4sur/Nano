@@ -31,9 +31,9 @@
 ;;   输出      = shown·alpha + 底图·(1−alpha)
 ;;
 ;; 每个采样点都用 **trilinear**（bilinear × 两级 mip 线性插值）读取底图，纹理坐标钳位到
-;; 边缘 —— 与 mip 采样语义一致。mip 链由 tools/gen_glass_bg.py 离线生成
-;; （L0 320×240、L1 160×120、L2 80×60、L3 40×30、L4 20×15，逐级 2×2 盒式平均），
-;; 存成 app/glass/bg.txt（UTF-8 文本，码点 = U+0100+字节），随 app/ 目录一起发布。
+;; 边缘。底图的 5 级 mip 链（L0 320×240、L1 160×120、L2 80×60、L3 40×30、L4 20×15，
+;; 逐级 2×2 盒式平均）是**启动时自建**的：先把底图用 (Gfx.draw_image) 画上屏，再用
+;; (Gfx.read_row) 把像素读回，然后在 Scheme 里逐级平均 —— 不需要任何外部像素数据文件。
 ;;
 ;; 为什么整幅都逐像素算：**色散要求同一像素的三通道按不同位移采样**，而宿主图形层的
 ;; (Gfx.draw_image_refract) 只做单一位移、帧缓冲也没有逐通道位移原语；要让 Scheme 结果
@@ -65,8 +65,9 @@
 ;;     的残差统计，输出 /tmp/diff_lens.png（×16 放大的残差图）与 /tmp/side_lens.png（并排图）。
 ;;   · tools/e2e/browser/grab_glass.js —— 从浏览器抓 App 的帧缓冲（RGBA）。
 ;;   验收结果（320×240、默认参数 size104/depth.55/bend1.7/disp1.4/zoom1.29/frost0/shine0.8）：
-;;     镜片区域 8820 像素中 **8819 个逐字节相同**；剩 1 个像素 (155,156) 的绿通道差 1 级
-;;     —— 该像素的着色结果恰好落在 +0.5 的取整边界上，两侧相差约 1 个 18 位量化步长。
+;;     镜片区域 8820 像素中 **8818 个逐字节相同**；剩 2 个像素各差 1 级（(155,156) 绿、
+;;     (92,166) 红）—— 它们的着色结果恰好落在 +0.5 的取整边界上，两侧相差约 1 个 18 位
+;;     量化步长（解释器把浮点低 5 位尾数当类型标签，32 位宿主有效尾数只有 18 位）。
 ;;
 ;; 五、解释器约束（manual.md + doc/AGENTS.md，逐条遵守）
 ;;   · 算术运算符**恒二元**；没有一元取负（写 (- 0 x)）、没有 max/min/abs；
@@ -86,7 +87,6 @@
 (native String)
 (native System)
 (native Touch)
-(native Fs)
 (native Diag)
 
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC / 右上角按钮 → 全局退出确认
@@ -94,7 +94,6 @@
 ;; ---- 画布 / 路径 ------------------------------------------------------------
 
 (define IMG "wallpaper/wp.png")          ; 底图（与 app/ripple.scm 同一个文件）
-(define BG "app/glass/bg.txt")          ; 底图 mip 链（见头部第一节）
 (define SW (Gfx.width))
 (define SH (Gfx.height))
 (define TICK_MS 33)
@@ -134,12 +133,6 @@
 ;; ---- mip 链（5 级）：每级的行跨度 / 行数 / 采样缩放 / 三张通道表 -----------------
 
 (define NLV 5)
-(define LVW '())                 ; (320 160 80 40 20)
-(define LVH '())                 ; (240 120 60 30 15)
-(define LVSC '())                ; (1 1/2 1/4 1/8 1/16)
-(define LVR '())                 ; 5 张三通道表（R）
-(define LVG '())
-(define LVB '())
 (define SR 0.0)                  ; seen() 的输出寄存器
 (define SG 0.0)
 (define SB 0.0)
@@ -447,76 +440,115 @@
   }))
 
 ;; ============================================================================
-;; 五、mip 链读取（144KB → 用 read_range 分块拼；(Fs.read) 上限 128KB）
+;; 五、底图 mip 链：画上屏 → 用 (Gfx.read_row) 读回 → 逐级 2×2 盒式平均
+;;
+;; 不再依赖任何"底图像素数据文件"：图形层提供帧缓冲读回后，App 自己把底图先画到
+;; 屏幕上（(Gfx.draw_image)），再按行读回像素，随后在 Scheme 里建出 5 级 mip。
+;; 逐级平均用**四舍五入到整数**（(sum+2)/4），这样参考实现（tools/glass_ref.py）
+;; 用同样的整数平均就能逐位对齐。
+;;
+;; 级尺寸：320×240 → 160×120 → 80×60 → 40×30 → 20×15（共 102,300 像素）。
 ;; ============================================================================
 
-(define read_bg_text
-  (lambda () {
-    (define acc "")
-    (define off 0)
-    (define go 1)
-    (define guard 0)
-    (while (and (== go 1) (< guard 24)) {
-      (define r (Fs.read_range BG off 65536))
-      (if (null? r)
-          (set! go 0)
-          {
-            (define txt (get_item r 0))
-            (define nxt (get_item r 1))
-            (set! acc (String.concat acc txt))
-            (if (or (< (String.length txt) 1) (<= nxt off)) (set! go 0) (set! off nxt))
-          })
-      (set! guard (+ guard 1))
-    })
-    acc
-  }))
+(define LVW '())         ; 每级列数（第 0 项 = L0）
+(define LVH '())         ; 每级行数
+(define LVSC '())        ; 每级采样缩放（1, 1/2, …）
+(define LVR '())         ; 每级的 R 通道表（列表套列表）
+(define LVG '())
+(define LVB '())
+(define DNR '())         ; box_down 的输出（三张新表）
+(define DNG '())
+(define DNB '())
 
-(define load_bg
+;; 从某一级的三张通道表做 2×2 盒式平均，结果写进 DNR/DNG/DNB
+(define box_down
+  (lambda (srcR srcG srcB w h)
+    {
+      (define nw (Math.floor (/ w 2.0)))
+      (define nh (Math.floor (/ h 2.0)))
+      (define dr (cons 0 '()))
+      (define dg (cons 0 '()))
+      (define db (cons 0 '()))
+      (pop dr) (pop dg) (pop db)
+      (define y 0)
+      (while (< y nh) {
+        (define x 0)
+        (define i0 (* (* 2.0 y) w))
+        (define i1 (+ i0 w))
+        (while (< x nw) {
+          (define c0 (* 2.0 x))
+          (define c1 (+ c0 1.0))
+          (define p00 (+ i0 c0))
+          (define p01 (+ i0 c1))
+          (define p10 (+ i1 c0))
+          (define p11 (+ i1 c1))
+          ;; 四舍五入到整数（(sum+2)/4 的等价写法），保证与参考实现逐位一致
+          (push dr (Math.floor (+ 0.5 (* 0.25 (+ (+ (get_item srcR p00) (get_item srcR p01))
+                                                 (+ (get_item srcR p10) (get_item srcR p11)))))))
+          (push dg (Math.floor (+ 0.5 (* 0.25 (+ (+ (get_item srcG p00) (get_item srcG p01))
+                                                 (+ (get_item srcG p10) (get_item srcG p11)))))))
+          (push db (Math.floor (+ 0.5 (* 0.25 (+ (+ (get_item srcB p00) (get_item srcB p01))
+                                                 (+ (get_item srcB p10) (get_item srcB p11)))))))
+          (set! x (+ x 1))
+        })
+        (set! y (+ y 1))
+      })
+      (set! DNR dr)
+      (set! DNG dg)
+      (set! DNB db)
+    }))
+
+;; 建链：底图 1:1 画上屏 → 逐行读回像素（L0）→ 逐级盒式平均出 L1..L4
+(define build_mips
   (lambda () {
-    (define str (read_bg_text))
-    (if (or (null? str) (< (String.length str) 300000))
+    (Gfx.draw_image IMG 0 0 SW SH)
+    (define r0 (cons 0 '()))
+    (define g0 (cons 0 '()))
+    (define b0 (cons 0 '()))
+    (pop r0) (pop g0) (pop b0)
+    (define y 0)
+    (define ok 1)
+    (while (and (< y SH) (== ok 1)) {
+      (define row (Gfx.read_row y))
+      (if (null? row)
+          (set! ok 0)
+          {
+            (define x 0)
+            (while (< x SW) {
+              (define o (* x 3))
+              (push r0 (get_item row o))
+              (push g0 (get_item row (+ o 1)))
+              (push b0 (get_item row (+ o 2)))
+              (set! x (+ x 1))
+            })
+          })
+      (set! y (+ y 1))
+    })
+    (if (== ok 0)
         (set! bgok 0)
         {
-          (define shp '())      ; (w h) 列表
-          (define wl '())
-          (define hl '())
-          (define sl '())
-          (define lr '())
-          (define lg '())
-          (define lb '())
-          (define k 0)
-          (define base 0)
-          (define w 320.0)
-          (define h 240.0)
+          (set! LVR (cons r0 '()))
+          (set! LVG (cons g0 '()))
+          (set! LVB (cons b0 '()))
+          (set! LVW (cons SW '()))
+          (set! LVH (cons SH '()))
+          (set! LVSC (cons 1.0 '()))
+          (define w SW)
+          (define h SH)
           (define sc 1.0)
-          (while (< k NLV) {
-            (push wl w) (push hl h) (push sl sc)
-            (define cr (cons 0 '()))
-            (define cg (cons 0 '()))
-            (define cb (cons 0 '()))
-            (pop cr) (pop cg) (pop cb)
-            (define yy 0)
-            (define xx 0)
-            (while (< yy h) {
-              (set! xx 0)
-              (while (< xx w) {
-                (define o (+ base (* xx 3)))
-                (push cr (- (String.charCodeAt o str) 256.0))
-                (push cg (- (String.charCodeAt (+ o 1) str) 256.0))
-                (push cb (- (String.charCodeAt (+ o 2) str) 256.0))
-                (set! xx (+ xx 1))
-              })
-              (set! base (+ base (+ (* w 3.0) 1.0)))   ; 每行末尾换行
-              (set! yy (+ yy 1))
-            })
-            (push lr cr) (push lg cg) (push lb cb)
+          (while (< (length LVR) NLV) {
+            (define lv (- (length LVR) 1))
+            (box_down (get_item LVR lv) (get_item LVG lv) (get_item LVB lv) w h)
             (set! w (Math.floor (/ w 2.0)))
             (set! h (Math.floor (/ h 2.0)))
             (set! sc (* sc 0.5))
-            (set! k (+ k 1))
+            (push LVR DNR)
+            (push LVG DNG)
+            (push LVB DNB)
+            (push LVW w)
+            (push LVH h)
+            (push LVSC sc)
           })
-          (set! LVW wl) (set! LVH hl) (set! LVSC sl)
-          (set! LVR lr) (set! LVG lg) (set! LVB lb)
           (set! bgok 1)
         })
   }))
@@ -852,7 +884,7 @@
     {
       (sliders_init)
       (apply_params)
-      (load_bg)
+      (build_mips)
       (draw)
       (EX.draw_button)
       (Gfx.refresh)

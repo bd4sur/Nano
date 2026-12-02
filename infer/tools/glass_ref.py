@@ -18,7 +18,8 @@
 
 采样用 **trilinear**（bilinear × 两级 mip 线性插值），纹理坐标钳位到边缘（CLAMP_TO_EDGE）。
 全部算术用 **float32**（numpy），对应灵机解释器在 32 位宿主上的 am_float_t；底图取自与本
-App 相同的 mip 链数据文件（app/glass/bg.txt），因此两侧读的是同一份像素。
+App 相同的 mip 链构造方式：L0 就是底图本身（320×240），逐级 2×2 **盒式平均并四舍五入
+到整数**（App 启动时把底图画上屏、用 (Gfx.read_row) 读回，再做同样的整数平均）。
 
 用法：
   python3 glass_ref.py [out.png] [shine] [x] [y] [size] [depth] [bend] [disp] [zoom] [frost]
@@ -32,9 +33,8 @@ from PIL import Image
 
 HERE = __file__
 INFER = __import__("os").path.dirname(__import__("os").path.dirname(__import__("os").path.abspath(HERE)))
-BG = INFER + "/app/glass/bg.txt"
+SRC = "/home/bd4sur/linglong/wallpaper/wp.png"   # 底图（与 App 的 IMG 同一文件）
 
-LEVEL_SHAPES = [(320, 240), (160, 120), (80, 60), (40, 30), (20, 15)]
 F = np.float32
 
 
@@ -63,15 +63,21 @@ L005 = q(np.float32(0.5))
 L004 = q(np.float32(0.04))
 
 
-def load_levels(path=BG):
-    txt = open(path, encoding="utf-8").read().split("\n")
+def load_levels(path=SRC):
+    """读底图并建 5 级 mip：L0 = 底图（320×240），逐级 2×2 盒式平均、四舍五入到整数
+    （与 App 里 (Gfx.read_row) 读回后做的整数平均逐位一致）。"""
+    im = Image.open(path).convert('RGB')
+    if im.size != (320, 240):
+        im = im.resize((320, 240), Image.LANCZOS)
     levels = []
-    i = 0
-    for (w, h) in LEVEL_SHAPES:
-        flat = np.frombuffer("".join(txt[i:i + h]).encode("utf-32-le"), dtype=np.uint32)
-        arr = (flat - 0x100).astype(np.uint8)
-        levels.append(arr.reshape(h, w, 3).astype(np.float32))
-        i += h
+    cur = np.asarray(im).astype(np.float32)
+    for k in range(5):
+        levels.append(cur)
+        h, w, _ = cur.shape
+        if w <= 2 or h <= 2:
+            break
+        block = cur[:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2, 3)
+        cur = np.floor(block.mean(axis=(1, 3)) + 0.5).astype(np.float32)
     return levels
 
 
@@ -125,7 +131,7 @@ def seen(levels, px, py, lod):
 def render(shine=0.0, cx=120.0, cy=128.0, size=104.0, depth_share=0.55, bend_share=1.7,
            disp=1.4, zoom=1.29):
     levels = load_levels()
-    W, H = LEVEL_SHAPES[0]
+    W, H = 320, 240
     # 参数按 App 里 apply_params 的**同一运算顺序**派生（每个中间值都被灵机量化一次）
     SIZE = q(F(size))
     R = q(L005 * SIZE)

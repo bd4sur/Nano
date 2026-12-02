@@ -757,10 +757,69 @@ int32_t am_native_Gfx_scroll_up(am_runtime_t *rt, am_process_t *proc) {
 }
 
 
+// (Gfx.get_pixel x:Number y:Number) : List | #null —— 读帧缓冲某像素
+//   返回 (r g b)（0..255 的三元列表）；越界/无颜色模式返回 #null。
+//   用途：让 Scheme 能"读回"屏幕上已画好的像素（见 graphics.h 的读回说明）。
+int32_t am_native_Gfx_get_pixel(am_runtime_t *rt, am_process_t *proc) {
+    Nano_GFX *g = native_gfx(rt);
+    int32_t y = 0, x = 0;
+    uint8_t rgb[3];
+    am_float_t vals[3];
+    if (g == NULL) return -1;
+    if (!native_pop_int(proc, &y)) return -1;
+    if (!native_pop_int(proc, &x)) return -1;
+    if (x < 0 || y < 0) return native_push_null(proc);
+    if (gfx_read_pixel(g, (uint32_t)x, (uint32_t)y, rgb) != 0) return native_push_null(proc);
+    vals[0] = (am_float_t)rgb[0];
+    vals[1] = (am_float_t)rgb[1];
+    vals[2] = (am_float_t)rgb[2];
+    return native_push_number_list(proc, vals, 3);
+}
+
+// (Gfx.read_row y:Number) : List | #null —— 读帧缓冲一整行
+//   返回长度 width*3 的扁平列表 (r g b r g b …)，颜色 0..255；越界返回 #null。
+//   一次调用取一行（而不是逐像素取），是为了让"把整屏读回 Scheme"这类用法只花
+//   一次 native 调用/行 —— 本工程 app/glass.scm 启动时用它自建底图 mip 链。
+int32_t am_native_Gfx_read_row(am_runtime_t *rt, am_process_t *proc) {
+    Nano_GFX *g = native_gfx(rt);
+    int32_t y = 0;
+    if (g == NULL) return -1;
+    if (!native_pop_int(proc, &y)) return -1;
+    if (y < 0 || (uint32_t)y >= g->height) return native_push_null(proc);
+    size_t n = (size_t)g->width * 3u;
+    uint8_t *buf = (uint8_t *)platform_malloc(n);
+    if (buf == NULL) return native_push_null(proc);
+    if (gfx_read_row(g, (uint32_t)y, buf) != 0) {
+        free(buf);
+        return native_push_null(proc);
+    }
+    am_list_t *lst = am_list_create(proc->heap_alloc, n, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
+    if (lst == NULL) { free(buf); return native_push_null(proc); }
+    for (size_t i = 0; i < n; i++) {
+        am_list_t *grown = am_list_push(proc->heap_alloc, lst, am_make_value_of_float((am_float_t)buf[i]));
+        if (grown == NULL) { free(buf); am_list_destroy(proc->heap_alloc, lst); return native_push_null(proc); }
+        lst = grown;
+    }
+    free(buf);
+    am_handle_t lhd = am_heap_alloc_handle(proc->vm_alloc, proc->heap_alloc, proc->heap);
+    if (lhd == AM_HANDLE_NULL) { am_list_destroy(proc->heap_alloc, lst); return native_push_null(proc); }
+    if (am_heap_set(proc->vm_alloc, proc->heap_alloc, proc->heap, lhd,
+                    am_make_value_of_ptr((am_object_t *)lst)) != 0) {
+        am_list_destroy(proc->heap_alloc, lst);
+        am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, lhd);
+        return native_push_null(proc);
+    }
+    if (am_process_push_operand(proc, am_make_value_of_handle(lhd)) != 0) return -1;
+    am_process_step(proc);
+    return 0;
+}
+
 // ===============================================================================
 // 库注册表
 // ===============================================================================
 
+// (Gfx.image_size path:String) : (宽 高) | #null
+// 只读文件头取原始尺寸（stbi_info），不解码像素 —— 供排版阶段算缩放与行高。
 // (Gfx.image_size path:String) : (宽 高) | #null
 // 只读文件头取原始尺寸（stbi_info），不解码像素 —— 供排版阶段算缩放与行高。
 int32_t am_native_Gfx_image_size(am_runtime_t *rt, am_process_t *proc) {
@@ -1105,6 +1164,8 @@ static const am_native_func_entry_t am_native_Gfx_funcs[] = {
     { L"draw_glyph",  am_native_Gfx_draw_glyph },
     { L"set_clip",    am_native_Gfx_set_clip },
     { L"reset_clip",  am_native_Gfx_reset_clip },
+    { L"get_pixel",   am_native_Gfx_get_pixel },
+    { L"read_row",    am_native_Gfx_read_row },
     { L"image_size",  am_native_Gfx_image_size },
     { L"draw_image",  am_native_Gfx_draw_image },
     { L"draw_image_refract", am_native_Gfx_draw_image_refract },

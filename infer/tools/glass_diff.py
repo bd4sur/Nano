@@ -29,8 +29,11 @@ lens = dist <= R + 1
 print('镜片区域（r ≤ R+1，%d 像素）：' % lens.sum())
 print('  残差为 0 的像素: %d / %d' % ((d[lens] == 0).sum(), lens.sum()))
 print('  最大残差: %d   非零像素: %d' % (d[lens].max(), (d[lens] > 0).sum()))
-for y, x in np.argwhere((d > 0) & lens):
+bad = np.argwhere((d > 0) & lens)
+for y, x in bad[:20]:
     print('   (%d,%d) app=%s ref=%s' % (x, y, tuple(int(v) for v in app[y, x]), tuple(int(v) for v in ref[y, x])))
+if len(bad) > 20:
+    print('   …（共 %d 个非零像素，只列前 20 个）' % len(bad))
 vis = np.zeros((240, 320, 3), dtype=np.uint8)
 vis[..., 0] = np.where(lens, np.clip(d.astype(np.int32) * 16, 0, 255), 0).astype(np.uint8)
 Image.fromarray(vis).resize((960, 720), Image.NEAREST).save('/tmp/diff_lens.png')

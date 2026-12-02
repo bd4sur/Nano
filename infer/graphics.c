@@ -446,6 +446,42 @@ void gfx_write_pixel_rgb565(Nano_GFX *gfx, uint32_t x, uint32_t y, uint16_t v) {
     }
 }
 
+// ===========================================================================
+// 帧缓冲读回（只读；见 graphics.h 的说明）
+// ===========================================================================
+
+int32_t gfx_read_pixel(Nano_GFX *gfx, uint32_t x, uint32_t y, uint8_t *out) {
+    if (gfx == NULL || out == NULL) return -1;
+    if (x >= gfx->width || y >= gfx->height) return -1;
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB888) {
+        const uint8_t *src = gfx->frame_buffer_rgb888 + ((size_t)y * gfx->width + x) * 3;
+        out[0] = src[0];
+        out[1] = src[1];
+        out[2] = src[2];
+        return 0;
+    }
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
+        uint32_t off = 0;
+        uint16_t *fb = gfx->rgb565_access(gfx, x, y, &off);
+        if (fb == NULL) return -1;
+        uint16_t v = fb[off];
+        out[0] = RGB565_R(v);
+        out[1] = RGB565_G(v);
+        out[2] = RGB565_B(v);
+        return 0;
+    }
+    return -1;   // 二值模式没有颜色可读
+}
+
+int32_t gfx_read_row(Nano_GFX *gfx, uint32_t y, uint8_t *out) {
+    if (gfx == NULL || out == NULL) return -1;
+    if (y >= gfx->height) return -1;
+    for (uint32_t x = 0; x < gfx->width; x++) {
+        if (gfx_read_pixel(gfx, x, y, out + (size_t)x * 3) != 0) return -1;
+    }
+    return 0;
+}
+
 // 将帧缓冲整体上移 rows 行（底部 rows 行内容保留，由调用方覆写）
 void gfx_scroll_up(Nano_GFX *gfx, int32_t rows) {
     if (rows <= 0 || rows >= (int32_t)gfx->height) return;

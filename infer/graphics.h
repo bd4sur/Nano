@@ -273,6 +273,25 @@ void convert_rgb888_to_rgb565_double(Nano_GFX *gfx, uint8_t *rgb888, int32_t wid
 // 返回 0 成功、-1 失败（文件不存在/格式不支持）。
 int32_t gfx_image_info(const char *img_path, uint32_t *out_width, uint32_t *out_height);
 
+// ===========================================================================
+// 帧缓冲**读回**（只读）
+//
+// 为什么需要：图形层此前只有"写"的通路，Scheme App 看不到屏幕上已经画好的像素，
+// 于是"按算法逐像素处理一张底图"这类程序只能把底图像素额外做成数据文件随 App 发布。
+// 有了读回，App 可以先把底图用 gfx_draw_image 画上去，再把像素**读回** Scheme 侧
+// 自行处理（本工程 app/glass.scm 的液态玻璃就用它按需自建 mip 链）。
+//
+// 语义：
+//   · 颜色一律按 RGB888 三分量返回（RGB565 模式下按 5/6/5 位展开到 0..255）；
+//   · 不做裁剪（读取不受 gfx_set_clip 影响）；越界返回 0/-1，不报错。
+// ===========================================================================
+
+// 读单像素到 out[0..2]（r,g,b）。成功返回 0；越界返回 -1（out 不变）。
+int32_t gfx_read_pixel(Nano_GFX *gfx, uint32_t x, uint32_t y, uint8_t *out);
+
+// 读第 y 行到 out[0 .. width*3)（逐个像素 r,g,b）。成功返回 0；越界返回 -1。
+int32_t gfx_read_row(Nano_GFX *gfx, uint32_t y, uint8_t *out);
+
 // 从文件读取图像、缩放到 (width,height) 并绘制（带 LRU 缓存）。
 // 返回 0 成功、-1 失败（读文件/解码/分配失败）。
 int32_t gfx_draw_image(Nano_GFX *gfx, char *img_path, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, uint8_t is_force_fetch);

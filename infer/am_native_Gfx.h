@@ -166,6 +166,18 @@ int32_t am_native_Gfx_set_clip(am_runtime_t *rt, am_process_t *proc);
 // (Gfx.reset_clip) : #undefined —— 恢复整屏裁剪矩形
 int32_t am_native_Gfx_reset_clip(am_runtime_t *rt, am_process_t *proc);
 
+// (Gfx.get_pixel x:Number y:Number) : List | #null
+// —— 读**帧缓冲**某像素，返回 (r g b)（0..255 三元列表）；越界/无颜色模式返回 #null。
+//    图形层此前只有写入通路，Scheme App 看不到屏幕上已画好的像素；有了读回，
+//    "先把底图画上去、再把像素读回来自行处理"（例如自建 mip 链）就不必再把底图
+//    像素额外做成数据文件随 App 发布。读取**不受裁剪矩形**影响。
+int32_t am_native_Gfx_get_pixel(am_runtime_t *rt, am_process_t *proc);
+
+// (Gfx.read_row y:Number) : List | #null
+// —— 读第 y 行整行，返回长度 width*3 的扁平列表 (r g b r g b …)（0..255）；越界返回 #null。
+//    一次取一行（而非逐像素）是为了让"把整屏读回 Scheme"只花一次 native 调用/行。
+int32_t am_native_Gfx_read_row(am_runtime_t *rt, am_process_t *proc);
+
 // (Gfx.image_size path:String) : List | #null
 // —— 图片原始尺寸 (宽 高)。只读文件头（stbi_info），不解码像素，
 //    供**排版阶段**算等比缩放与行高；文件缺失/格式不支持返回 #null。
