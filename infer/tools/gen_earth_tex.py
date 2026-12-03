@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gen_earth_tex.py —— 生成《地球舷窗》（app/earthport.scm）的地表贴图数据模块
+gen_earth_tex.py —— 生成《玲珑地球仪》（app/globe.scm）的地表贴图数据模块
 ==========================================================================
 
 产物
@@ -9,7 +9,7 @@ gen_earth_tex.py —— 生成《地球舷窗》（app/earthport.scm）的地表
   infer/app/lib/earth_tex.scm   灵机（Animac）模块：四串字符 = 四个通道的贴图数据
   <out>/preview_*.png           参考渲染预览（Python 复刻 Scheme 侧逐像素着色，仅供美术校对）
 
-数据组织（与 app/earthport.scm 的取址约定必须逐条一致）
+数据组织（与 app/globe.scm 的取址约定必须逐条一致）
 --------------------------------------------------------
 网格是**等距圆柱的纵向重采样版**：列 = 经度（1° 一列，361 列，第 360 列是第 0 列的
 环绕复制，这样 Scheme 侧算列号不用做 mod）；行 = sin(纬度)（181 行，第 180 行复制
@@ -60,7 +60,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image
 
-# ---- 网格与取址常量（必须与 app/earthport.scm 的 TW/TH/WRAP 一致）-----------
+# ---- 网格与取址常量（必须与 app/globe.scm 的 TW/TH/WRAP 一致）-----------
 TW = 361          # 列数（含环绕复制列）
 TH = 181          # 行数（含极区复制行）
 COLS = 360        # 有效经度列数（1°/列）
@@ -238,7 +238,7 @@ HEADER = ''';; =================================================================
 ;;   · 云量通道 TXW 由 tools/cloud_field.py **程序化生成**（不是卫星数据）：
 ;;     纬向环流带（ITCZ/副热带高压/中纬度风暴路径/极区）+ 海陆差异 + 域扭曲分形噪声
 ;;     + 中纬度气旋涡旋，具体模型见该脚本文件头；
-;;   取址（相机可任意，见 app/earthport.scm 文件头的「相机」一节）：
+;;   取址（相机可任意，见 app/globe.scm 文件头的「相机」一节）：
 ;;     sinLat = sinφ0·xU + cosφ0·xN,   Δλ = atan2(xE, cosφ0·xU - sinφ0·xN)
 ;;     row = 四舍五入((1 - sinLat) * 90),  col = floor(Δλ° + λ0 + 60)
 ;;     idx = row * 361 + col      （第 r 行的中心在行号 r+0.5 ⇒ 四舍五入到最近 texel）
@@ -269,7 +269,7 @@ R_GL = 90.0
 CX, CY = 160.0, 104.0
 BG_R, BG_G, BG_B = 1.0, 2.0, 6.0
 
-# 大气（与 app/earthport.scm 逐条一致；改这里必须同步改那边）
+# 大气（与 app/globe.scm 逐条一致；改这里必须同步改那边）
 HS = 0.033            # 大气标高（归一化半径）
 HALO_U = 0.045        # 球外辉光径向厚度（归一化半径，≈4px；真实大气约 1.6% → 1.4px，留 3 倍余量）
 AIR0 = 1.0 / math.sqrt(2.0 * HS)
@@ -326,7 +326,7 @@ def sun_dir_at(dec_deg, slon_deg, lat0, lon0):
     """任意视点 (lat0, lon0) 的局部系（东, 北, 天）太阳单位向量。
 
     slon_deg = 次太阳点经度 λs（= α - GMST），lat0/lon0 为观察者所在点。
-    与 app/earthport.scm 的 sun_local 逐式对应：
+    与 app/globe.scm 的 sun_local 逐式对应：
         Δ = λs - λ0；sE = cosδ·sinΔ
         sN = -sinφ0·cosδ·cosΔ + cosφ0·sinδ
         sU =  cosφ0·cosδ·cosΔ + sinφ0·sinδ
@@ -346,7 +346,7 @@ CAM_DEFAULT = (0.0, 120.0, 0.0)      # (lat0, lon0, roll)：观察者所在点 +
 
 def shade_pixel(dx, dy, se, sn, su, hx, hy, hz, day_rgb, night_v, water, mp=1.0, cw=None, cc=None,
                 cam=CAM_DEFAULT):
-    """单个像素的最终颜色（None = 不写，保留背景）。公式与 app/earthport.scm 一一对应。
+    """单个像素的最终颜色（None = 不写，保留背景）。公式与 app/globe.scm 一一对应。
 
     **昼夜不分枝**：地表亮度只由太阳天顶角余弦 dot 驱动（sunv = max(0,dot) 连续降到 0），
     城市灯随 dusk 连续点亮，大气照明与红化也只由 dot 连续驱动 —— 这样晨昏线上不会出现
@@ -484,7 +484,7 @@ def mie_phase(su):
 
 def preview(day_rgb, night_v, water, se, sn, su, path, cw=None, cc=None, cam=CAM_DEFAULT,
             with_ui=False):
-    """按 app/earthport.scm 的公式复刻一遍（数值逐条对齐），输出 320x240 PNG。
+    """按 app/globe.scm 的公式复刻一遍（数值逐条对齐），输出 320x240 PNG。
 
     cam = (lat0, lon0, roll)。with_ui=False 时只画地球（不画控制条与 HUD），
     便于与 App 帧缓冲做逐像素比较（比较时应只在圆盘内取均值）。

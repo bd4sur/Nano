@@ -1,10 +1,10 @@
-;@id=earthport
-;@title=地球舷窗
+;@id=globe
+;@title=玲珑地球仪
 ;@version=2026-11-27
 ;; ============================================================================
-;; 地球舷窗（Earth Port）—— 灵机应用程序
+;; 玲珑地球仪（Globe）—— 灵机应用程序
 ;;
-;; 一扇"空间站舷窗"：观察者悬在地球**任意一点的正上方**俯视球心，**旋转角任意**
+;; 一枚"玲珑地球仪"：观察者悬在地球**任意一点的正上方**俯视球心，**旋转角任意**
 ;;（画面"上方"指向哪由 view_roll 决定，0 = 正北朝上）。画面里的地球就是此刻真实的
 ;; 那一面 —— 晨昏线的位置与倾角由**当前 UTC 时间**经星历解算得到，夜半球的城市灯光
 ;; 落在晨昏线的夜侧，大气散射的蓝色边缘与海面太阳反光随太阳方位实时变化。
@@ -511,12 +511,12 @@
     (set! clouds_on (if (== clouds_on 1) 0 1))
     (set! scene_dirty 1)
     (set! ui_dirty 1)
-    (display "[earthport] clouds=") (display clouds_on) (newline)))
+    (display "[globe] clouds=") (display clouds_on) (newline)))
 
 ;; 诊断行（e2e 断言时刻确实被改过；每次按钮动作打一行）
 (define time_log
   (lambda ()
-    (display "[earthport] time day=") (display sim_d)
+    (display "[globe] time day=") (display sim_d)
     (display " sod=") (display sim_s)
     (display " off=") (display off_s)
     (display " paused=") (display paused)
@@ -1078,7 +1078,7 @@
 (define st_log
   (lambda ()
     (Orb.set_time sim_d sim_s)      ; st_begin 的 ring 采样会把 orb_* 停在第 180 个采样点上
-    (display "[earthport] station on=") (display st_on)
+    (display "[globe] station on=") (display st_on)
     (display " lat=") (display (num_fix Orb.orb_latg 2))
     (display " lon=") (display (num_fix Orb.orb_lon 2))
     (display " alt=") (display (num_fix Orb.orb_alt 1))
@@ -1163,7 +1163,7 @@
     (set! rnd_mode 0)
     (set! cam_dirty 1)
     (set! cam_settle 1)             ; 下一拍立刻开始整质量重绘
-    (display "[earthport] view reset") (newline)))
+    (display "[globe] view reset") (newline)))
 
 ;; 视角诊断行（e2e / 与 Python 参考渲染器对比用；每次整质量重绘开始时打一行）。
 ;; bj= 是左上角时钟用的**同一份**北京日期/时刻（同一函数拼出来的字符串），
@@ -1171,7 +1171,7 @@
 (define view_log
   (lambda (tag)
     (bj_sync)
-    (display "[earthport] ") (display tag)
+    (display "[globe] ") (display tag)
     (display " lat=") (display (num_fix view_lat 2))
     (display " lon=") (display (num_fix view_lon 2))
     (display " roll=") (display (num_fix view_roll 1))
@@ -1658,7 +1658,7 @@
     (set! st_dd sim_d)
     (set! st_ds sim_s)
     (st_card)
-    (display "[earthport] scene done heap=")
+    (display "[globe] scene done heap=")
     (display (get_item (System.memstat) 3)) (newline)))
 
 ;; ---- HUD -------------------------------------------------------------------
@@ -2124,7 +2124,7 @@
 (st_log)                    ; 诊断行：星下点/高度/速度/屏幕坐标/TLE 年龄
 (Gfx.refresh)
 (set! _timer (System.set_interval TICK_MS on_tick))
-(display "[earthport] sun=(")
+(display "[globe] sun=(")
 (display (Math.to_fixed SE 3)) (display ",")
 (display (Math.to_fixed SN 3)) (display ",")
 (display (Math.to_fixed SU 3))

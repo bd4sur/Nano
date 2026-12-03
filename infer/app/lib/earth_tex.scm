@@ -12,7 +12,7 @@
 ;;     纬向环流带（ITCZ/副热带高压/中纬度风暴路径/极区）+ 海陆差异 + 域扭曲分形噪声
 ;;     + 中纬度气旋涡旋，具体模型见该脚本文件头；
 ;;   取址：row = (1 + sin(lat)) * 90；col = atan2(u, w) 的度数 + 180；
-;;         idx = row * 361 + col —— 见 app/earthport.scm。
+;;         idx = row * 361 + col —— 见 app/globe.scm。
 ;; 生成脚本：infer/tools/gen_earth_tex.py（含参考渲染器，可出多时刻预览图）。
 ;; 用法：python3 infer/tools/gen_earth_tex.py
 ;; ============================================================================
