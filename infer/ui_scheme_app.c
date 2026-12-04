@@ -4,6 +4,7 @@
 #include <wchar.h>
 
 #include "ui_scheme_app.h"
+#include "ui_color.h"   // UI_COLOR_LIGHT/DARK（主题切换；本文件按主题配 Flip 初值）
 
 #include "graphics.h"
 #include "hal_key.h"
@@ -34,6 +35,7 @@
 #include "am_native_Audio.h"  // 音频采集 + 频谱分析（(native Audio)，见 app/spectrogram.scm）
 #include "am_native_Rec.h"    // 录音机：采集 + Aqua MP3 320kbps CBR 编码 + 落盘（(native Rec)，见 app/recorder.scm）
 #include "am_native_Net.h"    // 网络访问：HTTP(S) 请求 + 逐行流式读取（(native Net)，见 app/remotechat.scm）
+#include "am_native_Flip.h"   // FLIP 流体求解器中介层（(native Flip)，见 app/hourglass.scm）
 
 // ===============================================================================
 // 运行时参数
@@ -600,7 +602,9 @@ int32_t ui_scheme_app_list_event_handler(Key_Event *key_event, Global_State *glo
 #define MB_ILCACHE_DIR            "data/ilcache"
 #define MB_ILCACHE_MAGIC          "AMILCH01"   // 8 字节
 #define MB_ILCACHE_FORMAT         1u
-#define MB_ILCACHE_ABI            7u   // 手工维护：同步 vendor / 改本地库注册表后 +1（7：vendor 同步至 Animac 4d03dae——
+#define MB_ILCACHE_ABI            8u   // 手工维护：同步 vendor / 改本地库注册表后 +1（8：新增 (native Flip)——
+                                       //     沙漏番茄钟的 Scheme 版中介层，注册表末尾追加；
+                                       //     7：vendor 同步至 Animac 4d03dae——
                                        //     编译前端三阶段优化 + VALUE/EFFECT 双模式代码生成 + call_dyn/tailcall_dyn(68/69)；
                                        //     旧缓存的 IL/帧描述符由旧前端产出，升级后统一失效重编）
                                        // 6 = (native Music) 新增 pcm_open/pcm_write/pcm_play/pcm_stop/pcm_ready/pcm_filled
@@ -1318,6 +1322,9 @@ static int32_t app_instance_cold_start(Global_State *global_state) {
     // 各平台实现由 hal_net_<平台>.c 决定（WASM=浏览器 fetch；Linux=后台线程+明文 HTTP；
     // 其余平台打桩恒失败）。无网络能力的平台上 App 按「网络不可用」降级。
     am_runtime_register_native_lib(s_app->rt, &am_native_Net_lib);
+    // Flip：FLIP 流体求解器（infer/flip.c）的中介层，见 am_native_Flip.h / app/hourglass.scm。
+    // 求解与粒子/网格渲染在 C（逐粒子内层循环，Scheme 跑不到 30fps），界面全在 Scheme。
+    am_runtime_register_native_lib(s_app->rt, &am_native_Flip_lib);
 
     // 清缓冲后加载并启动 Scheme 进程（首帧由 App 自行绘制接管）。
     // **这里不推黑屏**：app_load_source() 的第一件事就是画「正在启动 <App>…」并推屏
@@ -1455,6 +1462,11 @@ int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_st
         }
         return 0;
     }
+
+    // 全局主题（深/浅色）转交给本地库：(native Flip) 的 (Flip.theme) 用它决定 App
+    // chrome 的配色——Scheme 侧看不到 Global_State，故与 am_native_gfx_bind 同一分工，
+    // 由宿主每帧告诉本地库（每帧一次、纯标量写，代价可忽略）。
+    am_native_flip_set_theme(global_state->ui_color_style == UI_COLOR_LIGHT);
 
     if (s_app->alive && s_app->rt) {
         // 驱动解释器一个时间片（时间片内自动抢占，帧率不受影响；

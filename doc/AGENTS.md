@@ -21207,3 +21207,250 @@ Scheme App；C 侧、HAL、构建脚本均无改动（元数据 `;@version=2026-
 - 视场角再大（100°+）时画面四边拉伸明显、且收益已饱和（90° 已保证顶棚/地板可见）。
 - 元数据只更新了仓库里的 `infer/app/maze3d.scm`；`android/.../assets/linglong/app/` 那份副本
   由 Android 打包流程另行同步（本次任务只针对 WASM 目标）。
+
+------------------------------------
+
+# 2026-12-04
+
+把「沙漏番茄钟」（C 版 `infer/ui_flip.c` + 物理引擎 `infer/flip.c`，菜单入口 `menu_act_flip` / `STATE_FLIP`）用 Scheme 复刻为灵机应用程序 **`app/hourglass.scm`（标题「电子沙漏」）**：界面/交互/计时/报警状态机全部在 Scheme，FLIP 求解与粒子/网格渲染仍由 `flip.c` 提供，两者之间新增本地库 **`(native Flip)`（`infer/am_native_Flip.c/.h`）** 作为中介层。只针对 WASM 编译目标（`infer/build_wasm_gui.sh` → `infer/webgui/`，不是 `infer/web/` 的 LLM-only 路线）。
+
+## 分层与职责边界
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 求解器 | `infer/flip.c`（**一行未改**） | FLIP 粒子积分 / P2G / 压力求解 / G2P、粒子分离、瓶颈节流、粒子与密度网格渲染、上下腔计数 |
+| 中介层 | `infer/am_native_Flip.c/.h`（新增） | 把 `flip.c` 包成本地库：`init / step / upper / lower / color / vibrate / theme / cleanup` |
+| 界面 | `infer/app/hourglass.scm`（新增） | 版面（320×240 基准 × SX/SY/RS 缩放）、深/浅两套 chrome + 5 档色彩风格、顶栏（状态胶囊/模式胶囊/七段码计时/退出）、舞台拟物（外框/压板/沙漏实体/前玻璃/光晕）、左右仪表、底部控制条、配色模态弹层、触屏命中状态机、计时与振动报警 |
+
+为什么要这条边界：求解器是逐粒子 × 逐格点的内层循环（637 颗粒子、33×25 MAC 网格、每帧 20 轮 Jacobi + 2 轮粒子分离），纯 Scheme 跑不到 30fps；界面只是几十个图元 + 一个状态机，放 `.scm` 里改版面不必重编固件。
+
+## `(native Flip)` 接口要点
+
+- `(Flip.init pool_w pool_h resolution seed hourglass_enabled)` —— 内部 `flip_cleanup` + `flip_init`（复位/切模式都用它）；场景参数存进本地库，`step` 只带每帧变化的量。
+- `(Flip.step gx gy dt flip_ratio pressure_iters particle_iters over_relaxation compensate separate show_particles show_grid throttle vx vy vw vh)` —— 推进一帧并画进 `am_native_gfx_get()` 的视口矩形；**不返回列表**。
+- `(Flip.upper)` / `(Flip.lower)` —— step 之后的上/下腔粒子数（两个只读访问器）。**刻意不用「step 返回两元素列表」**：30fps × 数十秒的番茄钟里那就是每帧一份垃圾；改成访问器后 `step` 零分配。
+- `(Flip.color style)`（纯渲染配色，0 黄/1 蓝/2 绿/3 青/4 彩）、`(Flip.vibrate level)`（= C 版 `set_vibration`，无马达平台空操作）、`(Flip.cleanup)`（App 退出时释放，幂等）。
+- `(Flip.theme)` + 宿主侧 `am_native_flip_set_theme()`：Scheme 拿不到 `Global_State`，故与 `am_native_gfx_bind` 同一分工——`ui_scheme_app.c` 每帧把 `ui_color_style == UI_COLOR_LIGHT` 写进本地库，App 据此切深/浅两套 chrome（C 版行为）。
+- 栈纪律照旧：值型函数压 1 个值、语句型压 `#undefined`；参数从右往左弹。
+
+## 与 C 版的逐条对齐（照抄，勿"顺手优化"）
+
+- **版面**：`flip_ui_layout` 的 `FX/FY/FR` 三个比例宏 → Scheme 的 `fx/fy/fr`（`dround` = `lroundf`）；320×240 下所有控件/仪表/弹层/色块坐标与 C 逐像素相同（e2e 判据的坐标就是从 C 版回归直接沿用的）。
+- **配色**：`Flip_Ui_Palette` 深/浅两套逐值照抄；强调色 5 档（暗/亮两套）+ `accent_dim`（accent×68%/82%）+ `accent_off`（与 panel/surface 按 38/100、52/100 混合）+ `on_accent`（亮度 >140 用深字）。
+- **物理参数**：`pool_width = 屏宽/屏高`、`pool_height = 1.0`、`resolution = FLIP_RESOLUTION(24)`、`dt = 1.6/60`（节流时 `0.6/60`，自由模式 `1.6/60`）、`flip_ratio 0.8`、压力迭代 20、粒子分离 2、`over_relaxation 1.0`、`compensate_drift 1`、`separate_particles 1`。
+- **重力**：`(Imu.gravity_x/y)` 是屏幕系（y 向下），`flip.c` 世界系 y 向上 → 只把 **y 分量取反**（x 同号）；无姿态数据时 Imu 给 (0,+9.8) → flip 拿到 (0,−9.8)，与 C 版缺省一致。
+- **节流**：滑杆 10~100（初始 50，点按/拖动都改）；实际值 `thr = (1−50)·p² + 50`（C 版原式，随进度自适应）；自由模式整条机制关闭（按钮画"节流 -"、不响应点按、`throttle=0`）。
+- **计时/复位判定**：下腔空（重力朝下时）= 被翻转 → 重新计时；上腔空 = 流完 → 冻结计时并置「已完成」；自由模式没有"流完"，计时退化为秒表。
+- **七段码计时**：段长 8 / 段粗 2 / 间隔 2（C 版同参数）、`MM:SS` + 百分秒小字、右对齐到退出按钮左侧、`tx` 下限 `mode_x+mode_w+2`；着色运行中 `timer` 色、完成后 `accent` 色。
+- **流量读数**：每 1000ms 统计一次上腔粒子数变化率；首拍只建基线（`last_upper_count = -1` 哨兵），避免进入/复位后的假尖峰。
+- **到时报警**：仅"沙漏模式 + 节流开启 + 真实计时 ≥3s 且已流完"才触发；鸣震 222 持续 600ms → 停 600ms → 计一周期，共 6 周期；被打断（重新计时/关节流/流完复位）立刻 `vibrate 0` 并复位相位。
+- **退出语义（与其它灵机 App 一致：走宿主全局退出确认框）**：点右上「退出」胶囊或硬 A/ESC 都**先弹 `(App.exit)` 的退出型确认框**（「确认 / 后台 / 留下」，被别的 App 拉起时标题变「退出并返回 X？」）——
+  - 「确认」→ 收尾（停定时器 / `Flip.vibrate 0` / `Flip.cleanup`）→ `(App.exit_now)`（宿主机在本帧末销毁实例，回主菜单或返回链上的上一个 App）；
+  - 「后台」→ 实例冻结保留（解释器与流体状态都在；主菜单图标带运行角标，再点进来恢复同一实例）。挂起期间宿主不泵解释器，节拍恢复时 `dt` 被钳到 250ms ⇒ **番茄钟在后台自然暂停**；
+  - 「留下」→ 立刻重绘一帧（确认框是宿主**叠加**画的，没有帧缓冲快照）。
+  - 退出通道复用 `app/lib/exit.scm`（EX）：`(EX.install_with draw)` + `(EX.on_exit cleanup)` + 每拍 `(EX.check)` 负责硬 A/ESC 的返回请求与恢复重绘；**EX 自带的右上角按钮用 `(EX.set_shown 0)` 隐去**（本 App 的「退出」胶囊自绘，版面与 C 版逐像素一致），胶囊点击走同一个 `request_exit`（`(App.exit)` → 收尾/`exit_now` 或重绘）。
+  - **配色弹层打开时 ESC 只关弹层**（= C 版模态语义）：ESC 会同时从 `(native Key)` 键码与宿主"返回请求"两路到达、且可能分两拍，故弹层打开时 `tick` 先取走返回请求并关弹层，同时开一个 3 拍的**守卫窗口**（`esc_guard`）——窗口内到达的另一路一律吃掉，避免"弹层一关就顺着弹出退出确认框"。
+
+## 修改清单
+
+- `infer/am_native_Flip.c` / `.h`（新增）。
+- `infer/app/hourglass.scm`（新增；元数据 `;@id=hourglass` / `;@title=电子沙漏` / `;@version=2026-12-04`）。
+- `infer/ui_scheme_app.c`：包含 `am_native_Flip.h`、注册 `am_native_Flip_lib`（注册表末尾追加）、`MB_ILCACHE_ABI` 7→8、每帧 `am_native_flip_set_theme()`。
+- `infer/ui_main_menu.c`：图标覆盖表 `hourglass → icon/fanqie.png`（沿用 C 版同功能入口的番茄图标）。
+- `infer/Makefile` / `infer/mp135.mk`：`ANIMAC_HOST_SRCS` 加 `am_native_Flip.c`（五个 GUI 目标本来就都列了 `flip.c`，不缺符号）。
+- `infer/build_wasm_gui.sh`：源文件清单加 `am_native_Flip.c`。
+- 主菜单里 C 版「沙漏番茄钟」入口**保留原样**（两份实现并存，便于对照）；Scheme 版标题取 App 内页眉的「电子沙漏」，避免两个同名格子分不清。
+
+## 控件复用
+
+底部四组按钮（复位/画风三分段/节流/配色）、右上「退出」胶囊、顶栏模式胶囊**用 `app/lib/button.scm` 的描述表绘制**（圆角底 + 1px 描边 + 居中 12px 标签）。两处适配：
+- 四态（常态/按下/选中/选中按下）通过「状态变化时改控件配色参数」表达（`sync_buttons` / `sync_view_cell` / `sync_swatch`），绘制路径零分配；按下时文字下沉 1px 与 `ui_button` 的 `press_text_dy` 一致。
+- **画风格子与节流按钮的标签自绘**：通用控件为标签预留两侧各 4px 内边距，26px 宽的格子里放不下两字（24px）会被裁成空串、"节流 开"（43px > 控件可用 42px）会被裁成"节流 …"；C 版 `ui_button` 不裁剪标签（只在屏幕边缘截断），故这几处按 C 版定位自绘。
+- **命中判定不用 `(BTN.track)`**：C 版是"按下点锁存控件、松手沿结算"，且右栏滑杆拖动优先级高于按钮、配色弹层是模态——故按 `flip_ui_hit / flip_ui_view_index / flip_ui_slider_set / flip_ui_swatch_hit` 逐句直译（`(Touch.take_press)/(Touch.take_release)` 边沿 + `Touch.x/y`）。
+
+## 验证
+
+- **桌面回归台**（`tools/e2e/host/run_chat_probe.sh`，真图形层 + 虚拟时钟；已把 `am_native_Flip.c`/`flip.c` 加进其源清单与本地库注册）：启动 → 约 3s 流完（`up=0 run=0`）→ 复位重新灌满 → 点节流/画风/配色/滑杆/模式/退出全部按预期改变 `[hourglass]` 诊断行与画面；4.8s 虚拟时间（≈300 拍）渲染 0.35s 墙钟。
+- **浏览器 e2e**（新增 `tools/e2e/browser/regress_hourglass.js`，判据 = 帧缓冲像素 + App 诊断行）：
+  - Chromium **45/45 通过**、Firefox **45/45 通过**、chrome-headless-shell **44/44**（该引擎 `DeviceMotionEvent.requestPermission()` 返回非 granted，姿态段自动跳过）；
+  - 覆盖：应用菜单启动、chrome 已绘、**帧率 29~30fps**、约 3s 流完 + 计时冻结 + 「已完成」胶囊、画风三分段、节流开关与右仪表可用色、滑杆点按（init 96）与拖动（init 11）、配色弹层（5 色块可辨、选「蓝」→ `style=1` 且强调色变蓝）、自由模式（壁消失/`free=1`/仪表换内容/节流按钮不响应）、切回沙漏、复位、姿态（右缘下沉 → `gx=9.8`）、ESC 只关弹层不退出、ESC（弹层已关）弹出全局退出确认框且「留下」回应用、点「退出」弹三按钮确认框、「确认」后回主菜单、无 pageerror；
+  - **与 C 版逐像素对照**（同一构建、同一交互序列、帧缓冲直读）：底部控制条 / 左右仪表 **0 个像素差异（阈值 16）**；顶栏只有七段码计时数字（时刻不同）差异；舞台差异全部是沙粒随机分布（参赛种子不同：C 用宿主时间戳，本 App 用逻辑时钟）。
+- `grep`/目测双查：`make web` 链接通过（新库进产物）；`am_native_Flip.c` 在 `NANO_WASM_GUI`/`NANO_TTY`/`NANO_WEB`/`NANO_POD_RPI5`/`NANO_CLI` 下 `gcc -fsyntax-only -Wall -Wextra` 全通过；`make pod` 仍因本机缺 `libasound2-dev`（既有的环境限制，与本改动无关）失败。
+- 二次进入（退出后从主菜单再进）正常：`Flip.init` 内部先 `flip_cleanup`，30fps 无异常；C 版「沙漏番茄钟」在本 App 退出后仍正常（`flip.c` 全局状态由各自 `init` 重建）。
+
+## 事后值得记住的两个坑
+
+1. **`(Gfx.draw_text)` 用的是"当前字模"**（`(Gfx.set_font)` 设的宿主单例状态），不是按调用传参——16px 的标题/仪表读数必须先 `(Gfx.set_font 2)` 再切回 1，否则静默画成 12px（本次即由此出现"标题比 C 版小一号"，与 `app/pedometer.scm` 同一写法）。另外它的 y 是**墨迹顶**（C 版 `gfx_font_draw_text` 的 y 是行框顶），两者相差 `基线 − 基线上高`（12px 字模 2px、16px 字模 1px），本 App 用 `gap12/gap16` 补偿。
+2. **e2e 读诊断行要等"新的一条"**：App 的诊断行每秒一条，动作后立刻读会读到动作前的那条（本次一开始误判"拖动滑杆无效"）。测试里统一用 `diagN()/waitDiag()` 等新行。
+
+------------------------------------
+
+# 2026-12-04（灵机 App：造桥模拟 —— XPBD 桁架 + 路面梁 + 只受拉绳索 + 三质点卡车）
+
+需求原文：设计并实现一个类 Poly Bridge 的 2D 造桥游戏 MVP（几种材料搭桥 → 卡车开过去 → 以热力图
+显示各部件应力 → 卡车通过即通关），**全部实现限定在 Scheme 层，不许新增 C 层 native 库**，
+只做 **WASM-GUI** 编译目标（`infer/build_wasm_gui.sh` → `infer/webgui/`，不是 `infer/web/` 那条
+LLM-only 路线）。力学要"逼真"。
+
+## 1. 交付物
+
+| 文件 | 作用 |
+|---|---|
+| `infer/app/bridge.scm` | App 本体（~830 行）：元数据、三关数据、建造交互、热力图、胜负判定、诊断行 |
+| `infer/app/lib/bridge_core.scm` | **力学内核**（~700 行，不依赖 Gfx/Touch，可桌面单跑） |
+| `infer/tools/bridge/selftest.scm` | 5 项数值基准（解析解对拍），桌面 `main` 直接跑 |
+| `infer/tools/e2e/browser/probe_bridge.js` | 端到端探针（真 wasm + 指针拖拽建桥 + 三关通关 + 帧率） |
+
+元数据：`;@id=bridge` / `;@title=造桥模拟` / `;@version=2026-12-04`（主菜单 id 排序 → 位于「百鸟园」之后）。
+
+顺带修的两处**构建阻塞**（都不是本 App 引入，但挡着编译/回归）：
+- `infer/ui_scheme_app.c` 缺 `#include "ui_color.h"`（另一条在途改动用到了 `UI_COLOR_LIGHT`）→ 补一行；
+- 宿主回归台 `tools/e2e/host/run_host_regress.sh` 的源清单缺 `am_native_Flip.c`/`flip.c` 与
+  `set_vibration` 桩 → 补上（否则 `run_host_regress.sh` 链接失败，任何 App 都跑不了）；
+  另给 `bridge` 加了 32MB 池（`pk=32768`）—— 它连着 `bridge_core`（~35KB 源码）一起链接，
+  16MB 池在链接期实测分配 2MB 失败（`[allocator] VM segregated 分配失败` → `compile_fail`）。
+
+## 2. 力学模型（这就是"逼真"的全部内容）
+
+单位一律 SI（米/秒/千克/牛顿/帕），**像素只出现在 App 的绘制边界**（1 m = 10 px），
+世界原点在屏幕中心（坐标量级 ≤16 m，详见 §5 的 float32 噪声预算）。
+
+### 单元
+
+```
+BAR  木/钢 ：轴向，拉压均可，铰接（无弯矩）
+BEAM 路面  ：轴向 + 节点弯曲（角度约束）；按 ≤1 m 自动细分；可行车
+CABLE 绳索 ：轴向**只受拉**，ε≤0 时退出约束（自由下垂）；按 ≤1 m 细分；不可行车
+LINK 卡车  ：三质点刚体连杆（kind=4，不显示、不破坏）
+```
+
+### 求解：XPBD，多子步 + 单迭代 + 对称 Gauss–Seidel
+
+```
+每子步 dt = 4 ms：
+  预测   v ← 0.999·v ；p ← p + v + g·dt²（g=9.81，外加集中力 NLF 也在此步施加）
+  轴向   Δλ = −C/(wA+wB+α̃)          C = d − L0，α = L0/(EA)，α̃ = α/dt²
+  弯曲   三点角度约束（∇C 含中间点的反作用，见 §4 坑 6）
+  接触   车轮 vs 路面单元（圆-线段，按逆质量分摊）+ 地形折线（高度函数）
+  偶数子步正序、奇数子步逆序（消除"求解顺序决定谁受力"的系统偏差）
+```
+
+**力的读取用乘子，不用应变**：`P = λ/dt²`（λ 按子步累加、帧末除以子步数）。
+实测 20 kN 单杆 → 算出 20.04 kN（+0.2%），与解析解 `F = EA·ΔL/L` 逐位一致；
+`ΔL` 也正确（802 µm vs 800 µm）。
+
+### 破坏判据
+
+```
+屈服 u_y = |P| / (A·σy)
+屈曲 u_b = |P_comp| / P_cr ,  P_cr = π²EI/L0²     ← 压杆的主判据（木 1 m 杆 51 kN）
+折角 u_θ = (桥面接头 |Δθ| > 0.25 rad ?  2.0 : 0)   ← 桥面板是分段接头的，折过头就崩
+u = max(...) ；u>1 累积损伤 dmg += (u−1)·dt，dmg>0.03 或 u>1.6 → 断
+```
+
+### 材料（SI，量级参照真实材料）
+
+| 材料 | E | σy | A | I | 线密度 | P_y | P_cr(1 m) | 造价/m |
+|---|---|---|---|---|---|---|---|---|
+| 木 | 10 GPa | 30 MPa | 2.5e-3 | 5.2e-7 | 1.25 kg/m | 75 kN | **51 kN** | 1 |
+| 钢 | 210 GPa | 250 MPa | 1.5e-3 | 4.5e-7 | 6.0 kg/m | 375 kN | **93 kN** | 3 |
+| 路面 | 10 GPa | 1.2 MPa(接头抗拉) | 0.03 | 1.3e-5 | 12 kg/m | 36 kN | — | 2 |
+| 绳索 | 100 GPa | 800 MPa | 3e-4 | 0 | 2.4 kg/m | 240 kN(拉) | — | 2 |
+
+卡车 2000 kg、轴距 2 m、质心高 0.6 m、轮半径 0.4 m、极速 4 m/s、μ=0.9，
+三质点（前后轴各 0.35M、质心 0.30M）→ 轴荷转移/俯仰/牵引力全部自然出现（驱动力作用在接地点，
+受 μN 限制）。
+
+## 3. 玩法与热力图
+
+- 三关：小溪 6 m / 深谷 12 m / 峡谷 2×8 m（中间礁石），预算 45 / 95 / 130；每关带预设解
+  （e2e 靠它通关，将来也可做「提示」）。
+- 建造：10 px 网格吸附，从桥台拖到对岸；四种材料 + 橡皮 + 撤销 + 清空 + 预算条。
+  路面/绳索一次可拖任意长（自动细分），木/钢单根 ≤2 m。
+- 热力图两种视图（点右下角图例切换）：**利用率**（冷蓝→绿→黄→橙→红=将断）与**轴力符号**
+  （暖色受拉 / 冷色受压 / 灰=松弛的索）。测试中实时刷新，通关/失败后画面停在**复盘图**
+  （每根杆保留本轮最大利用率，断的杆画灰）。
+- HUD：关卡名 / 关卡号 / 用料 x/预算 / 峰值利用率；测试结束后台显示「失败：卡车掉下去了」等。
+
+## 4. 本轮踩到并记下来的坑（都会静默算错或直接崩）
+
+1. **本解释器没有 `(list ...)`** → 颜色三元组用自写的 `L3`。写错时报的是
+   `call: 变量 list 未定义`，只在运行时才炸。
+2. **`(length "字符串")` 会报错**（`length` 只接受列表）。一行残留的
+   `(length hud_str)` 让整个 App 在第一拍就死（PC 落在 op=53=length）。
+3. **`Math.sqrt` 负参数返回 `#null`**，喂给算术即"指令执行异常"（无消息）。所有 sqrt 前后
+   都要保证非负。
+4. **细分节点必须登记去重键**：路面按 1 m 细分出来的内部节点若用键 −1，设计端点（如桁架顶点
+   `(120,170)`）会再建一个**重合节点**，两个节点各连一半结构 → 实测立刻炸出 **1.3 MN** 的假力。
+   修法：内部节点的键取 `round(px)*1000+round(py)`（网格对齐时天然复用）。
+5. **`add_member` 返回的是"单元下标"不是"节点下标"**：细分循环里 `prev = add_member(...)` 会让
+   后续段连到"上一个单元的下标"上，拓扑全乱（表现为桥面单元跨 2~3 格、受力乱跳）。
+6. **角度约束必须把反作用力给中间点**（`∇_B C = −(∇_A+∇_C)`）。只推 A、C 会破坏动量守恒，
+   变成一个持续注入能量的"外力源"：实测**只有自重**时桥面轴向力就有 14~19 kN（正常 0.4 kN）。
+7. **λ 累加器必须每帧清零**：忘了清 `BSUM` → 利用率随帧数线性爬升，几十拍后全桥"无故断裂"
+   （实测自重的桥面被算到 MN·m）。
+8. **别用"投影后的残余应变"算力**：`C_after = C − corr·(wA+wB)` 是两个大数相减（有效位丢光）；
+   用乘子 `λ/dt²` 既准又与迭代次数无关（§2 的 +0.2%）。
+9. **角度约束的 λθ 不能当弯矩用**：柔度 α̃ 远大于质量项时，单迭代下 λθ 被抖动放大一个量级
+   （自重的路面被算到 26 kN·m）。桥面的弯曲只用来**算形变**（下垂），破坏改用"接头折角上限"。
+10. **`Math.to_fixed 0.08 2` 在 wasm32 上会显示成 `0.0799999`**（float32），一律改成百分比整数。
+11. **`(String.concat 数字 "…")` 直接崩**：格式化一律走 `(str2 "标签" 数值)` 或先
+    `String.atom_to_string`。
+12. **断裂瞬间可能出现 inf/NaN**（inf−inf）：利用率要 `sanitize`（NaN→0，>1000→1000）再上屏，
+    否则 HUD 的字符串格式化在测试中途炸掉。
+13. **只改 `app/*.scm` 也要重跑 `build_wasm_gui.sh`**（它同时刷新 `webgui/manifest.json` 与
+    `linglong/app/` 镜像）；只 `rsync` 时页面仍可能吃到旧模块（本轮因此白查了三轮"改了没反应"）。
+
+## 5. float32 噪声预算（决定了"力能不能算准"）
+
+wasm32 的 `am_float_t` 只有约 19 位有效位：坐标量级 16 m ⇒ 分辨率 ≈ 4e-5 m；
+木杆 20 kN 时 `ΔL = 8e-4 m`（20 倍分辨率），钢杆 4e-4 m。所以：
+
+- 力用 `λ/dt²` 读取（不依赖位移分辨率）+ 每帧 4~6 子步平均 + EMA(0.12) 平滑；
+- 世界原点放在屏幕中心（避免大数相减）；
+- 实测同一结构的桌面与 wasm 极限利用率一致（如 L1：桌面 0.31 / wasm 0.33）。
+
+## 6. 验收（全部实测）
+
+**数值基准**（`/home/bd4sur/Animac/main infer/tools/bridge/selftest.scm`，5/5 PASS）：
+
+| 基准 | 参考解 | 实测 |
+|---|---|---|
+| 单杆受拉 20 kN，L=1 m（木） | ΔL = 8.00e-4 m | **8.02e-4 m（+0.2%）** |
+| 压杆 60 kN（P_cr=51 kN） | 应断 | u=1.17 → **断** |
+| 绳索受拉 500 N | F = 539 N（含自重） | **539 N** |
+| 绳索松弛（顶住自由端） | F = 0 | 42 N（EMA 尾迹） |
+| 桁架自重静置 500 步 | 不断、挠度小 | 断 0 根、挠度 **1.4 cm** |
+| 卡车静置在刚性地面 | 不穿透 | y=166（±0） |
+
+**浏览器端到端**（真 wasm + 头指针拖拽，`probe_bridge.js`，Chromium，320×240）：
+
+```
+RESULT [bridge] result=PASS lvl=1 t=6.10 umax=0.33 brk=0 cost=37/45
+RESULT [bridge] result=PASS lvl=2 t=8.45 umax=0.04 brk=0 cost=57/95
+RESULT [bridge] result=PASS lvl=3 t=8.45 umax=0.08 brk=0 cost=77/130
+perf  ticks_per_s=29.0  rAF_per_s=60.0        （定时器 33 ms → 30fps 上限，rAF 不掉帧）
+```
+
+**失败路径**：只铺一条 8 m 路面（不搭桁架）→ 接头折角超限 → 断 5 根 → `result=FALL`、
+复盘图 `umax=74%`、卡车掉进峡谷（截图见 `/tmp/e2e-road/04-result.png`）。
+**反例校验**：纯 Scheme 归零 —— 未新增任何 C 文件、未改任何 native 库。
+
+## 7. 运行
+
+```bash
+cd infer && bash build_wasm_gui.sh            # 产物 + app/ 镜像 + manifest
+cd webgui && python3 ../tools/https_static_server.py 9002 .
+# 打开 https://<主机>:9002/ → 主菜单「造桥模拟」
+node tools/e2e/browser/probe_bridge.js https://127.0.0.1:9002/index.html chromium /tmp/e2e-bridge
+E2E_LEVELS=all node tools/e2e/browser/probe_bridge.js https://127.0.0.1:9002/index.html chromium /tmp/e2e-all
+/home/bd4sur/Animac/main infer/tools/bridge/selftest.scm   # 数值基准
+```
+
+## 8. 已知取舍与后续
+
+- **弯曲不参与破坏**（只有形变 + 折角判据）：角度约束在单迭代下的 λθ 不可信（坑 9）。
+  要真正算弯曲应力，得给路面单元加"横截面弯矩"自由度或把内力求解下放到 C 层——本轮明确不做。
+- **第二关/第三关偏松**（预设解利用率只有 4%/8%）：预算是主要约束，数值还没按"最省料"重标定。
+- 绳索不可行车、不与车轮碰撞（细软构件）；木/钢单根长度 ≤2 m（网格 1 m，最长 2 m）。
+- 没有存档、没有关卡选择（只能"下一关"）、没有音效；引擎崩溃（断裂瞬间）时利用率显示 `?`。

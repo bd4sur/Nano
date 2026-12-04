@@ -377,6 +377,8 @@ static const struct {
     { "nanochat", PLATFORM_ROOT_DIR "/icon/nano.png" },
     // 灵机版「贪吃蛇」（app/snake.scm）沿用已退场的 C 版「小游戏」入口图标
     { "snake", PLATFORM_ROOT_DIR "/icon/game.png" },
+    // 灵机版「电子沙漏 / 沙漏番茄钟」（app/hourglass.scm）沿用 C 版同功能入口（沙漏番茄钟）的图标
+    { "hourglass", PLATFORM_ROOT_DIR "/icon/fanqie.png" },
 };
 
 // 图标选择：① 覆盖表 → ② icon/<id>.png（存在则用）→ ③ 留空（绘制时取默认图标）。
