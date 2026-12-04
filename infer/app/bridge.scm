@@ -382,11 +382,12 @@
 
 ;; ---- 按钮 ----------------------------------------------------------------
 (define BT (cdr '(0)))
-(define bt_label '("路面" "木" "钢" "索" "橡皮" "撤销" "清空" "测试"))
-(define bt_mat   '(2 0 1 3 -1 -2 -3 -4))
+(define bt_label '("路面" "木" "钢" "索" "橡皮" "撤销" "清空" "网格" "测试"))
+(define bt_mat   '(2 0 1 3 -1 -2 -3 -5 -4))
+(define gridon 1)                  ; 1 = 显示背景网格（灰线 + 格点）
 (define i 0)
-(while (< i 8) {
-  (define b (BTN.make (get_item bt_label i) (+ 3 (* i 39)) (+ TOOL_Y 2) 36 18))
+(while (< i 9) {
+  (define b (BTN.make (get_item bt_label i) (+ 2 (* i 35)) (+ TOOL_Y 2) 33 18))
   (BTN.set_bg b 38 46 60)
   (BTN.set_active_bg b 96 150 210)
   (BTN.set_radius b 4)
@@ -482,11 +483,12 @@
   (lambda ()
     (define i 0) (define b 0) (define hit 0)
     (set! i 0)
-    (while (< i 8) {
+    (while (< i 9) {
       (set! b (get_item BT i))
       (set! hit (if (BTN.track b) 1 0))
       (if (== hit 1)
-          (cond ((== i 7) (start_test))
+          (cond ((== i 8) (start_test))
+                ((== i 7) { (set! gridon (if (== gridon 1) 0 1)) (set! dirty 1) })
                 ((== i 6) { (push_undo) (set! EDGES (elist)) (set! dirty 1) })
                 ((== i 5) (if (> (length UNDO) 0)
                               { (set! EDGES (get_item UNDO (- (length UNDO) 1))) (pop UNDO) (set! dirty 1) }
@@ -542,6 +544,38 @@
     (Gfx.fill_rect 0 70 W 62 50 74 104)
     (Gfx.fill_rect 0 132 W (- VIEW_Y1 132) 26 34 48)))
 
+;; 背景网格（建造态可开关）：灰色细线标出格子，格点上再点一个浅灰点
+(define draw_grid
+  (lambda ()
+    (define gx 0) (define gy 0) (define g 0) (define x2 0)
+    ;; 竖线（只画到地面以上）
+    (set! gx PPM)
+    (while (< gx W) {
+      (set! g (ground_at gx))
+      (if (> g VIEW_Y1) (set! g VIEW_Y1) #f)
+      (if (> g VIEW_Y0) (Gfx.fill_rect gx VIEW_Y0 1 (- g VIEW_Y0) 50 60 78) #f)
+      (set! gx (+ gx PPM)) })
+    ;; 横线（按列裁到地面以上）
+    (set! gy (* PPM (Math.ceil (/ (+ 0.0 VIEW_Y0) (+ 0.0 PPM)))))
+    (while (< gy VIEW_Y1) {
+      (set! x2 0)
+      (while (< x2 W) {
+        (set! g (ground_at (+ x2 (/ PPM 2.0))))
+        (if (< gy g) (Gfx.fill_rect x2 gy PPM 1 50 60 78) #f)
+        (set! x2 (+ x2 PPM)) })
+      (set! gy (+ gy PPM)) })
+    ;; 格点
+    (set! gx PPM)
+    (while (< gx W) {
+      (set! gy (* PPM (Math.ceil (/ (+ 0.0 VIEW_Y0) (+ 0.0 PPM)))))
+      (while (< gy VIEW_Y1) {
+        (if (< gy (ground_at gx))
+            (Gfx.fill_rect (- gx 1) (- gy 1) 3 3 84 96 118)
+            #f)
+        (set! gy (+ gy PPM)) })
+      (set! gx (+ gx PPM)) })
+    #undefined))
+
 (define draw_ground
   (lambda ()
     (define x 0) (define gy 0)
@@ -558,13 +592,17 @@
       (set! x (+ x 10)) })))
 
 ;; ---- 绘制：单元与节点 ----------------------------------------------------
+;; 利用率色标：**16 级**（u∈[0,1] 等分），冷蓝 → 青 → 绿 → 黄 → 橙 → 红
+(define UCPAL
+  '((40 90 200) (50 120 225) (55 150 240) (60 180 235)
+    (65 205 210) (70 215 175) (75 215 140) (110 220 105)
+    (155 225 80) (200 225 60) (235 210 55) (245 180 45)
+    (247 145 40) (240 105 45) (230 70 55) (215 40 50)))
+
 (define util_color
   (lambda (u)
-    (cond ((< u 0.25) (L3 70 150 235))
-          ((< u 0.50) (L3 70 205 140))
-          ((< u 0.75) (L3 235 215 70))
-          ((< u 0.95) (L3 245 140 50))
-          (else (L3 230 60 60)))))
+    (define k (Math.round (* 15.0 (clamp u 0.0 1.0))))
+    (get_item UCPAL k)))
 
 (define sign_color
   (lambda (k)
@@ -723,14 +761,14 @@
 
 (define draw_legend
   (lambda ()
-    (define x (- W 66)) (define y (- TOOL_Y 11))
+    (define x (- W 66)) (define y (- TOOL_Y 11)) (define i 0) (define e 0)
     (Gfx.fill_rect (- x 44) (- y 3) 108 12 18 24 32)
     (Gfx.draw_text (if (== view 0) "利用率" "受力") (- x 42) (- y 3) 200 210 220)
-    (Gfx.fill_rect x y 11 6 70 150 235)
-    (Gfx.fill_rect (+ x 11) y 11 6 70 205 140)
-    (Gfx.fill_rect (+ x 22) y 11 6 235 215 70)
-    (Gfx.fill_rect (+ x 33) y 11 6 245 140 50)
-    (Gfx.fill_rect (+ x 44) y 11 6 230 60 60)))
+    (set! i 0)
+    (while (< i 16) {
+      (set! e (get_item UCPAL i))
+      (Gfx.fill_rect (+ x (* i 4)) y 4 6 (get_item e 0) (get_item e 1) (get_item e 2))
+      (set! i (+ i 1)) })))
 
 ;; ---- 绘制：结果面板 ------------------------------------------------------
 (define draw_result
@@ -758,16 +796,17 @@
     (if (== mode MODE_BUILD)
         {
           (set! i 0)
-          (while (< i 8) {
+          (while (< i 9) {
             (set! b (get_item BT i))
-            (BTN.set_rect b (+ 3 (* i 39)) (+ TOOL_Y 2) 36 18)
+            (BTN.set_rect b (+ 2 (* i 35)) (+ TOOL_Y 2) 33 18)
             (BTN.set_label b (get_item bt_label i))
             (if (== i 0) (BTN.draw_state b (== mat 2))
                 (if (== i 1) (BTN.draw_state b (and (== mat 0) (== eraser 0)))
                     (if (== i 2) (BTN.draw_state b (and (== mat 1) (== eraser 0)))
                         (if (== i 3) (BTN.draw_state b (and (== mat 3) (== eraser 0)))
                             (if (== i 4) (BTN.draw_state b (== eraser 1))
-                                (BTN.draw_state b (BTN.armed b)))))))
+                                (if (== i 7) (BTN.draw_state b (== gridon 1))
+                                    (BTN.draw_state b (BTN.armed b))))))))
             (set! i (+ i 1)) })
         }
         {
@@ -802,6 +841,7 @@
 (define render
   (lambda ()
     (draw_sky)
+    (if (and (== mode MODE_BUILD) (== gridon 1)) (draw_grid) #f)
     (draw_ground)
     (if (== mode MODE_BUILD)
         (draw_design)
