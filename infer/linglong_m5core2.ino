@@ -147,7 +147,7 @@ void core0_render_task(void *pvParameters) {
             // Serial.println(key_event_0.key_edge);
 
             // 仅玲珑仪显示提示
-            if (global_state->STATE == STATE_LINGLONG || global_state->STATE == STATE_ALBUM) {
+            if (global_state->STATE == STATE_LINGLONG) {
                 gfx_draw_busy(global_state->gfx);
                 gfx_refresh(global_state->gfx);
             }
@@ -186,23 +186,40 @@ void setup() {
     esp_task_wdt_deinit();
 
     // 尽早分配帧缓冲区（双缓冲，每块76.8KB）：优先 DMA 可寻址的内部 RAM。
-    // 内部 RAM 紧张的平台（Core2：启动期分配把内部堆切碎，实测仅剩一块 ≥76.8KB 的
-    // 连续块）逐块回退到 PSRAM——M5GFX 推帧时经其内部 DMA 反弹缓冲（FlipBuffer，见
-    // M5GFX Bus_SPI::writePixels）分块拷贝推送，源缓冲无需 DMA 可寻址，SPI 线速不变。
-    //（2026-10 Core2 修复：曾因第二块 DMA 连续块差 3KB 死于 "Failed to alloc"）
+    // Core2 启动期连续内部 RAM 不足时逐块回退到 PSRAM；CoreS3 两个半屏都固定放在
+    // PSRAM。实测只移动一个半屏时，另一个 76800B DMA 半屏仍会把 106484B 大块切碎，
+    // 系统初始化后最大内部空闲块仅 31732B，小于图片解码任务的 32768B 栈。
+    // M5GFX 推帧经内部 DMA 反弹缓冲（FlipBuffer，见 Bus_SPI::writePixels）分块
+    // 拷贝推送，源缓冲无需 DMA 可寻址，SPI 线速不变。
     Serial.printf("[fb] pre-alloc DMA free=%u largest=%u\n",
                   heap_caps_get_free_size(MALLOC_CAP_DMA),
                   heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+#if defined(NANO_PLATFORM_M5CORES3)
+    uint16_t *frame_buffer_top = (uint16_t *)heap_caps_malloc(
+        SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!frame_buffer_top)
+        frame_buffer_top = (uint16_t *)heap_caps_malloc(
+            SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_DMA);
+#else
     uint16_t *frame_buffer_top = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_DMA);
     if (!frame_buffer_top)
         frame_buffer_top = (uint16_t *)heap_caps_malloc(
             SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+#endif
+#if defined(NANO_PLATFORM_M5CORES3)
+    uint16_t *frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
+        SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!frame_buffer_bottom)
+        frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
+            SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_DMA);
+#else
     uint16_t *frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_DMA);
     if (!frame_buffer_bottom)
         frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
             SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+#endif
     Serial.printf("[fb] top=%p(%s) bottom=%p(%s)\n",
                   frame_buffer_top,    (frame_buffer_top    && esp_ptr_dma_capable(frame_buffer_top))    ? "DMA" : "PSRAM",
                   frame_buffer_bottom, (frame_buffer_bottom && esp_ptr_dma_capable(frame_buffer_bottom)) ? "DMA" : "PSRAM");
@@ -276,6 +293,7 @@ void setup() {
 
 
     ui_app_splash_render_frame(&key_event_1, global_state);
+
 
     setenv("TZ", "CST-8", 1);
     tzset();
@@ -395,8 +413,8 @@ void loop() {
             // Serial.println("Send");
             // Serial.println(key_event_1.key_code);
             // Serial.println(key_event_1.key_edge);
-            // 仅玲珑仪/时光集显示忙提示
-            if (global_state->STATE == STATE_LINGLONG || global_state->STATE == STATE_ALBUM) {
+            // 仅玲珑仪显示忙提示
+            if (global_state->STATE == STATE_LINGLONG) {
                 gfx_draw_busy(global_state->gfx);
                 gfx_refresh(global_state->gfx);
             }

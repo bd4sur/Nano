@@ -9,6 +9,7 @@
 #include "platform.h"
 #include "hal_os.h"
 #include "hal_misc.h"
+#include "celestial_ocean.h"
 
 // 跨核互斥量（程序初始化期、任务创建前的单线程环境静态创建，无初始化竞态）：
 //  - s_led_mutex：LED 驱动（CoreS3 RMT 灯带 / Core2 PMIC I2C）非跨核线程安全，
@@ -17,6 +18,13 @@
 //    双核按键反馈近乎同时调 tone 曾致 CoreS3 spk_task 空指针+栈金丝雀崩溃（2026-08 实测）。
 static SemaphoreHandle_t s_led_mutex = xSemaphoreCreateMutex();
 static SemaphoreHandle_t s_spk_mutex = xSemaphoreCreateMutex();
+
+// M5 关闭动态地景；通用 render_sky 仍调用 prepare，这里与 celestial_ocean.c
+// 既有 M5 降级分支一致，不准备任何海洋 LUT 或波场。
+extern "C" void linglong_ocean_prepare(float sun_alt, float sun_azi, float view_f,
+                                       float sky_radius, int32_t projection) {
+    (void)sun_alt; (void)sun_azi; (void)view_f; (void)sky_radius; (void)projection;
+}
 
 // ---------------- 指示灯 ----------------
 

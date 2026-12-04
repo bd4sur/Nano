@@ -69,11 +69,11 @@
 // 编译期的 VM 工作区占用远大于运行期堆占用（后者极小）。
 // 内存受限宿主：pool_size 按「最大连续块 - 余量」自适应下调（见下），
 // 小 App 仍可正常运行；装不下的大 App 会显示「内存不足」错误画面。
-// ESP32（M5Core2/CoreS3，8MB PSRAM）：12MB 期望值超过整片 PSRAM，「最大连续块-余量」
-// 自适应会把池子撑到数 MB，几乎吃光 PSRAM 并饿死音频/词典/电子书等其他运行时消费者。
-// 故 ESP32 的期望值与 Animac 控制台（ui_animac.h，ESP32 验证值）对齐为 2MB，
+// ESP32（M5Core2/CoreS3，8MB PSRAM）：2026-12 CoreS3 实测，6MiB 可冷启动
+// g2048 并保留约 624KiB PSRAM；6.5MiB 启动后仅余约 112KiB，无法覆盖音频、
+// Raster 等 native 消费者，故取 6MiB（其他平台配置不变）。
 #if NANO_IS_M5ESP
-    #define MB_POOL_SIZE   (2ULL * 1024 * 1024)
+    #define MB_POOL_SIZE   (6ULL * 1024 * 1024)
 #elif defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)
     // 64 位宿主（PocketTerm35 / 树莓派 aarch64、桌面 x86_64）：见上面「80MB」条
     #define MB_POOL_SIZE   (80ULL * 1024 * 1024)
