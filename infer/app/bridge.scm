@@ -1,0 +1,910 @@
+;@id=bridge
+;@title=造桥模拟
+;@version=2026-12-04
+;; ============================================================================
+;; 造桥模拟 / BRIDGE BUILDER —— Nano「灵机应用程序」Scheme App（Poly Bridge 式 2D）
+;;
+;; 两部分：
+;;   · app/lib/bridge_core.scm —— 力学内核（XPBD 桁架 + 连续路面 + 只受拉绳索 +
+;;     三质点刚体卡车），不依赖 Gfx，可桌面单跑（tools/bridge/selftest.scm）；
+;;   · 本文件 —— 关卡、建造交互、绘制、热力图、胜负判定。
+;;
+;; 玩法：拖拽架桥（鼠标/触屏，吸附到 1 m 网格）→ 点「测试」让卡车开过去。
+;;   材料：路面（可行车，唯一能承轮的面）、木（便宜、软、易屈曲）、钢（贵、硬）、
+;;   绳索（只受拉，可下垂，不能行车）。预算用完就不能再建。
+;;
+;; 热力图（点右下角图例切换两种视图）：
+;;   ① 利用率 u = max(|P|/P_y, |P_comp|/P_cr)：冷蓝→绿→黄→橙→红（红=即将断）；
+;;   ② 轴力符号：暖色=受拉、冷色=受压（按各自的容量归一）、灰=松弛的索。
+;;   测试结束后画面停在「复盘」：每根杆保留本轮的**最大利用率**，断掉的画成灰✕。
+;;
+;; 解释器约束（manual.md）：算术恒二元、无一元取负、无 let/list/append/map、
+;;   define 只能 (define f (lambda ...))、cond 每子句单表达式、while 体非独立词法
+;;   区域（局部量在 lambda 体顶层 define）、/ 与 mod 恒浮点、Math 无 min/max、
+;;   定时器回调必须包一层 lambda（wasm32 上直接注册模块级闭包会一次都不触发）。
+;; ============================================================================
+
+(native Gfx)
+(native Math)
+(native String)
+(native System)
+(native Touch)
+(native App)
+
+(import BR "app/lib/bridge_core.scm")
+(import BTN "app/lib/button.scm")
+(import EX "app/lib/exit.scm")     ; 硬 A/ESC → 全局退出确认框
+
+;; ---- 画布与布局 ------------------------------------------------------------
+(define W (Gfx.width))
+(define H (Gfx.height))
+(define HUD_H 14)
+(define TOOL_Y (- H 20))
+(define PPM 16)                    ; 1 m = 16 px（与 bridge_core 一致；网格即 16px）
+(define VIEW_Y0 (+ HUD_H 2))
+(define VIEW_Y1 (- TOOL_Y 1))
+
+(define TICK_MS 33)
+(define STEP_MS 4)                 ; 物理子步（与 bridge_core 的 DT 一致）
+(define STEP_MAX 6)                ; 单拍最多推进的子步数（≈24ms）
+(define RESYNC_MS 120)
+
+(define MODE_BUILD 0)
+(define MODE_TEST 1)
+(define MODE_RESULT 2)
+
+;; ---- 状态 ----------------------------------------------------------------
+(define mode MODE_BUILD)
+(define lvl 0)
+(define EDGES (cdr '(0)))          ; (ax ay bx by kind) 屏幕像素，16 的倍数
+(define UNDO (cdr '(0)))           ; 撤销栈（整份 EDGES 的深拷贝）
+(define mat 2)                     ; 当前材料（2 路面 0 木 1 钢 3 索）
+(define eraser 0)
+(define drag 0)
+(define sx0 0) (define sy0 0) (define ghost 0)
+(define gx1 0) (define gy1 0) (define gok 0)
+(define dirty 1)
+(define view 0)                    ; 0 利用率 / 1 受力符号
+(define acc 0)
+(define last_ms 0)
+(define test_ms 0)
+(define result 0)                  ; 0 进行中 1 通关 2 坠落 3 卡住 4 手动停止
+(define rutil (cdr '(0)))          ; 复盘：每根杆本轮最大利用率
+(define rbrk (cdr '(0)))
+(define hud_str "")
+(define msg "")     ; 操作提示（非法建梁的原因）
+(define msg_t 0)   ; 提示剩余时间 ms
+(define hud_cost -1)
+(define stat_str "")
+(define tap5 0) (define tap6 0) (define tap7 0)
+(define stat_w -1)
+(define stat_u -1.0)
+
+;; ---- 关卡表 --------------------------------------------------------------
+;; level = (名称 预算 地形折线 锚点 卡车x 卡车y 终点x 预设解)
+(define LV (cdr '(0)))
+
+(define mk_level
+  (lambda (name ground anchors tx ty goal sol)
+    (cons name (cons ground (cons anchors
+      (cons tx (cons ty (cons goal (cons sol (cdr '(0)))))))))))
+
+;; 关卡几何（屏幕像素，网格 16）：桥台在两侧崖顶，卡车从左平台出发，越过右侧终点线即通关。
+(define lv1 (mk_level "小溪"
+  '((-20 128) (64 128) (64 236) (192 236) (192 128) (340 128))
+  '((64 128) (192 128)) 16 121 288
+  '((64 128 192 128 2)
+    (64 128 80 144 0) (80 144 96 128 0) (96 128 112 144 0)
+    (112 144 128 128 0) (128 128 144 144 0) (144 144 160 128 0)
+    (160 128 176 144 0) (176 144 192 128 0)
+    (80 144 112 144 0) (112 144 144 144 0) (144 144 176 144 0)
+    (80 128 80 144 0) (112 128 112 144 0)
+    (144 128 144 144 0) (176 128 176 144 0))))
+
+(define lv2 (mk_level "深谷"
+  '((-20 128) (80 128) (80 236) (240 236) (240 128) (340 128))
+  '((80 128) (240 128)) 16 121 288
+  '((80 128 240 128 2)
+    (80 128 96 144 0) (96 144 112 128 0) (112 128 128 144 0)
+    (128 144 144 128 0) (144 128 160 144 0) (160 144 176 128 0)
+    (176 128 192 144 0) (192 144 208 128 0) (208 128 224 144 0)
+    (224 144 240 128 0)
+    (96 144 128 144 0) (128 144 160 144 0)
+    (160 144 192 144 0) (192 144 224 144 0)
+    (96 128 96 144 0) (128 128 128 144 0) (160 128 160 144 0)
+    (192 128 192 144 0) (224 128 224 144 0))))
+
+(define lv3 (mk_level "峡谷"
+  '((-20 128) (96 128) (96 236) (152 236) (152 144) (168 144) (168 236)
+    (224 236) (224 128) (340 128))
+  '((96 128) (160 144) (224 128)) 16 121 288
+  '((96 128 160 128 2) (160 128 224 128 2)
+    (96 128 112 144 0) (112 144 128 128 0) (128 128 144 144 0)
+    (144 144 160 128 0)
+    (160 128 176 144 0) (176 144 192 128 0) (192 128 208 144 0)
+    (208 144 224 128 0)
+    (112 144 144 144 0) (176 144 208 144 0)
+    (112 128 112 144 0) (144 128 144 144 0)
+    (176 128 176 144 0) (208 128 208 144 0)
+    (160 128 160 144 0))))
+
+(push LV lv1) (push LV lv2) (push LV lv3)
+
+(define lv_name (lambda () (get_item (get_item LV lvl) 0)))
+(define lv_ground (lambda () (get_item (get_item LV lvl) 1)))
+(define lv_anchors (lambda () (get_item (get_item LV lvl) 2)))
+(define lv_tx (lambda () (get_item (get_item LV lvl) 3)))
+(define lv_ty (lambda () (get_item (get_item LV lvl) 4)))
+(define lv_goal (lambda () (get_item (get_item LV lvl) 5)))
+(define lv_sol (lambda () (get_item (get_item LV lvl) 6)))
+
+;; ---- 小工具 --------------------------------------------------------------
+(define elist (lambda () (cdr '(0))))
+(define L3 (lambda (a b c) (cons a (cons b (cons c (cdr '(0)))))))   ; 本解释器没有 list
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define clamp (lambda (v a b) (if (< v a) a (if (> v b) b v))))
+(define den (lambda (v) v))        ; 只为可读：这个解释器没有 Math.max/min
+
+;; 地形在某屏幕 x 处的地面 y（屏幕像素）；无地形返回 999
+(define ground_at
+  (lambda (px)
+    (define g (lv_ground)) (define i 0) (define n (length g))
+    (define x1 0) (define y1 0) (define x2 0) (define y2 0) (define r 999)
+    (set! i 0)
+    (while (< i (- n 1)) {
+      (set! x1 (get_item (get_item g i) 0)) (set! y1 (get_item (get_item g i) 1))
+      (set! x2 (get_item (get_item g (+ i 1)) 0)) (set! y2 (get_item (get_item g (+ i 1)) 1))
+      (if (and (>= px x1) (<= px x2))
+          (if (< (- x2 x1) 1)
+              (set! r y1)
+              (set! r (+ y1 (* (- y2 y1) (/ (- px x1) (- x2 x1))))))
+          #f)
+      (set! i (+ i 1)) })
+    r))
+
+;; ---- 设计边：增删/复制/造价 ----------------------------------------------
+(define copy_edges
+  (lambda (src)
+    (define r (elist)) (define i 0) (define e 0)
+    (set! i 0)
+    (while (< i (length src)) {
+      (set! e (get_item src i))
+      (push r (cons (get_item e 0) (cons (get_item e 1) (cons (get_item e 2)
+              (cons (get_item e 3) (cons (get_item e 4) (elist)))))))
+      (set! i (+ i 1)) })
+    r))
+
+(define edge_len (lambda (e)
+  (define dx (- (get_item e 2) (get_item e 0)))
+  (define dy (- (get_item e 3) (get_item e 1)))
+  (/ (Math.sqrt (+ (* dx dx) (* dy dy))) (+ 0.0 PPM))))
+
+(define unit_cost
+  (lambda (k) (cond ((== k 0) 1.0) ((== k 1) 3.0) ((== k 2) 2.0) (else 2.0))))
+
+(define cost_of
+  (lambda (es)
+    (define i 0) (define s 0.0) (define e 0)
+    (set! i 0)
+    (while (< i (length es)) {
+      (set! e (get_item es i))
+      (set! s (+ s (* (edge_len e) (unit_cost (get_item e 4)))))
+      (set! i (+ i 1)) })
+    (Math.round s)))
+
+(define push_undo
+  (lambda () (push UNDO (copy_edges EDGES))
+    (while (> (length UNDO) 40) (pop UNDO))))
+
+;; 吸附（半径刻意不大：节点 8px、材料本体 6px —— 一个格子是 16px）：
+;;   ① 离已有节点/锚点 ≤8px → 直接吸到该节点；
+;;   ② 离某根材料 ≤6px → 吸到"这根材料上最近的格点"（于是可以沿着已铺的路面接梁）；
+;;   ③ 否则落到最近的 16px 格点。
+(define sX 0) (define sY 0)
+(define snap
+  (lambda (mx my)
+    (define gx 0) (define gy 0) (define gsurf 0)
+    (define best 1.0e9) (define bx 0) (define by 0) (define i 0) (define e 0)
+    (define dx 0) (define dy 0) (define d 0.0) (define ax 0) (define ay 0)
+    (define ex 0) (define ey 0) (define t 0.0) (define cxp 0.0) (define cyp 0.0)
+    (define px2 0) (define py2 0)
+    ;; ① 节点
+    (set! i 0)
+    (while (< i (length (lv_anchors))) {
+      (set! e (get_item (lv_anchors) i))
+      (set! dx (- mx (get_item e 0))) (set! dy (- my (get_item e 1)))
+      (set! d (+ (* dx dx) (* dy dy)))
+      (if (and (< d 64.0) (< d best))
+          { (set! best d) (set! bx (get_item e 0)) (set! by (get_item e 1)) }
+          #f)
+      (set! i (+ i 1)) })
+    (set! i 0)
+    (while (< i (length EDGES)) {
+      (set! e (get_item EDGES i))
+      (set! dx (- mx (get_item e 0))) (set! dy (- my (get_item e 1)))
+      (set! d (+ (* dx dx) (* dy dy)))
+      (if (and (< d 64.0) (< d best))
+          { (set! best d) (set! bx (get_item e 0)) (set! by (get_item e 1)) }
+          #f)
+      (set! dx (- mx (get_item e 2))) (set! dy (- my (get_item e 3)))
+      (set! d (+ (* dx dx) (* dy dy)))
+      (if (and (< d 64.0) (< d best))
+          { (set! best d) (set! bx (get_item e 2)) (set! by (get_item e 3)) }
+          #f)
+      (set! i (+ i 1)) })
+    (if (< best 64.0)
+        { (set! sX bx) (set! sY by) }
+        {
+          ;; ② 材料本体
+          (set! best 36.0)
+          (set! i 0)
+          (while (< i (length EDGES)) {
+            (set! e (get_item EDGES i))
+            (set! ax (get_item e 0)) (set! ay (get_item e 1))
+            (set! ex (- (get_item e 2) ax)) (set! ey (- (get_item e 3) ay))
+            (set! t (/ (+ (* (- mx ax) ex) (* (- my ay) ey))
+                       (+ (+ (* ex ex) (* ey ey)) 0.001)))
+            (set! t (clamp t 0.0 1.0))
+            (set! cxp (+ ax (* ex t))) (set! cyp (+ ay (* ey t)))
+            (set! dx (- mx cxp)) (set! dy (- my cyp))
+            (set! d (+ (* dx dx) (* dy dy)))
+            (if (< d best) { (set! best d) (set! bx (Math.round cxp)) (set! by (Math.round cyp)) } #f)
+            (set! i (+ i 1)) })
+          (if (< best 36.0)
+              {
+                ;; 取"这根材料上"最近的格点
+                (set! gx (* PPM (Math.round (/ (+ 0.0 bx) PPM))))
+                (set! gy (* PPM (Math.round (/ (+ 0.0 by) PPM))))
+                (set! sX gx) (set! sY gy)
+              }
+              {
+                ;; ③ 最近的格点
+                (set! gx (* PPM (Math.round (/ mx PPM))))
+                (set! gy (* PPM (Math.round (/ my PPM))))
+                (set! sX gx) (set! sY gy)
+              })
+        })
+    (set! sX (clamp sX PPM (- W PPM)))
+    (set! sY (clamp sY (+ HUD_H 2) (- TOOL_Y PPM)))
+    (set! gsurf (ground_at sX))
+    (if (> sY gsurf) (set! sY gsurf) #f)
+    1))
+
+;; 落一条边：合法性（长度/地形/预算/重复/条数）
+(define try_add
+  (lambda (ax ay bx by k)
+    (define dx (- bx ax)) (define dy (- by ay))
+    (define d (Math.sqrt (+ (* dx dx) (* dy dy))))
+    (define bi 0) (define bj 0) (define ci -9) (define cj -9)
+    (define bestcos -2.0) (define blen 0.0) (define cl 0.0) (define cs 0.0)
+    (define lim 0.0)
+    (define i 0) (define e 0) (define ok 1) (define add 0.0) (define l 0.0)
+    (set! msg "") (set! msg_t 0)
+    ;; 木/钢单根上限 2 m：拖动超长时**不取消**，直接沿拖动方向放到满长（最近的合法格点）
+    (if (and (or (== k 0) (== k 1)) (> d 33.0))
+        {
+          (set! lim (* 2.0 PPM))
+          (set! bi -2)
+          (while (<= bi 2) {
+            (set! bj -2)
+            (while (<= bj 2) {
+              (set! cl (Math.sqrt (+ (* (* bi PPM) (* bi PPM)) (* (* bj PPM) (* bj PPM)))))
+              (if (and (> cl 23.0) (<= cl (+ lim 0.6)))
+                  {
+                    (set! cs (/ (+ (* (* bi PPM) dx) (* (* bj PPM) dy)) (den (max2 0.001 (* cl d)))))
+                    (if (or (> cs bestcos) (and (== cs bestcos) (< (Math.abs (- cl lim)) (Math.abs (- blen lim)))))
+                        { (set! bestcos cs) (set! blen cl) (set! ci bi) (set! cj bj) }
+                        #f)
+                  }
+                  #f)
+              (set! bj (+ bj 1)) })
+            (set! bi (+ bi 1)) })
+          (if (> ci -9)
+              {
+                (set! bx (+ ax (* ci PPM)))
+                (set! by (+ ay (* cj PPM)))
+                (set! d blen)
+                (set! dx (- bx ax)) (set! dy (- by ay))
+              }
+              #f)
+        }
+        #f)
+    (if (< d 1.0) { (set! ok 0) (set! msg "太短了") } #f)
+    (if (> l 2.05)
+        (if (or (== k 0) (== k 1)) { (set! ok 0) (set! msg "木/钢单根最长 2 m") } #f)
+        #f)
+    ;; 端点不得钻进地形（贴着地面是合法的：桥台就在地表上）
+    (if (> ay (ground_at ax)) { (set! ok 0) (set! msg "不能插进地面") } #f)
+    (if (> by (ground_at bx)) { (set! ok 0) (set! msg "不能插进地面") } #f)
+    ;; 中点也不能深钻地形（留 3px 容差：下垂的索略微入土不算错）
+    (if (> (/ (+ ay by) 2.0) (+ 3.0 (ground_at (/ (+ ax bx) 2.0)))) (set! ok 0) #f)
+    ;; 重复边
+    (set! i 0)
+    (while (< i (length EDGES)) {
+      (set! e (get_item EDGES i))
+      (if (and (== (get_item e 0) ax) (== (get_item e 1) ay)
+               (and (== (get_item e 2) bx) (== (get_item e 3) by)))
+          { (set! ok 0) (set! msg "这里已经有梁了") } #f)
+      (if (and (== (get_item e 2) ax) (== (get_item e 3) ay)
+               (and (== (get_item e 0) bx) (== (get_item e 1) by)))
+          (set! ok 0) #f)
+      (set! i (+ i 1)) })
+    (if (> (length EDGES) 159) { (set! ok 0) (set! msg "材料太多了") } #f)
+    (set! add (* l (unit_cost k)))
+    (set! l (edge_len (cons ax (cons ay (cons bx (cons by (cons k (elist))))))))
+    (if (== ok 1) (set! msg_t 0) (set! msg_t 1600))
+    (if (== ok 1)
+        {
+          (push_undo)
+          (push EDGES (cons ax (cons ay (cons bx (cons by (cons k (elist)))))))
+          (set! dirty 1)
+          (display "[bridge] add ") (display ax) (display ",") (display ay)
+          (display " -> ") (display bx) (display ",") (display by)
+          (display " k=") (display k) (newline)
+        }
+        #f)
+    ok))
+
+;; 删掉离 (mx,my) 最近的边（≤8px）
+(define try_del
+  (lambda (mx my)
+    (define i 0) (define e 0) (define best -1) (define bd 81.0)
+    (define ax 0) (define ay 0) (define bx 0) (define by 0)
+    (define dx 0) (define dy 0) (define t 0.0) (define cx 0.0) (define cy 0.0)
+    (define d 0.0)
+    (set! i 0)
+    (while (< i (length EDGES)) {
+      (set! e (get_item EDGES i))
+      (set! ax (get_item e 0)) (set! ay (get_item e 1))
+      (set! bx (get_item e 2)) (set! by (get_item e 3))
+      (set! dx (- bx ax)) (set! dy (- by ay))
+      (set! t (/ (+ (* (- mx ax) dx) (* (- my ay) dy))
+                 (+ (+ (* dx dx) (* dy dy)) 0.001)))
+      (set! t (clamp t 0.0 1.0))
+      (set! cx (+ ax (* dx t))) (set! cy (+ ay (* dy t)))
+      (set! d (+ (* (- mx cx) (- mx cx)) (* (- my cy) (- my cy))))
+      (if (< d bd) { (set! bd d) (set! best i) } #f)
+      (set! i (+ i 1)) })
+    (if (> best -1)
+        {
+          (push_undo)
+          ;; 原位删除：把后面的元素前移后 pop
+          (set! i best)
+          (while (< i (- (length EDGES) 1)) {
+            (set_item! EDGES i (get_item EDGES (+ i 1)))
+            (set! i (+ i 1)) })
+          (pop EDGES)
+          (set! dirty 1)
+          1
+        }
+        0)))
+
+;; ---- 按钮 ----------------------------------------------------------------
+(define BT (cdr '(0)))
+(define bt_label '("路面" "木" "钢" "索" "橡皮" "撤销" "清空" "测试"))
+(define bt_mat   '(2 0 1 3 -1 -2 -3 -4))
+(define i 0)
+(while (< i 8) {
+  (define b (BTN.make (get_item bt_label i) (+ 3 (* i 39)) (+ TOOL_Y 2) 36 18))
+  (BTN.set_bg b 38 46 60)
+  (BTN.set_active_bg b 96 150 210)
+  (BTN.set_radius b 4)
+  (BTN.set_text_color b 226 232 240)
+  (push BT b)
+  (set! i (+ i 1)) })
+
+;; 测试态的按钮（复用最后两枚：idx 6 = 停止/建造，idx 7 = 重试）
+(define set_label_all
+  (lambda ()
+    (BTN.set_label (get_item BT 6) "清空")
+    (BTN.set_label (get_item BT 7) "测试")))
+
+;; ---- 关卡装载 ------------------------------------------------------------
+(define load_level
+  (lambda (n)
+    (set! lvl (clamp n 0 2))
+    (set! EDGES (elist))
+    (set! UNDO (elist))
+    (set! mode MODE_BUILD)
+    (set! drag 0)
+    (set! ghost 0)
+    (set! eraser 0)
+    (set! mat 2)
+    (set! dirty 1)
+    (set! hud_cost -1)
+    (set_label_all)
+    (display "[bridge] load ") (display (lv_name))
+    (newline)))
+
+;; ---- 测试 ----------------------------------------------------------------
+(define rmax 0.0)
+(define rtime 0)
+(define stuck_ms 0)
+(define lastx 0.0)
+
+(define start_test
+  (lambda ()
+    (BR.build EDGES (lv_anchors) (lv_ground) (lv_tx) (lv_ty))
+    (set! mode MODE_TEST)
+    (set! result 0)
+    (set! test_ms 0)
+    (set! stuck_ms 0)
+    (set! lastx (BR.truck_px))
+    (set! acc 0)
+    (set! rtime 0)
+    (set! rmax 0.0)
+    (set! dirty 1)
+    (display "[bridge] test lvl=") (display (+ lvl 1))
+    (display " edges=") (display (length EDGES))
+    (display " beams=") (display (length BR.MA))
+    (display " cost=") (display (cost_of EDGES)) (newline)))
+
+;; 复盘面板的「建造」：保留当前设计回建造模式（不重新开始关卡）
+(define to_build
+  (lambda ()
+    (set! mode MODE_BUILD)
+    (set! dirty 1)
+    (set! hud_cost -1)
+    #undefined))
+
+(define snapshot_result
+  (lambda ()
+    (define i 0) (define n (length BR.MU))
+    (set! rutil (elist)) (set! rbrk (elist))
+    (set! i 0)
+    (while (< i n) {
+      (push rutil (get_item BR.MU i))
+      (push rbrk (get_item BR.MBRK i))
+      (set! i (+ i 1)) })
+    (set! rmax (max2 rmax (sanitize (BR.max_util))))))
+
+(define finish
+  (lambda (code)
+    (set! result code)
+    (set! mode MODE_RESULT)
+    (snapshot_result)
+    (set! dirty 1)
+    (display "[bridge] result=")
+    (display (cond ((== code 1) "PASS") ((== code 2) "FALL")
+                   ((== code 3) "STUCK") (else "STOP")))
+    (display " lvl=") (display (+ lvl 1))
+    (display " t=") (display (/ rtime 1000.0))
+    (display " umax=") (display (Math.to_fixed rmax 2))
+
+    (display " brk=") (display (BR.broken_count))
+    (display " amax=") (display (Math.to_fixed BR.AMAX 3))
+    (display " cost=") (display (cost_of EDGES))
+    (newline)))
+
+;; ---- 输入 ----------------------------------------------------------------
+(define handle_tools
+  (lambda ()
+    (define i 0) (define b 0) (define hit 0)
+    (set! i 0)
+    (while (< i 8) {
+      (set! b (get_item BT i))
+      (set! hit (if (BTN.track b) 1 0))
+      (if (== hit 1)
+          (cond ((== i 7) (start_test))
+                ((== i 6) { (push_undo) (set! EDGES (elist)) (set! dirty 1) })
+                ((== i 5) (if (> (length UNDO) 0)
+                              { (set! EDGES (get_item UNDO (- (length UNDO) 1))) (pop UNDO) (set! dirty 1) }
+                              #f))
+                ((== i 4) { (set! eraser (if (== eraser 1) 0 1)) (set! dirty 1) })
+                (else { (set! mat (get_item bt_mat i)) (set! eraser 0) (set! dirty 1) }))
+          #f)
+      (set! i (+ i 1)) })))
+
+(define handle_canvas
+  (lambda ()
+    (define mx 0) (define my 0)
+    (if (Touch.take_press)
+        {
+          (set! mx (Touch.x)) (set! my (Touch.y))
+          (if (and (> my VIEW_Y0) (< my VIEW_Y1))
+              (if (== eraser 1)
+                  (try_del mx my)
+                  {
+                    (set! drag 1)
+                    (snap mx my)
+                    (set! sx0 sX) (set! sy0 sY)
+                    (set! gx1 sX) (set! gy1 sY)
+                    (set! ghost 1)
+                    (set! dirty 1)
+                  })
+              #f)
+        }
+        #f)
+    (if (== drag 1)
+        (if (Touch.is_pressed)
+            {
+              (set! mx (Touch.x)) (set! my (Touch.y))
+              (snap mx my)
+              (if (or (not (== sX gx1)) (not (== sY gy1)))
+                  { (set! gx1 sX) (set! gy1 sY) (set! dirty 1) }
+                  #f)
+            }
+            {
+              (Touch.take_release)
+              (set! drag 0)
+              (set! ghost 0)
+              (try_add sx0 sy0 gx1 gy1 mat)
+              (set! dirty 1)
+            })
+        #f)))
+
+;; ---- 绘制：地形 ----------------------------------------------------------
+(define draw_sky
+  (lambda ()
+    (Gfx.fill_rect 0 0 W H 20 28 42)
+    (Gfx.fill_rect 0 0 W 70 34 50 74)
+    (Gfx.fill_rect 0 70 W 62 50 74 104)
+    (Gfx.fill_rect 0 132 W (- VIEW_Y1 132) 26 34 48)))
+
+(define draw_ground
+  (lambda ()
+    (define x 0) (define gy 0)
+    (set! x 0)
+    (while (< x W) {
+      (set! gy (ground_at (+ x 5)))
+      (if (< gy 900)
+          (if (> gy VIEW_Y1) (set! gy VIEW_Y1) #f)
+          (set! gy VIEW_Y1))
+      (Gfx.fill_rect x gy 10 (- VIEW_Y1 gy) 74 64 52)
+      (if (< gy VIEW_Y1)
+          (Gfx.fill_rect x gy 10 2 108 94 74)
+          #f)
+      (set! x (+ x 10)) })))
+
+;; ---- 绘制：单元与节点 ----------------------------------------------------
+(define util_color
+  (lambda (u)
+    (cond ((< u 0.25) (L3 70 150 235))
+          ((< u 0.50) (L3 70 205 140))
+          ((< u 0.75) (L3 235 215 70))
+          ((< u 0.95) (L3 245 140 50))
+          (else (L3 230 60 60)))))
+
+(define sign_color
+  (lambda (k)
+    (define f (get_item BR.MF k)) (define u (get_item BR.MU k))
+    (define t 0.0)
+    (if (== (get_item BR.MROP k) 1)
+        (if (< f 1.0) (L3 110 110 118) (L3 235 120 90))
+        (if (> f 0.0)
+            { (set! t (clamp (/ f (max2 1.0 (get_item BR.MPY k))) 0.0 1.0))
+              (L3 235 (Math.round (- 210 (* 110 t))) (Math.round (- 200 (* 150 t)))) }
+            { (set! t (clamp (/ (- 0.0 f) (max2 1.0 (get_item BR.MPCR k))) 0.0 1.0))
+              (L3 (Math.round (- 150 (* 90 t))) (Math.round (- 190 (* 60 t))) 240) }))))
+
+(define mat_color
+  (lambda (k) (cond ((== k 0) (L3 150 190 120))
+                    ((== k 1) (L3 150 190 230))
+                    ((== k 2) (L3 200 158 96))
+                    (else (L3 205 205 210)))))
+
+(define draw_member
+  (lambda (x1 y1 x2 y2 w r g b)
+    (if (and (== (Math.round x1) (Math.round x2)) (> (Math.abs (- y2 y1)) 1.0))
+        (Gfx.fill_rect (- x1 (/ w 2.0)) (min2 y1 y2) w (max2 1.0 (Math.abs (- y2 y1))) r g b)
+        (if (and (== (Math.round y1) (Math.round y2)) (> (Math.abs (- x2 x1)) 1.0))
+            (Gfx.fill_rect (min2 x1 x2) (- y1 (/ w 2.0)) (max2 1.0 (Math.abs (- x2 x1))) w r g b)
+            (Gfx.draw_line_aa_mode x1 y1 x2 y2 w r g b 1)))))
+
+(define draw_world_members
+  (lambda (rr gg bb)
+    (define k 0) (define n (length BR.MA)) (define ia 0) (define ib 0)
+    (define c (elist)) (define kind 0) (define u 0.0) (define brk 0)
+    (set! k 0)
+    (while (< k n) {
+      (set! kind (get_item BR.MKIND k))
+      (if (== kind 4)
+          #f
+          {
+            (set! ia (get_item BR.MA k)) (set! ib (get_item BR.MB k))
+            (set! brk (get_item BR.MBRK k))
+            (if (== brk 1)
+                (set! c (L3 96 96 104))
+                {
+                  (if (== view 0)
+                      (set! c (util_color (get_item BR.MU k)))
+                      (set! c (sign_color k)))
+                  (if (== rr 1)
+                      {
+                        (set! u (get_item rutil k))
+                        (set! c (util_color u))
+                      }
+                      #f)
+                })
+            (draw_member (BR.node_px ia) (BR.node_py ia)
+                         (BR.node_px ib) (BR.node_py ib)
+                         (cond ((== kind 2) 4.0) ((== kind 3) 1.6) (else 2.6))
+                         (get_item c 0) (get_item c 1) (get_item c 2))
+          })
+      (set! k (+ k 1)) })))
+
+(define draw_world_nodes
+  (lambda ()
+    (define i 0) (define n (length BR.NPX)) (define x 0.0) (define y 0.0)
+    (set! i 0)
+    (while (< i n) {
+      (if (== (get_item BR.NFIX i) 1)
+          (Gfx.fill_rect (- (BR.node_px i) 3) (- (BR.node_py i) 3) 6 6 230 230 240)
+          (if (and (> i (- n 4)) (> i (+ BR.TRUCK 0)))
+              #f
+              (Gfx.fill_rect (- (BR.node_px i) 1) (- (BR.node_py i) 1) 2 2 210 214 220)))
+      (set! i (+ i 1)) })))
+
+(define draw_truck
+  (lambda ()
+    (define rx (BR.node_px BR.TRUCK)) (define ry (BR.node_py BR.TRUCK))
+    (define fx (BR.node_px BR.TRUCKF)) (define fy (BR.node_py BR.TRUCKF))
+    (define cx (BR.node_px BR.TRUCKC)) (define cy (BR.node_py BR.TRUCKC))
+    (define ang (Math.atan2 (- fy ry) (- fx rx)))
+    (define bx 0.0) (define by 0.0)
+    ;; 车厢（沿轴距方向的旋转矩形近似：画成粗线）
+    (Gfx.draw_line_aa_mode rx ry fx fy 15 210 90 70 1)
+    (Gfx.draw_line_aa_mode cx cy (+ cx (* 6.0 (Math.cos ang))) (+ cy (* 6.0 (Math.sin ang))) 13 240 220 200 1)
+    (Gfx.fill_circle_aa rx ry 6.4 40 42 50 1)
+    (Gfx.fill_circle_aa fx fy 6.4 40 42 50 1)
+    (Gfx.fill_circle_aa rx ry 2.4 150 150 160 1)
+    (Gfx.fill_circle_aa fx fy 2.4 150 150 160 1)))
+
+;; ---- 绘制：建造模式 ------------------------------------------------------
+(define draw_design
+  (lambda ()
+    (define i 0) (define e 0) (define c (elist)) (define k 0)
+    (set! i 0)
+    (while (< i (length EDGES)) {
+      (set! e (get_item EDGES i))
+      (set! k (get_item e 4))
+      (set! c (mat_color k))
+      (draw_member (+ 0.0 (get_item e 0)) (+ 0.0 (get_item e 1))
+                   (+ 0.0 (get_item e 2)) (+ 0.0 (get_item e 3))
+                   (cond ((== k 2) 4.0) ((== k 3) 1.6) (else 2.6))
+                   (get_item c 0) (get_item c 1) (get_item c 2))
+      (Gfx.fill_rect (- (get_item e 0) 2) (- (get_item e 1) 2) 4 4 225 228 235)
+      (Gfx.fill_rect (- (get_item e 2) 2) (- (get_item e 3) 2) 4 4 225 228 235)
+      (set! i (+ i 1)) })
+    ;; 锚点
+    (set! i 0)
+    (while (< i (length (lv_anchors))) {
+      (set! e (get_item (lv_anchors) i))
+      (Gfx.fill_rect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 230 230 240)
+      (set! i (+ i 1)) })
+    ;; 终点线
+    (Gfx.fill_rect (lv_goal) VIEW_Y0 1 (- VIEW_Y1 VIEW_Y0) 90 200 120)
+    (Gfx.fill_rect (lv_goal) (- VIEW_Y1 26) 12 10 60 190 110)
+    ;; 幽灵
+    (if (== ghost 1)
+        (if (== eraser 0)
+            {
+              (set! c (mat_color mat))
+              (Gfx.draw_line_aa_mode (+ 0.0 sx0) (+ 0.0 sy0) (+ 0.0 gx1) (+ 0.0 gy1) 4.0
+                                     (get_item c 0) (get_item c 1) (get_item c 2) 1)
+              (Gfx.fill_circle_aa gx1 gy1 3.0 255 255 255 1)
+            }
+            #f)
+        #f)))
+
+;; ---- 绘制：HUD / 图例 ----------------------------------------------------
+(define str2
+  (lambda (a b) (String.concat a (String.atom_to_string b))))
+
+;; 利用率 → "37%"（NaN/inf 一律显示 "?"：wasm32 的 float32 在杆件断裂瞬间可能出现 inf-inf）
+(define sanitize (lambda (u) (if (nan? u) 0.0 (if (> (Math.abs u) 1000.0) 1000.0 u))))
+(define pct
+  (lambda (u)
+    (if (or (nan? u) (> (Math.abs u) 1000.0))
+        "?"
+        (String.concat (String.atom_to_string (Math.round (* 100.0 u))) "%"))))
+
+(define refresh_hud
+  (lambda ()
+    (define c (cost_of EDGES))
+    (if (not (== c hud_cost))
+        {
+          (set! hud_cost c)
+          (set! hud_str (str2 "用料 " c))
+        }
+        #f)))
+
+(define draw_hud
+  (lambda ()
+    (Gfx.fill_rect 0 0 W HUD_H 18 24 32)
+    (Gfx.draw_text (lv_name) 4 2 225 232 240)
+    (Gfx.draw_text (str2 "关卡 " (+ lvl 1)) 44 2 150 190 230)
+    (Gfx.draw_text hud_str 96 2 200 220 160)
+    (if (not (== mode MODE_BUILD))
+        (Gfx.draw_text stat_str 200 2 240 200 140)
+        #f)))
+
+(define draw_legend
+  (lambda ()
+    (define x (- W 66)) (define y (- TOOL_Y 11))
+    (Gfx.fill_rect (- x 44) (- y 3) 108 12 18 24 32)
+    (Gfx.draw_text (if (== view 0) "利用率" "受力") (- x 42) (- y 3) 200 210 220)
+    (Gfx.fill_rect x y 11 6 70 150 235)
+    (Gfx.fill_rect (+ x 11) y 11 6 70 205 140)
+    (Gfx.fill_rect (+ x 22) y 11 6 235 215 70)
+    (Gfx.fill_rect (+ x 33) y 11 6 245 140 50)
+    (Gfx.fill_rect (+ x 44) y 11 6 230 60 60)))
+
+;; ---- 绘制：结果面板 ------------------------------------------------------
+(define draw_result
+  (lambda ()
+    (define x 40) (define y 76) (define w 240) (define h 84)
+    (Gfx.rounded_rect x y w h 8 8 8 8 20 26 36 0)
+    (Gfx.draw_rect x y w h 92 110 140)
+    (Gfx.draw_text (cond ((== result 1) "通关！卡车开过去了")
+                         ((== result 2) "失败：卡车掉下去了")
+                         ((== result 3) "失败：卡车卡住了")
+                         (else "已停止测试"))
+                  (+ x 12) (+ y 10)
+                  (if (== result 1) 120 230) (if (== result 1) 230 120) 120)
+    (Gfx.draw_text (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 28) 220 220 228)
+    (Gfx.draw_text (str2 "成本 " (cost_of EDGES)) (+ x 12) (+ y 44) 200 210 220)
+    (Gfx.draw_text (str2 (str2 "断裂 " (BR.broken_count)) " 根") (+ x 120) (+ y 44) 200 210 220)
+    (Gfx.draw_text (if (== result 1) "点「下一关」继续" "点「重试」再来一次")
+                  (+ x 12) (+ y 64) 150 180 210)))
+
+;; ---- 工具栏绘制 ----------------------------------------------------------
+(define draw_toolbar
+  (lambda ()
+    (define i 0) (define b 0)
+    (Gfx.fill_rect 0 TOOL_Y W (- H TOOL_Y) 18 24 32)
+    (if (== mode MODE_BUILD)
+        {
+          (set! i 0)
+          (while (< i 8) {
+            (set! b (get_item BT i))
+            (BTN.set_rect b (+ 3 (* i 39)) (+ TOOL_Y 2) 36 18)
+            (BTN.set_label b (get_item bt_label i))
+            (if (== i 0) (BTN.draw_state b (== mat 2))
+                (if (== i 1) (BTN.draw_state b (and (== mat 0) (== eraser 0)))
+                    (if (== i 2) (BTN.draw_state b (and (== mat 1) (== eraser 0)))
+                        (if (== i 3) (BTN.draw_state b (and (== mat 3) (== eraser 0)))
+                            (if (== i 4) (BTN.draw_state b (== eraser 1))
+                                (BTN.draw_state b (BTN.armed b)))))))
+            (set! i (+ i 1)) })
+        }
+        {
+          (if (== mode MODE_TEST)
+              {
+                (BTN.set_label (get_item BT 6) "停止")
+                (BTN.set_rect (get_item BT 6) 255 (+ TOOL_Y 2) 62 18)
+                (BTN.draw (get_item BT 6))
+              }
+              {
+                (BTN.set_label (get_item BT 6) "建造")
+                (BTN.set_rect (get_item BT 6) 198 (+ TOOL_Y 2) 56 18)
+                (BTN.draw (get_item BT 6))
+                (BTN.set_label (get_item BT 7) "重试")
+                (BTN.set_rect (get_item BT 7) 258 (+ TOOL_Y 2) 56 18)
+                (BTN.draw (get_item BT 7))
+                (if (== result 1)
+                    {
+                      (BTN.set_label (get_item BT 5) "下一关")
+                      (BTN.set_rect (get_item BT 5) 138 (+ TOOL_Y 2) 56 18)
+                      (BTN.draw (get_item BT 5))
+                    }
+                    #f)
+              })
+        })))
+
+;; ---- 主绘制 --------------------------------------------------------------
+(define render
+  (lambda ()
+    (draw_sky)
+    (draw_ground)
+    (if (== mode MODE_BUILD)
+        (draw_design)
+        {
+          (if (== mode MODE_RESULT)
+              {
+                (draw_world_members 1 1 1)
+                (draw_world_nodes)
+                (draw_truck)
+                (draw_result)
+              }
+              {
+                (draw_world_members 0 0 0)
+                (draw_world_nodes)
+                (draw_truck)
+              })
+        })
+    (if (not (== mode MODE_BUILD))
+        (draw_legend)
+        (if (> msg_t 0)
+            (Gfx.draw_text msg 6 (- TOOL_Y 14) 240 170 120)
+            (if (== (length EDGES) 0)
+                (Gfx.draw_text "拖动建桥：从桥台拖到对岸" 6 (- TOOL_Y 14) 170 190 210)
+                #f)))
+    (draw_hud)
+    (draw_toolbar)
+    (EX.draw_button)
+    (Gfx.refresh)))
+
+;; ---- 每拍 ----------------------------------------------------------------
+(define now_ms 0)
+(define dt 0)
+(define nsub 0)
+
+(define tick
+  (lambda ()
+    (EX.check)
+    (set! now_ms (System.timestamp))
+    (set! dt (- now_ms last_ms))
+    (set! last_ms now_ms)
+    (if (< dt 0) (set! dt 0))
+    (if (> dt RESYNC_MS) (set! dt RESYNC_MS))
+
+    (if (== mode MODE_BUILD)
+        {
+          (handle_tools)
+          (handle_canvas)
+          (if (> msg_t 0) (set! msg_t (- msg_t dt)) #f)
+          (refresh_hud)
+          (if (== dirty 1) { (set! dirty 0) (render) } #f)
+        }
+        {
+          ;; 测试/复盘：工具按钮仍然响应（停止 / 建造 / 重试 / 下一关）
+          (set! tap6 (if (BTN.track (get_item BT 6)) 1 0))
+          (set! tap7 (if (BTN.track (get_item BT 7)) 1 0))
+          (set! tap5 (if (BTN.track (get_item BT 5)) 1 0))
+          (if (== tap6 1)
+              (if (== mode MODE_RESULT) (to_build) (finish 4))
+              #f)
+          (if (== tap7 1)
+              (if (== mode MODE_RESULT) (start_test) #f)
+              #f)
+          (if (== tap5 1)
+              (if (and (== mode MODE_RESULT) (== result 1))
+                  (load_level (+ lvl 1))
+                  #f)
+              #f)
+          ;; 点图例 → 切换热力图视图（利用率 / 受力符号）
+          (if (Touch.take_press)
+              (if (and (> (Touch.x) (- W 110)) (> (Touch.y) (- TOOL_Y 16)))
+                  (set! view (if (== view 0) 1 0))
+                  #f)
+              #f)
+          ;; 物理推进（按墙钟，固定子步）
+          (if (== mode MODE_TEST)
+              {
+                (set! acc (+ acc dt))
+                (set! nsub (Math.floor (/ acc STEP_MS)))
+                (if (> nsub STEP_MAX) (set! nsub STEP_MAX) #f)
+                (if (> nsub 0) (set! acc (- acc (* nsub STEP_MS))) #f)
+                (if (> nsub 0)
+                    {
+                      (BR.step nsub)
+                      (set! test_ms (+ test_ms (* nsub STEP_MS)))
+                      (set! rtime test_ms)
+                      (set! rmax (max2 rmax (sanitize (BR.max_util))))
+                      ;; 卡住判定：4 s 内前进 < 6 px
+                      (if (> (- (BR.truck_px) lastx) 6.0)
+                          { (set! lastx (BR.truck_px)) (set! stuck_ms 0) }
+                          (set! stuck_ms (+ stuck_ms (* nsub STEP_MS))))
+                      (if (>= stuck_ms 4000) (finish 3) #f)
+                      (if (> (BR.truck_py) (+ VIEW_Y1 6)) (finish 2) #f)
+                      (if (> (BR.node_px BR.TRUCKF) (lv_goal))
+                          (if (< (BR.truck_py) (+ VIEW_Y1 2)) (finish 1) #f)
+                          #f)
+                      (if (>= test_ms 45000) (finish 4) #f)
+                    }
+                    #f)
+                (set! stat_u rmax)
+                (set! stat_str (str2 "峰值 " (pct rmax)))
+                (render)
+              }
+              { (if (== dirty 1) { (set! dirty 0) (render) } #f) })
+        })))
+
+;; ---- 启动 ----------------------------------------------------------------
+(load_level 0)
+(set! last_ms (System.timestamp))
+(tick)
+(set! _timer (System.set_interval TICK_MS (lambda () (tick))))
+(EX.install_with render)
