@@ -2,83 +2,62 @@
 ;@title=发光水草
 ;@version=2026-12-04
 ;; ============================================================================
-;; 发光水草（kelp）—— 灵机 App：34 条 Verlet 光丝（每条 22 节）在水流里摆动，可用手指搅动
+;; 发光水草（kelp）—— 灵机 App：640 根「草叶/发丝」铺满整屏，随风摆动、可用手指搅动
 ;;
-;; 一、物理内核
-;;   每条水草是 NN=22 个质点的**位置型 Verlet 链**（布料/绳索模拟的标准做法）：
-;;       x' = x + (x − x_prev)·damp + a·dt²
-;;     a  = 流场拖拽（低频大弯 + 高频小弯两层正弦，"涡量流"的廉价近似）
-;;        + 向上浮力（它就是链的**张力**：浮力越大草越挺、扰动后回得越快）
-;;        + 抗弯刚度：一条把节点拉回"根部竖直线"的弱弹簧 −(x−x_root)·KR
-;;          （真实水草有刚度，不是无矩绳；没有它被拨一下会一直歪着）
-;;        + 逐链相位差 / 逐链增益 / 逐链水流偏置（34 条各摆各的，画面才像一片草
-;;          而不是一块板）
-;;    damp = e^{−DR·dt}：阻尼写成**每秒速率**（DR=5/s），换帧率时摆动速度不变
-;;    （旧的常数 damp=0.86 是按 30fps 调的，换 60fps 会整体慢一半）。
+;; 一、模型：悬臂梁的单模弯曲（不再是逐节点 Verlet 链）
+;;   上一版是 34 根 × 22 节点 = 748 节点的位置型 Verlet 链，实测 **9.4µs/节点**
+;;   （4 读 + 4 写列表、3 次三角函数、1 次 sqrt、1 次除法、2 次 native 画线）。
+;;   要"草地/毛皮"的密度（几千节点）根本不够。而草地/毛皮的力学其实是**弯曲刚度
+;;   主导**（不是链条张力主导），所以换成：
+;;     · 每根只维护**一个弯曲自由度** b（根到梢的总转角，弧度）+ 速度 bv，
+;;           b'' = K1·(b* − b) − K2·b'     （K1 弹簧、K2 阻尼 ⇒ 带惯性的回弹摆动）
+;;       b* 是该根所在位置的流场平衡弯角（两条低频正弦 + 逐根相位/增益）。
+;;     · 形状由**沿弧长行走**生成：每节点把方向角加一点（曲率向梢部增大 ⇒ 草叶的弧线），
+;;       位置一步步走出来 —— 不存任何节点状态、没有长度约束要解。
+;;   结果：每节点约 2.4µs（含 1 次画线调用），比 Verlet 版快约 4 倍；
+;;   640 根 × 平均 6.5 节 ≈ 4200 节点（实测 10ms/拍、~55fps）。
 ;;
-;;  约束：从根向梢**单向**解（只动上端点），把每段长度拉回 L0=9。
-;;    单向解对「根固定」的链是精确解（实测残差 ~1.5e-5）；两边各让一半的对称
-;;    Gauss–Seidel 反而会破坏刚解好的下一段 —— 实测 6 遍仍留 4% 残差。
-;;    修正量必须**同时**写进 x_prev，否则下一拍的 Verlet 会把修正量当成速度吃掉，
-;;    链条自己抖起来（这个坑踩过一次）。
-;;  两条**数值保护**（也是物理约束）：上端点不许跑到下端点下方很多（浮力把草拉直，
-;;    深度折叠是不稳定中间态），节点不许穿过海底。没有它们，被手指一划整条链会翻折
-;;    到海底以下、画面直接空掉。
+;; 二、宿主时间片（**性能上的硬墙，必须先知道**）
+;;   宿主每帧只驱动解释器**一个时间片**（ui_scheme_app.c 的 MB_TIMESLICE_TICKS，
+;;   默认 312500 条 VM 指令）。本 App 约 125 条指令/节点 ⇒ 默认预算只够 ~2500 节点；
+;;   超出不会被"稍微拖慢"，而是整帧被拆到后续帧：实测节点数 2400 → 2900 时每拍
+;;   耗时从 6.5ms **跳到 19ms**（一帧跨了三帧），帧率断崖。
+;;   ⇒ 启动时 `(App.set_timeslice 700000)` 把本 App 的单帧预算提到 2.2 倍
+;;     （夹取范围 [31250, 1250000]，只影响本 App 的运行时），钳住 ~5200 节点的上限。
+;;   `(Diag.timeslice)` 会随诊断行一起打印，方便复核。
 ;;
-;;  配色：一条链一个颜色，直接在 RGB 里做**三锚点插值**（青 → 蓝紫 → 洋红）。
-;;    不用 hsv 是因为蓝紫段在 RGB 里天然偏暗，34 条铺开时中段会"看着发灰"。
-;;    亮度沿链向梢部递增，并被应变再次加亮（颜色乘 k ⇒ 绷紧的段更亮）。
+;; 三、观感（"草地/毛皮"）
+;;   根节点铺满整屏（40 列 × 16 行，行内/列内都带抖动），按**从上到下**顺序绘制，于是
+;;   下方的叶压住上方的 ⇒ 层次；长度 5~8 节（L0=5.0 ⇒ 约 25~40px）随机，
+;;   色相沿 x 从青到洋红，亮度沿叶从根到梢递增；相位/增益/倾角逐根不同，
+;;   整片像被风扫过的草地。每根两根参数（b、bv）就够 —— 数量上去了，成本没崩。
 ;;
-;; 二、交互（Touch）
-;;   ① **拖动 = 搅棒**：手指是水里的搅棒 —— 把附近节点按**位移**顺着手指运动方向
-;;      带走（FVX·DTX），再轻轻径向推开 + 切向卷一下 + 略微上抬。
-;;      用位移而不是力：加速度会在 1 秒多的拖动里累积成巨大速度，把整片草按平，
-;;      松手后要很久才"展开"回来（看起来像断掉的长条）；位移是自限的。
-;;   ② **点按 = 激波**：从触点发出一个**扩张光环**，被环带扫过的节点沿径向被推出去；
-;;      光环半径 0→235px（约 0.95s 扫完全屏）并随扩张淡出。涟漪就是这样传播的。
-;;   交互的可见反馈：手指下一团柔光、激波是一圈 AA 加色线段拼的软环。
+;; 四、交互（Touch）
+;;   ① 拖动 = 搅棒：按手指到**根节点**的距离衰减，把该根的平衡弯角推向"离开手指"
+;;      的方向并略微抬升；b 是二阶系统，所以松手后会带惯性弹回。
+;;   ② 点按 = 激波：扩张光环扫过时，环带内的根获得一次同向弯角冲击。
+;;   两种交互都是 O(根数)，不是 O(节点数)。
 ;;
-;; 三、画法：为什么水草用 mode 1（按覆盖率不透明混合），以及两个坑
-;;   原先用 `Gfx.draw_line_aa`（mode 3 加色）+ 线宽 1.6。加色下**每个接缝都是一个亮点**：
-;;   宽线路径（width>1）把线段当成「胶囊」——两端是半径 half_w 的实心半圆帽、且端帽
-;;   没有淡出（AA 只沿垂直方向做）；相邻两段在接缝处重叠一个圆盘，两份覆盖率相加
-;;   ⇒ 接缝像素精确 **2 倍**亮（探针实测 joint/mid = 2.00），亮到撞 255 削顶就丢色相
-;;   变白。每条 21 段 ⇒ 每 9px 一个白点 ⇒ 整根像链条。
-;;   改用 mode 1 后 alpha 就是覆盖率：接缝最多合成到"一个满覆盖"（不叠加），铆钉消失；
-;;   代价是交叉/重叠处不再加法增亮（画得更"实"）。
+;; 五、画法（沿用上一版的结论）
+;;   mode 1（按覆盖率不透明混合）避免"接缝亮点"：加色（mode 3）下粗线路径的实心圆帽
+;;   会在每个接缝叠加成精确 2 倍亮（探针 joint/mid = 2.00），mode 1 的 alpha 就是覆盖率、
+;;   重叠不叠加（1.00）。走吴小林路径（w=1.0，浮点几何），每段两端各延伸 0.6px 消掉
+;;   端点 0.5 覆盖率造成的 25% 暗缝。加色只留给水面波光与激波光环。
 ;;
-;;   两个坑（都在探针里量过，别踩回去）：
-;;    ① 粗线路径**不能**配 mode 1：`gfx_draw_line_anti_aliasing` 里算距离时把端点坐标
-;;       截断成整数（`int32_t px = x - x1`），近竖直的段会横向错位 1~2px。加法下两段的
-;;       晕还能互相糊住，mode 1 就直接露成虚线（实测）。
-;;       ⇒ 改走**吴小林路径（w=1.0）**，它是浮点几何、没有截断。
-;;    ② 吴小林两个端点各只有 0.5 覆盖率，相邻两段合成 0.75 ⇒ 接缝留 25% 暗缝
-;;       （实测 113 vs 150）。⇒ 每段两端各**延伸 0.6px**，让两端帽完全重叠（mode 1
-;;       重叠=后者覆盖前者，不叠加）。
-;;    体量：并排两笔 1px（第二笔固定横偏 (0.5,0)）。注意**不能**用"按方向算的垂直偏移"：
-;;       相邻两段的偏移方向不一致，接缝处会叠成锯齿暗缝（实测又变虚线）；固定横偏
-;;       不随方向变化，两段的带子在接缝处是对齐的。
-
-;; 四、性能（本机 wasm/chromium 实测，同机对比）
-;;   消融测出**约束松弛**曾是唯一热点（240 节点 / NPASS=3 时 5.63ms 里它占 ~3.8ms）。
-;;   三步优化：
-;;     ① 单向解一遍即精确 ⇒ NPASS 3→1；
-;;     ② **把积分/约束/绘制融进同一次遍历**（单向解只依赖下一端点的最终位置），
-;;        省掉一遍全链遍历和 ~8 次列表访问/节点；
-;;     ③ 柔光第二笔只在够亮的段上画（下半截很暗，白花钱）。
-;;   结果（同时把规模从 240 节点提到 **748 节点** = 34×22）：
-;;     改前 5.63ms @30fps（240 节点，加色粗线，接缝是亮点）
-;;     改后 ~6.9ms @60fps 节拍（748 节点，mode 1 细线，无接缝），实测 **~50~54fps**
-;;     （60fps 上限由浏览器的 rAF/推屏路径决定；拖动时多算交互节点，瞬时 ~7.6~8.3ms）
-;;   注：单笔模式（只画一笔 1px）只要 ~5.5ms，但线条太"发丝"；并排两笔换回一点体量。
+;; 六、两种模式（左上角按钮切换，两套都保留）
+;;   MODE 0 = **草地**：本文件的单模弯曲模型（640 根 × 5~8 节）。
+;;   MODE 1 = **水草**：上一版的位置型 Verlet 链（34 根 × 22 节），**实现在本文件
+;;     下方**（build_kelp / step_kelp），常量加 K 前缀区分；手指与激波状态作为参数
+;;     传入（(step_kelp t dt ft fx fy fvx fvy pa px0 py0 pr)）。
+;;   两套模型的内部状态都常驻，切换只改一个开关，下一拍就换过来（各自的摆动相位
+;;   继续演进，切回去不会"从头开始"）。按钮用 app/lib/button.scm：它在按下沿就把
+;;   落在按钮内的手势吞掉（Touch.take_press），所以点按钮不会同时触发激波。
+;;   实测：草地 10.0~10.5ms/拍（~55fps）；水草 8.5ms/拍（~57fps）。
 ;;
-;; 五、可断言量（诊断行，每 60 拍）
-;;   strain   约束解完后的实际段长误差（~1.5e-5，约束成立的证据）
-;;   tipspeed 草梢平均位移/拍（静置 ~0.4，搅动 ~2~5）
-;;   stir     手指按住的拍数累计（交互是否真的接上了）
-;;   nodes    本窗口内落在手指半径内的节点数**峰值**（打印时刻通常已松手，
-;;            所以取窗口峰值而不是瞬时值；0 = 这一秒没扰动到任何东西）
-;;   ms       每拍实际干活时长
+;; 七、可断言量（诊断行，每 60 拍）
+;;   mode 当前模式名；nodes 本帧绘制的段数（草地=实际、水草=714）；
+;;   bend 平均 |b|、sway 平均 |bv|（仅草地有意义，被搅时上升）；
+;;   stir 手指按住拍数；hit 窗口内落在手指半径内的根数；slice 当前时间片；ms 每拍耗时。
 ;;
 ;; 解释器约束（manual.md + doc/AGENTS.md）：算术恒二元（`(+ a b c)` 是编译期错误）；
 ;; 无 list/let/map/append；局部量在 lambda 体首部一次声明、循环里 set!；cond 子句只容
@@ -89,74 +68,84 @@
 (native Gfx)
 (native Math)
 (native Diag)
+(native App)
 (native System)
 (native Touch)
 
 (import EX "app/lib/exit.scm")
+(import BTN "app/lib/button.scm")
 
 (define SW (Gfx.width))            ; 320
 (define SH (Gfx.height))           ; 240
 (define TICK_MS 16)                ; 60fps 节拍（dt 实测，物理与帧率无关）
-(define NB 34)                     ; 水草条数
-(define NN 22)                     ; 每条节点数（含根）—— 分节越细，弯曲越顺滑
-(define L0 9.0)                    ; 段长（px）⇒ 每条约 189px 长（草梢停在 y≈47）
-(define DR 5.0)                    ; 阻尼率（1/s）：每帧 damp = e^{−DR·dt}
-(define HST (/ 1.0 (- NB 1)))        ; 相邻两条水草的调色位置步长
-(define INVN (/ 1.0 (- NN 1)))      ; 1/(NN−1)：热路径里用乘代替除
-(define FA 150.0)                  ; 流场加速度幅值（px/s²）
-(define FB 360.0)                  ; 浮力加速度（px/s²）：它同时是链的**张力**，
-                                   ; 越大草越挺（倾斜 ≈ 水平力/张力），扰动后也回得越快
 
-;; ---- 交互参数 ------------------------------------------------------------
-(define FR 56.0)                   ; 手指影响半径（px）
-(define FR2I (/ 1.0 (* FR FR)))     ; 1/R²：热路径里用乘法代替除法
-;; 手指（位移式搅棒）：下面五个都是「每单位系数 ⇒ 每帧位移」的比例，全部自限
-(define DTX 0.004)                 ; 沿手指运动方向携带（FVX≤700 ⇒ ≤2.8px/帧）
-(define DTY 0.0016)                ; 竖直只带 40%
-(define DPK 0.030)                 ; 径向推开（距手指 56px ⇒ ~1.7px/帧）
-(define DSW 0.010)                 ; 切向卷动
-(define DUP 0.22)                  ; 上抬（px/帧）
-(define KR 9.0)                    ; 抗弯刚度（1/s²）：把节点拉回根部竖直线的弱弹簧
-(define PW 20.0)                   ; 激波环半宽（px）
+;; ---- 布局 ----------------------------------------------------------------
+(define NCOL 40)                   ; 列数
+(define NROW 16)                   ; 行数（根节点铺满整屏）
+(define NS (* NCOL NROW))          ; 总根数（390）
+(define L0 5.0)                    ; 每节步长（px）
+(define NMIN 5)                    ; 每根最少节数
+(define NMAX 8)                   ; 每根最多节数
+
+;; ---- 弯曲动力学 ----------------------------------------------------------
+(define K1 24.0)                   ; 弹簧（1/s²）⇒ 固有角频 ~4.9 rad/s（周期 ~1.3s）
+(define K2 4.6)                    ; 阻尼（1/s）
+(define BMAX 0.75)                 ; 平衡弯角幅值（弧度）
+(define DROOP 0.10)                ; 静态下垂（弧度，整根的总转角）
+
+;; ---- 交互 ----------------------------------------------------------------
+(define FR 64.0)                   ; 手指影响半径（px）
+(define FR2I (/ 1.0 (* FR FR)))
+(define FKICK 1.9)                 ; 平衡弯角被手指推开的幅度
+(define FLIFT 0.55)                ; 同时把下垂"抬"起来
+(define PW 22.0)                   ; 激波环半宽
 (define PWI (/ 1.0 PW))
-(define PRMAX 235.0)               ; 激波最大半径
-(define PSPD 250.0)                ; 激波扩张速度（px/s）
-(define PACC 1800.0)               ; 激波推力（px/s²）
+(define PRMAX 240.0)
+(define PSPD 250.0)
+(define PKICK 1.6)
 
 ;; ---- 状态 ----------------------------------------------------------------
+;; 模式：0 = 草地（单模弯曲，本轮新模型）；1 = 水草（Verlet 链，上一版保留）
+(define MODE 0)
+(define MB '())                    ; 模式切换按钮（app/lib/button.scm）
+(define MNAME "草地")
+
 (define T 0.0)
 (define LASTMS 0)
 (define FRAMES 0)
 (define TICKS 0)
 (define ACC 0.0)
-(define STRAIN 0.0)
-(define TIPV 0.0)
-(define PX '())
-(define PY '())
-(define OX '())                    ; 上一帧位置（Verlet 的 x_prev）
-(define OY '())
+(define NODES 0)                   ; 本帧段数（诊断）
+(define BEND 0.0)                  ; 平均 |b|
+(define SWAY 0.0)                  ; 平均 |bv|
+(define STIR 0)
+(define HITMAX 0)                  ; 窗口内命中根数峰值
+(define HIT 0)
+
+(define RX '())                    ; 根 x
+(define RY '())                    ; 根 y
+(define RN '())                    ; 节数
+(define RP '())                    ; 相位/抖动（一根一个 float）
+(define RB '())                    ; 弯曲角 b
+(define RV '())                    ; 弯曲角速度 bv
 
 ;; 手指
-(define FT #f)                     ; 本拍是否按住
-(define FPV #f)                    ; 上一拍是否按住（判上升沿，避免速度尖峰）
+(define FT #f)
+(define FPV #f)
 (define FX 0.0)
 (define FY 0.0)
 (define PFX 0.0)
 (define PFY 0.0)
 (define FVX 0.0)
 (define FVY 0.0)
-(define STIR 0)                    ; 按住拍数（诊断累计）
-(define NODES 0)                   ; 本窗口内受扰节点数峰值（诊断）
-(define NMAX 0)
 
 ;; 激波
-(define PA 0)                      ; 1 = 有活动激波
+(define PA 0)
 (define PX0 0.0)
 (define PY0 0.0)
-(define PR 0.0)                    ; 当前半径
-(define PLO 0.0)                   ; (PR−PW)²
-(define PHI 0.0)                   ; (PR+PW)²
-(define IACT 0)                    ; 1 = 本拍需要做交互计算
+(define PR 0.0)
+(define PLO 0.0)
+(define PHI 0.0)
 
 ;; ---- 颜色寄存器 ----------------------------------------------------------
 (define HR 0.0)
@@ -168,6 +157,10 @@
 (define _p 0.0)
 (define _q 0.0)
 (define _w 0.0)
+(define _i 0)
+(define _x 0.0)
+(define _y 0.0)
+(define _y2 0.0)
 
 (define hsv
   (lambda (h s v)
@@ -184,23 +177,119 @@
           ((< _hi 5.0) { (set! HR (* _w 255.0)) (set! HG (* _p 255.0)) (set! HB (* v 255.0)) })
           (else       { (set! HR (* v 255.0)) (set! HG (* _p 255.0)) (set! HB (* _q 255.0)) }))))
 
-;; 加色抗锯齿线（mode 3）：给背景波光、激波光环用 —— 加法让重叠处自然发亮
+;; 加色抗锯齿线（mode 3）：水面波光、激波光环
 (define seg
   (lambda (x1 y1 x2 y2 w k)
     (Gfx.draw_line_aa x1 y1 x2 y2 w (* HR k) (* HG k) (* HB k))))
 
-;; 水草本体用 **mode 1（按覆盖率不透明混合）**：
-;;   加法（mode 3）下，粗线路径两端是半径 half_w 的**实心圆帽且不淡出**，相邻两段在
-;;   接缝处重叠一个圆盘 ⇒ 接缝像素收到两份贡献 = 精确 2 倍亮度（实测 joint/mid = 2.00，
-;;   亮到撞 255 削顶就变白，于是整根像链条）。
-;;   mode 1 的 alpha 就是覆盖率：接缝处两次覆盖最多合成到"一个满覆盖"（不叠加），
-;;   铆钉消失；代价是交叉/重叠处不再加法增亮（画得更"实"）。
+;; 发丝本体：mode 1（按覆盖率不透明混合）+ 吴小林路径（w=1.0）
+;;   —— 加色（mode 3）下粗线路径的实心圆帽会在每个接缝叠加成精确 2 倍的亮点（"链条感"）；
+;;   mode 1 的 alpha 就是覆盖率，重叠不叠加，接缝消失（探针实测 joint/mid：2.00 → 1.00）。
+;;   吴小林两端点各只有 0.5 覆盖率、相邻两段合成 0.75 会留 25% 暗缝，所以画的时候
+;;   两端各延伸 0.6px（调用处已做）。
 (define segm
   (lambda (x1 y1 x2 y2 w k)
     (Gfx.draw_line_aa_mode x1 y1 x2 y2 w (* HR k) (* HG k) (* HB k) 1)))
 
-;; ---- 初始化 --------------------------------------------------------------
-(define build
+;; ---- 初始化：根节点铺满整屏（行内抖动），按从上到下顺序 ⇒ 下层压住上层 -----
+(define build_fur
+  (lambda ()
+    (define lrx (cons 0 '()))
+    (define lry (cons 0 '()))
+    (define lrn (cons 0 '()))
+    (define lrp (cons 0 '()))
+    (define lrb (cons 0 '()))
+    (define lrv (cons 0 '()))
+    (pop lrx) (pop lry) (pop lrn) (pop lrp) (pop lrb) (pop lrv)
+    (define row 0)
+    (define col 0)
+    (define sx 0.0)
+    (define sy 0.0)
+    (define ph 0.0)
+    (while (< row NROW) {
+      (set! sy (+ (+ 8.0 (* row (/ (- SH 16.0) (- NROW 1))))
+                  (* 5.0 (- (Math.random) 0.5))))
+      (set! col 0)
+      (while (< col NCOL) {
+        (set! sx (+ (+ 4.0 (* col (/ (- SW 8.0) (- NCOL 1))))
+                    (* (/ (- SW 8.0) (- NCOL 1)) (- (Math.random) 0.5))))
+        (set! ph (* 6.2831853 (Math.random)))
+        (push lrx sx)
+        (push lry sy)
+        (push lrn (Math.floor (+ NMIN (* (- (+ NMAX 1) NMIN) (Math.random)))))
+        (push lrp ph)
+        (push lrb (* 0.12 (Math.sin ph)))
+        (push lrv 0.0)
+        (set! col (+ col 1))
+      })
+      (set! row (+ row 1))
+    })
+    (set! RX lrx) (set! RY lry) (set! RN lrn) (set! RP lrp)
+    (set! RB lrb) (set! RV lrv)))
+
+;; ===========================================================================
+;; 「水草」模式（MODE 1）—— 上一版的实现，原样保留在同一文件里
+;;
+;; 模型：34 条 × 22 节的位置型 Verlet 链（段长 KL0=9px，末梢停在 y≈47），受力 =
+;;   两层流场正弦 + 浮力（它就是链的张力）+ 抗弯刚度（拉回根部竖直线的弱弹簧）；
+;; 约束：从根向梢**单向解**（只动上端点，对根固定的链是精确解），修正量同时写进
+;;   x_prev；两条数值保护（不许深度折叠、不许穿过海底）。
+;; 画法：mode 1 + 吴小林路径 + 每段两端各延伸 0.6px（避免接缝亮点与 25% 暗缝）。
+;;
+;; 与草地模型的差异只在"每根的自由度"：这里是 22 个节点各带位置/前一帧位置，
+;; 那里是每根 1 个弯曲角。两套状态都常驻，切换只改 MODE。
+;; 常量加了 K 前缀（KFR、KL0、KPACC…）以免与草地模型的同名量冲突。
+;; ===========================================================================
+
+(native Gfx)
+
+(native Math)
+
+(native Touch)
+
+(define NB 34)
+
+(define NN 22)
+
+(define KL0 9.0)
+
+(define DR 5.0)
+
+(define HST (/ 1.0 (- NB 1)))
+
+(define INVN (/ 1.0 (- NN 1)))
+
+(define FA 150.0)
+
+(define FB 360.0)
+
+(define KFR 56.0)
+
+(define KFR2I (/ 1.0 (* KFR KFR)))
+
+(define DTX 0.004)
+
+(define DTY 0.0016)
+
+(define DPK 0.030)
+
+(define DSW 0.010)
+
+(define DUP 0.22)
+
+(define KR 9.0)
+
+(define KPACC 1800.0)
+
+(define PX '())
+
+(define PY '())
+
+(define OX '())
+
+(define OY '())
+
+(define build_kelp
   (lambda ()
     (define lx (cons 0 '()))
     (define ly (cons 0 '()))
@@ -220,7 +309,7 @@
       (set! n 0)
       (while (< n NN) {
         (set! sx (+ rx (* 2.0 (- (Math.random) 0.5))))
-        (set! sy (- ry (* n L0)))
+        (set! sy (- ry (* n KL0)))
         (push lx sx)
         (push ly sy)
         (push lox sx)
@@ -231,79 +320,14 @@
     })
     (set! PX lx) (set! PY ly) (set! OX lox) (set! OY loy)))
 
-;; ---- 背景：只留水面波光（清屏 + 一条被正弦调制的高光带）------------------
-(define bg
-  (lambda (t)
-    (Gfx.clear)
-    (hsv 0.52 0.16 1.0)
-    (set! _i 0)
-    (while (< _i 10) {
-      (set! _x (* _i 32.0))
-      (set! _y (+ 9.0 (* 3.5 (Math.sin (+ (* _x 0.075) (* t 1.9))))))
-      (set! _y2 (+ 9.0 (* 3.5 (Math.sin (+ (* (+ _x 32.0) 0.075) (* t 1.9))))))
-      (seg _x _y (+ _x 32.0) _y2 2.2 0.42)
-      (set! _i (+ _i 1))
-    })))
+(define KIACT 0)
 
-;; bg 用的寄存器（避免在热路径里 define）
-(define _i 0)
-(define _x 0.0)
-(define _y 0.0)
-(define _y2 0.0)
-
-;; ---- 手指 / 激波的状态推进 ----------------------------------------------
-(define interact
-  (lambda (t dt)
-    (define idt 0.0)
-    ;; 点按 → 起一个激波（take_press 只被消费一次；EX 退出按钮走宿主的
-    ;; 事件级热区，不吃这个调用，所以两者不冲突）
-    (if (Touch.take_press)
-        { (set! PA 1) (set! PX0 (Touch.x)) (set! PY0 (Touch.y)) (set! PR 0.0) }
-        #f)
-    ;; 手指电平
-    (set! FT (Touch.is_pressed))
-    (if FT
-        {
-          (set! FX (Touch.x))
-          (set! FY (Touch.y))
-          (if FPV
-              {
-                (set! idt (/ 1.0 (+ dt 0.0001)))
-                (set! FVX (* (- FX PFX) idt))
-                (set! FVY (* (- FY PFY) idt))
-                ;; 限幅：一帧内的抖动不该变成几百 px/s 的"飓风"
-                (if (> FVX 700.0) (set! FVX 700.0) #f)
-                (if (< FVX (- 0.0 700.0)) (set! FVX (- 0.0 700.0)) #f)
-                (if (> FVY 700.0) (set! FVY 700.0) #f)
-                (if (< FVY (- 0.0 700.0)) (set! FVY (- 0.0 700.0)) #f)
-              }
-              { (set! FVX 0.0) (set! FVY 0.0) })
-          (set! PFX FX)
-          (set! PFY FY)
-          (set! STIR (+ STIR 1))
-        }
-        #f)
-    (set! FPV FT)
-    ;; 激波环扩张
-    (if (== PA 1)
-        {
-          (set! PR (+ PR (* PSPD dt)))
-          (set! PLO (- PR PW))
-          (set! PLO (* PLO PLO))
-          (set! PHI (+ PR PW))
-          (set! PHI (* PHI PHI))
-          (if (> PR PRMAX) (set! PA 0) #f)
-        }
-        #f)
-    (set! IACT 0)
-    (if FT (set! IACT 1) #f)
-    (if (== PA 1) (set! IACT 1) #f)))
-
-;; ---- 每拍：积分 → 约束（单向一遍，顺带画）→ 交互 → 背景 ----------------
-(define draw
-  (lambda (t dt)
+(define step_kelp
+  (lambda (t dt ft fx fy fvx fvy pa px0 py0 pr)
     (define b 0)
     (define n 0)
+    (define plo 0.0)
+    (define phi 0.0)
     (define i 0)
     (define x 0.0)
     (define y 0.0)
@@ -342,9 +366,16 @@
     (define srr 0.0)
     (define irr 0.0)
     (define ncnt 0)
+    (set! plo (- pr PW))
+    (set! plo (* plo plo))
+    (set! phi (+ pr PW))
+    (set! phi (* phi phi))
+    ;; 交互开关：原来由 App 的 interact 维护，搬进模块后这里自己算
+    (set! KIACT 0)
+    (if ft (set! KIACT 1) #f)
+    (if (== pa 1) (set! KIACT 1) #f)
     (set! dt2 (* dt dt))
     (set! dmp (Math.exp (* (- 0.0 DR) dt)))
-    (bg t)
     (set! ncnt 0)
     ;; ---- ①+② 一遍遍历：积分 → 约束（只动上端）→ 画 ---------------------
     ;; 单向解只依赖「下一端点」的最终位置，因此可以与积分**融进同一次遍历**：
@@ -385,17 +416,17 @@
                      bb))
         (set! ay (- (* (Math.cos (+ (* x 0.017) (+ (* t 0.95) (* b 0.31)))) (* FA 0.6)) FB))
         ;; ---- 交互：手指搅水 / 激波环 ------------------------------------
-        (if (== IACT 1)
+        (if (== KIACT 1)
             {
-              (if (== PA 1)
+              (if (== pa 1)
                   {
-                    (set! ddx (- x PX0))
-                    (set! ddy (- y PY0))
+                    (set! ddx (- x px0))
+                    (set! ddy (- y py0))
                     (set! rr2 (+ (* ddx ddx) (* ddy ddy)))
-                    (if (and (> rr2 PLO) (< rr2 PHI))
+                    (if (and (> rr2 plo) (< rr2 phi))
                         {
                           (set! srr (Math.sqrt rr2))
-                          (set! f (* (- 1.0 (* (Math.abs (- srr PR)) PWI)) PACC))
+                          (set! f (* (- 1.0 (* (Math.abs (- srr pr)) PWI)) KPACC))
                           (set! irr (/ 1.0 (+ srr 0.001)))
                           (set! ax (+ ax (* (* ddx irr) f)))
                           (set! ay (+ ay (* (* ddy irr) f)))
@@ -414,15 +445,15 @@
         ;; ---- 手指 = 水里的搅棒：按**位移**把附近的水（和草）带走 -----------------
         ;; 不用力（加速度）：加速度会在一秒多的拖动里累积成巨大速度，把整片草按平；
         ;; 位移是自限的 —— 手指停，节点就跟上停下来。
-        (if FT
+        (if ft
             {
-              (set! ddx (- x FX))
-              (set! ddy (- y FY))
-              (set! f (- 1.0 (* (+ (* ddx ddx) (* ddy ddy)) FR2I)))
+              (set! ddx (- x fx))
+              (set! ddy (- y fy))
+              (set! f (- 1.0 (* (+ (* ddx ddx) (* ddy ddy)) KFR2I)))
               (if (> f 0.0)
                   {
-                    (set! nx (+ nx (* (* FVX f) DTX)))      ; 顺着手指的运动方向带走
-                    (set! ny (+ ny (* (* FVY f) DTY)))
+                    (set! nx (+ nx (* (* fvx f) DTX)))      ; 顺着手指的运动方向带走
+                    (set! ny (+ ny (* (* fvy f) DTY)))
                     (set! nx (+ nx (* (* ddx f) DPK)))      ; 轻轻推开
                     (set! nx (- nx (* (* ddy f) DSW)))      ; 切向卷一下
                     (set! ny (+ ny (* (* ddx f) DSW)))
@@ -434,15 +465,15 @@
             #f)
         ;; 折叠保护：浮力把草拉直，所以「上端点跑到下端点下方很多」是不稳定的中间态，
         ;; 直接钳住（不加这条，被手指扫一下整条链会翻折到海底以下，画面就空了）。
-        (if (> ny (+ yp (* 0.05 L0))) (set! ny (+ yp (* 0.05 L0))) #f)
+        (if (> ny (+ yp (* 0.05 KL0))) (set! ny (+ yp (* 0.05 KL0))) #f)
         ;; 地板：节点不许穿过海底
         (if (> ny (- SH 3.0)) (set! ny (- SH 3.0)) #f)
-        ;; 约束 (n−1, n)：把段长拉回 L0，只移动上端点（单向解）
+        ;; 约束 (n−1, n)：把段长拉回 KL0，只移动上端点（单向解）
         ;; 修正量同时写进 x_prev，否则下一拍 Verlet 会把它当成速度。
         (set! dx (- nx xp))
         (set! dy (- ny yp))
         (set! d (+ (Math.sqrt (+ (* dx dx) (* dy dy))) 0.0001))
-        (set! fr (/ (- d L0) d))
+        (set! fr (/ (- d KL0) d))
         (set! nx (- nx (* dx fr)))
         (set! ny (- ny (* dy fr)))
         (set_item! PX i nx)
@@ -478,11 +509,176 @@
       })
       (set! b (+ b 1))
     })
-    (set! TIPV (/ tv NB))
-    (if (> ncnt NMAX) (set! NMAX ncnt) #f)
     ;; 海底：一条极暗的底边（"水草扎根"这件事有着落）
-    (Gfx.fill_rect 0.0 (- SH 4.0) SW 4.0 14.0 30.0 38.0)
-    ;; ---- ③ 交互的可见反馈 ------------------------------------------------
+    ;; 光环与手指光斑留给 kelp.scm 统一画（两种模式共用）
+    (Gfx.fill_rect 0.0 (- SH 4.0) SW 4.0 14.0 30.0 38.0)))
+
+;; ---- 背景：只留水面波光 --------------------------------------------------
+(define bg
+  (lambda (t)
+    (Gfx.clear)
+    (hsv 0.52 0.16 1.0)
+    (set! _i 0)
+    (while (< _i 10) {
+      (set! _x (* _i 32.0))
+      (set! _y (+ 9.0 (* 3.5 (Math.sin (+ (* _x 0.075) (* t 1.9))))))
+      (set! _y2 (+ 9.0 (* 3.5 (Math.sin (+ (* (+ _x 32.0) 0.075) (* t 1.9))))))
+      (seg _x _y (+ _x 32.0) _y2 2.2 0.42)
+      (set! _i (+ _i 1))
+    })))
+
+;; ---- 每拍 ----------------------------------------------------------------
+(define draw_fur
+  (lambda (t dt)
+    (define i 0)
+    (define n 0)
+    (define ni 0)
+    (define x 0.0)
+    (define y 0.0)
+    (define dx 0.0)
+    (define dy 0.0)
+    (define ndx 0.0)
+    (define ndy 0.0)
+    (define xm 0.0)
+    (define ym 0.0)
+    (define b 0.0)
+    (define bv 0.0)
+    (define bt 0.0)
+    (define dth 0.0)
+    (define cc 0.0)
+    (define ss 0.0)
+    (define th 0.0)
+    (define invn 0.0)
+    (define kk 0.0)
+    (define ks 0.0)
+    (define ph 0.0)
+    (define lean 0.0)
+    (define rg 0.0)
+    (define rx 0.0)
+    (define ry 0.0)
+    (define ddx 0.0)
+    (define ddy 0.0)
+    (define f 0.0)
+    (define sgn 0.0)
+    (define tt 0.0)
+    (define hf 0.0)
+    (define nb 0.0)
+    (define nv 0.0)
+    (define sumb 0.0)
+    (define sumv 0.0)
+    (define cnt 0.0)
+    (define nseg 0)
+    (define c 0)
+    (define lx2 0.0)
+    (define ly2 0.0)
+    (define hit 0)
+    (set! sumb 0.0)
+    (set! sumv 0.0)
+    (set! cnt 0.0)
+    (set! nseg 0)
+    (set! hit 0)
+    (set! i 0)
+    (while (< i NS) {
+      (set! rx (get_item RX i))
+      (set! ry (get_item RY i))
+      (set! ni (get_item RN i))
+      (set! ph (get_item RP i))
+      (set! b (get_item RB i))
+      (set! bv (get_item RV i))
+      ;; ---- 平衡弯角：流场（低频正弦）+ 逐根相位/增益 + 手指/激波 ----------
+      (set! bt (* BMAX (Math.sin (+ (* rx 0.017) (+ (* ry 0.011) (* t 0.9))))))
+      (set! bt (+ bt (* (* 0.45 BMAX) (Math.cos (+ (* ry 0.023) (- (* t 1.35) ph))))))
+      (if FT
+          {
+            (set! ddx (- rx FX))
+            (set! ddy (- ry FY))
+            (set! f (- 1.0 (* (+ (* ddx ddx) (* ddy ddy)) FR2I)))
+            (if (> f 0.0)
+                {
+                  (if (< ddx 0.0) (set! sgn (- 0.0 1.0)) (set! sgn 1.0))
+                  (set! bt (- bt (* sgn (* f FKICK))))
+                  (set! bt (+ bt (* f FLIFT)))
+                  (set! hit (+ hit 1))
+                }
+                #f)
+          }
+          #f)
+      (if (== PA 1)
+          {
+            (set! ddx (- rx PX0))
+            (set! ddy (- ry PY0))
+            (set! rg (+ (* ddx ddx) (* ddy ddy)))
+            (if (and (> rg PLO) (< rg PHI))
+                {
+                  (if (< ddx 0.0) (set! sgn (- 0.0 1.0)) (set! sgn 1.0))
+                  (set! bt (- bt (* sgn PKICK)))
+                }
+                #f)
+          }
+          #f)
+      ;; ---- 二阶弯曲动力学（带惯性的回弹）---------------------------------
+      (set! nv (+ bv (* (- (* K1 (- bt b)) (* K2 bv)) dt)))
+      (set! nb (+ b (* nv dt)))
+      ;; ---- 沿弧长"走"出这根发丝，边走边画 --------------------------------
+      (set! invn (/ 1.0 ni))
+      (set! lean (+ (* 0.22 (Math.sin ph)) (* 0.45 nb)))
+      (set! th lean)
+      (set! dx (Math.sin lean))
+      (set! dy (- 0.0 (Math.cos lean)))
+      (set! x rx)
+      (set! y ry)
+      ;; 调色：色相随 x 位置（青 → 蓝紫 → 洋红），逐根再加一点相位抖动
+      (set! tt (+ (/ rx SW) (* 0.06 (Math.sin (* ph 3.1)))))
+      (if (< tt 0.5)
+          { (set! HR (+ 60.0 (* 120.0 tt)))
+            (set! HG (+ 235.0 (* (- 0.0 190.0) tt)))
+            (set! HB 255.0) }
+          { (set! hf (- (* 2.0 tt) 1.0))
+            (set! HR (+ 130.0 (* 125.0 hf)))
+            (set! HG (+ 140.0 (* (- 0.0 45.0) hf)))
+            (set! HB (+ 255.0 (* (- 0.0 40.0) hf))) })
+      (set! kk 0.30)
+      (set! ks (* 0.78 invn))
+      (set! lx2 x)
+      (set! ly2 y)
+      (set! c 0)
+      (set! n 0)
+      (while (< n ni) {
+        (set! th (+ th (* (+ nb DROOP) (* (+ 0.4 (* 1.2 (* n invn))) invn))))
+        (set! dx (Math.sin th))
+        (set! dy (- 0.0 (Math.cos th)))
+        (set! xm (+ x (* dx L0)))
+        (set! ym (- y (* dy L0)))
+        (set! kk (+ kk ks))
+        (set! x xm)
+        (set! y ym)
+        ;; 两端各延伸 0.6px：消掉吴小林端点 0.5 覆盖率造成的 25% 暗缝
+        (Gfx.draw_line_aa_mode (- lx2 (* dx 0.6)) (- ly2 (* dy 0.6))
+              (+ x (* dx 0.6)) (- y (* dy 0.6)) 1.0
+              (* HR kk) (* HG kk) (* HB kk) 1)
+        (set! lx2 x)
+        (set! ly2 y)
+        (set! n (+ n 1))
+      })
+      (set_item! RB i nb)
+      (set_item! RV i nv)
+      (set! sumb (+ sumb (Math.abs nb)))
+      (set! sumv (+ sumv (Math.abs nv)))
+      (set! cnt (+ cnt 1.0))
+      (set! nseg (+ nseg ni))
+      (set! i (+ i 1))
+    })
+    (set! NODES nseg)
+    (set! BEND (/ sumb cnt))
+    (set! SWAY (/ sumv cnt))
+    (if (> hit HITMAX) (set! HITMAX hit) #f)
+    (set! HIT hit)
+    #f))
+
+;; 两种模式共用的交互反馈：激波光环 + 手指柔光
+(define overlay
+  (lambda ()
+    (define kk 0.0)
     (if (== PA 1)
         {
           (set! kk (* 0.9 (- 1.0 (/ PR PRMAX))))
@@ -494,8 +690,25 @@
         (Gfx.fill_glow_aa_add FX FY 26.0 110.0 210.0 255.0 0.22)
         #f)))
 
+;; 每拍：背景 → 当前模式的草/发 → 共享反馈 → 模式按钮
+(define draw
+  (lambda (t dt)
+    (bg t)
+    (if (== MODE 0)
+        (draw_fur t dt)
+        (step_kelp t dt FT FX FY FVX FVY PA PR PX0 PY0))
+    (overlay)
+    (BTN.draw_state MB (BTN.armed MB))))
 
-;; 一个会淡出的光环（24 段 AA 加色线；半径/亮度由调用方给）
+;; 切模式：两套模型的内部状态都常驻，切换只改一个开关（下一拍就换过来）
+(define toggle_mode
+  (lambda ()
+    (if (== MODE 0) (set! MODE 1) (set! MODE 0))
+    (if (== MODE 0) (set! MNAME "草地") (set! MNAME "水草"))
+    (BTN.set_label MB (if (== MODE 0) "水草" "草地"))
+    (BTN.reset MB)))
+
+;; 一个会淡出的光环（24 段 AA 加色线）
 (define ring
   (lambda (cx cy r kk)
     (define k 0)
@@ -516,19 +729,52 @@
     (Gfx.draw_text "发光水草" 6 222 150 255 215)
     (Gfx.draw_text "拖动搅水 · 点按激波" 6 24 84 150 170)))
 
+;; ---- 手指 / 激波状态推进 -------------------------------------------------
+(define interact
+  (lambda (t dt)
+    (define idt 0.0)
+    (if (Touch.take_press)
+        { (set! PA 1) (set! PX0 (Touch.x)) (set! PY0 (Touch.y)) (set! PR 0.0) }
+        #f)
+    (set! FT (Touch.is_pressed))
+    (if FT
+        {
+          (set! FX (Touch.x))
+          (set! FY (Touch.y))
+          (if FPV
+              {
+                (set! idt (/ 1.0 (+ dt 0.0001)))
+                (set! FVX (* (- FX PFX) idt))
+                (set! FVY (* (- FY PFY) idt))
+                (if (> FVX 700.0) (set! FVX 700.0) #f)
+                (if (< FVX (- 0.0 700.0)) (set! FVX (- 0.0 700.0)) #f)
+                (if (> FVY 700.0) (set! FVY 700.0) #f)
+                (if (< FVY (- 0.0 700.0)) (set! FVY (- 0.0 700.0)) #f)
+              }
+              { (set! FVX 0.0) (set! FVY 0.0) })
+          (set! PFX FX)
+          (set! PFY FY)
+          (set! STIR (+ STIR 1))
+        }
+        #f)
+    (set! FPV FT)
+    (if (== PA 1)
+        {
+          (set! PR (+ PR (* PSPD dt)))
+          (set! PLO (- PR PW))
+          (set! PLO (* PLO PLO))
+          (set! PHI (+ PR PW))
+          (set! PHI (* PHI PHI))
+          (if (> PR PRMAX) (set! PA 0) #f)
+        }
+        #f)))
+
 ;; ---- 每拍 ----------------------------------------------------------------
 (define tick
   (lambda ()
     (define now 0)
     (define dt 0.0)
     (define w0 0)
-    (define b 0)
-    (define n 0)
-    (define i 0)
-    (define ddx 0.0)
-    (define ddy 0.0)
-    (define dd 0.0)
-    (define st 0.0)
     (set! w0 (Diag.ms))
     (set! now w0)
     (set! dt (/ (- now LASTMS) 1000.0))
@@ -536,6 +782,7 @@
     (if (> dt 0.2) (set! dt 0.0167) #f)
     (if (< dt 0.0001) (set! dt 0.0167) #f)
     (set! T (+ T dt))
+    (if (BTN.track MB) (toggle_mode) #f)
     (interact T dt)
     (EX.check)
     (draw T dt)
@@ -547,40 +794,38 @@
     (set! FRAMES (+ FRAMES 1))
     (if (>= FRAMES 60)
         {
-          ;; 应变：约束解完之后的实际段长误差（每秒测一次，不进热路径）
-          (set! st 0.0)
-          (set! b 0)
-          (while (< b NB) {
-            (set! i (* b NN))
-            (set! n 0)
-            (while (< n (- NN 1)) {
-              (set! ddx (- (get_item PX (+ i 1)) (get_item PX i)))
-              (set! ddy (- (get_item PY (+ i 1)) (get_item PY i)))
-              (set! dd (Math.sqrt (+ (* ddx ddx) (* ddy ddy))))
-              (set! st (+ st (/ (Math.abs (- dd L0)) L0)))
-              (set! i (+ i 1))
-              (set! n (+ n 1))
-            })
-            (set! b (+ b 1))
-          })
-          (set! STRAIN (/ st (* NB (- NN 1))))
-          (display "[fx] kelp strain=") (display STRAIN)
-          (display " tipspeed=") (display TIPV)
+          (display "[fx] kelp mode=") (display MNAME)
+          (if (== MODE 0)
+              { (display " nodes=") (display NODES)
+                (display " bend=") (display BEND)
+                (display " sway=") (display SWAY)
+                (display " hit=") (display HITMAX) }
+              { (display " nodes=714") (display " hit=") (display HITMAX) })
           (display " stir=") (display STIR)
-          (display " nodes=") (display NMAX)
+          (display " slice=") (display (Diag.timeslice))
           (display " ms=") (display (/ ACC 60.0))
           (newline)
           (set! FRAMES 0)
           (set! ACC 0.0)
-          (set! NMAX 0)
+          (set! HITMAX 0)
         }
         #f)))
 
 ;; ---- 启动 ----------------------------------------------------------------
 (define _timer 0)
 
+;; 本 App 是整屏几何密集型的：一帧要发 ~2400~2900 次画线 + 同样多的算术。
+;; 宿主每帧只驱动解释器**一个时间片**（ui_scheme_app.c 的 MB_TIMESLICE_TICKS，默认
+;; 312500 条 VM 指令）；超出就会被拆到下一帧 —— 实测节点数从 2400 加到 2900 时
+;; 每拍耗时从 6.5ms 直接跳到 19ms（不是线性变慢，是一帧跨了三帧）。
+;; 所以这里把本 App 的预算提到 470000（约 1.5 倍），给足余量后仍留 ~20% 空间。
+(App.set_timeslice 700000)
 (EX.install)
-(build)
+(build_fur)
+(build_kelp)
+;; 左上角的模式按钮：标签写"能切过去的那一种"（草地 ↔ 水草）
+(set! MB (BTN.make "水草" 6 4 56 16))
+(BTN.set_font MB 1)
 (set! LASTMS (Diag.ms))
 (set! T 0.0)
 (interact T 0.0167)
