@@ -30,6 +30,7 @@
 (native System)
 (native Touch)
 (native App)
+(native Ui)                        ; (Ui.confirm)：清空材料的确认框走宿主全局模态
 
 (import BR "app/lib/bridge_core.scm")
 (import BTN "app/lib/button.scm")
@@ -271,6 +272,17 @@
     (if (> sY gsurf) (set! sY gsurf) #f)
     1))
 
+;; 模态框回来后清干净在途输入（边沿锁存 + 按钮 armed + 画布拖拽状态）
+(define flush_input
+  (lambda ()
+    (define k 0)
+    (Touch.take_press)
+    (Touch.take_release)
+    (set! drag 0)
+    (set! ghost 0)
+    (while (< k 9) { (BTN.reset (get_item BT k)) (set! k (+ k 1)) })
+    #undefined))
+
 ;; 落一条边：合法性（长度/地形/预算/重复/条数）
 (define try_add
   (lambda (ax ay bx by k)
@@ -489,7 +501,13 @@
       (if (== hit 1)
           (cond ((== i 8) (start_test))
                 ((== i 7) { (set! gridon (if (== gridon 1) 0 1)) (set! dirty 1) })
-                ((== i 6) { (push_undo) (set! EDGES (elist)) (set! dirty 1) })
+                ((== i 6)
+                 ;; 清空是破坏性操作 → 弹宿主的两按钮确认框（阻塞到用户选择）。
+                 ;; 模态框关闭后画面留着对话框像素，必须自己重绘；顺带把在途触摸边沿
+                 ;; 与按钮的 armed 状态清干净，否则"点确认"那一下会被当成一次新建梁。
+                 (if (Ui.confirm "清空全部材料？" "现有材料会被全部删除（可撤销）")
+                     { (flush_input) (push_undo) (set! EDGES (elist)) (set! dirty 1) }
+                     { (flush_input) (set! dirty 1) }))
                 ((== i 5) (if (> (length UNDO) 0)
                               { (set! EDGES (get_item UNDO (- (length UNDO) 1))) (pop UNDO) (set! dirty 1) }
                               #f))
@@ -539,10 +557,8 @@
 ;; ---- 绘制：地形 ----------------------------------------------------------
 (define draw_sky
   (lambda ()
-    (Gfx.fill_rect 0 0 W H 20 28 42)
-    (Gfx.fill_rect 0 0 W 70 34 50 74)
-    (Gfx.fill_rect 0 70 W 62 50 74 104)
-    (Gfx.fill_rect 0 132 W (- VIEW_Y1 132) 26 34 48)))
+    ;; 单一底色（原来分四条横带，浅色亮条会干扰判读；深浅交给地形与网格去表达）
+    (Gfx.fill_rect 0 0 W H 28 37 52)))
 
 ;; 背景网格（建造态可开关）：灰色细线标出格子，格点上再点一个浅灰点
 (define draw_grid
