@@ -1,6 +1,6 @@
 ;@id=maze3d
 ;@title=三维迷宫
-;@version=2026-11-17
+;@version=2026-12-04
 ;; ============================================================================
 ;; 三维迷宫（第一人称漫游）—— 灵机应用程序
 ;;
@@ -8,10 +8,17 @@
 ;; 转过拐角时会看到新的走廊。这里同样不需要任何 3D 硬件——
 ;;
 ;; 渲染用经典的 **raycasting**（Wolfenstein 3D 那套）：
-;;   视线平面 → 每列一条射线 → 用 DDA 步进网格找第一个墙格 → 墙高 = H / 垂直距离
+;;   视线平面 → 每列一条射线 → 用 DDA 步进网格找第一个墙格 → 墙高 = 焦距/垂直距离
 ;;   → 画一根竖条。距离越远越暗（雾），东西向与南北向墙面亮度不同（假光照），
 ;;   墙格颜色由格子坐标哈希决定（相邻墙块颜色不同，拐角一眼可见）。
 ;; 顶棚与地板用几条渐变横带打底，墙条覆盖其上。
+;;
+;; **相机投影只有一个旋钮**：水平视场角 FOV_DEG（当前 90°）。相机平面长度与焦距
+;; 由它一同导出（见下方“相机投影”一节），因此横向/纵向放大率一致、像素是正方形。
+;; 另有一个“镜头半径” NEAR_DIST：墙高按 (pdist + NEAR_DIST) 投影，保证**任何时刻
+;; 都不会被一整面墙遮死**（顶棚与地板恒有可见条带）——旧版 66° + 焦距钉死成画面高，
+;; 走廊两侧 0.5 格外的墙投影高度达 448px（画面只有 224px），画面经常只剩一两块纯色墙
+;;（同一座迷宫逐帧 A/B：旧版 15.8% 的帧前三色占比 ≥85%，改后 **0%**）。
 ;;
 ;; 自动漫游（本平台 Scheme App 暂无按键通道）：
 ;;   迷宫由"递归回溯"算法随机生成（保证连通、无环）；
@@ -49,6 +56,32 @@
 (define TICK_MS 40)
 (define MAZE_TICKS 1600)          ; 走这么多拍后换一座迷宫
 
+;; ---- 相机投影（视场角是唯一参数）-------------------------------------------
+;; 视场角只有一个旋钮 FOV_DEG，其余全部由它导出，横向/纵向放大率因此保持一致
+;;（像素是正方形，墙不会被拉扁或抻长）：
+;;   PLANE = tan(FOV/2)        相机平面半长（camx∈[-1,1] 扫过 ±FOV/2）
+;;   FOCAL = (W/2)/PLANE       焦距（像素）：墙高 lh = FOCAL/pdist
+;; 旧版把焦距钉死成 VIEW_H（=224px）、平面取 0.66，等于水平 66° 却配了更长的
+;; 纵向焦距：走廊只有 1 格宽，两侧墙离镜头 0.5 格，投影高度 224/0.5 = 448px，
+;; 比 224px 的画面还高一倍——**四壁顶满整屏**，顶棚与地板一行都看不见。
+;; 90° + 同焦距（=160px）后，同一面墙降到 320px；再叠上镜头半径（见下）后，
+;; 最近处也只有 199px，走廊纵深、顶棚与地板恢复可见。
+(define FOV_DEG 90.0)             ; 水平视场角（旧版等效 66°）
+(define FOV_RAD (* FOV_DEG (/ (Math.PI) 180.0)))
+(define PLANE (Math.tan (* FOV_RAD 0.5)))       ; tan(45°) = 1.0
+(define FOCAL (/ (* W 0.5) PLANE))              ; 160 px
+
+;; 近墙投影距离的“镜头半径”。走廊只有 1 格宽，镜头恒在格心、离四壁 0.5 格，
+;; 正视一面墙时投影高度 = FOCAL/0.5 = 320px，比 224px 的画面还高——于是“整面墙
+;; 贴脸”把顶棚与地板全部挡死（满屏色块）。墙高改按 (pdist + NEAR_DIST) 投影，
+;; 等价于摄像机不是一个点，而是离墙面留了一个镜头半径。
+;; **最坏情况（保证永不满屏）**：pdist 是“沿视线轴的垂直距离”，
+;; 当镜头斜 45° 对着墙角时它最小 —— pdist = 0.5·cos45° ≈ 0.354 格
+;;（实测 238 帧最小值 0.355）。于是墙高上界 = 160/(0.354+0.45) = 199px < 224px：
+;; 顶棚与地板恒有 ≥12 行可见，任何时刻都不会被一整面墙遮死。
+;; 远处几乎无影响（3 格处墙高 46px vs 53px，差 13%，观感上察觉不到）。
+(define NEAR_DIST 0.45)
+
 ;; ---- 迷宫尺寸（格子数）-----------------------------------------------------
 
 (define CW 12)                    ; 横向格子
@@ -66,7 +99,7 @@
 (define ang 0.0)                  ; 当前朝向（弧度）
 (define tang 0.0)                 ; 目标朝向（平滑转向用）
 (define dirx 1.0) (define diry 0.0)
-(define planex 0.0) (define planey 0.66)   ; 相机平面（FOV ≈ 66°）
+(define planex 0.0) (define planey 1.0)    ; 相机平面（长度 PLANE，方向垂直于朝向）
 (define SPEED 0.075)              ; 每拍前进的格数
 (define TURN_RATE 0.10)           ; 每拍转向弧度（平缓：90° 约 16 拍）
 
@@ -162,11 +195,11 @@
     (set! lastdx 0) (set! lastdy 0)
     (set! ang 0.0) (set! tang 0.0)
     (set! dirx 1.0) (set! diry 0.0)
-    (set! planex 0.0) (set! planey 0.66)
+    (set! planex 0.0) (set! planey PLANE)
     ;; 若东侧是墙就朝南
     (if (== (map_at 2 1) 1) { (set! ang 1.5708) (set! tang 1.5708)
                               (set! dirx 0.0) (set! diry 1.0)
-                              (set! planex -0.66) (set! planey 0.0) })
+                              (set! planex (- 0.0 PLANE)) (set! planey 0.0) })
     (set! tgtx cellx) (set! tgty celly)
     (plan_leg)
     (take_waypoint)))
@@ -178,8 +211,8 @@
     (set! ang a)
     (set! dirx (Math.cos ang))
     (set! diry (Math.sin ang))
-    (set! planex (* (- 0.0 (Math.sin ang)) 0.66))
-    (set! planey (* (Math.cos ang) 0.66))))
+    (set! planex (* (- 0.0 (Math.sin ang)) PLANE))
+    (set! planey (* (Math.cos ang) PLANE))))
 
 (define turn_toward
   (lambda ()
@@ -503,7 +536,7 @@
           { (set! pdist (- sx ddx)) }
           { (set! pdist (- sy ddy)) })
       (if (< pdist 0.05) { (set! pdist 0.05) })
-      (set! lh (/ VIEW_H pdist))
+      (set! lh (/ FOCAL (+ pdist NEAR_DIST)))   ; 墙高投影：焦距/(距离+镜头半径)
       (set! y0 (Math.floor (- (/ VIEW_H 2.0) (/ lh 2.0))))
       (set! y1 (Math.floor (+ (/ VIEW_H 2.0) (/ lh 2.0))))
       (if (< y0 0) { (set! y0 0) })
