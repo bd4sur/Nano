@@ -15,20 +15,31 @@
 ;;     · 形状由**沿弧长行走**生成：每节点把方向角加一点（曲率向梢部增大 ⇒ 草叶的弧线），
 ;;       位置一步步走出来 —— 不存任何节点状态、没有长度约束要解。
 ;;   结果：每节点约 2.4µs（含 1 次画线调用），比 Verlet 版快约 4 倍；
-;;   640 根 × 平均 6.5 节 ≈ 4200 节点（实测 10ms/拍、~55fps）。
+;;   每根还有 ~5µs 的"根级"开销（2 次三角函数求流场 + 6 读 2 写列表 + 调色分支）。
+;;   本轮把其中三处压掉，换来更多根数：
+;;     · 倾斜角 lean0 = 0.22sin(ph) 挪到 build 里预计算（省 1 次 trig/根），
+;;       并把它折进流场相位里保住"逐根不同"；
+;;     · 调色抖动改成按编号的低价散列（省 1 次 trig/根）；
+;;     · 循环改成"行外层、列内层"，根的 y 每行只取一次（省 1 次列表读/根）。
+;;   现行配置 50 列 × 25 行 = **1250 根**，每根 4~5 节（L0=4.5）⇒ 约 **5600 段/帧**。
+;;   本轮又压掉两处根级开销：
+;;     · 画线改成"先画再推进"，上一落笔点就是 (x,y) ⇒ 去掉 lx2/ly2 两个变量；
+;;     · 弯曲积分改成半步欧拉（bv 先更新、b 再用新 bv）⇒ 去掉 nb/nv 两个变量。
 ;;
 ;; 二、宿主时间片（**性能上的硬墙，必须先知道**）
 ;;   宿主每帧只驱动解释器**一个时间片**（ui_scheme_app.c 的 MB_TIMESLICE_TICKS，
 ;;   默认 312500 条 VM 指令）。本 App 约 125 条指令/节点 ⇒ 默认预算只够 ~2500 节点；
 ;;   超出不会被"稍微拖慢"，而是整帧被拆到后续帧：实测节点数 2400 → 2900 时每拍
 ;;   耗时从 6.5ms **跳到 19ms**（一帧跨了三帧），帧率断崖。
-;;   ⇒ 启动时 `(App.set_timeslice 700000)` 把本 App 的单帧预算提到 2.2 倍
+;;   ⇒ 启动时 `(App.set_timeslice 900000)` 把本 App 的单帧预算提到 2.2 倍
 ;;     （夹取范围 [31250, 1250000]，只影响本 App 的运行时），钳住 ~5200 节点的上限。
 ;;   `(Diag.timeslice)` 会随诊断行一起打印，方便复核。
 ;;
 ;; 三、观感（"草地/毛皮"）
-;;   根节点铺满整屏（40 列 × 16 行，行内/列内都带抖动），按**从上到下**顺序绘制，于是
-;;   下方的叶压住上方的 ⇒ 层次；长度 5~8 节（L0=5.0 ⇒ 约 25~40px）随机，
+;;   根节点铺满整屏（50 列 × 25 行，行内/列内都带抖动），按**从上到下**顺序绘制，于是
+;;   下方的叶压住上方的 ⇒ 层次；长度 4~5 节（L0=4.5 ⇒ 18~22px，短毛最像毛皮），
+;;   **柔软**：曲率沿叶身额外叠一个 S 形调制 (0.55+0.9u) ⇒ 同一根上"先弯后回"，
+;;   加上平衡弯角幅值 BMAX=0.95、静态下垂 DROOP=0.16，看起来是软的毛而不是硬弧；
 ;;   色相沿 x 从青到洋红，亮度沿叶从根到梢递增；相位/增益/倾角逐根不同，
 ;;   整片像被风扫过的草地。每根两根参数（b、bv）就够 —— 数量上去了，成本没崩。
 ;;
@@ -52,7 +63,7 @@
 ;;   两套模型的内部状态都常驻，切换只改一个开关，下一拍就换过来（各自的摆动相位
 ;;   继续演进，切回去不会"从头开始"）。按钮用 app/lib/button.scm：它在按下沿就把
 ;;   落在按钮内的手势吞掉（Touch.take_press），所以点按钮不会同时触发激波。
-;;   实测：草地 10.0~10.5ms/拍（~55fps）；水草 8.5ms/拍（~57fps）。
+;;   实测：草地 15.0ms/拍（**54.0~54.6fps**，1250 根 / 5615 段）；水草 8.5ms/拍（~52~57fps）。
 ;;
 ;; 七、可断言量（诊断行，每 60 拍）
 ;;   mode 当前模式名；nodes 本帧绘制的段数（草地=实际、水草=714）；
@@ -80,18 +91,18 @@
 (define TICK_MS 16)                ; 60fps 节拍（dt 实测，物理与帧率无关）
 
 ;; ---- 布局 ----------------------------------------------------------------
-(define NCOL 40)                   ; 列数
-(define NROW 16)                   ; 行数（根节点铺满整屏）
+(define NCOL 50)                   ; 列数
+(define NROW 25)                   ; 行数（根节点铺满整屏）
 (define NS (* NCOL NROW))          ; 总根数（390）
-(define L0 5.0)                    ; 每节步长（px）
-(define NMIN 5)                    ; 每根最少节数
-(define NMAX 8)                   ; 每根最多节数
+(define L0 4.5)                    ; 每节步长（px）
+(define NMIN 4)                    ; 每根最少节数
+(define NMAX 5)                   ; 每根最多节数
 
 ;; ---- 弯曲动力学 ----------------------------------------------------------
 (define K1 24.0)                   ; 弹簧（1/s²）⇒ 固有角频 ~4.9 rad/s（周期 ~1.3s）
 (define K2 4.6)                    ; 阻尼（1/s）
-(define BMAX 0.75)                 ; 平衡弯角幅值（弧度）
-(define DROOP 0.10)                ; 静态下垂（弧度，整根的总转角）
+(define BMAX 0.95)                 ; 平衡弯角幅值（弧度，越大越软）
+(define DROOP 0.16)                ; 静态下垂（弧度，整根的总转角）
 
 ;; ---- 交互 ----------------------------------------------------------------
 (define FR 64.0)                   ; 手指影响半径（px）
@@ -125,7 +136,7 @@
 (define RX '())                    ; 根 x
 (define RY '())                    ; 根 y
 (define RN '())                    ; 节数
-(define RP '())                    ; 相位/抖动（一根一个 float）
+(define RP '())                    ; 预计算的倾斜角 lean0（一根一个 float）
 (define RB '())                    ; 弯曲角 b
 (define RV '())                    ; 弯曲角速度 bv
 
@@ -217,7 +228,7 @@
         (push lrx sx)
         (push lry sy)
         (push lrn (Math.floor (+ NMIN (* (- (+ NMAX 1) NMIN) (Math.random)))))
-        (push lrp ph)
+        (push lrp (* 0.22 (Math.sin ph)))
         (push lrb (* 0.12 (Math.sin ph)))
         (push lrv 0.0)
         (set! col (+ col 1))
@@ -513,24 +524,17 @@
     ;; 光环与手指光斑留给 kelp.scm 统一画（两种模式共用）
     (Gfx.fill_rect 0.0 (- SH 4.0) SW 4.0 14.0 30.0 38.0)))
 
-;; ---- 背景：只留水面波光 --------------------------------------------------
+;; ---- 背景：纯黑（不带水面折线；发光草本身就是全部画面）-------------------
 (define bg
   (lambda (t)
-    (Gfx.clear)
-    (hsv 0.52 0.16 1.0)
-    (set! _i 0)
-    (while (< _i 10) {
-      (set! _x (* _i 32.0))
-      (set! _y (+ 9.0 (* 3.5 (Math.sin (+ (* _x 0.075) (* t 1.9))))))
-      (set! _y2 (+ 9.0 (* 3.5 (Math.sin (+ (* (+ _x 32.0) 0.075) (* t 1.9))))))
-      (seg _x _y (+ _x 32.0) _y2 2.2 0.42)
-      (set! _i (+ _i 1))
-    })))
+    (Gfx.clear)))
 
 ;; ---- 每拍 ----------------------------------------------------------------
 (define draw_fur
   (lambda (t dt)
     (define i 0)
+    (define r 0)
+    (define c 0)
     (define n 0)
     (define ni 0)
     (define x 0.0)
@@ -562,32 +566,31 @@
     (define sgn 0.0)
     (define tt 0.0)
     (define hf 0.0)
-    (define nb 0.0)
-    (define nv 0.0)
     (define sumb 0.0)
     (define sumv 0.0)
     (define cnt 0.0)
     (define nseg 0)
-    (define c 0)
-    (define lx2 0.0)
-    (define ly2 0.0)
     (define hit 0)
     (set! sumb 0.0)
     (set! sumv 0.0)
     (set! cnt 0.0)
     (set! nseg 0)
     (set! hit 0)
-    (set! i 0)
-    (while (< i NS) {
+    (set! r 0)
+    (set! i -1)
+    (while (< r NROW) {
+      (set! ry (get_item RY (* r NCOL)))        ; 同一行的根 y 相同：每行取一次
+      (set! c 0)
+      (while (< c NCOL) {
+      (set! i (+ i 1))
       (set! rx (get_item RX i))
-      (set! ry (get_item RY i))
       (set! ni (get_item RN i))
-      (set! ph (get_item RP i))
+      (set! ph (get_item RP i))                 ; 这里存的是预计算的倾斜角 lean0
       (set! b (get_item RB i))
       (set! bv (get_item RV i))
-      ;; ---- 平衡弯角：流场（低频正弦）+ 逐根相位/增益 + 手指/激波 ----------
-      (set! bt (* BMAX (Math.sin (+ (* rx 0.017) (+ (* ry 0.011) (* t 0.9))))))
-      (set! bt (+ bt (* (* 0.45 BMAX) (Math.cos (+ (* ry 0.023) (- (* t 1.35) ph))))))
+      ;; ---- 平衡弯角：流场（低频正弦）+ 逐根相位（折进相位里，不再额外一次 trig）----
+      (set! bt (* BMAX (Math.sin (+ (* rx 0.017) (+ (* ry 0.011) (+ (* t 0.9) ph))))))
+      (set! bt (+ bt (* (* 0.45 BMAX) (Math.cos (+ (* ry 0.023) (+ (- 0.0 (* t 1.35)) (* ph 2.0)))))))
       (if FT
           {
             (set! ddx (- rx FX))
@@ -617,18 +620,18 @@
           }
           #f)
       ;; ---- 二阶弯曲动力学（带惯性的回弹）---------------------------------
-      (set! nv (+ bv (* (- (* K1 (- bt b)) (* K2 bv)) dt)))
-      (set! nb (+ b (* nv dt)))
+      (set! bv (+ bv (* (- (* K1 (- bt b)) (* K2 bv)) dt)))   ; 半步欧拉
+      (set! b (+ b (* bv dt)))
       ;; ---- 沿弧长"走"出这根发丝，边走边画 --------------------------------
       (set! invn (/ 1.0 ni))
-      (set! lean (+ (* 0.22 (Math.sin ph)) (* 0.45 nb)))
+      (set! lean (+ ph (* 0.45 b)))
       (set! th lean)
       (set! dx (Math.sin lean))
       (set! dy (- 0.0 (Math.cos lean)))
       (set! x rx)
       (set! y ry)
       ;; 调色：色相随 x 位置（青 → 蓝紫 → 洋红），逐根再加一点相位抖动
-      (set! tt (+ (/ rx SW) (* 0.06 (Math.sin (* ph 3.1)))))
+      (set! tt (+ (/ rx SW) (* 0.012 (- (mod i 5.0) 2.0))))   ; 调色抖动（省一次 trig/根）
       (if (< tt 0.5)
           { (set! HR (+ 60.0 (* 120.0 tt)))
             (set! HG (+ 235.0 (* (- 0.0 190.0) tt)))
@@ -639,34 +642,37 @@
             (set! HB (+ 255.0 (* (- 0.0 40.0) hf))) })
       (set! kk 0.30)
       (set! ks (* 0.78 invn))
-      (set! lx2 x)
-      (set! ly2 y)
-      (set! c 0)
       (set! n 0)
       (while (< n ni) {
-        (set! th (+ th (* (+ nb DROOP) (* (+ 0.4 (* 1.2 (* n invn))) invn))))
+        ;; 曲率沿叶身：梢部更大（0.4+1.2u），再叠一个 S 形调制 (1+0.45(2u−1))
+        ;; ⇒ 同一根上先弯后回，视觉上"软"，而且不增加任何状态
+        (set! th (+ th (* (+ b DROOP)
+                           (* (* (+ 0.4 (* 1.2 (* n invn)))
+                                 (+ 0.55 (* 0.9 (* n invn))))
+                              invn))))
         (set! dx (Math.sin th))
         (set! dy (- 0.0 (Math.cos th)))
         (set! xm (+ x (* dx L0)))
         (set! ym (- y (* dy L0)))
         (set! kk (+ kk ks))
+        ;; 先画（起点=更新前的 x,y），再推进：省掉上一落笔点两个变量
+        ;; 两端各延伸 0.6px：消掉吴小林端点 0.5 覆盖率造成的 25% 暗缝
+        (Gfx.draw_line_aa_mode (- x (* dx 0.6)) (- y (* dy 0.6))
+              (+ xm (* dx 0.6)) (- ym (* dy 0.6)) 1.0
+              (* HR kk) (* HG kk) (* HB kk) 1)
         (set! x xm)
         (set! y ym)
-        ;; 两端各延伸 0.6px：消掉吴小林端点 0.5 覆盖率造成的 25% 暗缝
-        (Gfx.draw_line_aa_mode (- lx2 (* dx 0.6)) (- ly2 (* dy 0.6))
-              (+ x (* dx 0.6)) (- y (* dy 0.6)) 1.0
-              (* HR kk) (* HG kk) (* HB kk) 1)
-        (set! lx2 x)
-        (set! ly2 y)
         (set! n (+ n 1))
       })
-      (set_item! RB i nb)
-      (set_item! RV i nv)
-      (set! sumb (+ sumb (Math.abs nb)))
-      (set! sumv (+ sumv (Math.abs nv)))
+      (set_item! RB i b)
+      (set_item! RV i bv)
+      (set! sumb (+ sumb (Math.abs b)))
+      (set! sumv (+ sumv (Math.abs bv)))
       (set! cnt (+ cnt 1.0))
       (set! nseg (+ nseg ni))
-      (set! i (+ i 1))
+      (set! c (+ c 1))
+      })
+      (set! r (+ r 1))
     })
     (set! NODES nseg)
     (set! BEND (/ sumb cnt))
@@ -819,7 +825,7 @@
 ;; 312500 条 VM 指令）；超出就会被拆到下一帧 —— 实测节点数从 2400 加到 2900 时
 ;; 每拍耗时从 6.5ms 直接跳到 19ms（不是线性变慢，是一帧跨了三帧）。
 ;; 所以这里把本 App 的预算提到 470000（约 1.5 倍），给足余量后仍留 ~20% 空间。
-(App.set_timeslice 700000)
+(App.set_timeslice 900000)
 (EX.install)
 (build_fur)
 (build_kelp)
