@@ -2,6 +2,7 @@
 ;; selftest.scm —— 造桥模拟内核的数值基准（桌面 main 直接跑，不依赖 Gfx）
 ;;   /home/bd4sur/Animac/main tools/bridge/selftest.scm
 ;; 判据对齐 doc/AGENTS.md「造桥模拟」条目：解析解 ±10%，静置/稳定性为定性判据。
+;; 7 项：轴向刚度 / 屈曲 / 绳索只受拉 / 静置稳定 / 卡车不下沉 / 双车载（两辆卡车）。
 (native String)
 (import BR "../../app/lib/bridge_core.scm")
 (define str2 (lambda (a b) (String.concat a (String.atom_to_string b))))
@@ -108,5 +109,48 @@
 (display "  truck y=") (display (BR.truck_py)) (display " x=") (display (BR.truck_px)) (newline)
 (chk "truck: 静置不下沉（y 保持 162±3px）" (< (Math.abs (- (BR.truck_py) 162.0)) 3.0)
      (str2 "y=" (Math.round (BR.truck_py))))
+
+;; ---- 6. 双车载：两辆同样的卡车一前一后，桥的响应必须比单车更强 ----
+;; 6 m 峡谷 + 6 m 桁架（两端锚固）：卡车只能走桥面，所以双车荷载必然更重。
+(define e6 (cdr '(0)))
+(define a6 (cdr '(0)))
+(define g6 (cdr '(0)))
+(define mk6 (lambda (a b c d k) (push e6 (cons a (cons b (cons c (cons d (cons k (cdr '(0))))))))))
+(define g6p (lambda (x y) (push g6 (cons x (cons y (cdr '(0)))))))
+(g6p -20 170) (g6p 80 170) (g6p 80 250) (g6p 240 250) (g6p 240 170) (g6p 340 170)
+(push a6 (cons 80 (cons 170 (cdr '(0)))))
+(push a6 (cons 240 (cons 170 (cdr '(0)))))
+(mk6 80 170 240 170 2)
+(mk6 80 170 100 190 0) (mk6 100 190 120 170 0)
+(mk6 120 170 140 190 0) (mk6 140 190 160 170 0)
+(mk6 160 170 180 190 0) (mk6 180 190 200 170 0)
+(mk6 200 170 220 190 0) (mk6 220 190 240 170 0)
+(mk6 100 190 140 190 0) (mk6 140 190 180 190 0) (mk6 180 190 220 190 0)
+(define peak_of
+  (lambda ()
+    (define i 0) (define r 0.0)
+    (while (< i 900) {
+      (BR.step 1)
+      (if (> (BR.max_util) r) (set! r (BR.max_util)) #f)
+      (set! i (+ i 1)) })
+    r))
+(BR.build e6 a6 g6 20 162)
+(define u_one (peak_of))
+;; 双车：后车后轴仍在 20，前车后轴 20 + 2 m(轴距) + 0.2 m(间隙) = 64
+(BR.build2 e6 a6 g6 20 162 64 162)
+(define u_two (peak_of))
+(define x_two_tail (BR.truck_last_px))
+(define x_two_lead (BR.truck_lead_px))
+(display "  u_one=") (display (Math.round (* 100.0 u_one)))
+(display "% u_two=") (display (Math.round (* 100.0 u_two)))
+(display "% lead_x=") (display (Math.round x_two_lead))
+(display " tail_rear=") (display (Math.round x_two_tail)) (newline)
+(chk "dual: 两辆卡车都在行驶（前车明显在后车之前）"
+     (and (> x_two_lead 200.0) (> x_two_tail 140.0) (> x_two_lead x_two_tail))
+     (cc (cc "lead_rear=" (n2s (Math.round x_two_lead)))
+         (cc " tail_rear=" (n2s (Math.round x_two_tail)))))
+(chk "dual: 双车荷载下峰值利用率更高" (> u_two u_one)
+     (cc (cc (n2s (Math.round (* 100.0 u_one))) "% -> ")
+         (cc (n2s (Math.round (* 100.0 u_two))) "%")))
 
 (display "RESULT fail=") (display fail) (newline)

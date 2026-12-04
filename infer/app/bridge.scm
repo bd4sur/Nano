@@ -11,7 +11,14 @@
 ;;
 ;; 玩法：拖拽架桥（鼠标/触屏，吸附到 1 m 网格）→ 点「测试」让卡车开过去。
 ;;   材料：路面（可行车，唯一能承轮的面）、木（便宜、软、易屈曲）、钢（贵、硬）、
-;;   绳索（只受拉，可下垂，不能行车）。预算用完就不能再建。
+;;   绳索（只受拉，可下垂，不能行车）。木/钢单根最长 4 m（长杆受压易屈曲，是自由度也是陷阱）。
+;;
+;; 加载试验（每关做两次，同一次「测试」里连着跑）：
+;;   ① 一辆卡车；② 两辆同样的卡车一前一后紧挨着（间距 0.2 m）。
+;;   两次都通过才算通关；复盘热力图取两次试验的**逐根最大利用率**。
+;;
+;; 锚点：除关卡自带锚点外，玩家可用「锚点」工具在陆地上自建固定锚点
+;;   （点按放置、再点同一个删除）—— 用来搭桥塔、多支撑等更自由的结构。
 ;;
 ;; 热力图（点右下角图例切换两种视图）：
 ;;   ① 利用率 u = max(|P|/P_y, |P_comp|/P_cr)：冷蓝→绿→黄→橙→红（红=即将断）；
@@ -54,11 +61,18 @@
 (define MODE_TEST 1)
 (define MODE_RESULT 2)
 
+;; 加载试验：1 = 一辆卡车，2 = 两辆卡车（紧挨着，后车后轴比前车后轴落后
+;; GAP2 = 2 m（轴距=车长）+ 0.2 m 间隙）
+(define GAP2 (+ (* 2 PPM) 4))
+(define PEND_MS 700)               ; 第 1 次结束到第 2 次开始的间隔
+
 ;; ---- 状态 ----------------------------------------------------------------
 (define mode MODE_BUILD)
 (define lvl 0)
 (define EDGES (cdr '(0)))          ; (ax ay bx by kind) 屏幕像素，16 的倍数
 (define UNDO (cdr '(0)))           ; 撤销栈（整份 EDGES 的深拷贝）
+(define UANC (cdr '(0)))           ; 玩家自建锚点 (x y) 屏幕像素（只增删，随关卡清空）
+(define anc_mode 0)                ; 1 = 「锚点」工具开启（点陆地放/删锚点）
 (define mat 2)                     ; 当前材料（2 路面 0 木 1 钢 3 索）
 (define eraser 0)
 (define drag 0)
@@ -70,6 +84,12 @@
 (define last_ms 0)
 (define test_ms 0)
 (define result 0)                  ; 0 进行中 1 通关 2 坠落 3 卡住 4 手动停止
+(define phase 1)                   ; 当前加载试验：1 = 单车 2 = 双车
+(define pend 0)                    ; >0：距下一次试验开始的毫秒数（两次试验之间的短暂停顿）
+(define res1 0) (define res2 0)    ; 两次试验各自的结果码
+(define rmax1 0.0) (define rmax2 0.0)  ; 两次试验各自的峰值利用率
+(define brk1 0) (define brk2 0)    ; 两次试验各自断掉的根数
+(define rmaxp 0.0)                 ; 本场试验的峰值利用率
 (define rutil (cdr '(0)))          ; 复盘：每根杆本轮最大利用率
 (define rbrk (cdr '(0)))
 (define hud_str "")
@@ -218,6 +238,17 @@
 (define lv_name (lambda () (get_item (get_item LV lvl) 0)))
 (define lv_ground (lambda () (get_item (get_item LV lvl) 1)))
 (define lv_anchors (lambda () (get_item (get_item LV lvl) 2)))
+;; 全部固定锚点 = 关卡自带 + 玩家自建
+(define all_anchors
+  (lambda ()
+    (define r (elist)) (define i 0) (define n 0)
+    (set! n (length (lv_anchors)))
+    (set! i 0)
+    (while (< i n) { (push r (get_item (lv_anchors) i)) (set! i (+ i 1)) })
+    (set! n (length UANC))
+    (set! i 0)
+    (while (< i n) { (push r (get_item UANC i)) (set! i (+ i 1)) })
+    r))
 (define lv_tx (lambda () (get_item (get_item LV lvl) 3)))
 (define lv_ty (lambda () (get_item (get_item LV lvl) 4)))
 (define lv_goal (lambda () (get_item (get_item LV lvl) 5)))
@@ -296,15 +327,16 @@
 (define sX 0) (define sY 0)
 (define snap
   (lambda (mx my)
+    (define ANC (all_anchors))
     (define gx 0) (define gy 0) (define gsurf 0)
     (define best 1.0e9) (define bx 0) (define by 0) (define i 0) (define e 0)
     (define dx 0) (define dy 0) (define d 0.0) (define ax 0) (define ay 0)
     (define ex 0) (define ey 0) (define t 0.0) (define cxp 0.0) (define cyp 0.0)
     (define px2 0) (define py2 0)
-    ;; ① 节点
+    ;; ① 节点（含玩家自建的锚点）
     (set! i 0)
-    (while (< i (length (lv_anchors))) {
-      (set! e (get_item (lv_anchors) i))
+    (while (< i (length ANC)) {
+      (set! e (get_item ANC i))
       (set! dx (- mx (get_item e 0))) (set! dy (- my (get_item e 1)))
       (set! d (+ (* dx dx) (* dy dy)))
       (if (and (< d 36.0) (< d best))
@@ -363,6 +395,62 @@
     (if (> sY gsurf) (set! sY gsurf) #f)
     1))
 
+;; ---- 玩家自建锚点 -------------------------------------------------------
+;; 「锚点」工具：在**陆地上**点按放置一个固定锚点；再点同一个位置即删除。
+;; 「陆地」= 该格点贴在地表（snap 已把点钳到地表之上）——于是不能把锚点挂在天上，
+;;   也不会掉进峡谷；rock 顶、台地边缘、岸顶都算。
+(define anc_index
+  (lambda (px py)
+    (define i 0) (define n (length UANC)) (define e 0) (define r -1)
+    (set! i 0)
+    (while (< i n) {
+      (set! e (get_item UANC i))
+      (if (and (== (get_item e 0) px) (== (get_item e 1) py)) (set! r i) #f)
+      (set! i (+ i 1)) })
+    r))
+
+(define anc_remove
+  (lambda (k)
+    (define i k) (define n (length UANC))
+    (while (< i (- n 1)) {
+      (set_item! UANC i (get_item UANC (+ i 1)))
+      (set! i (+ i 1)) })
+    (pop UANC)
+    #undefined))
+
+(define anc_on_land
+  (lambda (px py)
+    (define g (ground_at px))
+    (and (< g 900.0) (>= py (- g 2.0)) (<= py (+ g 2.0)))))
+
+(define anc_toggle
+  (lambda (px py)
+    (define k 0) (define i 0) (define n 0) (define e 0) (define hit 0)
+    (set! k (anc_index px py))
+    (if (> k -1)
+        { (anc_remove k)
+          (set! msg "已删除锚点")
+          (display "[bridge] anchor - ") (display px) (display ",") (display py) (newline) }
+        {
+          ;; 与关卡自带锚点重合 → 无需新增
+          (set! n (length (lv_anchors))) (set! i 0)
+          (while (< i n) {
+            (set! e (get_item (lv_anchors) i))
+            (if (and (== (get_item e 0) px) (== (get_item e 1) py)) (set! hit 1) #f)
+            (set! i (+ i 1)) })
+          (if (== hit 1)
+              (set! msg "这里已有固定锚点")
+              (if (anc_on_land px py)
+                  { (push UANC (cons px (cons py (elist))))
+                    (set! msg "已放置锚点")
+                    (display "[bridge] anchor + ") (display px) (display ",") (display py)
+                    (newline) }
+                  (set! msg "只能放在陆地上")))
+        })
+    (set! msg_t 1400)
+    (set! dirty 1)
+    1))
+
 ;; 模态框回来后清干净在途输入（边沿锁存 + 按钮 armed + 画布拖拽状态）
 (define flush_input
   (lambda ()
@@ -372,6 +460,7 @@
     (set! drag 0)
     (set! ghost 0)
     (while (< k 9) { (BTN.reset (get_item BT k)) (set! k (+ k 1)) })
+    (BTN.reset ANCB)
     #undefined))
 
 ;; 落一条边：合法性（长度/地形/预算/重复/条数）
@@ -382,16 +471,16 @@
     (define bi 0) (define bj 0) (define ci -9) (define cj -9)
     (define bestcos -2.0) (define blen 0.0) (define cl 0.0) (define cs 0.0)
     (define lim 0.0)
-    (define i 0) (define e 0) (define ok 1) (define add 0.0) (define l 0.0)
+    (define i 0) (define e 0) (define ok 1) (define l 0.0)
     (set! msg "") (set! msg_t 0)
-    ;; 木/钢单根上限 2 m：拖动超长时**不取消**，直接沿拖动方向放到满长（最近的合法格点）
-    (if (and (or (== k 0) (== k 1)) (> d 33.0))
+    ;; 木/钢单根上限 4 m（4 个格子）：拖动超长时**不取消**，直接沿拖动方向放到满长（最近的合法格点）
+    (if (and (or (== k 0) (== k 1)) (> d (+ 0.0 (* 4.0 PPM))))
         {
-          (set! lim (* 2.0 PPM))
-          (set! bi -2)
-          (while (<= bi 2) {
-            (set! bj -2)
-            (while (<= bj 2) {
+          (set! lim (* 4.0 PPM))
+          (set! bi -4)
+          (while (<= bi 4) {
+            (set! bj -4)
+            (while (<= bj 4) {
               (set! cl (Math.sqrt (+ (* (* bi PPM) (* bi PPM)) (* (* bj PPM) (* bj PPM)))))
               (if (and (> cl 23.0) (<= cl (+ lim 0.6)))
                   {
@@ -414,9 +503,6 @@
         }
         #f)
     (if (< d 1.0) { (set! ok 0) (set! msg "太短了") } #f)
-    (if (> l 2.05)
-        (if (or (== k 0) (== k 1)) { (set! ok 0) (set! msg "木/钢单根最长 2 m") } #f)
-        #f)
     ;; 端点不得钻进地形（贴着地面是合法的：桥台就在地表上）
     (if (> ay (ground_at ax)) { (set! ok 0) (set! msg "不能插进地面") } #f)
     (if (> by (ground_at bx)) { (set! ok 0) (set! msg "不能插进地面") } #f)
@@ -434,8 +520,13 @@
           (set! ok 0) #f)
       (set! i (+ i 1)) })
     (if (> (length EDGES) 159) { (set! ok 0) (set! msg "材料太多了") } #f)
-    (set! add (* l (unit_cost k)))
     (set! l (edge_len (cons ax (cons ay (cons bx (cons by (cons k (elist))))))))
+    ;; 方向钳制后的最终长度（路面/绳索不限长，木/钢 <= 4 m）
+    (if (== ok 1)
+        (if (and (or (== k 0) (== k 1)) (> l 4.05))
+            { (set! ok 0) (set! msg "木/钢单根最长 4 m") }
+            #f)
+        #f)
     (if (== ok 1) (set! msg_t 0) (set! msg_t 1600))
     (if (== ok 1)
         {
@@ -504,13 +595,30 @@
     (BTN.set_label (get_item BT 6) "清空")
     (BTN.set_label (get_item BT 7) "测试")))
 
+;; 「锚点」工具（第 10 枚控件）：放在画布右下角（试验/复盘态的那个位置被图例占着，而
+;; 本按钮只在建造态画）—— 这样 9 枚工具栏按钮不必再撑窄字号。
+(define ANCB (BTN.make "锚点" 250 (- TOOL_Y 18) 68 16))
+(BTN.set_bg ANCB 38 46 60)
+(BTN.set_active_bg ANCB 196 150 60)
+(BTN.set_radius ANCB 4)
+(BTN.set_text_color ANCB 238 240 244)
+
 ;; ---- 关卡装载 ------------------------------------------------------------
 (define load_level
   (lambda (n)
     (set! lvl (clamp n 0 (- (length LV) 1)))
     (set! EDGES (copy_edges (lv_start)))
     (set! UNDO (elist))
+    (set! UANC (elist))
+    (set! anc_mode 0)
     (set! mode MODE_BUILD)
+    (set! phase 1)
+    (set! pend 0)
+    (set! res1 0) (set! res2 0)
+    (set! rmax1 0.0) (set! rmax2 0.0)
+    (set! brk1 0) (set! brk2 0)
+    (set! rmax 0.0) (set! rmaxp 0.0)
+    (set! rutil (elist)) (set! rbrk (elist))
     (set! drag 0)
     (set! ghost 0)
     (set! eraser 0)
@@ -527,19 +635,35 @@
 (define stuck_ms 0)
 (define lastx 0.0)
 
-(define start_test
-  (lambda ()
-    (BR.build EDGES (lv_anchors) (lv_ground) (lv_tx) (lv_ty))
+;; 开一场加载试验：p=1 单车，p=2 双车（两辆同样的卡车紧挨着，后车后轴比前车落后 GAP2）
+(define start_phase
+  (lambda (p)
+    (set! phase p)
     (set! mode MODE_TEST)
     (set! result 0)
+    (set! pend 0)
     (set! test_ms 0)
     (set! stuck_ms 0)
-    (set! lastx (BR.truck_px))
     (set! acc 0)
     (set! rtime 0)
-    (set! rmax 0.0)
+    (set! rmaxp 0.0)
     (set! dirty 1)
+    (if (== p 1)
+        {
+          ;; 双车试验的峰值并入同一张复盘图（逐根取最大）——每次测试从头一张
+          (set! rutil (elist)) (set! rbrk (elist))
+          (BR.build EDGES (all_anchors) (lv_ground) (lv_tx) (lv_ty))
+          (set! lastx (BR.truck_last_fx))
+        }
+        {
+          (BR.build2 EDGES (all_anchors) (lv_ground) (lv_tx) (lv_ty)
+                     (+ (lv_tx) GAP2) (lv_ty))
+          (set! lastx (BR.truck_last_fx))
+        })
     (display "[bridge] test lvl=") (display (+ lvl 1))
+    (display " phase=") (display p)
+    (display " trucks=") (display (if (== p 1) 1 2))
+    (display " anchors=") (display (length (all_anchors)))
     (display " edges=") (display (length EDGES))
     (display " beams=") (display (length BR.MA))
     (display " cost=") (display (cost_of EDGES)) (newline)))
@@ -548,43 +672,87 @@
 (define to_build
   (lambda ()
     (set! mode MODE_BUILD)
+    (set! pend 0)
     (set! dirty 1)
     (set! hud_cost -1)
     #undefined))
 
+(define code_str
+  (lambda (c) (cond ((== c 1) "PASS") ((== c 2) "FALL")
+                    ((== c 3) "STUCK") (else "STOP"))))
+
+(define code_zh
+  (lambda (c) (cond ((== c 1) "通过") ((== c 2) "坠落")
+                    ((== c 3) "卡住") (else "中止"))))
+
+;; 复盘图：每根杆保留**两次试验的较大**利用率、任一试验断过就画灰✕
 (define snapshot_result
   (lambda ()
-    (define i 0) (define n (length BR.MU))
-    (set! rutil (elist)) (set! rbrk (elist))
+    (define i 0) (define n (length BR.MU)) (define u 0.0) (define b 0)
+    (set! rmaxp (max2 rmaxp (sanitize (BR.max_util))))
     (set! i 0)
     (while (< i n) {
-      (push rutil (get_item BR.MU i))
-      (push rbrk (get_item BR.MBRK i))
+      (set! u (sanitize (get_item BR.MU i)))
+      (set! b (get_item BR.MBRK i))
+      (if (< i (length rutil))
+          {
+            (if (> u (get_item rutil i)) (set_item! rutil i u) #f)
+            (if (== b 1) (set_item! rbrk i 1) #f)
+          }
+          { (push rutil u) (push rbrk b) })
       (set! i (+ i 1)) })
-    (set! rmax (max2 rmax (sanitize (BR.max_util))))))
+    (set! rmax (max2 rmax rmaxp))
+    #undefined))
+
+;; 两次都过才算通关；否则报失败的第一次
+(define final_code
+  (lambda ()
+    (if (== res1 1)
+        (if (== res2 1) 1 res2)
+        res1)))
 
 (define finish
   (lambda (code)
-    (set! result code)
-    (set! mode MODE_RESULT)
-    (if (== code 1)
-        (if (or (== (get_item BEST lvl) 0) (< (cost_of EDGES) (get_item BEST lvl)))
-            (set_item! BEST lvl (cost_of EDGES))
-            #f)
-        #f)
     (snapshot_result)
+    (if (== phase 1)
+        { (set! res1 code) (set! rmax1 rmaxp) (set! brk1 (BR.broken_count))
+          (set! pend PEND_MS) }
+        { (set! res2 code) (set! rmax2 rmaxp) (set! brk2 (BR.broken_count))
+          (set! result (final_code))
+          (set! mode MODE_RESULT)
+          (if (== result 1)
+              (if (or (== (get_item BEST lvl) 0) (< (cost_of EDGES) (get_item BEST lvl)))
+                  (set_item! BEST lvl (cost_of EDGES))
+                  #f)
+              #f)
+          (set! dirty 1) })
     (set! dirty 1)
-    (display "[bridge] result=")
-    (display (cond ((== code 1) "PASS") ((== code 2) "FALL")
-                   ((== code 3) "STUCK") (else "STOP")))
+    (display "[bridge] result=") (display (code_str code))
     (display " lvl=") (display (+ lvl 1))
+    (display " phase=") (display phase)
+    (display " trucks=") (display (if (== phase 1) 1 2))
     (display " t=") (display (/ rtime 1000.0))
-    (display " umax=") (display (Math.to_fixed rmax 2))
-
+    (display " umax=") (display (Math.to_fixed rmaxp 2))
     (display " brk=") (display (BR.broken_count))
     (display " amax=") (display (Math.to_fixed BR.AMAX 3))
     (display " cost=") (display (cost_of EDGES))
-    (newline)))
+    (newline)
+    (if (== phase 2)
+        {
+          (display "[bridge] final=")
+          (display (code_str result))
+          (display " lvl=") (display (+ lvl 1))
+          (display " one=") (display (code_str res1))
+          (display " two=") (display (code_str res2))
+          (display " u1=") (display (Math.to_fixed rmax1 2))
+          (display " u2=") (display (Math.to_fixed rmax2 2))
+          (display " umax=") (display (Math.to_fixed rmax 2))
+          (display " brk=") (display (+ brk1 brk2))
+          (display " cost=") (display (cost_of EDGES))
+          (newline)
+        }
+        #f)
+    result))
 
 ;; ---- 输入 ----------------------------------------------------------------
 (define handle_tools
@@ -595,7 +763,7 @@
       (set! b (get_item BT i))
       (set! hit (if (BTN.track b) 1 0))
       (if (== hit 1)
-          (cond ((== i 8) (start_test))
+          (cond ((== i 8) (start_phase 1))
                 ((== i 7) { (set! gridon (if (== gridon 1) 0 1)) (set! dirty 1) })
                 ((== i 6)
                  ;; 清空是破坏性操作 → 弹宿主的两按钮确认框（阻塞到用户选择）。
@@ -611,10 +779,22 @@
                 ((== i 5) (if (> (length UNDO) 0)
                               { (set! EDGES (get_item UNDO (- (length UNDO) 1))) (pop UNDO) (set! dirty 1) }
                               #f))
-                ((== i 4) { (set! eraser (if (== eraser 1) 0 1)) (set! dirty 1) })
-                (else { (set! mat (get_item bt_mat i)) (set! eraser 0) (set! dirty 1) }))
+                ((== i 4) { (set! eraser (if (== eraser 1) 0 1)) (set! anc_mode 0) (set! dirty 1) })
+                (else { (set! mat (get_item bt_mat i)) (set! eraser 0) (set! anc_mode 0) (set! dirty 1) }))
           #f)
-      (set! i (+ i 1)) })))
+      (set! i (+ i 1)) })
+    ;; 画布右下角的「锚点」工具（只在建造态画/跟踪）
+    (if (BTN.track ANCB)
+        {
+          (set! anc_mode (if (== anc_mode 1) 0 1))
+          (set! eraser 0)
+          (set! msg (if (== anc_mode 1)
+                        "锚点：点按陆地放置，再点同一个删除"
+                        ""))
+          (set! msg_t (if (== anc_mode 1) 2400 0))
+          (set! dirty 1)
+        }
+        #f)))
 
 (define handle_canvas
   (lambda ()
@@ -626,16 +806,18 @@
               (if (< mx 100) { (set! sel 1) (set! dirty 1) } #f)
               #f)
           (if (and (> my VIEW_Y0) (< my VIEW_Y1))
-              (if (== eraser 1)
-                  (try_del mx my)
-                  {
-                    (set! drag 1)
-                    (snap mx my)
-                    (set! sx0 sX) (set! sy0 sY)
-                    (set! gx1 sX) (set! gy1 sY)
-                    (set! ghost 1)
-                    (set! dirty 1)
-                  })
+              (if (== anc_mode 1)
+                  { (snap mx my) (anc_toggle sX sY) }
+                  (if (== eraser 1)
+                      (try_del mx my)
+                      {
+                        (set! drag 1)
+                        (snap mx my)
+                        (set! sx0 sX) (set! sy0 sY)
+                        (set! gx1 sX) (set! gy1 sY)
+                        (set! ghost 1)
+                        (set! dirty 1)
+                      }))
               #f)
         }
         #f)
@@ -783,23 +965,24 @@
 
 (define draw_world_nodes
   (lambda ()
-    (define i 0) (define n (length BR.NPX)) (define x 0.0) (define y 0.0)
+    (define i 0) (define n (length BR.NPX))
     (set! i 0)
     (while (< i n) {
-      (if (== (get_item BR.NFIX i) 1)
-          (Gfx.fill_rect (- (BR.node_px i) 3) (- (BR.node_py i) 3) 6 6 230 230 240)
-          (if (and (> i (- n 4)) (> i (+ BR.TRUCK 0)))
-              #f
-              (Gfx.fill_rect (- (BR.node_px i) 1) (- (BR.node_py i) 1) 2 2 210 214 220)))
+      ;; 卡车节点（键 <0）不当作结构节点画
+      (if (>= (BR.node_key i) 0)
+          (if (== (get_item BR.NFIX i) 1)
+              (Gfx.fill_rect (- (BR.node_px i) 3) (- (BR.node_py i) 3) 6 6 230 230 240)
+              (Gfx.fill_rect (- (BR.node_px i) 1) (- (BR.node_py i) 1) 2 2 210 214 220))
+          #f)
       (set! i (+ i 1)) })))
 
-(define draw_truck
-  (lambda ()
-    (define rx (BR.node_px BR.TRUCK)) (define ry (BR.node_py BR.TRUCK))
-    (define fx (BR.node_px BR.TRUCKF)) (define fy (BR.node_py BR.TRUCKF))
-    (define cx (BR.node_px BR.TRUCKC)) (define cy (BR.node_py BR.TRUCKC))
+;; 一辆卡车（三质点刚体的三个节点下标）画成：车厢粗线 + 轮子
+(define draw_truck_at
+  (lambda (a f c)
+    (define rx (BR.node_px a)) (define ry (BR.node_py a))
+    (define fx (BR.node_px f)) (define fy (BR.node_py f))
+    (define cx (BR.node_px c)) (define cy (BR.node_py c))
     (define ang (Math.atan2 (- fy ry) (- fx rx)))
-    (define bx 0.0) (define by 0.0)
     ;; 车厢（沿轴距方向的旋转矩形近似：画成粗线）
     (Gfx.draw_line_aa_mode rx ry fx fy 15 210 90 70 1)
     (Gfx.draw_line_aa_mode cx cy (+ cx (* 6.0 (Math.cos ang))) (+ cy (* 6.0 (Math.sin ang))) 13 240 220 200 1)
@@ -807,6 +990,14 @@
     (Gfx.fill_circle_aa fx fy 6.4 40 42 50 1)
     (Gfx.fill_circle_aa rx ry 2.4 150 150 160 1)
     (Gfx.fill_circle_aa fx fy 2.4 150 150 160 1)))
+
+(define draw_truck
+  (lambda ()
+    (draw_truck_at BR.TRUCK BR.TRUCKF BR.TRUCKC)
+    (if (>= BR.TRUCK2 0)
+        (draw_truck_at BR.TRUCK2 BR.TRUCKF2 BR.TRUCKC2)
+        #f)
+    #undefined))
 
 ;; ---- 绘制：建造模式 ------------------------------------------------------
 (define draw_design
@@ -824,11 +1015,17 @@
       (Gfx.fill_rect (- (get_item e 0) 2) (- (get_item e 1) 2) 4 4 225 228 235)
       (Gfx.fill_rect (- (get_item e 2) 2) (- (get_item e 3) 2) 4 4 225 228 235)
       (set! i (+ i 1)) })
-    ;; 锚点
+    ;; 锚点（关卡自带 = 白色；玩家自建 = 琥珀色，一眼能区分）
     (set! i 0)
     (while (< i (length (lv_anchors))) {
       (set! e (get_item (lv_anchors) i))
       (Gfx.fill_rect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 230 230 240)
+      (set! i (+ i 1)) })
+    (set! i 0)
+    (while (< i (length UANC)) {
+      (set! e (get_item UANC i))
+      (Gfx.fill_rect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 246 198 92)
+      (Gfx.fill_rect (- (get_item e 0) 1) (- (get_item e 1) 1) 3 3 92 60 20)
       (set! i (+ i 1)) })
     ;; 终点线（右侧那根绿线）：立杆 + 「终点」旗
     (Gfx.fill_rect (lv_goal) VIEW_Y0 2 (- (ground_at (lv_goal)) VIEW_Y0) 70 190 120)
@@ -895,25 +1092,29 @@
 ;; ---- 绘制：结果面板 ------------------------------------------------------
 (define draw_result
   (lambda ()
-    (define x 40) (define y 76) (define w 240) (define h 84)
+    (define x 40) (define y 62) (define w 240) (define h 104)
     (Gfx.rounded_rect x y w h 8 8 8 8 20 26 36 0)
     (Gfx.draw_rect x y w h 92 110 140)
-    (Gfx.draw_text (cond ((== result 1) "通关！卡车开过去了")
+    (Gfx.draw_text (cond ((== result 1) "通关！两次试验均通过")
                          ((== result 2) "失败：卡车掉下去了")
                          ((== result 3) "失败：卡车卡住了")
                          (else "已停止测试"))
-                  (+ x 12) (+ y 10)
+                  (+ x 12) (+ y 8)
                   (if (== result 1) 120 230) (if (== result 1) 230 120) 120)
-    (Gfx.draw_text (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 28) 220 220 228)
+    ;; 两次加载试验的逐项结果（热力图/星级按两次的较差者算）
+    (Gfx.draw_text (str2 (str2 "试 1 单车 " (code_zh res1)) (str2 " 峰值 " (pct rmax1)))
+                   (+ x 12) (+ y 26) 210 216 226)
+    (Gfx.draw_text (str2 (str2 "试 2 双车 " (code_zh res2)) (str2 " 峰值 " (pct rmax2)))
+                   (+ x 12) (+ y 40) 210 216 226)
+    (Gfx.draw_text (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 56) 220 220 228)
     (Gfx.draw_text (str2 (str2 "成本 " (cost_of EDGES)) (str2 " / 目标 " (lv_target)))
-                  (+ x 12) (+ y 44) 200 210 220)
+                  (+ x 12) (+ y 70) 200 210 220)
     (if (== result 1)
         (Gfx.draw_text (if (<= (cost_of EDGES) (lv_target)) "★★" "★")
-                       (+ x 190) (+ y 10) 250 214 110)
+                       (+ x 190) (+ y 8) 250 214 110)
         #f)
-
     (Gfx.draw_text (if (== result 1) "点「下一关」继续" "点「重试」再来一次")
-                  (+ x 12) (+ y 64) 150 180 210)))
+                  (+ x 12) (+ y 86) 150 180 210)))
 
 ;; ---- 工具栏绘制 ----------------------------------------------------------
 (define draw_toolbar
@@ -935,6 +1136,10 @@
                                 (if (== i 7) (BTN.draw_state b (== gridon 1))
                                     (BTN.draw_state b (BTN.armed b))))))))
             (set! i (+ i 1)) })
+          ;; 右下角的「锚点」工具（第 10 枚控件）：建造态才有，位置借画布下沿
+          (BTN.set_rect ANCB 250 (- TOOL_Y 18) 68 16)
+          (BTN.set_label ANCB (if (== anc_mode 1) "* 锚点" "锚点"))
+          (BTN.draw_state ANCB (== anc_mode 1))
         }
         {
           (if (== mode MODE_TEST)
@@ -1101,7 +1306,7 @@
               (if (BTN.track (get_item BT 5)) (set! tap5 1) #f)
               #f)
           (cond ((== tap6 1) (to_build))                        ; 停止 / 建造：都回建造态（保留设计）
-                ((== tap7 1) (start_test))                      ; 重试
+                ((== tap7 1) (start_phase 1))                   ; 重试：从第一次（单车）重跑
                 ((== tap5 1) (load_level (if (>= (+ lvl 1) (length LV)) 0 (+ lvl 1))))  ; 下一关
                 (else #f))
           ;; 点按分流：HUD 左侧「关卡名 n/N」→ 选关；右下角图例 → 切换热力图视图。
@@ -1118,33 +1323,44 @@
               #f)
           ;; 物理推进（按墙钟，固定子步）
           (if (== mode MODE_TEST)
-              {
-                (set! acc (+ acc dt))
-                (set! nsub (Math.floor (/ acc STEP_MS)))
-                (if (> nsub STEP_MAX) (set! nsub STEP_MAX) #f)
-                (if (> nsub 0) (set! acc (- acc (* nsub STEP_MS))) #f)
-                (if (> nsub 0)
-                    {
-                      (BR.step nsub)
-                      (set! test_ms (+ test_ms (* nsub STEP_MS)))
-                      (set! rtime test_ms)
-                      (set! rmax (max2 rmax (sanitize (BR.max_util))))
-                      ;; 卡住判定：4 s 内前进 < 6 px
-                      (if (> (- (BR.truck_px) lastx) 6.0)
-                          { (set! lastx (BR.truck_px)) (set! stuck_ms 0) }
-                          (set! stuck_ms (+ stuck_ms (* nsub STEP_MS))))
-                      (if (>= stuck_ms 4000) (finish 3) #f)
-                      (if (> (BR.truck_py) (+ VIEW_Y1 6)) (finish 2) #f)
-                      (if (> (BR.node_px BR.TRUCKF) (lv_goal))
-                          (if (< (BR.truck_py) (+ VIEW_Y1 2)) (finish 1) #f)
-                          #f)
-                      (if (>= test_ms 45000) (finish 4) #f)
-                    }
-                    #f)
-                (set! stat_u rmax)
-                (set! stat_str (str2 "峰值 " (pct rmax)))
-                (render)
-              }
+              (if (> pend 0)
+                  {
+                    ;; 两次试验之间：第 1 次已结束，稍停一拍再上双车，免得画面一跳而过
+                    (set! pend (- pend dt))
+                    (set! stat_str "准备双车")
+                    (if (<= pend 0) { (set! pend 0) (start_phase 2) } #f)
+                    (render)
+                  }
+                  {
+                    (set! acc (+ acc dt))
+                    (set! nsub (Math.floor (/ acc STEP_MS)))
+                    (if (> nsub STEP_MAX) (set! nsub STEP_MAX) #f)
+                    (if (> nsub 0) (set! acc (- acc (* nsub STEP_MS))) #f)
+                    (if (> nsub 0)
+                        {
+                          (BR.step nsub)
+                          (set! test_ms (+ test_ms (* nsub STEP_MS)))
+                          (set! rtime test_ms)
+                          (set! rmaxp (max2 rmaxp (sanitize (BR.max_util))))
+                          ;; 卡住判定：4 s 内车队**最后**一辆前进 < 6 px
+                          ;; （与「通过」用同一个判据点 —— 整队都要过线）
+                          (if (> (- (BR.truck_last_fx) lastx) 6.0)
+                              { (set! lastx (BR.truck_last_fx)) (set! stuck_ms 0) }
+                              (set! stuck_ms (+ stuck_ms (* nsub STEP_MS))))
+                          ;; 每拍只判一次结局（finish 会把 mode/pend 置上，后面的判据自然不再进）
+                          (if (>= stuck_ms 4000) (finish 3) #f)
+                          (if (BR.truck_fallen (+ VIEW_Y1 6)) (finish 2) #f)
+                          ;; 通过 = **整队都过了**终点线（双车时最后一辆车的前轴也要越过）
+                          (if (and (== mode MODE_TEST) (> (BR.truck_last_fx) (lv_goal)))
+                              (if (< (BR.truck_last_py) (+ VIEW_Y1 2)) (finish 1) #f)
+                              #f)
+                          (if (and (== mode MODE_TEST) (>= test_ms 45000)) (finish 4) #f)
+                        }
+                        #f)
+                    (set! stat_u rmaxp)
+                    (set! stat_str (str2 (if (== phase 1) "单车 " "双车 ") (pct rmaxp)))
+                    (render)
+                  })
               { (if (== dirty 1) { (set! dirty 0) (render) } #f) })
         }))))
 

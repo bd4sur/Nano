@@ -21729,3 +21729,92 @@ TEST/RESULT 分支里的点按现在统一分流：HUD 左侧 → 选关；右�
 选关        8 张卡片全部落在面板内；点第 7 张 → 载入「双礁」
 停止/重试    三例全过；宿主 frames=90/90 err=none；selftest 5/5
 ```
+
+## 2026-12-04（九续）：造桥模拟 —— 双车载加载试验 / 木钢 4 格长料 / 玩家自建锚点
+
+需求：给「造桥模拟」（`infer/app/bridge.scm`）增加创造自由度 ——
+① 每关做**两次加载试验**（现状一辆卡车 + 新增两辆相同卡车紧挨着过桥）；
+② 木/钢单根最大长度 2 格 → **4 格**；③ 允许玩家在**陆地上**自由增加固定锚点（搭桥塔等）。
+仍全部在 Scheme 层（零 C 改动），只做 WASM-GUI 目标（`build_wasm_gui.sh` → `webgui/`）。
+
+### 1. 双车载（每次「测试」连着跑两场）
+
+`bridge_core.scm` 从"一辆卡车"泛化为"1~2 辆"：
+
+- `build`（原签名不变，单车）→ `build_impl` 包装；新增 `build2 edges anchors ground sx sy sx2 sy2`；
+- 卡车三质点（后轴/前轴/质心）的创建抽成 `place_truck`（返回后轴下标，另两个 = +1/+2）；
+  新增 `TRUCK2/TRUCKF2/TRUCKC2`（-1 = 本场没有第二辆）；`contact` 拆出 `wheel_pair`，两车各投影一遍；
+- 只读查询新增 `node_key/node_fixed/has_truck2/truck2_px/truck2_py/truck_lead_px/truck_last_px/
+  truck_last_fx/truck_last_py/truck_fallen`。
+
+App 侧的编排（`bridge.scm`）：
+
+- `start_phase p`（p=1 单车 / p=2 双车）取代原 `start_test`；点「测试」「重试」都从**第 1 场**开始；
+- **双车出生点**：后车后轴仍在关卡给的 `lv_tx`，前车后轴 = `lv_tx + GAP2`
+  （`GAP2 = 2 m 轴距 + 0.2 m 间隙 = 44 px`）。刻意**不改地形**——前车一开始就落在桥面上，
+  而任何合法解都必须先铺那里的路面（若没有，前车直接掉下去，也是合理反馈）。
+- 第 1 场结束后 `pend = 700 ms` 倒计时（`tick` 里用 `dt` 递减，不用定时器），归零自动开第 2 场；
+  期间 HUD 显示「准备双车」。
+- 判定：**卡住**看车队最后一辆车（`truck_last_fx`，与"通过"同一判据点）、**坠落**看任一车
+  （`truck_fallen`）、**通过**= 最后一辆车的前轴越过终点线 → 整队都过桥；
+- `result` 只在第 2 场结束时定：两次都 PASS 才 PASS，否则报失败的那一次；★/★★ 与 `BEST`
+  也只在这时结算；复盘热力图取**两场逐根最大利用率**（`snapshot_result` 就地取 max，断过画灰✕）。
+
+### 2. 木/钢单根最长 4 格
+
+`try_add` 的方向钳制从"±2 格、上限 2 m"改为"**±4 格、上限 4 m**"（`lim = 4·PPM`，网格 20 px
+→ 80 px），并顺手把原来那段**永远不生效**的 `(if (> l 2.05) …)`（`l` 在钳制之后才赋值）改成
+真正的事后校验（钳制后 `l > 4.05` 才拒）。物理后果自然出现：4 m 木压杆的 `P_cr = π²EI/L²`
+只有 51/16 ≈ 3.2 kN —— 长料是自由度，也是屈曲陷阱。
+
+### 3. 玩家自建锚点
+
+- 状态 `UANC`（`(x y)` 屏幕像素，随关卡清空）+ `anc_mode`；`all_anchors` = 关卡自带 + 玩家自建，
+  `snap`（吸附目标）、`BR.build/build2`（固定节点）都用它；
+- **有效性**：`snap` 已把点钳到地表之上，故只需"格点贴地"（`|y − ground_at(x)| ≤ 2 px`）且
+  地形存在 → 台地顶、礁石顶、桥台边缘可放；空中/峡谷里拒绝（提示「只能放在陆地上」）；
+  与关卡锚点重合提示「这里已有固定锚点」；再点同一位置即删除（同一位置 = 撤销）；
+- **UI**：工具按钮放在**画布右下角**（`(250, TOOL_Y-18) 68×16`，只在建造态画）而不是挤进工具栏
+  —— 9 枚工具按钮宽 33/步进 35 已占满 320 px，再加一枚就得把两字标签压成单字或被 `…` 截断。
+  开启时按钮变琥珀色 + 底部提示条；自建锚点画成**琥珀色方块**（关卡自带仍是白色）。
+- 顺带修 `bridge_core` 的一处**旧隐患**（本轮放宽到 4 格后概率大增）：路面/绳索细分出来的
+  内部节点原先一律 `add_node`，若某根木/钢梁的端点**先**占了那个格点，就会出现"两个重合节点
+  各连一半结构"（doc 里记过的坑 4 → 假力/断桥）。新增 `node_soft`：内部节点按同一键规则
+  （`round(px)·1000+round(py)`）查表，命中就**复用**已有节点。正常"先铺路面"的顺序结果不变。
+
+### 验收（全部实测）
+
+```
+selftest（桌面 /home/bd4sur/Animac/main tools/bridge/selftest.scm）  7/7 PASS
+  新增第 7 项：同一座 6 m 桁架跨谷，单车峰值 76% → 双车 128%（且两车都在行驶）
+宿主回归台（APP=bridge FRAMES=120 run_host_regress.sh）             frames=120/120 err=none
+浏览器 e2e（probe_bridge.js E2E_LEVELS=all，真 wasm，320×240）
+  lvl1 PASS  one=u55% two=u108%     lvl2 PASS  one=77% two=109%（双车断 3 根仍通过）
+  lvl3 PASS  32/56   lvl4 PASS  38/72   lvl5 PASS  96/118（断 4 根）
+  lvl6 PASS  46/79   lvl7 PASS  37/51   lvl8 FALL 121/129（原本就故意不可解）
+  ticks_per_s≈28~29  rAF=60  pageerrors=0
+浏览器 e2e（新增 probe_bridge_free.js，10/10 PASS）
+  锚点：台地放 2 枚 / 再点删除 / 空中拒绝 / 与关卡锚点重合不重复 / 自建锚点进构造（anchors=3）
+  长料：4 格（80 px）木杆可建；拖 10 格 → 沿方向钳到 4 格（20,140 → 100,140）
+  双试次：一次「测试」跑两场（phase=1/trucks=1 → phase=2/trucks=2），产出 final= 汇总行
+停止/重试  测试中「停止」→ 0 条 result 行；再「测试」/「重试」→ 各 1 条新的 test 行
+```
+
+### 运行
+
+```bash
+cd infer && bash build_wasm_gui.sh
+cd webgui && python3 ../tools/https_static_server.py 9002 .
+node tools/e2e/browser/probe_bridge.js https://127.0.0.1:9002/index.html chromium /tmp/e2e-bridge
+E2E_LEVELS=all node tools/e2e/browser/probe_bridge.js https://127.0.0.1:9002/index.html chromium /tmp/e2e-all
+node tools/e2e/browser/probe_bridge_free.js https://127.0.0.1:9002/index.html chromium /tmp/e2e-free
+/home/bd4sur/Animac/main tools/bridge/selftest.scm
+```
+
+### 备注 / 已知取舍
+
+- 两辆卡车之间**没有碰撞**（都按 4 m/s 驱动，正常不会追尾）；断桥时两车可能互相穿插。
+- 「清空」只清材料，**不动**玩家自建锚点（锚点工具自身可增减，随关卡切换清空）；锚点不进撤销栈。
+- 实测：单车 → 双车的峰值利用率普遍 ×1.3~2（lvl1 55%→108%），双车是这一版真正的难度来源；
+  也验证了 4 格长料 + 自建塔架在本引擎里**不一定**更省料（斜索水平分力会给路面加轴向压力，
+  与早先「斜索只在 10 m 以内有效」的结论一致）。

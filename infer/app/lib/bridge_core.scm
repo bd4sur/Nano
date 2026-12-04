@@ -87,10 +87,13 @@
 (define GTX (cdr '(0)))
 (define GTY (cdr '(0)))
 
-;; 卡车节点下标
+;; 卡车节点下标（第二辆 = 双车载试验；-1 = 本场没有第二辆）
 (define TRUCK -1)
 (define TRUCKF -1)
 (define TRUCKC -1)
+(define TRUCK2 -1)
+(define TRUCKF2 -1)
+(define TRUCKC2 -1)
 
 ;; 诊断
 (define SUMN 0)                   ; 最近一次 step 的子步数
@@ -164,6 +167,16 @@
     (define i (find_node key (length NKEY)))
     (if (< i 0) (add_node (wx px) (wy py) key fix) i)))
 
+;; 细分出来的内部节点（路面/绳索的 1 m 分节点）：键与设计端点同一口径（四舍五入到像素），
+;; 键已存在就**复用**那个节点（位置仍取已有节点的）。
+;; 为什么要复用：端点可以跨 4 格之后，一根木/钢梁的内部格点很可能先被别的构件占了；
+;; 若内部节点一律 add_node，就会出现“两个重合节点各连一半结构”（坑 4）。
+(define node_soft
+  (lambda (fx fy)
+    (define key (+ (* (Math.round fx) 1000) (Math.round fy)))
+    (define i (find_node key (length NKEY)))
+    (if (< i 0) (add_node (wx fx) (wy fy) key 0) i)))
+
 (define add_member
   (lambda (ia ib kind l0)
     (push MA ia) (push MB ib) (push MKIND kind) (push ML0 l0)
@@ -204,8 +217,8 @@
                   ;; 细分出来的内部节点也登记键：设计端点若正好落在这里（网格对齐的
                   ;; 路面每 1 m 一个），会复用它而不是另建一个重合节点（否则桥面与
                   ;; 桁架被"看不见的重复节点"分成两半 —— 实测直接炸出 1.3 MN）。
-                  (set! nb (add_node (wx fx) (wy fy)
-                              (+ (* (Math.round fx) 1000) (Math.round fy)) 0))
+                  ;; 反过来（端点先建、细分在后）同样复用（node_soft）。
+                  (set! nb (node_soft fx fy))
                   (add_member prev nb kind sl)
                   (set! prev nb)
                 })
@@ -258,6 +271,16 @@
 ;;  sx sy   : 卡车后轴出生点（屏幕像素）；sx < 0 表示不放卡车
 (define build
   (lambda (edges anchors ground sx sy)
+    (build_impl edges anchors ground sx sy -1.0 -1.0)))
+
+;; 双车载：两辆同样的卡车一前一后（间距由 App 给），用于测试桥对双车荷载的响应。
+;;  sx2 sy2 : 第二辆卡车的后轴出生点；< 0 表示只放一辆
+(define build2
+  (lambda (edges anchors ground sx sy sx2 sy2)
+    (build_impl edges anchors ground sx sy sx2 sy2)))
+
+(define build_impl
+  (lambda (edges anchors ground sx sy sx2 sy2)
     (define i 0) (define n 0) (define e 0)
     (define ia 0) (define ib 0) (define nn 0) (define nk 0)
     (define L 0.0) (define x1 0.0) (define x2 0.0) (define y1 0.0) (define y2 0.0)
@@ -266,6 +289,7 @@
     (clear_all)
     (set! AMAX 0.0)
     (set! TRUCK -1) (set! TRUCKF -1) (set! TRUCKC -1)
+    (set! TRUCK2 -1) (set! TRUCKF2 -1) (set! TRUCKC2 -1)
 
     ;; 地形
     (set! i 0)
@@ -317,15 +341,16 @@
     ;; 卡车（三质点刚体：后轴 / 前轴 / 质心）
     (if (>= sx 0)
         {
-          (set! TRUCK (add_node (wx sx) (wy sy) -1 0))
-          (set! TRUCKF (add_node (wx (+ sx (* 2.0 PPM))) (wy sy) -1 0))
-          (set! TRUCKC (add_node (wx (+ sx (* 1.0 PPM))) (wy (- sy (* 0.6 PPM))) -1 0))
-          (set_item! NM TRUCK (* 0.35 TRUCK_M))
-          (set_item! NM TRUCKF (* 0.35 TRUCK_M))
-          (set_item! NM TRUCKC (* 0.30 TRUCK_M))
-          (truck_link TRUCK TRUCKF)
-          (truck_link TRUCK TRUCKC)
-          (truck_link TRUCKF TRUCKC)
+          (set! TRUCK (place_truck sx sy))
+          (set! TRUCKF (+ TRUCK 1))
+          (set! TRUCKC (+ TRUCK 2))
+        }
+        #f)
+    (if (>= sx2 0)
+        {
+          (set! TRUCK2 (place_truck sx2 sy2))
+          (set! TRUCKF2 (+ TRUCK2 1))
+          (set! TRUCKC2 (+ TRUCK2 2))
         }
         #f)
 
@@ -371,6 +396,22 @@
       (finish_bend i)
       (set! i (+ i 1)) })
     #undefined))
+
+;; 放一辆卡车（后轴 / 前轴 / 质心三个质点），返回后轴节点下标。
+;; 三个节点按下标连续追加（后轴、前轴、质心），调用方据此推出其余两个下标。
+(define place_truck
+  (lambda (sx sy)
+    (define a 0)
+    (set! a (add_node (wx sx) (wy sy) -1 0))
+    (add_node (wx (+ sx (* 2.0 PPM))) (wy sy) -1 0)
+    (add_node (wx (+ sx (* 1.0 PPM))) (wy (- sy (* 0.6 PPM))) -1 0)
+    (set_item! NM a (* 0.35 TRUCK_M))
+    (set_item! NM (+ a 1) (* 0.35 TRUCK_M))
+    (set_item! NM (+ a 2) (* 0.30 TRUCK_M))
+    (truck_link a (+ a 1))
+    (truck_link a (+ a 2))
+    (truck_link (+ a 1) (+ a 2))
+    a))
 
 (define truck_link
   (lambda (a b)
@@ -597,10 +638,19 @@
 ;; 位置投影（按逆质量分摊）+ 沿法向的库仑摩擦（驱动只作用于后轮）。
 (define contact
   (lambda (px py qx qy w nk)
-    (wheel_on_members px py qx qy w nk TRUCK 0.4 1)
-    (wheel_on_members px py qx qy w nk TRUCKF 0.4 0)
-    (wheel_ground px py qx qy w TRUCK 0.4 1)
-    (wheel_ground px py qx qy w TRUCKF 0.4 0)))
+    (wheel_pair px py qx qy w nk TRUCK TRUCKF)
+    (if (>= TRUCK2 0)
+        (wheel_pair px py qx qy w nk TRUCK2 TRUCKF2)
+        #f)
+    #undefined))
+
+;; 一辆车的两个轮子（后轮驱动、前轮从动）
+(define wheel_pair
+  (lambda (px py qx qy w nk a f)
+    (wheel_on_members px py qx qy w nk a 0.4 1)
+    (wheel_on_members px py qx qy w nk f 0.4 0)
+    (wheel_ground px py qx qy w a 0.4 1)
+    (wheel_ground px py qx qy w f 0.4 0)))
 
 (define wheel_on_members
   (lambda (px py qx qy w nk wi r driven)
@@ -803,8 +853,24 @@
 ;; ---- 只读查询（供 App 渲染/判定）------------------------------------------
 (define node_px (lambda (i) (+ 160.0 (* (get_item NPX i) PPM))))
 (define node_py (lambda (i) (+ 120.0 (* (get_item NPY i) PPM))))
+(define node_key (lambda (i) (get_item NKEY i)))     ; <0 = 卡车节点
+(define node_fixed (lambda (i) (get_item NFIX i)))
 (define truck_px (lambda () (node_px TRUCK)))
 (define truck_py (lambda () (node_py TRUCK)))
+;; 第二辆卡车（<=0 表示本场只有一辆）
+(define has_truck2 (lambda () (if (>= TRUCK2 0) 1 0)))
+(define truck2_px (lambda () (if (>= TRUCK2 0) (node_px TRUCK2) -999.0)))
+(define truck2_py (lambda () (if (>= TRUCK2 0) (node_py TRUCK2) -999.0)))
+;; 车队最前 / 最后一辆车的关键点（判定「卡住」「到达终点」「掉下去」都按整队算）
+(define truck_lead_px (lambda () (if (>= TRUCK2 0) (node_px TRUCK2) (node_px TRUCK))))
+(define truck_last_px (lambda () (node_px TRUCK)))
+(define truck_last_fx (lambda () (if (>= TRUCK2 0) (node_px TRUCKF2) (node_px TRUCKF))))
+(define truck_last_py (lambda () (if (>= TRUCK2 0) (node_py TRUCK2) (node_py TRUCK))))
+;; 任意一辆车掉到 y 以下即算坠落
+(define truck_fallen
+  (lambda (ylim)
+    (if (> (truck_py) ylim) #t
+        (if (>= TRUCK2 0) (> (truck2_py) ylim) #f))))
 (define member_force (lambda (k) (get_item MF k)))
 (define member_util (lambda (k) (get_item MU k)))
 (define member_broken (lambda (k) (get_item MBRK k)))
