@@ -86,9 +86,9 @@
 (define LV (cdr '(0)))
 
 (define mk_level
-  (lambda (name ground anchors tx ty goal sol)
+  (lambda (name ground anchors tx ty goal sol start target)
     (cons name (cons ground (cons anchors
-      (cons tx (cons ty (cons goal (cons sol (cdr '(0)))))))))))
+      (cons tx (cons ty (cons goal (cons sol (cons start (cons target (cdr '(0)))))))))))))
 
 ;; 关卡几何（屏幕像素，网格 16）：桥台在两侧崖顶，卡车从左平台出发，越过右侧终点线即通关。
 (define lv1 (mk_level "小溪"
@@ -100,7 +100,8 @@
     (200 140 220 160 0) (220 160 240 140 0)
     (100 160 140 160 0) (140 160 180 160 0) (180 160 220 160 0)
     (100 140 100 160 0) (140 140 140 160 0)
-    (180 140 180 160 0) (220 140 220 160 0))))
+    (180 140 180 160 0) (220 140 220 160 0))
+  (cdr '(0)) 38))
 
 (define lv2 (mk_level "深谷"
   '((-20 140) (60 140) (60 236) (260 236) (260 140) (340 140))
@@ -113,7 +114,8 @@
     (80 160 120 160 0) (120 160 160 160 0)
     (160 160 200 160 0) (200 160 240 160 0)
     (80 140 80 160 0) (120 140 120 160 0) (160 140 160 160 0)
-    (200 140 200 160 0) (240 140 240 160 0))))
+    (200 140 200 160 0) (240 140 240 160 0))
+  (cdr '(0)) 48))
 
 (define lv3 (mk_level "峡谷"
   '((-20 140) (80 140) (80 236) (150 236) (150 160) (170 160) (170 236)
@@ -127,9 +129,46 @@
     (100 160 140 160 0) (180 160 220 160 0)
     (100 140 100 160 0) (140 140 140 160 0)
     (180 140 180 160 0) (220 140 220 160 0)
-    (160 140 160 160 0))))
+    (160 140 160 160 0))
+  (cdr '(0)) 38))
 
-(push LV lv1) (push LV lv2) (push LV lv3)
+;; 第四关「双塔」：两岸各有一座高于桥面的岩塔（塔在行车区间之外），
+;; 桥顶可以拉斜索 —— 第一次让「绳索只受拉」成为划算的解法。
+(define lv4 (mk_level "双塔"
+  '((-20 60) (20 60) (20 140) (60 140) (60 236) (260 236) (260 140) (300 140)
+    (300 60) (340 60))
+  '((60 140) (260 140) (20 60) (300 60)) 30 132 288
+  '((60 140 260 140 2)
+    (60 140 80 160 0) (80 160 100 140 0) (100 140 120 160 0)
+    (120 160 140 140 0) (140 140 160 160 0) (160 160 180 140 0)
+    (180 140 200 160 0) (200 160 220 140 0) (220 140 240 160 0)
+    (240 160 260 140 0)
+    (80 160 120 160 0) (120 160 160 160 0)
+    (160 160 200 160 0) (200 160 240 160 0)
+    (80 140 80 160 0) (120 140 120 160 0) (160 140 160 160 0)
+    (200 140 200 160 0) (240 140 240 160 0)
+    (20 60 120 140 3) (300 60 200 140 3))
+  (cdr '(0)) 75))
+
+;; 第五关「加固」：开局给一座"差一点"的桥（少两根下弦、少一根竖杆），
+;; 点测试就能看见红色/断掉的杆件，补回去即通 —— 教玩家读热力图。
+(define lv5 (mk_level "加固"
+  '((-20 140) (80 140) (80 236) (240 236) (240 140) (340 140))
+  '((80 140) (240 140)) 20 132 288
+  '((80 140 240 140 2)
+    (80 140 100 160 0) (100 160 120 140 0) (120 140 140 160 0)
+    (140 160 160 140 0) (160 140 180 160 0) (180 160 200 140 0)
+    (200 140 220 160 0) (220 160 240 140 0)
+    (100 160 140 160 0) (140 160 180 160 0) (180 160 220 160 0)
+    (100 140 100 160 0) (140 140 140 160 0)
+    (180 140 180 160 0) (220 140 220 160 0))
+  '((80 140 240 140 2)
+    (80 140 100 160 0) (100 160 120 140 0) (120 140 140 160 0)
+    (140 160 160 140 0) (160 140 180 160 0) (180 160 200 140 0)
+    (200 140 220 160 0) (220 160 240 140 0))
+  39))
+
+(push LV lv1) (push LV lv2) (push LV lv3) (push LV lv4) (push LV lv5)
 
 (define lv_name (lambda () (get_item (get_item LV lvl) 0)))
 (define lv_ground (lambda () (get_item (get_item LV lvl) 1)))
@@ -138,6 +177,13 @@
 (define lv_ty (lambda () (get_item (get_item LV lvl) 4)))
 (define lv_goal (lambda () (get_item (get_item LV lvl) 5)))
 (define lv_sol (lambda () (get_item (get_item LV lvl) 6)))
+(define lv_start (lambda () (get_item (get_item LV lvl) 7)))    ; 起始设计（可空）
+(define lv_target (lambda () (get_item (get_item LV lvl) 8)))   ; 目标成本（★ 的判据）
+(define BEST (cdr '(0)))           ; 每关最好成绩（成本，0 = 未通关）
+(define sel 0)                     ; 1 = 选关面板
+;; 补齐 BEST（必须在 define 之后：本解释器的顶层 define 不会对"更早执行的顶层语句"提升）
+(set! i 0)
+(while (< i (length LV)) { (push BEST 0) (set! i (+ i 1)) })
 
 ;; ---- 小工具 --------------------------------------------------------------
 (define elist (lambda () (cdr '(0))))
@@ -416,8 +462,8 @@
 ;; ---- 关卡装载 ------------------------------------------------------------
 (define load_level
   (lambda (n)
-    (set! lvl (clamp n 0 2))
-    (set! EDGES (elist))
+    (set! lvl (clamp n 0 (- (length LV) 1)))
+    (set! EDGES (copy_edges (lv_start)))
     (set! UNDO (elist))
     (set! mode MODE_BUILD)
     (set! drag 0)
@@ -476,6 +522,11 @@
   (lambda (code)
     (set! result code)
     (set! mode MODE_RESULT)
+    (if (== code 1)
+        (if (or (== (get_item BEST lvl) 0) (< (cost_of EDGES) (get_item BEST lvl)))
+            (set_item! BEST lvl (cost_of EDGES))
+            #f)
+        #f)
     (snapshot_result)
     (set! dirty 1)
     (display "[bridge] result=")
@@ -503,10 +554,14 @@
                 ((== i 7) { (set! gridon (if (== gridon 1) 0 1)) (set! dirty 1) })
                 ((== i 6)
                  ;; 清空是破坏性操作 → 弹宿主的两按钮确认框（阻塞到用户选择）。
+                 ;; 有起始设计的关卡（如「加固」）清空 = 回到起始设计，而不是空白。
                  ;; 模态框关闭后画面留着对话框像素，必须自己重绘；顺带把在途触摸边沿
                  ;; 与按钮的 armed 状态清干净，否则"点确认"那一下会被当成一次新建梁。
-                 (if (Ui.confirm "清空全部材料？" "现有材料会被全部删除（可撤销）")
-                     { (flush_input) (push_undo) (set! EDGES (elist)) (set! dirty 1) }
+                 (if (Ui.confirm (if (> (length (lv_start)) 0) "恢复初始设计？" "清空全部材料？")
+                                 (if (> (length (lv_start)) 0)
+                                     "当前改动会被丢弃（可撤销）"
+                                     "现有材料会被全部删除（可撤销）"))
+                     { (flush_input) (push_undo) (set! EDGES (copy_edges (lv_start))) (set! dirty 1) }
                      { (flush_input) (set! dirty 1) }))
                 ((== i 5) (if (> (length UNDO) 0)
                               { (set! EDGES (get_item UNDO (- (length UNDO) 1))) (pop UNDO) (set! dirty 1) }
@@ -522,6 +577,9 @@
     (if (Touch.take_press)
         {
           (set! mx (Touch.x)) (set! my (Touch.y))
+          (if (< my HUD_H)
+              (if (< mx 100) { (set! sel 1) (set! dirty 1) } #f)
+              #f)
           (if (and (> my VIEW_Y0) (< my VIEW_Y1))
               (if (== eraser 1)
                   (try_del mx my)
@@ -762,15 +820,18 @@
         {
           (set! hud_cost c)
           (set! hud_str (str2 "用料 " c))
+          (set! dirty 1)
         }
         #f)))
 
 (define draw_hud
   (lambda ()
     (Gfx.fill_rect 0 0 W HUD_H 18 24 32)
-    (Gfx.draw_text (lv_name) 4 2 225 232 240)
-    (Gfx.draw_text (str2 "关卡 " (+ lvl 1)) 44 2 150 190 230)
-    (Gfx.draw_text hud_str 96 2 200 220 160)
+    ;; 左侧一块「关卡名 n/N」的选关热区（点它打开选关面板）
+    (Gfx.rounded_rect 1 1 96 12 3 3 3 3 34 44 60 1)
+    (Gfx.draw_text (lv_name) 5 1 225 232 240)
+    (Gfx.draw_text (str2 (str2 "" (+ lvl 1)) (str2 "/" (length LV))) 46 1 150 190 230)
+    (Gfx.draw_text hud_str 100 1 200 220 160)
     (if (not (== mode MODE_BUILD))
         (Gfx.draw_text stat_str 200 2 240 200 140)
         #f)))
@@ -799,8 +860,11 @@
                   (+ x 12) (+ y 10)
                   (if (== result 1) 120 230) (if (== result 1) 230 120) 120)
     (Gfx.draw_text (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 28) 220 220 228)
-    (Gfx.draw_text (str2 "成本 " (cost_of EDGES)) (+ x 12) (+ y 44) 200 210 220)
-    (Gfx.draw_text (str2 (str2 "断裂 " (BR.broken_count)) " 根") (+ x 120) (+ y 44) 200 210 220)
+    (Gfx.draw_text (str2 (str2 "成本 " (cost_of EDGES)) (str2 " / 目标 " (lv_target)))
+                  (+ x 12) (+ y 44) 200 210 220)
+    (Gfx.draw_text (if (<= (cost_of EDGES) (lv_target)) "★★" "★")
+                  (+ x 190) (+ y 10) 250 214 110)
+
     (Gfx.draw_text (if (== result 1) "点「下一关」继续" "点「重试」再来一次")
                   (+ x 12) (+ y 64) 150 180 210)))
 
@@ -853,8 +917,50 @@
               })
         })))
 
+;; ---- 选关面板 ------------------------------------------------------------
+(define draw_select
+  (lambda ()
+    (define i 0) (define y 0) (define b 0)
+    (Gfx.fill_rect 0 0 W H 16 20 30)
+    (Gfx.rounded_rect 24 24 272 190 9 9 9 9 30 38 52 1)
+    (Gfx.draw_rect 24 24 272 190 96 116 148)
+    (Gfx.draw_text "选择关卡" 36 32 232 238 246)
+    (set! i 0)
+    (while (< i (length LV)) {
+      (set! y (+ 54 (* i 28)))
+      (set! b (get_item BEST i))
+      (if (== i lvl) (Gfx.rounded_rect 34 y 252 24 6 6 6 6 62 100 150 1) #f)
+      (Gfx.draw_text (str2 (str2 "" (+ i 1)) (str2 "  " (get_item (get_item LV i) 0))) 44 (+ y 5) 226 232 240)
+      (if (> b 0)
+          (Gfx.draw_text (str2 (str2 "最佳 " b) " ★★") 176 (+ y 5) 200 220 170)
+          (Gfx.draw_text "未通关" 214 (+ y 5) 140 152 170))
+      (set! i (+ i 1)) })
+    (Gfx.draw_text "点一行进入 · 点面板外关闭" 40 198 150 166 190)
+    (EX.draw_button)
+    (Gfx.refresh)))
+
+(define select_tick
+  (lambda ()
+    (define mx 0) (define my 0) (define r 0)
+    (if (Touch.take_press)
+        {
+          (set! mx (Touch.x)) (set! my (Touch.y))
+          (if (and (> my 54) (< my (+ 54 (* 28 (length LV)))) (< mx 286) (> mx 34))
+              { (set! r (Math.floor (/ (- my 54) 28)))
+                (load_level r)
+                (set! sel 0) }
+              { (set! sel 0) (set! dirty 1) })
+        }
+        #f)
+    (Touch.take_release)
+    (if (== dirty 1) { (set! dirty 0) (render) } #f)))
+
 ;; ---- 主绘制 --------------------------------------------------------------
 (define render
+  (lambda ()
+    (if (== sel 1) (draw_select) (render_game))))
+
+(define render_game
   (lambda ()
     (draw_sky)
     (if (and (== mode MODE_BUILD) (== gridon 1)) (draw_grid) #f)
@@ -901,7 +1007,9 @@
     (if (< dt 0) (set! dt 0))
     (if (> dt RESYNC_MS) (set! dt RESYNC_MS))
 
-    (if (== mode MODE_BUILD)
+    (if (== sel 1)
+        (select_tick)
+        (if (== mode MODE_BUILD)
         {
           (handle_tools)
           (handle_canvas)
@@ -923,7 +1031,7 @@
               #f)
           (cond ((== tap6 1) (to_build))                        ; 停止 / 建造：都回建造态（保留设计）
                 ((== tap7 1) (start_test))                      ; 重试
-                ((== tap5 1) (load_level (+ lvl 1)))            ; 下一关
+                ((== tap5 1) (load_level (if (>= (+ lvl 1) (length LV)) 0 (+ lvl 1))))  ; 下一关
                 (else #f))
           ;; 点图例 → 切换热力图视图（利用率 / 受力符号）
           (if (Touch.take_press)
@@ -961,7 +1069,7 @@
                 (render)
               }
               { (if (== dirty 1) { (set! dirty 0) (render) } #f) })
-        })))
+        }))))
 
 ;; ---- 启动 ----------------------------------------------------------------
 (load_level 0)
