@@ -16,7 +16,7 @@
 
 ;; ---- 1. 单杆轴向刚度：F = EA·ΔL/L ----
 (define e1 (cdr '(0)))
-(push e1 (cons 160 (cons 50 (cons 160 (cons 66 (cons 0 (cdr '(0))))))))
+(push e1 (cons 160 (cons 50 (cons 160 (cons 70 (cons 0 (cdr '(0))))))))
 (define a1 (cdr '(0)))
 (push a1 (cons 160 (cons 50 (cdr '(0)))))
 (BR.build e1 a1 (cdr '(0)) -1 0)
@@ -32,7 +32,7 @@
 
 ;; ---- 2. 屈曲：木压杆的破坏载荷 ≈ P_cr = pi^2 EI/L^2 = 51 kN ----
 (define e2 (cdr '(0)))
-(push e2 (cons 160 (cons 50 (cons 160 (cons 66 (cons 0 (cdr '(0))))))))
+(push e2 (cons 160 (cons 50 (cons 160 (cons 70 (cons 0 (cdr '(0))))))))
 (define a2 (cdr '(0)))
 (push a2 (cons 160 (cons 50 (cdr '(0)))))
 (BR.build e2 a2 (cdr '(0)) -1 0)
@@ -45,7 +45,7 @@
 
 ;; ---- 3. 绳索只受拉：受拉时承担载荷，受压（松弛）时力为 0 ----
 (define e3 (cdr '(0)))
-(push e3 (cons 160 (cons 50 (cons 160 (cons 66 (cons 3 (cdr '(0))))))))
+(push e3 (cons 160 (cons 50 (cons 160 (cons 70 (cons 3 (cdr '(0))))))))
 (define a3 (cdr '(0)))
 (push a3 (cons 160 (cons 50 (cdr '(0)))))
 (BR.build e3 a3 (cdr '(0)) -1 0)
@@ -102,11 +102,11 @@
 (define g5 (cdr '(0)))
 (push g5 (cons -20 (cons 170 (cdr '(0)))))
 (push g5 (cons 340 (cons 170 (cdr '(0)))))
-(BR.build e5 a5 g5 60 163)
+(BR.build e5 a5 g5 60 162)
 (define i5 0)
 (while (< i5 400) { (BR.step 1) (set! i5 (+ i5 1)) })
 (display "  truck y=") (display (BR.truck_py)) (display " x=") (display (BR.truck_px)) (newline)
-(chk "truck: 静置不下沉（y 保持 163±3px）" (< (Math.abs (- (BR.truck_py) 163.0)) 3.0)
+(chk "truck: 静置不下沉（y 保持 162±3px）" (< (Math.abs (- (BR.truck_py) 162.0)) 3.0)
      (str2 "y=" (Math.round (BR.truck_py))))
 
 (display "RESULT fail=") (display fail) (newline)
