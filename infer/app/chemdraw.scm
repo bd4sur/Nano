@@ -52,8 +52,8 @@
 ;;          于是甲烷是正四面体、苯环是平面六边形、炔烃是直线——而不是"把二维坐标
 ;;          抬到 z=0 揉一揉"。结果缓存（m_valid），结构一变就重算。
 ;;        · 渲染：yaw/pitch 旋转 → **透视投影**（scale = CAM_D/(CAM_D+CAM_PERSP·z2)，
-;;          CAM_D=6.0、CAM_PERSP=3.0：前后相差一个键长的原子球半径比 ≈1.4:1，近大远小
-;;          肉眼可辨；CAM_PERSP=0 可切回正交）→ 球体按深度排序（画家算法，
+;;          CAM_D=12.0、CAM_PERSP=1.5：前后相差一个键长的原子球半径比 ≈1.2:1，近大远小
+;;          可辨但不过分（6.0/3.0 的版本太强，已回退）→ 球体按深度排序（画家算法，
 ;;          远先近后），球由 4 层同心圆 + 高光画成「有光照的球」，键画成圆头粗线。
 ;;        · 三种画法的球半径分别取范德华半径的 0.32 / 0.62 / 1.0 倍（填充模型不画键）。
 ;;        · **参考系**（帮助判断视角，键盘 g 开关，默认开）：赤道平面（世界 y = 0）上
@@ -3011,9 +3011,9 @@
 ;;
 ;;   三维视图里只有分子时很难判断"现在从哪个角度在看"，尤其分子本身高度对称
 ;;   （苯环、甲烷）时几乎无法分辨视角。这里给两个视觉参照：
-;;     · **参考网格**：赤道平面（世界 y = 0，y 是屏幕"上"方向）上的一组弦（裁在半径
-;;       R 的圆内），外圈再套三个正交大圆——像一副陀螺仪骨架。视角一变，网格的走向、
-;;       疏密与大圆的椭圆化程度立刻变化，深度感和朝向都很直观；
+;;     · **坐标轴三叉**：左下角一组 20px 三色轴（x 红 / y 绿 / z 蓝），与分子用同一套
+;;       yaw/pitch 旋转（正交投影，不做透视），一眼看出模型坐标朝向。背景网格已按反馈
+;;       去掉（不再画赤道网格与大圆，避免干扰读分子）；
 ;;     · **坐标轴三叉**：左下角一组 20px 的三色轴（x 红 / y 绿 / z 蓝），与分子用
 ;;       同一套 yaw/pitch 旋转（正交投影，不做透视），一眼看出模型坐标朝向。
 ;;   两者可用键盘 g 开关（默认开）；绘制在分子之前，分子永远盖在网格上面。
@@ -3026,8 +3026,8 @@
 ;;   · CAM_D = 相机距离。3.2 替代原来的 9.0，让"近大远小"肉眼可辨；
 ;;   · CAM_PERSP = 4.0 时，前后相差一个键长的两个原子球半径比 ≈ 1.6:1（远处明显变小）；
 ;;     CAM_PERSP = 0 即退化成正交投影。
-(define CAM_D 6.0)
-(define CAM_PERSP 3.0)
+(define CAM_D 12.0)
+(define CAM_PERSP 1.5)
 
 ;; 世界坐标 → 屏幕（与 draw_3d 同一套旋转/透视；返回 (px py z2)）
 (define w2s
@@ -3123,91 +3123,13 @@
           #f)
       clip_ok)))
 
-;; 赤道平面（y=0）的圆形网格：每条弦都裁到半径 R 的圆内，因此永远在画面里
-(define draw_eqgrid
-  (lambda (c1 s1 c2 s2 cx cy R)
-    (define i -2)
-    (define t 0.0)
-    (define h 0.0)
-    (define p #f)
-    (define q #f)
-    (begin
-      (while (<= i 2)
-        (begin
-          (set! t (* i (/ R 2.0)))
-          (set! h (Math.sqrt (max2 0.0 (- (* R R) (* t t)))))
-          ;; z = t 的弦（沿 x 方向）
-          (set! p (w2s (- 0.0 h) 0.0 t c1 s1 c2 s2 cx cy m_scale))
-          (set! q (w2s h 0.0 t c1 s1 c2 s2 cx cy m_scale))
-          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
-              (if (== i 0)
-                  (line clip_x1 clip_y1 clip_x2 clip_y2 62 76 102)
-                  (line clip_x1 clip_y1 clip_x2 clip_y2 32 40 54))
-              #f)
-          ;; x = t 的弦（沿 z 方向）
-          (set! p (w2s t 0.0 (- 0.0 h) c1 s1 c2 s2 cx cy m_scale))
-          (set! q (w2s t 0.0 h c1 s1 c2 s2 cx cy m_scale))
-          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
-              (if (== i 0)
-                  (line clip_x1 clip_y1 clip_x2 clip_y2 62 76 102)
-                  (line clip_x1 clip_y1 clip_x2 clip_y2 32 40 54))
-              #f)
-          (set! i (+ i 1))))
-      #t)))
-
-;; 一个大圆（axis: 0 = XY 平面、1 = YZ、2 = ZX），24 段折线
-(define draw_ring
-  (lambda (axis c1 s1 c2 s2 cx cy R cr cg cb)
-    (define k 0)
-    (define a0 0.0)
-    (define a1 0.0)
-    (define p #f)
-    (define q #f)
-    (begin
-      (set! k 0)
-      (while (< k 24)
-        (begin
-          (set! a0 (* 0.261799387799 k))
-          (set! a1 (* 0.261799387799 (+ k 1)))
-          (if (== axis 0)
-              (begin
-                (set! p (w2s (* R (Math.cos a0)) (* R (Math.sin a0)) 0.0
-                             c1 s1 c2 s2 cx cy m_scale))
-                (set! q (w2s (* R (Math.cos a1)) (* R (Math.sin a1)) 0.0
-                             c1 s1 c2 s2 cx cy m_scale)))
-              (if (== axis 1)
-                  (begin
-                    (set! p (w2s 0.0 (* R (Math.cos a0)) (* R (Math.sin a0))
-                                 c1 s1 c2 s2 cx cy m_scale))
-                    (set! q (w2s 0.0 (* R (Math.cos a1)) (* R (Math.sin a1))
-                                 c1 s1 c2 s2 cx cy m_scale)))
-                  (begin
-                    (set! p (w2s (* R (Math.cos a0)) 0.0 (* R (Math.sin a0))
-                                 c1 s1 c2 s2 cx cy m_scale))
-                    (set! q (w2s (* R (Math.cos a1)) 0.0 (* R (Math.sin a1))
-                                 c1 s1 c2 s2 cx cy m_scale)))))
-          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
-              (line clip_x1 clip_y1 clip_x2 clip_y2 cr cg cb)
-              #f)
-          (set! k (+ k 1))))
-      #t)))
-
-;; 参考系：赤道网格 + 三个大圆 + 左下角坐标轴三叉
+;; 参考系：左下角坐标轴三叉（不带背景网格 —— 用户反馈网格干扰读分子）
 (define draw_ref3d
   (lambda (c1 s1 c2 s2)
-    (define cx (/ SW 2.0))
-    (define cy (/ (+ TOP_H BOT_Y) 2.0))
-    (define R 1.0)
     (define ox 28.0)
     (define oy (- BOT_Y 24.0))
     (define len 20.0)
     (begin
-      (set! R (* m_rmax 1.10))
-      (draw_eqgrid c1 s1 c2 s2 cx cy R)
-      (draw_ring 0 c1 s1 c2 s2 cx cy R 46 56 76)
-      (draw_ring 1 c1 s1 c2 s2 cx cy R 42 52 70)
-      (draw_ring 2 c1 s1 c2 s2 cx cy R 38 48 66)
-      ;; 坐标轴三叉（正交投影，不随透视缩放）
       (line ox oy (+ ox (* c1 len)) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
       (line ox oy ox (- oy (* c2 len)) 110 212 140)
       (line ox oy (+ ox (* s1 len)) (+ oy (* (* c1 s2) len)) 120 170 255)
@@ -3240,7 +3162,7 @@
     (begin
       (if (== m_valid 0) (draw_busy3d) #f)
       (set! view 1)
-      (set! status "拖动变换视角｜网格+坐标轴(x红 y绿 z蓝)｜g 开关")
+      (set! status "拖动变换视角｜左下坐标轴(x红 y绿 z蓝)｜g 开关")
       #t)))
 
 ;; 三维视图整屏
@@ -3831,8 +3753,8 @@
       (if (== k 103)
           (begin
             (if (== show_ref 1)
-                (begin (set! show_ref 0) (set! status "已隐藏网格与坐标轴"))
-                (begin (set! show_ref 1) (set! status "已显示网格与坐标轴")))
+                (begin (set! show_ref 0) (set! status "已隐藏坐标轴"))
+                (begin (set! show_ref 1) (set! status "已显示坐标轴")))
             #f)
           #f)
       (if (== k 101)
