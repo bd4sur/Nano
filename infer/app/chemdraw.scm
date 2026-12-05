@@ -9,9 +9,9 @@
 ;;
 ;; 做什么（类似 BKChem / Avogadro 的掌上简化版）：
 ;;   1) 画面五分区——顶栏（标题 / 当前工具 / 原子数，右上角是统一的「退出」按钮）、
-;;      底栏（第一行 4 枚按钮 + 第二行状态文本）、左栏（8 种常用原子 + 单/双/三键 +
-;;      选择/删除）、右栏（8 个常用基团：苯环/羧基/羟基/甲基/醛基/硝基/氨基/乙基）、
-;;      中间是绘制区（深底 + 淡点阵网格）。
+;;      底栏（第一行 4 枚按钮 + 第二行状态文本）、左栏（8 种常用原子 + **周期表** +
+;;      单/双/三键 + 选择/删除）、右栏（8 个常用基团：苯环/羧基/羟基/甲基/醛基/硝基/
+;;      氨基/乙基）、中间是绘制区（深底 + 淡点阵网格）。
 ;;   2) 触屏操作——
 ;;        · 左栏点一个原子 → 进入「放置」模式，之后点画布即在该处放一个该元素的原子；
 ;;        · 左栏点一个键级（单/双/三）→ 进入「成键」模式：
@@ -20,13 +20,20 @@
 ;;            松手处附近没有原子 → 在松手处新建一个碳原子并成键（连续画链最快）；
 ;;            按在键线上（离两端原子都远）→ 把这条键的键级改成当前键级；
 ;;            同一对原子再次成键 → 键级替换为当前键级（点按含升级：单→双→三）；
-;;        · 「选择」模式：点原子 = 选中（底栏显示元素与价态），按住原子拖动 = 移动；
+;;        · 「选择」模式：点原子 = 选中（底栏显示该原子的元素与价态），按住原子拖动 =
+;;          移动这个原子；**按住画布空白处拖动 = 平移整张画布**（所有原子一起跟手走，
+;;          平移只影响显示，不改原子坐标；清空/载入时归零）；
+;;        · 左栏「周期表」按钮（键盘 e）→ 弹出元素周期表（18 族 x 7 周期 + 镧系，
+;;          共 86 种元素）：点任一格子 = 选中该元素并切到「放置」模式、关掉弹窗；
+;;          点空白处 = 直接关掉；
 ;;        · 「删除」模式：点原子 = 删原子（连带它的全部键），点键线 = 删这条键；
 ;;        · 右栏点一个基团 → 立刻把该基团放在「最后一次点按画布的位置」（没点过画布
 ;;          时放画布中心）；落点附近有原子则自动隔出一根键接上去。
-;;   3) **价态自动计算**：每个原子的实际价态 = 它所有键的键级之和，画在原子右上方
-;;      （元素符号画在圆内）。符合该元素常见价（H1 C4 N3 O2 S2/4/6 P3/5 卤1）显示
-;;      绿色，不符合显示琥珀色 —— 一眼就能看出「哪个碳只连了两根键」。
+;;   3) **价态自动计算（不显示数字）**：每个原子的实际价态 = 它所有键的键级之和。
+;;      原子旁边**不画数字**，只在两种地方体现：
+;;        · 价态**超过该元素最大价**（画错了，如五价碳）的原子，圆外加一圈琥珀色细描边；
+;;        · 顶栏右侧显示「N价异」计数；底栏在选中原子时显示「选中 C 价 4」/「超价」。
+;;      这样画布保持干净，同时"哪个原子画错了"依然一眼可见。
 ;;   4) **三维视图**（底栏「3D」按钮 / 键盘 v）：把二维结构式变成三维分子模型并渲染，
 ;;      球棍 / 比例 / 填充三种画法（底栏切换），手指在画面上拖动 = 变换观察视角。
 ;;        · 三维坐标由**化学规则**推出（详见下方「三维构型」一节）：
@@ -54,9 +61,12 @@
 ;; 布局（按 320x240 设计；SW/SH 与右/下边界在 boot 里按 (Gfx.width)/(Gfx.height) 刷新，
 ;; 画布随屏幕伸缩）：
 ;;   顶栏 y 0..17 | 左栏 x 0..43 | 画布 x 44..275, y 18..195 | 右栏 x 276..319
+;;   左栏自上而下：8 个原子按钮（2 列 x 4 行）→「周期表」→ 单/双/三/选择/删除
 ;;   底栏 y 196..239（第一行按钮 197..215，第二行状态 220..232）
 ;;   3D 视图下画布扩到整宽（0..319），底栏按钮换成 球棍 / 比例 / 填充 / 返回。
-;; 默认键长 30px、原子圆半径 8px、成键吸附半径 20px。
+;; 默认键长 30px、原子圆半径 8px、成键吸附半径 20px、画布平移上限 ±800px。
+;; 键盘：1/2/3 键级、h/c/n/o/p/l 元素、e 周期表、0 选择、d 删除、s 保存、u 撤销、
+;;       x 清空、v 切三维、方向键转视角（键盘只是便利，触屏是主通道）。
 ;;
 ;; ---------------------------------------------------------------------------
 ;; 解释器约束（manual.md，逐条遵守；本文件是"重写版"，踩过的坑都写在下面）：
@@ -117,17 +127,23 @@
 ;; 左栏原子按钮（2 列 x 4 行，阅读顺序：H C / N O / S P / Cl Br）
 (define LA_X0 2)
 (define LA_X1 21)
-(define LA_Y0 22)
+(define LA_Y0 20)
 (define LA_W 20)
-(define LA_H 18)
-(define LA_DY 20)
+(define LA_H 17)
+(define LA_DY 18)
+
+;; 左栏「周期表」按钮（选更多元素）
+(define PTB_X 2)
+(define PTB_Y 93)
+(define PTB_W 40)
+(define PTB_H 15)
 
 ;; 左栏工具按钮（1 列 5 个：单/双/三/选择/删除）
 (define LT_X 2)
 (define LT_W 40)
-(define LT_H 16)
-(define LT_Y0 104)
-(define LT_DY 18)
+(define LT_H 15)
+(define LT_Y0 110)
+(define LT_DY 16)
 
 ;; 右栏基团按钮
 (define RG_X 278)
@@ -154,23 +170,108 @@
 (define C_BAD_R 244)   (define C_BAD_G 176)   (define C_BAD_B 86)
 
 ;; ============================================================================
-;; 元素表
+;; 元素表（周期表里可选的 86 种元素）
 ;;
-;;   (符号 共价半径Å 范德华半径Å R G B)
-;;   共价半径用于三维松弛里的「非键最小间距」，范德华半径用于三种模型的球半径
-;;   （按 1.54Å = 1 键长单位换算）。配色取 CPK 惯例的近似值。
+;;   每行 = (符号 共价半径Å 范德华半径Å R G B 二配位键角° 三配位键角° 最大价 周期 族)
+;;     · 共价半径：算理想键长（两原子半径之和；双键 ×0.87、三键 ×0.78），也给三维的
+;;       非键最小间距用；
+;;     · 范德华半径：三种三维模型的球半径（按 1.54Å = 1 键长单位换算）；
+;;     · R G B：CPK 惯例的近似配色；
+;;     · 二/三配位键角：孤对电子压角的元素（O 104.5°、S 100°、N 107°、P 100°…）与
+;;       sp² 的三配位元素（B/Al/Ga/In/Tl 120°）在这里标出，其余按四面体 109.47°；
+;;     · 最大价：只用于「超价」提示（价态 > 最大价 = 画错了），不再逐原子显示数字；
+;;     · 周期/族：元素周期表弹窗的格子坐标（周期 8 = 镧系那一行）。
+;;   前 9 行顺序被 E_* 常量引用，**不要改动位置**。
 ;; ============================================================================
 
 (define elems
-  '(("H"  0.31 1.20 235 235 235)
-    ("C"  0.76 1.70  92  98 112)
-    ("N"  0.71 1.55  64 102 232)
-    ("O"  0.66 1.52 228  64  58)
-    ("S"  1.05 1.80 236 206  62)
-    ("P"  1.07 1.80 246 148  52)
-    ("Cl" 1.02 1.75  76 214 100)
-    ("Br" 1.20 1.85 168  92  56)
-    ("F"  0.57 1.47 132 236 132)))
+  '(("H"  0.31 1.20 235 235 235 109.47 109.47 1  1  1)
+    ("C"  0.76 1.70  92  98 112 109.47 109.47 4  2 14)
+    ("N"  0.71 1.55  64 102 232 109.47 107.00 5  2 15)
+    ("O"  0.66 1.52 228  64  58 104.50 104.50 3  2 16)
+    ("S"  1.05 1.80 236 206  62 100.00 100.00 6  3 16)
+    ("P"  1.07 1.80 246 148  52 100.00 100.00 6  3 15)
+    ("Cl" 1.02 1.75  76 214 100 109.47 109.47 7  3 17)
+    ("Br" 1.20 1.85 168  92  56 109.47 109.47 7  4 17)
+    ("F"  0.57 1.47 132 236 132 109.47 109.47 1  2 17)
+    ("He" 0.28 1.40 217 255 255 109.47 109.47 0  1 18)
+    ("Li" 1.28 1.82 204 128 255 109.47 109.47 1  2  1)
+    ("Be" 0.96 1.53 194 255   0 109.47 120.00 4  2  2)
+    ("B"  0.84 1.92 255 181 181 120.00 120.00 4  2 13)
+    ("Ne" 0.58 1.54 179 227 245 109.47 109.47 0  2 18)
+    ("Na" 1.66 2.27 171  92 242 109.47 109.47 1  3  1)
+    ("Mg" 1.41 1.73 138 255   0 109.47 109.47 2  3  2)
+    ("Al" 1.21 1.84 191 166 166 120.00 120.00 4  3 13)
+    ("Si" 1.11 2.10 240 200 160 109.47 109.47 6  3 14)
+    ("Ar" 1.06 1.88 128 209 227 109.47 109.47 0  3 18)
+    ("K"  2.03 2.75 143  64 212 109.47 109.47 1  4  1)
+    ("Ca" 1.76 2.31  97 166  97 109.47 109.47 2  4  2)
+    ("Sc" 1.70 2.15 230 230 230 109.47 109.47 6  4  3)
+    ("Ti" 1.60 2.11 191 194 199 109.47 109.47 6  4  4)
+    ("V"  1.53 2.07 166 166 171 109.47 109.47 6  4  5)
+    ("Cr" 1.39 2.06 138 153 199 109.47 109.47 6  4  6)
+    ("Mn" 1.39 2.05 156 122 199 109.47 109.47 7  4  7)
+    ("Fe" 1.32 2.04 224 102  51 109.47 109.47 6  4  8)
+    ("Co" 1.26 2.00 240 144 160 109.47 109.47 6  4  9)
+    ("Ni" 1.24 1.97  80 208  80 109.47 109.47 6  4 10)
+    ("Cu" 1.32 1.96 200 128  51 109.47 109.47 4  4 11)
+    ("Zn" 1.22 2.01 125 128 176 109.47 109.47 4  4 12)
+    ("Ga" 1.22 1.87 194 143 143 120.00 120.00 4  4 13)
+    ("Ge" 1.20 2.11 102 143 143 109.47 109.47 4  4 14)
+    ("As" 1.19 1.85 189 128 227 100.00 100.00 5  4 15)
+    ("Se" 1.20 1.90 255 161   0  96.00  96.00 6  4 16)
+    ("Kr" 1.16 2.02  92 185 209 109.47 109.47 0  4 18)
+    ("Rb" 2.20 3.03 112  46 176 109.47 109.47 1  5  1)
+    ("Sr" 1.95 2.49   0 255   0 109.47 109.47 2  5  2)
+    ("Y"  1.90 2.32 148 255 255 109.47 109.47 6  5  3)
+    ("Zr" 1.75 2.23 148 224 224 109.47 109.47 6  5  4)
+    ("Nb" 1.64 2.15 115 194 201 109.47 109.47 6  5  5)
+    ("Mo" 1.54 2.17  84 181 181 109.47 109.47 6  5  6)
+    ("Tc" 1.47 2.16  60 158 158 109.47 109.47 7  5  7)
+    ("Ru" 1.46 2.13  36 143 143 109.47 109.47 8  5  8)
+    ("Rh" 1.42 2.10  10 125 140 109.47 109.47 6  5  9)
+    ("Pd" 1.39 2.05   0 105 133 109.47 109.47 6  5 10)
+    ("Ag" 1.45 2.03 192 192 192 109.47 109.47 4  5 11)
+    ("Cd" 1.44 2.18 255 217 143 109.47 109.47 4  5 12)
+    ("In" 1.42 1.93 166 117 115 120.00 120.00 4  5 13)
+    ("Sn" 1.39 2.17 102 128 128 109.47 109.47 4  5 14)
+    ("Sb" 1.39 2.06 158  99 181  95.00  95.00 5  5 15)
+    ("Te" 1.38 2.06 212 122   0  93.00  93.00 6  5 16)
+    ("I"  1.39 1.98 148   0 148 109.47 109.47 7  5 17)
+    ("Xe" 1.40 2.16  66 157 176 109.47 109.47 0  5 18)
+    ("Cs" 2.44 3.43  87  23 143 109.47 109.47 1  6  1)
+    ("Ba" 2.15 2.68   0 201   0 109.47 109.47 2  6  2)
+    ("La" 2.07 2.43 112 212 255 109.47 109.47 6  6  3)
+    ("Hf" 1.75 2.23  77 194 255 109.47 109.47 6  6  4)
+    ("Ta" 1.70 2.22  77 166 255 109.47 109.47 6  6  5)
+    ("W"  1.62 2.21  33 148 214 109.47 109.47 6  6  6)
+    ("Re" 1.51 2.20  38 125 171 109.47 109.47 7  6  7)
+    ("Os" 1.44 2.16  38 102 150 109.47 109.47 8  6  8)
+    ("Ir" 1.41 2.13  23  84 135 109.47 109.47 6  6  9)
+    ("Pt" 1.36 2.13  31 125 140 109.47 109.47 6  6 10)
+    ("Au" 1.36 2.14 245 196  40 109.47 109.47 4  6 11)
+    ("Hg" 1.32 2.23 184 184 208 109.47 109.47 4  6 12)
+    ("Tl" 1.45 1.96 166  84  77 120.00 120.00 4  6 13)
+    ("Pb" 1.46 2.02  87  89  97 109.47 109.47 4  6 14)
+    ("Bi" 1.48 2.07 158  79 181  95.00  95.00 5  6 15)
+    ("Po" 1.40 1.97 171  92   0  93.00  93.00 6  6 16)
+    ("At" 1.50 2.02 117  79  69 109.47 109.47 7  6 17)
+    ("Rn" 1.50 2.20  66 130 150 109.47 109.47 0  6 18)
+    ("Ce" 2.04 2.42 255 255 199 109.47 109.47 6  8  1)
+    ("Pr" 2.03 2.40 217 255 199 109.47 109.47 5  8  2)
+    ("Nd" 2.01 2.39 199 255 199 109.47 109.47 5  8  3)
+    ("Pm" 1.99 2.38 163 255 199 109.47 109.47 5  8  4)
+    ("Sm" 1.98 2.36 143 255 199 109.47 109.47 5  8  5)
+    ("Eu" 1.98 2.35  97 255 199 109.47 109.47 5  8  6)
+    ("Gd" 1.96 2.34  69 255 199 109.47 109.47 5  8  7)
+    ("Tb" 1.94 2.33  48 255 199 109.47 109.47 5  8  8)
+    ("Dy" 1.92 2.31  31 255 199 109.47 109.47 5  8  9)
+    ("Ho" 1.92 2.30   0 255 156 109.47 109.47 5  8 10)
+    ("Er" 1.89 2.29   0 230 117 109.47 109.47 5  8 11)
+    ("Tm" 1.90 2.27   0 212  82 109.47 109.47 5  8 12)
+    ("Yb" 1.87 2.26   0 191  56 109.47 109.47 5  8 13)
+    ("Lu" 1.87 2.24   0 171  36 109.47 109.47 5  8 14)))
+
 
 (define E_H 0)
 (define E_C 1)
@@ -304,6 +405,12 @@
 (define touch_dn 0)           ; 手指是否在被跟踪（1/0）
 (define hist (new_list))      ; 撤销栈（每项是整个结构的一份深拷贝）
 (define m_valid 0)            ; 三维模型是否与当前二维结构一致
+(define pt_open 0)            ; 元素周期表弹窗是否打开
+(define pan_x 0.0)            ; 画布平移（屏幕 = 模型 + pan）
+(define pan_y 0.0)
+(define pan_on 0)             ; 是否正在拖动画布
+(define pan_lx 0)             ; 上一次拖动位置（屏幕坐标）
+(define pan_ly 0)
 (define m_scale 30.0)         ; 三维模型：每键长单位折合的像素数
 (define ts 0)                 ; 定时器编号
 
@@ -332,6 +439,12 @@
 (define e_rr (lambda (ei) (get_item (get_item elems ei) 3)))
 (define e_rg (lambda (ei) (get_item (get_item elems ei) 4)))
 (define e_rb (lambda (ei) (get_item (get_item elems ei) 5)))
+(define e_ang2 (lambda (ei) (get_item (get_item elems ei) 6)))   ; 二配位理想键角（度）
+(define e_ang3 (lambda (ei) (get_item (get_item elems ei) 7)))   ; 三配位理想键角（度）
+(define e_maxv (lambda (ei) (get_item (get_item elems ei) 8)))   ; 最大价（超价提示用）
+(define e_per (lambda (ei) (get_item (get_item elems ei) 9)))    ; 周期（8 = 镧系）
+(define e_grp (lambda (ei) (get_item (get_item elems ei) 10)))   ; 族
+(define DEG (lambda (d) (* 0.017453292519943295 d)))             ; 度 → 弧度
 
 ;; 符号 → 元素下标（载入文件用；不到 10 项，线性扫描即可；找不到给碳）
 (define elem_index
@@ -360,6 +473,10 @@
 (define a_x (lambda (a) (get_item a 2)))
 (define a_y (lambda (a) (get_item a 3)))
 (define a_bl (lambda (a) (get_item a 4)))
+
+;; 模型坐标 → 屏幕坐标（画布平移：屏幕 = 模型 + pan）
+(define a_sx (lambda (a) (+ (a_x a) pan_x)))
+(define a_sy (lambda (a) (+ (a_y a) pan_y)))
 
 (define mk_atom
   (lambda (id ei x y)
@@ -393,8 +510,8 @@
       (while (< i n)
         (begin
           (set! a (get_item atoms i))
-          (set! d (Math.sqrt (+ (* (- x (a_x a)) (- x (a_x a)))
-                                (* (- y (a_y a)) (- y (a_y a))))))
+          (set! d (Math.sqrt (+ (* (- x (a_sx a)) (- x (a_sx a)))
+                                (* (- y (a_sy a)) (- y (a_sy a))))))
           (if (and (< d maxd) (or (== best -1) (< d bd)))
               (begin (set! best (a_id a)) (set! bd d))
               #f)
@@ -404,8 +521,11 @@
 ;; 新原子（坐标夹在画布内），返回其 id
 (define add_atom
   (lambda (ei x y)
-    (define px (min2 (max2 x (+ CV_X0 ATOM_R)) (- CV_X1 ATOM_R)))
-    (define py (min2 (max2 y (+ CV_Y0 ATOM_R)) (- CV_Y1 ATOM_R)))
+    ;; x,y 是**屏幕**坐标：先夹在画布内，再换成模型坐标存起来
+    (define sx (min2 (max2 x (+ CV_X0 ATOM_R)) (- CV_X1 ATOM_R)))
+    (define sy (min2 (max2 y (+ CV_Y0 ATOM_R)) (- CV_Y1 ATOM_R)))
+    (define px (- sx pan_x))
+    (define py (- sy pan_y))
     (define id next_id)
     (begin
       (push atoms (mk_atom id ei px py))
@@ -543,17 +663,24 @@
           (set! k (+ k 1))))
       v)))
 
-;; 价态是否符合该元素的常见价
-(define valence_ok
-  (lambda (ei v)
-    (cond ((== ei E_H) (== v 1))
-          ((== ei E_C) (== v 4))
-          ((== ei E_N) (or (== v 3) (== v 5)))
-          ((== ei E_O) (== v 2))
-          ((== ei E_S) (or (== v 2) (or (== v 4) (== v 6))))
-          ((== ei E_P) (or (== v 3) (== v 5)))
-          ((== ei E_F) (== v 1))
-          (else (or (== v 1) (== v 3))))))   ; Cl/Br/I 与其它默认
+;; 价态是否超出该元素的最大价（= 画错了；只用于顶栏"价异 N"与底栏选中信息）
+(define over_valent
+  (lambda (ei v) (> v (e_maxv ei))))
+
+;; 全结构超价原子数
+(define bad_valence_count
+  (lambda ()
+    (define i 0)
+    (define n (length atoms))
+    (define c 0)
+    (begin
+      (while (< i n)
+        (begin
+          (if (over_valent (a_ei (get_item atoms i)) (valence_idx i))
+              (set! c (+ c 1))
+              #f)
+          (set! i (+ i 1))))
+      c)))
 
 ;; 全结构键数（镜像存储，故除以 2）
 (define bond_count
@@ -577,6 +704,8 @@
       (set! sel_id -1)
       (set! drag_id -1)
       (set! arm_id -1)
+      (set! pan_x 0.0)
+      (set! pan_y 0.0)
       (set! m_valid 0)
       (set! status "已清空")
       #t)))
@@ -728,6 +857,8 @@
     (define ok #f)
     (begin
       (set! m_valid 0)
+      (set! pan_x 0.0)
+      (set! pan_y 0.0)
       (if (Fs.exists MOL_PATH)
           (begin
             (set! txt (Fs.read MOL_PATH))
@@ -817,14 +948,14 @@
           (begin (set! ox (* 1.0 x)) (set! oy (* 1.0 y)))
           (begin
             (set! a (get_item atoms (atom_index attach)))
-            (set! dx (- x (a_x a)))
-            (set! dy (- y (a_y a)))
+            (set! dx (- x (a_sx a)))
+            (set! dy (- y (a_sy a)))
             (set! d (Math.sqrt (+ (* dx dx) (* dy dy))))
             (if (< d 1.0)
                 (begin (set! dx 1.0) (set! dy 0.0) (set! d 1.0))
                 #f)
-            (set! ox (+ (a_x a) (* (/ dx d) GAP_LEN)))
-            (set! oy (+ (a_y a) (* (/ dy d) GAP_LEN)))
+            (set! ox (+ (a_sx a) (* (/ dx d) GAP_LEN)))
+            (set! oy (+ (a_sy a) (* (/ dy d) GAP_LEN)))
             ;; 落点已有原子（在同一个位置连放两个基团）→ 沿同方向再退一格，
             ;; 免得两套基团叠在一起（叠在一起三维里会互相顶着，几何全乱）
             (set! q 0)
@@ -959,7 +1090,7 @@
               (if (> (get_item bn 0) (a_id a))
                   (begin
                     (set! b (get_item atoms (atom_index (get_item bn 0))))
-                    (draw_bond2d (a_x a) (a_y a) (a_x b) (a_y b) (get_item bn 1)))
+                    (draw_bond2d (a_sx a) (a_sy a) (a_sx b) (a_sy b) (get_item bn 1)))
                   #f)
               (set! j (+ j 1))))
           (set! i (+ i 1)))))))
@@ -969,8 +1100,8 @@
   (lambda (i)
     (define a (get_item atoms i))
     (define ei (a_ei a))
-    (define px (rnd (a_x a)))
-    (define py (rnd (a_y a)))
+    (define px (rnd (a_sx a)))
+    (define py (rnd (a_sy a)))
     (define cr (e_rr ei))
     (define cg (e_rg ei))
     (define cb (e_rb ei))
@@ -989,13 +1120,10 @@
       (if (> lum 150)
           (dtc (e_sym ei) px (+ py 1) 24 28 36)
           (dtc (e_sym ei) px (+ py 1) 238 242 250))
-      ;; 实际价态（右上方小牌；绿 = 符合常见价，琥珀 = 不符合）
-      (set! v (valence_idx i))
-      (Gfx.fill_rect (+ px 7) (- py 20) (+ 7 (* 7 (String.length (get_item dstr v)))) 14
-                     C_CANVAS_R C_CANVAS_G C_CANVAS_B)
-      (if (valence_ok ei v)
-          (dt (get_item dstr v) (+ px 9) (- py 20) C_OK_R C_OK_G C_OK_B)
-          (dt (get_item dstr v) (+ px 9) (- py 20) C_BAD_R C_BAD_G C_BAD_B)))))
+      ;; 超价（画错了）用一圈琥珀色描边提示；**不显示价态数字**
+      (if (over_valent ei (valence_idx i))
+          (Gfx.draw_circle px py (+ ATOM_R 3) C_BAD_R C_BAD_G C_BAD_B)
+          #f))))
 
 ;; 价态数字用字符串（预置，避免每帧 String.atom_to_string 制造垃圾）
 (define dstr
@@ -1015,6 +1143,9 @@
 (define draw_top
   (lambda ()
     (define badge "选择")
+    (define badn 0)
+    (define cnt "")
+    (define bs "")
     (begin
       (Gfx.fill_rect 0 0 SW TOP_H C_TOP_R C_TOP_G C_TOP_B)
       (dt "分子绘图" 4 3 C_TXT_R C_TXT_G C_TXT_B)
@@ -1030,10 +1161,16 @@
             (if (== mode 3) (set! badge "删除") #f)))
       (Gfx.fill_rect 56 2 (+ (tw badge) 8) 14 44 56 76)
       (dt badge 60 3 C_ACC_R C_ACC_G C_ACC_B)
-      (dtr (String.concat (String.atom_to_string (length atoms)) "原子")
-           264 3 C_DIM_R C_DIM_G C_DIM_B))))
+      (set! badn (bad_valence_count))
+      (set! cnt (String.concat (String.atom_to_string (length atoms)) "原子"))
+      (if (> badn 0)
+          (begin
+            (set! bs (String.concat (String.atom_to_string badn) "价异"))
+            (dtr bs 264 3 C_BAD_R C_BAD_G C_BAD_B)
+            (dtr cnt (- 264 (+ (tw bs) 6)) 3 C_DIM_R C_DIM_G C_DIM_B))
+          (dtr cnt 264 3 C_DIM_R C_DIM_G C_DIM_B)))))
 
-;; 左栏：8 个原子按钮 + 单/双/三 + 选择/删除
+;; 左栏：8 个原子按钮 + 周期表 + 单/双/三 + 选择/删除
 (define draw_left
   (lambda ()
     (define i 0)
@@ -1052,6 +1189,9 @@
           (set! y (+ LA_Y0 (* LA_DY col)))
           (draw_btn x y LA_W LA_H (e_sym i) (and (== mode 1) (== cur_ei i)))
           (set! i (+ i 1))))
+      ;; 周期表：选更多元素
+      (draw_btn PTB_X PTB_Y PTB_W PTB_H "周期表" #f)
+      ;; 键级与模式
       (draw_btn LT_X LT_Y0 LT_W LT_H "单" (and (== mode 2) (== cur_order 1)))
       (draw_btn LT_X (+ LT_Y0 LT_DY) LT_W LT_H "双" (and (== mode 2) (== cur_order 2)))
       (draw_btn LT_X (+ LT_Y0 (* 2 LT_DY)) LT_W LT_H "三"
@@ -1078,6 +1218,8 @@
 (define draw_bottom
   (lambda ()
     (define s status)
+    (define ai 0)
+    (define aa #f)
     (begin
       (Gfx.fill_rect 0 BOT_Y SW (- SH BOT_Y) C_BOT_R C_BOT_G C_BOT_B)
       (if (== view 0)
@@ -1091,8 +1233,26 @@
             (draw_btn (+ BTN_X0 BTN_DX) BTN_Y BTN_W BTN_H "比例" (== style 1))
             (draw_btn (+ BTN_X0 (* 2 BTN_DX)) BTN_Y BTN_W BTN_H "填充" (== style 2))
             (draw_btn (+ BTN_X0 (* 3 BTN_DX)) BTN_Y BTN_W BTN_H "返回" #f)))
+      ;; 第二行：状态 + 选中原子的元素/价态（价态不再画在原子旁边）
+      (if (== view 0)
+          (if (>= sel_id 0)
+              (begin
+                (set! ai (atom_index sel_id))
+                (if (>= ai 0)
+                    (begin
+                      (set! aa (get_item atoms ai))
+                      (set! s (String.concat s "｜"))
+                      (set! s (String.concat s (e_sym (a_ei aa))))
+                      (set! s (String.concat s " 价 "))
+                      (if (over_valent (a_ei aa) (valence_idx ai))
+                          (set! s (String.concat s "超价"))
+                          (set! s (String.concat s (String.atom_to_string (valence_idx ai)))))
+                      (set! s s))
+                    #f))
+              #f)
+          #f)
       (if (> (tw s) (- SW 8))
-          (set! s (String.concat (String.slice s 0 24) "…"))
+          (set! s (String.concat (String.slice s 0 26) "…"))
           #f)
       (dt s 4 (+ BOT_Y 24) C_DIM_R C_DIM_G C_DIM_B))))
 
@@ -1113,7 +1273,7 @@
             (if (>= i 0)
                 (begin
                   (set! a (get_item atoms i))
-                  (line (a_x a) (a_y a) ttx tty 90 150 200))
+                  (line (a_sx a) (a_sy a) ttx tty 90 150 200))
                 #f))
           #f)
       (if (== (length atoms) 0)
@@ -1381,9 +1541,8 @@
                          ((and (== m 2) (== nd 2)) 3.14159265358979)     ; O=C=O / 丙二烯中心：180°
                          ((>= mo 3) 3.14159265358979)                    ; sp：180°
                          ((>= mo 2) 2.09439510239320)                    ; sp2：120°
-                         ((== ei E_O) (if (== m 2) 1.8235 1.9106))       ; 醚/水 ~104.5°
-                         ((== ei E_S) (if (== m 2) 1.7453 1.9106))       ; 硫醚 ~100°
-                         ((== ei E_N) 1.8675)                            ; 胺氮 ~107°
+                         ((== m 2) (DEG (e_ang2 ei)))                    ; 两配位单键（醚氧/硫醚/胺…）
+                         ((== m 3) (DEG (e_ang3 ei)))                    ; 三配位单键（B/Al 120°、N/P…）
                          (else 1.9106)))                                 ; 四面体 109.47°
           ;; 配位数 > 4（超价，只可能是画错了）：取球面均分的键角 acos(-1/(m-1))，
           ;; 免得 5 个以上方向硬挤 109.47° 把整个结构拉变形（价态牌此时是琥珀色）
@@ -2457,6 +2616,86 @@
       (Gfx.refresh))))
 
 ;; ============================================================================
+;; 元素周期表弹窗（左栏「周期表」按钮打开）
+;;
+;;   18 族 x 7 周期，格子 17x20（320 宽刚好塞下 306px），镧系单独一行放在最下面。
+;;   表里只画元素表里有的元素（86 种，H..Rn + 镧系），没有的格子留空。
+;;   点任一格子 = 选中该元素、切到「放置」模式并关掉弹窗；点空白/底栏「关闭」= 直接关。
+;; ============================================================================
+
+(define PT_X0 6)
+(define PT_Y0 25)
+(define PT_CW 17)
+(define PT_CH 20)
+
+;; 格子的行号（周期 8 = 镧系那一行，放在第 8 行）
+(define pt_row (lambda (p) (if (== p 8) 7 (- p 1))))
+(define pt_cx (lambda (g) (+ PT_X0 (* (- g 1) PT_CW))))
+(define pt_cy (lambda (p) (+ PT_Y0 (* (pt_row p) PT_CH))))
+
+;; 一个格子
+(define draw_pt_cell
+  (lambda (i)
+    (define cx (pt_cx (e_grp i)))
+    (define cy (pt_cy (e_per i)))
+    (define cr (e_rr i))
+    (define cg (e_rg i))
+    (define cb (e_rb i))
+    (define lum 0)
+    (begin
+      (Gfx.fill_rect cx cy (- PT_CW 1) (- PT_CH 2) cr cg cb)
+      (if (== i cur_ei)
+          (Gfx.draw_rect (- cx 1) (- cy 1) PT_CW (+ PT_CH 1) C_ACC_R C_ACC_G C_ACC_B)
+          (Gfx.draw_rect cx cy (- PT_CW 1) (- PT_CH 2) 40 46 58))
+      (set! lum (rnd (+ (* cr 0.3) (+ (* cg 0.59) (* cb 0.11)))))
+      (if (> lum 150)
+          (dtc (e_sym i) (+ cx 8) (+ cy 9) 20 24 30)
+          (dtc (e_sym i) (+ cx 8) (+ cy 9) 240 244 250)))))
+
+;; 命中：返回元素下标，没有则 -1
+(define pt_hit
+  (lambda (x y)
+    (define i 0)
+    (define n (length elems))
+    (define r -1)
+    (define cx 0)
+    (define cy 0)
+    (begin
+      (while (< i n)
+        (begin
+          (set! cx (pt_cx (e_grp i)))
+          (set! cy (pt_cy (e_per i)))
+          (if (and (>= x cx) (< x (+ cx PT_CW)) (>= y cy) (< y (+ cy PT_CH)))
+              (begin (set! r i) break)
+              #f)
+          (set! i (+ i 1))))
+      r)))
+
+;; 周期表整屏
+(define draw_periodic
+  (lambda ()
+    (define i 0)
+    (define n (length elems))
+    (define cur #f)
+    (begin
+      (Gfx.fill_rect 0 0 SW SH C_PAGE_R C_PAGE_G C_PAGE_B)
+      (Gfx.fill_rect 0 0 SW TOP_H C_TOP_R C_TOP_G C_TOP_B)
+      (dt "元素周期表" 4 3 C_TXT_R C_TXT_G C_TXT_B)
+      (dtr "点格子选择" 264 3 C_DIM_R C_DIM_G C_DIM_B)
+      (while (< i n)
+        (begin
+          (draw_pt_cell i)
+          (set! i (+ i 1))))
+      (Gfx.fill_rect 0 BOT_Y SW (- SH BOT_Y) C_BOT_R C_BOT_G C_BOT_B)
+      (set! cur (get_item elems cur_ei))
+      (dt (String.concat "当前 " (e_sym cur_ei))
+          4 (+ BOT_Y 4) C_TXT_R C_TXT_G C_TXT_B)
+      (dt "点元素=选中并返回画布；点空白=关闭"
+          4 (+ BOT_Y 24) C_DIM_R C_DIM_G C_DIM_B)
+      (EX.draw_button)
+      (Gfx.refresh))))
+
+;; ============================================================================
 ;; 二维交互
 ;; ============================================================================
 
@@ -2507,7 +2746,7 @@
               (if (> (get_item bn 0) (a_id a))
                   (begin
                     (set! b (get_item atoms (atom_index (get_item bn 0))))
-                    (set! d (pt_seg_dist x y (a_x a) (a_y a) (a_x b) (a_y b)))
+                    (set! d (pt_seg_dist x y (a_sx a) (a_sy a) (a_sx b) (a_sy b)))
                     (if (< d bd)
                         (begin
                           (set! bd d)
@@ -2518,7 +2757,7 @@
           (set! i (+ i 1))))
       out)))
 
-;; 左栏命中（原子 / 键级 / 工具）
+;; 左栏命中（原子 / 周期表 / 键级 / 工具）
 (define on_left
   (lambda (x y)
     (define i 0)
@@ -2528,6 +2767,7 @@
     (define by 0)
     (define hit #f)
     (begin
+      ;; 原子按钮
       (while (< i 8)
         (begin
           (set! col (Math.floor (/ i 2.0)))
@@ -2543,31 +2783,44 @@
                 (set! status (String.concat "放置原子 " (e_sym i))))
               #f)
           (set! i (+ i 1))))
-      (if hit
-          #f
-          (if (and (>= x LT_X) (< x (+ LT_X LT_W)) (>= y LT_Y0) (< y (+ LT_Y0 LT_H)))
-              (begin (set! mode 2) (set! cur_order 1) (set! arm_id -1)
-                     (set! status "成键：按住原子拖到另一个原子上"))
-              (if (and (>= x LT_X) (< x (+ LT_X LT_W))
-                       (>= y (+ LT_Y0 LT_DY)) (< y (+ LT_Y0 (+ LT_DY LT_H))))
-                  (begin (set! mode 2) (set! cur_order 2) (set! arm_id -1)
-                         (set! status "成键：双键"))
-                  (if (and (>= x LT_X) (< x (+ LT_X LT_W))
-                           (>= y (+ LT_Y0 (* 2 LT_DY)))
-                           (< y (+ LT_Y0 (+ (* 2 LT_DY) LT_H))))
-                      (begin (set! mode 2) (set! cur_order 3) (set! arm_id -1)
-                             (set! status "成键：三键"))
-                      (if (and (>= x LT_X) (< x (+ LT_X LT_W))
-                               (>= y (+ LT_Y0 (* 3 LT_DY)))
-                               (< y (+ LT_Y0 (+ (* 3 LT_DY) LT_H))))
-                          (begin (set! mode 0) (set! arm_id -1)
-                                 (set! status "选择：点原子选中，按住可拖动"))
-                          (if (and (>= x LT_X) (< x (+ LT_X LT_W))
-                                   (>= y (+ LT_Y0 (* 4 LT_DY)))
-                                   (< y (+ LT_Y0 (+ (* 4 LT_DY) LT_H))))
-                              (begin (set! mode 3) (set! arm_id -1)
-                                     (set! status "删除：点原子或键线"))
-                              #f))))))
+      ;; 周期表按钮
+      (if (and (not hit)
+               (>= x PTB_X) (< x (+ PTB_X PTB_W))
+               (>= y PTB_Y) (< y (+ PTB_Y PTB_H)))
+          (begin
+            (set! pt_open 1)
+            (set! hit #t)
+            (set! status "元素周期表：点格子选择元素")
+            (display "[chem] pt open") (newline))
+          #f)
+      ;; 键级与模式按钮（5 枚，纵向排列）
+      (set! i 0)
+      (while (< i 5)
+        (begin
+          (set! by (+ LT_Y0 (* LT_DY i)))
+          (if (and (not hit)
+                   (>= x LT_X) (< x (+ LT_X LT_W))
+                   (>= y by) (< y (+ by LT_H)))
+              (begin
+                (set! hit #t)
+                (set! arm_id -1)
+                (cond ((== i 0)
+                       (begin (set! mode 2) (set! cur_order 1)
+                              (set! status "成键：按住原子拖到另一个原子上")))
+                      ((== i 1)
+                       (begin (set! mode 2) (set! cur_order 2)
+                              (set! status "成键：双键")))
+                      ((== i 2)
+                       (begin (set! mode 2) (set! cur_order 3)
+                              (set! status "成键：三键")))
+                      ((== i 3)
+                       (begin (set! mode 0)
+                              (set! status "选择：点原子选中，拖动原子移动，拖空白平移画布")))
+                      (else
+                       (begin (set! mode 3)
+                              (set! status "删除：点原子或键线")))))
+              #f)
+          (set! i (+ i 1))))
       #t)))
 
 ;; 右栏命中（放基团）
@@ -2608,12 +2861,20 @@
             (display (length atoms))
             (newline))
           #f)
-      ;; 选择 / 拖动
+      ;; 选择 / 拖动原子 / （空白处）拖动整张画布
       (if (== mode 0)
           (begin
             (if (>= hit 0)
-                (begin (set! sel_id hit) (set! drag_id hit))
-                (begin (set! sel_id -1) (set! drag_id -1)))
+                (begin
+                  (set! sel_id hit)
+                  (set! drag_id hit)
+                  (set! pan_on 0))
+                (begin
+                  (set! sel_id -1)
+                  (set! drag_id -1)
+                  (set! pan_on 1)
+                  (set! pan_lx x)
+                  (set! pan_ly y)))
             #f)
           #f)
       ;; 成键
@@ -2667,28 +2928,47 @@
 ;; 按下
 (define on_press
   (lambda (x y)
+    (define pick 0)
     (begin
       (set! press_x x)
       (set! press_y y)
-      (if (== view 1)
+      ;; 周期表打开时只处理弹窗
+      (if (== pt_open 1)
           (begin
-            ;; 顶栏（y < TOP_H）不参与视角拖动
-            (if (>= y TOP_H)
+            (set! pick (pt_hit x y))
+            (if (>= pick 0)
                 (begin
-                  (set! rot_on 1)
-                  (set! rot_x x)
-                  (set! rot_y y))
-                #f))
-          (if (< x LEFT_W)
-              (on_left x y)
-              (if (>= x RIGHT_X)
-                  (on_right x y)
-                  (if (and (>= y CV_Y0) (< y CV_Y1))
-                      (begin
-                        (set! last_cx x)
-                        (set! last_cy y)
-                        (on_canvas x y))
-                      #f))))
+                  (set! cur_ei pick)
+                  (set! mode 1)
+                  (set! arm_id -1)
+                  (set! pt_open 0)
+                  (set! status (String.concat "放置原子 " (e_sym pick)))
+                  (display "[chem] pt pick ") (display (e_sym pick)) (newline))
+                (begin
+                  (set! pt_open 0)
+                  (set! status "已关闭周期表")))
+            ;; 手指还按着：把这一次手势整段吃掉（否则下一个采样会把同一次按下再判成
+            ;; 画布上的新按下，直接在弹窗关掉的位置放一个原子）
+            (set! touch_dn 1))
+          (if (== view 1)
+              (begin
+                ;; 顶栏（y < TOP_H）不参与视角拖动
+                (if (>= y TOP_H)
+                    (begin
+                      (set! rot_on 1)
+                      (set! rot_x x)
+                      (set! rot_y y))
+                    #f))
+              (if (< x LEFT_W)
+                  (on_left x y)
+                  (if (>= x RIGHT_X)
+                      (on_right x y)
+                      (if (and (>= y CV_Y0) (< y CV_Y1))
+                          (begin
+                            (set! last_cx x)
+                            (set! last_cy y)
+                            (on_canvas x y))
+                          #f)))))
       #t)))
 
 ;; 移动
@@ -2713,11 +2993,21 @@
                 (if (>= i 0)
                     (begin
                       (set! a (get_item atoms i))
-                      (set_item! a 2 (min2 (max2 x (+ CV_X0 ATOM_R)) (- CV_X1 ATOM_R)))
-                      (set_item! a 3 (min2 (max2 y (+ CV_Y0 ATOM_R)) (- CV_Y1 ATOM_R)))
+                      ;; 屏幕坐标夹到画布内，再换算成模型坐标
+                      (set_item! a 2 (- (min2 (max2 x (+ CV_X0 ATOM_R)) (- CV_X1 ATOM_R))
+                                        pan_x))
+                      (set_item! a 3 (- (min2 (max2 y (+ CV_Y0 ATOM_R)) (- CV_Y1 ATOM_R))
+                                        pan_y))
                       (set! m_valid 0))
                     #f))
-              #f))
+              (if (== pan_on 1)
+                  (begin
+                    (set! pan_x (min2 800.0 (max2 -800.0 (+ pan_x (- x pan_lx)))))
+                    (set! pan_y (min2 800.0 (max2 -800.0 (+ pan_y (- y pan_ly)))))
+                    (set! pan_lx x)
+                    (set! pan_ly y)
+                    (set! status "拖动空白平移画布；选择模式点原子可移动"))
+                  #f)))
       #t)))
 
 ;; 松手（成键模式的关键一步：拖到别处松手即吸附成键）
@@ -2753,7 +3043,16 @@
                               (set! status "已新建碳并成键"))))
                       #f))
                 #f)
-            (set! drag_id -1)))
+            (if (== pan_on 1)
+                (begin
+                  (display "[chem] pan dx=")
+                  (display (rnd pan_x))
+                  (display " dy=")
+                  (display (rnd pan_y))
+                  (newline))
+                #f)
+            (set! drag_id -1)
+            (set! pan_on 0)))
       #t)))
 
 ;; ============================================================================
@@ -2774,6 +3073,13 @@
       (if (== k 108) (begin (set! cur_ei E_CL) (set! mode 1)) #f)
       (if (== k 48) (begin (set! mode 0) (set! arm_id -1)) #f)
       (if (== k 100) (begin (set! mode 3) (set! arm_id -1)) #f)
+      (if (== k 101)
+          (begin
+            (if (== pt_open 1)
+                (begin (set! pt_open 0) (set! status "已关闭周期表"))
+                (begin (set! pt_open 1) (set! status "元素周期表：点格子选择元素")))
+            #f)
+          #f)
       (if (== k 115) (do_save) #f)
       (if (== k 117) (do_undo) #f)
       (if (== k 120) (begin (push_undo) (clear_all)) #f)
@@ -2855,9 +3161,11 @@
       (if (or (== ep 1) (and (== down 1) (== touch_dn 0)))
           (begin
             (set! touch_dn 1)
-            (if (>= tty BOT_Y)
-                (on_bottom ttx tty)     ; 底栏按钮优先
-                (on_press ttx tty)))
+            (if (== pt_open 1)
+                (on_press ttx tty)      ; 周期表弹窗独占输入
+                (if (>= tty BOT_Y)
+                    (on_bottom ttx tty) ; 底栏按钮优先
+                    (on_press ttx tty))))
           (if (and (== down 1) (== touch_dn 1))
               (on_move ttx tty)
               #f))
@@ -2867,7 +3175,9 @@
             (set! touch_dn 0)
             (on_release ttx tty))
           #f)
-      (if (== view 0) (draw_editor) (draw_3d))
+      (if (== pt_open 1)
+          (draw_periodic)
+          (if (== view 0) (draw_editor) (draw_3d)))
       #t)))
 
 ;; ============================================================================
