@@ -9,6 +9,18 @@
 
 // SD 卡 SPI 引脚宏（SD_SPI_*_PIN）在 platform.h 中按 NANO_PLATFORM_* 定义
 
+// 文件系统调用计数（见 hal_fs.h 的 hal_fs_debug_get_counts）：只做自增。
+// 掌机上这个数字直接对应 SD 访问次数（每次都是毫秒级），是列表页性能的硬指标。
+static uint32_t s_fs_opens = 0;
+static uint32_t s_fs_stats = 0;
+static uint32_t s_fs_dirs  = 0;
+
+void hal_fs_debug_get_counts(uint32_t *opens, uint32_t *stats, uint32_t *dirs) {
+    if (opens) *opens = s_fs_opens;
+    if (stats) *stats = s_fs_stats;
+    if (dirs)  *dirs  = s_fs_dirs;
+}
+
 int32_t fs_init() {
     // SD Card Initialization
     SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
@@ -20,6 +32,18 @@ int32_t fs_init() {
 
     uint64_t cardSize = SD.cardSize() / (1024 * 1024);
     printf("SD Card Size: %lluMB\n", cardSize);
+
+    // 自检：资源根必须能当目录打开（掌机上 = SD 卷根 "/"）。
+    // FatFs 编译为 FF_FS_RPATH=0，**不认 "/." 这类点段**（见 am_native_Fs.c 的 fs_normalize
+    // 注释）——把"根目录打不开"尽早打到串口，而不是让上层静默画成"空目录"。
+    // 只打日志不返回失败：SD.begin 成功已经说明卡挂上了，这里只是诊断。
+    File root = SD.open(PLATFORM_ROOT_PATH);
+    if (!root || !root.isDirectory()) {
+        printf("SD root not readable: %s\n", PLATFORM_ROOT_PATH);
+    }
+    else {
+        root.close();
+    }
 
     return 0;
 }
@@ -70,6 +94,7 @@ int32_t platform_write_buffer_to_file(const char *filepath, const uint8_t *buffe
 }
 
 int32_t platform_is_directory(const char *path) {
+    s_fs_stats++;
     File f = SD.open(path);
     if (!f) {
         return 0;
@@ -109,10 +134,17 @@ int32_t platform_rename_path(const char *old_path, const char *new_path) {
 static File s_platform_file;
 
 int32_t platform_file_open(const char *filepath) {
+    s_fs_opens++;
     if (s_platform_file) {
         s_platform_file.close();
     }
     s_platform_file = SD.open(filepath, FILE_READ);
+    // 只接受**普通文件**（与 hal_fs_linux.c 同口径）：SD.open 对目录也能成功，
+    // 放任它下去会让 (Fs.size 目录) 返回 0、与桌面不一致；统一在这里拒绝。
+    if (s_platform_file && s_platform_file.isDirectory()) {
+        s_platform_file.close();
+        return -1;
+    }
     return s_platform_file ? 0 : -1;
 }
 
@@ -138,18 +170,21 @@ void platform_file_close(void) {
 }
 
 /**
- * 列出目录中的文件（纯 C 接口）
+ * 列出目录中的条目（纯 C 接口）
  *
- * @param dir       目录路径，如 "/" 或 "/data"
+ * @param dir       目录路径（约定为规范路径：无重复 '/'、无 "." 段）
  * @param filenames 文件名字符串指针数组。
  *                  传 NULL 时仅返回数量，不分配内存；
  *                  非 NULL 时按顺序填充文件名（需预先分配 count 个 char*）
- * @return  >=0: 文件数量
+ * @param cap       filenames 容量（cap<=0 = 不限制）
+ * @return  >=0: 条目数量
  *           -1: 目录打开失败或路径不是目录
  *           -2: 内存分配失败（仅当 filenames!=NULL 时可能返回）
+ *           -3: 条目数超过 cap（未写越界，已填项已回滚释放）
  */
-int32_t list_files(const char *dir, char **filenames)
+int32_t list_files(const char *dir, char **filenames, int32_t cap)
 {
+    s_fs_dirs++;
     File root = SD.open(dir);
     if (!root || !root.isDirectory()) {
         return -1;
@@ -160,7 +195,20 @@ int32_t list_files(const char *dir, char **filenames)
 
     while (entry) {
         if (filenames != NULL) {
+            if (cap > 0 && count >= cap) { // 容量不足：不写越界，回滚已填充项
+                for (int32_t i = 0; i < count; i++) {
+                    free(filenames[i]);
+                    filenames[i] = NULL;
+                }
+                entry.close();
+                root.close();
+                return -3;
+            }
             const char *src = entry.name();          // ESP32 返回 const char*
+            // 兼容性防御：arduino-esp32 3.x 的 name() 是**基名**，2.x 曾是**完整路径**。
+            // 上层一律把返回值当基名拼路径（root + "/" + name），所以这里只取最后一段。
+            const char *slash = strrchr(src, '/');
+            if (slash != NULL) src = slash + 1;
             size_t len = strlen(src);
 
             filenames[count] = (char *)platform_malloc(len + 1); // 文件名缓冲分配在PSRAM
@@ -175,6 +223,65 @@ int32_t list_files(const char *dir, char **filenames)
                 return -2;
             }
             memcpy(filenames[count], src, len + 1);  // 含 '\0'
+        }
+        count++;
+        entry.close();          // 必须及时关闭，释放文件句柄
+        entry = root.openNextFile();
+    }
+
+    root.close();
+    return count;
+}
+
+// 一次枚举取回「名字 + 是否目录 + 字节数」。
+// ESP32 上这是列表页的关键优化：枚举时 `File` 对象已经带着 isDirectory()/size()，
+// 不需要再为每一行单独 SD.open()（一次毫秒级），列表加载从 1+2N 次降到 1 次。
+int32_t list_entries(const char *dir, hal_fs_entry_t *out, int32_t cap)
+{
+    s_fs_dirs++;
+    File root = SD.open(dir);
+    if (!root || !root.isDirectory()) {
+        return -1;
+    }
+
+    int32_t count = 0;
+    File entry = root.openNextFile();
+
+    while (entry) {
+        if (out != NULL) {
+            if (cap > 0 && count >= cap) { // 容量不足：不写越界，回滚已填项
+                for (int32_t i = 0; i < count; i++) {
+                    free(out[i].name);
+                    out[i].name = NULL;
+                    out[i].is_dir = 0;
+                    out[i].size = 0;
+                }
+                entry.close();
+                root.close();
+                return -3;
+            }
+
+            const char *src = entry.name();
+            const char *slash = strrchr(src, '/');   // 兼容 core 2.x 的“完整路径”
+            if (slash != NULL) src = slash + 1;
+            size_t len = strlen(src);
+
+            char *name = (char *)platform_malloc(len + 1);
+            if (name == NULL) {
+                for (int32_t i = 0; i < count; i++) {
+                    free(out[i].name);
+                    out[i].name = NULL;
+                }
+                entry.close();
+                root.close();
+                return -2;
+            }
+            memcpy(name, src, len + 1);
+
+            int32_t is_dir = entry.isDirectory() ? 1 : 0;
+            out[count].name = name;
+            out[count].is_dir = is_dir;
+            out[count].size = is_dir ? 0 : (uint32_t)entry.size();
         }
         count++;
         entry.close();          // 必须及时关闭，释放文件句柄

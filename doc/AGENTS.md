@@ -22018,6 +22018,82 @@ MT2 <楼层 行 列 等级 生命 攻击 防御 金币 经验 黄蓝红钥匙
   同一分支的多个表达式不会报错，而是**只执行第一个**（其余被当成多余参数静默丢弃）——症状是诊断行
   只打出前缀 `MTWALK len=` 而没有数字。多表达式分支一律用 `{ … }`。
   本次还顺手用脚本按 S-表达式结构检查了全文的 `if`/`cond`/`define` 元数，确认无同类问题。
+
+------------------------------------
+
+# 2026-12-05（文件管理器读不到掌机根目录：`native Fs` 路径规范化）
+
+## 问题与根因
+
+现象：ESP32（Core2 / CoreS3 / P4 即 Tab5）上文件管理器的**根目录**永远列不出来（只画出
+"空目录"），进子目录正常；WASM/桌面完全正常。
+
+根因在 `native Fs` 的路径解析，不在 Scheme：
+
+- Scheme 侧约定"资源根写作 `.`"（`app/lib/fsx.scm`，`filemgr.scm` 的 `cur` 初值），
+  `am_native_fs_resolve()` 把相对路径拼成 `"%s/%s"` → 掌机上 `PLATFORM_ROOT_DIR` 是空串，
+  于是 `"."` 变成 **`"/."`**；
+- ESP-IDF 的 FatFs 编译配置是 `FF_FS_RPATH = 0`（`components/fatfs/src/ffconf.h` 硬编码），
+  `"."` / `".."` **不是**合法路径段：`ff.c` 的 `create_name()` 里点段分支被
+  `#if FF_FS_RPATH != 0` 包住，关闭时走"剪掉尾部点与空格"，名字被剪成空 → `FR_INVALID_NAME`；
+- 于是 `SD.open("/.")` 失败 → `list_files` 返回 -1 → `(Fs.list ".")` = `#null`；
+  而 `"/"`（卷根本身）和 `"//app/..."` 都能用（`follow_path` 会剥前导分隔符），所以只有
+  "把资源根当目录名"这一种写法在真机上坏掉。
+- 次生问题：`filemgr.scm` 的 `err` 标志只置 0、从不置 1，失败被画成"空目录"，故障被静默隐藏。
+
+## 修复（P0）
+
+- **`infer/platform.h`**：新增 `PLATFORM_ROOT_PATH`（资源根的**规范路径**，掌机 `/`、桌面/WASM
+  为 `PLATFORM_ROOT_DIR`），与"前缀"语义的 `PLATFORM_ROOT_DIR` 并列并注明不可互换。
+- **`infer/am_native_Fs.c`**：新增 `fs_normalize()`（折叠重复 `/`、丢弃 `"."` 段、**按段**拒绝
+  `".."`、去尾 `/`），`am_native_fs_resolve()` 改为"先规范化，再拼 `PLATFORM_ROOT_PATH`"，
+  输出**恒为规范路径**。因此：`(Fs.list ".")` → 掌机 `/`、桌面 `<root>`；
+  `(Fs.abspath ".")` 恒等于资源根（原先掌机上返回 `#null`，因为归一化把整串抹成空）；
+  `fs_is_root_path()` 退化为一次 `strcmp`（顺带修掉"根为空串时 strncmp(...,0) 恒真"的退化）；
+  `".."` 从"子串判定"改为"段级判定"，`notes..txt` 这类文件名不再被误杀；
+  `fs_make_parents()` 只补资源根内部的层级，不再去 mkdir 资源根的祖先。
+- **`infer/app/filemgr.scm`**：`load_dir` 的失败分支置 `err=1` 并打 `FMERR dir=…` 诊断行，
+  界面显示"（目录无法读取）"，不再伪装成空目录。元数据 version → 2026-12-05。
+
+同一处修复同时解决了 `app/lib/filepicker.scm`（`FP.start` 的起始目录是 `"."`，掌机上选择器
+在根上无法导航）与 `app/markdown.scm` 的"打开文件"入口。
+
+## 回归护栏（新增，重要）
+
+- **`infer/hal_fs_linux.c`**：新增 `NANO_FS_STRICT=1` 模式（默认关闭、运行时读环境变量），
+  按 FatFs 的判据把"纯点/空格段"的路径判为失败——桌面回归台因此能复现掌机语义。
+- **`infer/tools/e2e/native/fs_path_probe.scm`（新）+ `test_key_fs.py` 的 `[2c]` 组**：
+  覆盖资源根 `.`/`./`/`.//`、`abspath` 归一化、点段等价、段级 `".."`、根保护，并**跑两遍**
+  （默认 + `NANO_FS_STRICT=1`）要求逐项结果完全一致。已验证：把 `am_native_Fs.c` 回退到修复前，
+  `[2c]` 立刻失败（`root_is_list=#f`、`list_dot_n=-1`），与真机症状一致。
+- **`infer/tools/e2e/host/build_host.py`（新）**：宿主回归台的源清单/编译命令唯一事实来源。
+  各 `test_*.py` 原先各自内联一份，`harness.c` 注册 `(native Rec/Net/Flip)` 后集体过期、
+  链接失败；`test_key_fs.py` / `test_filemgr.py` 已改为从这里取清单。
+  顺带修了 `test_filemgr.py` 的两处过期几何/口径：行高 18 → **24**（字体行高 ×1.6）、
+  文件选择器行表按"exts 为空 = 全部文件"计算（旧版只算 `.md`，点错文件）。
+
+## 验证
+
+- 宿主：`test_key_fs.py` **101/101 PASS**（含新增 `[2c]` 19 项与 strict 对照）；
+  `test_filemgr.py` **49/49 PASS**；`run_host_regress.sh` 全部 App `err=none`。
+- 浏览器（真 WASM）：`regress_filemgr.js` **63/63**（chrome-headless-shell / chromium / firefox 三引擎）、
+  `regress_fmscroll.js` **42/42**（shell+firefox）、`regress_markdown.js` **123/123**、
+  `regress_back.js` **24/24**、`regress_launch.js` **37/37**、`regress_album_launch.js` **36/36**、
+  `regress_musicbox_launch.js` **30/30**、`regress_det.js` 无失败项。
+- 顺带修的三处**既有**测试过期（与本改动无关，原本就红）：`regress_album_launch.js` /
+  `regress_musicbox_launch.js` 的主菜单导航还停在"小游戏 → 数字键"时代（主菜单已是 3 列滚动宫格，
+  改用 `enterMenuApp`）；musicbox 的两条日志断言写死了 App **id**（实际打的是显示名）；
+  `FMOPEN` 计数把 `FMOPENERS …` 诊断行算了进去（只数 `"FMOPEN "`）。
+- 掌机待实测（本机无硬件）：Core2/CoreS3/Tab5 上 filemgr 根目录应列出 `app/ data/ doc/ …`，
+  串口出现 `FM dir=. n=N`（N>0）且无 `FMERR`；markdown「打开文件」可从根逐级进 `doc/`。
+
+## 已知遗留（P1/P2，未做）
+
+`list_files()` 仍无容量参数（两趟枚举之间目录变大是堆越界隐患）；`Fs.size` 对目录 Linux 返回
+`LONG_MAX`、掌机返回 0、文档说 `#null`（三处不一致）；`platform.h` 里还留着与 `hal_fs.h` 重复的
+FS API 声明；`hal_fs_m5esp.cpp` 仍直接取 `File::name()`（arduino-esp32 2.x 会返回完整路径）；
+`Fs.list` 每项还要 1~2 次 SD open（可加 `(Fs.entries dir)` 合并 stat）。
+
 ------------------------------------
 
 # 2026-12-05
@@ -22144,6 +22220,96 @@ C 侧零改动（注册与打包沿用既有机制：`build_wasm_gui.sh` 的 `cp
 
 ------------------------------------
 
+# 2026-12-05（二）P1：hal_fs 契约加固（容量/目录/去重）＋ 宿主回归台统一
+
+承接上一节的"已知遗留"，本轮把 P1 五件事做完（P0 已修好"掌机根目录打不开"）。
+
+## 1. `list_files()` 增加容量参数（消除堆越界隐患）
+
+- **`infer/hal_fs.h`**：签名改为 `int32_t list_files(const char *dir, char **filenames, int32_t cap)`。
+  `cap<=0` = 不限制（兼容旧调用）；`filenames==NULL` 时忽略 `cap`（只计数）；
+  **条目数超过 `cap` 返回 `-3`**（不写越界、已填项回滚释放），调用方可扩容重试。
+- **`infer/am_native_Fs.c`**：新增 `fs_list_alloc()`——"计数 → 按 n+8 分配 → 填充 → 遇 -3 扩容重试（≤3 次）"，
+  `(Fs.list)` 与 `fs_persist_move_tree()` 都走它。旧实现把第二趟枚举结果直接写进按第一趟计数分配的数组，
+  **两次调用之间目录变大就是堆越界写**（桌面/WASM 有并发写通道时真实可触发）。
+  顺带修掉 `am_list_create` 失败路径只释放指针数组、不释放名字本体的泄漏。
+- 其余 5 个调用点（`am_native_Music.c`、`ui_animac.h`、`ui_ebook.c`、`ui_musicbox.c`、`ui_scheme_app.c`）
+  各自传自己的分配容量，行为不变。
+
+## 2. `platform_file_open()` 只接受普通文件（三平台 `(Fs.size 目录)` 语义统一）
+
+Linux 上 `fopen(目录)` 能成功、`ftell` 给出 `LONG_MAX`（`(Fs.size 目录)` 显示成 4096.0 MB），
+ESP32 返回 0，而 `am_native_Fs.h` 写的是 `#null` —— 三方不一致。现在两个 HAL 都在 open 时拒绝目录：
+
+- `hal_fs_linux.c`：`stat` + `S_ISDIR` → `-1`；
+- `hal_fs_m5esp.cpp`：`SD.open` 后 `isDirectory()` → 关句柄并返回 `-1`。
+
+于是 `(Fs.size 目录)` / `(Fs.read 目录)` 三平台统一软失败为 `#null`。
+
+## 3. 去重声明 + 名字防御 + 根目录自检
+
+- **`infer/platform.h`**：删掉与 `hal_fs.h` 重复的 FS API 声明块（`platform_read_file_to_buffer` /
+  `platform_is_directory` / `list_files` …），改为 `#include "hal_fs.h"`。**单一声明来源**——
+  本次给 `list_files` 加参数就是被这份重复声明坑过的（改一处必然漏一处）。
+- **`hal_fs_m5esp.cpp`**：取 `entry.name()` 后按最后一个 `'/'` 截基名——
+  arduino-esp32 3.x 的 `name()` 是基名、2.x 曾是完整路径，上层一律按"root + '/' + name"拼路径，
+  这里兜一层就与内核版本无关了。
+- **`hal_fs_linux.c: fs_init()`**：逐级 `mkdir -p PLATFORM_ROOT_PATH`（失败不报错，WASM/只读盘无害）——
+  以前直接 `return 0`，新机器/不同用户名的机器上所有 App 会静默拿到空列表。
+- **`hal_fs_m5esp.cpp: fs_init()`**：挂载后自检 `SD.open(PLATFORM_ROOT_PATH)` 是否可当目录打开，
+  不可读就把 `SD root not readable: /` 打到串口（只诊断、不改返回值）。
+- **`hal_fs_persist_wasm.c`**：钩子里推导资源根相对 key 时改用 `PLATFORM_ROOT_PATH`（与
+  `PLATFORM_ROOT_DIR` 在 WASM 上是同一字面量，纯语义统一）。
+
+## 4. 新增测试：`tools/e2e/native/test_hal_fs.py`（HAL 单元测试，ASan/UBSan）
+
+`hal_fs_unit.c` + `test_hal_fs.py` 直接对 HAL 做单元测试（不经 Scheme，`-fsanitize=address,undefined`）：
+
+- `list_files` 计数 / 精确容量填充 / **容量不足返回 -3 且不写越界**（ASan 红区，回滚后槽位为 NULL）/
+  `cap=0` 不限制 / 目录不存在 `-1` / 返回值是基名；
+- `platform_file_open`：文件 ✓（size/read 内容）、**目录 → -1**、资源根 → -1；
+- `fs_init` 后资源根存在且 `mkdir` 幂等；
+- **严格模式子进程**（`NANO_FS_STRICT=1`）：`"<root>/."` 的点段路径被 HAL 拒绝（掌机 FatFs 语义）；
+  整套用例在 `NANO_FS_STRICT=1` 下重跑，逐项结果必须与默认语义完全一致。
+
+护栏有效性已验证：把 `cap` 保护临时改成 `if (0)` → 单测立刻报
+`AddressSanitizer: heap-buffer-overflow`；恢复后 28/28 PASS。
+
+`fs_path_probe.scm` 同步加了三条：`(Fs.size 目录)` / `(Fs.read 目录)` / 点段写法的 `(Fs.size 目录)`
+都必须 `#null`（`test_key_fs.py` 的 `[2c]` 组断言）。
+
+## 5. 宿主回归台统一（`tools/e2e/host/build_host.py`）
+
+`test_key_fs / test_filemgr / test_app_launch / test_app_exit / test_ui_prompt / test_button /
+test_qrcode / test_touch_imu / test_audio` 九支测试原先各自内联一份 harness 源清单，
+harness 注册 `(native Rec/Net/Flip)` 后集体过期（链接期 undefined reference）。现在统一
+从 `build_host.py` 取（与 `run_host_regress.sh` 的 `SRCS_COMMON` 同源），以后加库只改一处。
+
+`run_host_regress.sh` 顺带修了三处过期：`2048` → `g2048`（文件已改名）、`angrybirds` 给 32MB 池
+（16MB 池编译期 `compile_fail`）、去掉不存在的 `uinput`。
+
+## 6. 验证（全部本机实跑）
+
+- 宿主：`test_hal_fs` **28/28**、`test_key_fs` **104/104**、`test_filemgr` **49/49**、
+  `test_app_launch` **23/23**、`test_app_exit` **36/36**、`test_ui_prompt` **11/11**、
+  `test_button` **35/35**、`test_qrcode` **29/29**、`test_touch_imu` **42/42**、`test_audio` **80/80**；
+  `run_host_regress.sh` **42 个 App 全部 `err=none`**。
+- 浏览器（真 WASM，https://127.0.0.1:9002）：`regress_filemgr` **63/63**（shell/chromium/firefox）、
+  `regress_fmscroll` **42/42**、`regress_markdown` **123/123**、`regress_back` **24/24**、
+  `regress_launch` **37/37**、`regress_album_launch` **36/36**、`regress_musicbox_launch` **30/30**、
+  `regress_det` 无失败；`tools/e2e/webgui/test_webgui_vfs.js` **49/49**。
+- ESP32 侧无法在本机编译固件，用**桩头文件**（Arduino/SPI/SD）对 `hal_fs_m5esp.cpp` 做
+  `-DESP32 g++ -fsyntax-only` 检查，并同样检查 `-DESP32` 下的 `am_native_Fs.c`，均无错误。
+  真机仍需实测：根目录列出 `app/ data/ doc/ …`、串口无 `SD root not readable`、`FM dir=. n=N`。
+
+## 7. 仍未做（P2）
+
+`Fs.list` 每项还要 1~2 次 SD open（可加 `(Fs.entries dir)` 一次取回「名字/是否目录/字节数」）；
+`PLATFORM_ROOT_DIR` 在 Linux 上硬编码 `/home/bd4sur/linglong`，没有 `NANO_ROOT` 之类的运行时覆盖；
+`ui_animac.h` / `ui_scheme_app.c` 里"空根 → `/`"的特判可以收敛到 `PLATFORM_ROOT_PATH`。
+
+------------------------------------
+
 # 2026-12-05（分子绘图：价态显示方式、元素周期表、画布平移）
 
 对 `infer/app/chemdraw.scm` 的三处交互修订（用户提出）：
@@ -22201,6 +22367,81 @@ C 侧零改动（注册与打包沿用既有机制：`build_wasm_gui.sh` 的 `cp
 - 浏览器 e2e（真 WASM + 无头 Chromium + 真触屏）扩到 **23/23 PASS**：新增
   周期表打开/选中 Si/用 Si 放原子/拖空白平移（诊断行 + 重渲染）/平移不改原子（存档校验）
   五条断言；截图 `10-periodic-table.png` / `11-si-atom.png` / `12-panned.png` 目检无误。
+
+------------------------------------
+
+# 2026-12-05（三）P2：`(Fs.entries)` 合并 stat、根路径可配、根语义收敛
+
+接续 P1 的"仍未做（P2）"，本轮三件。
+
+## 1. `(Fs.entries dir)`：列表页每个目录只枚举一次
+
+以前列表页的每一行都要两次`stat`：`(Fs.list)` 拿名字，再逐项 `(Fs.is_dir)` + `(Fs.size)`。
+掌机上每次 `SD.open` 是毫秒级，30 项的目录 = 1 次列目录 + ~60 次 open。
+
+- **`infer/hal_fs.h`**：新增 `hal_fs_entry_t { char *name; int32_t is_dir; uint32_t size; }` 与
+  `int32_t list_entries(const char *dir, hal_fs_entry_t *out, int32_t cap)`（与 `list_files` 同口径：
+  `cap<=0` 不限制、超容 `-3` 且回滚、`-1/-2` 软失败）。
+- **`hal_fs_linux.c`**：`readdir` + 每条一次 `stat`（不再 `fopen`），按名字 qsort（与 `list_files` 一致）。
+- **`hal_fs_m5esp.cpp`**：枚举时直接用 `File::isDirectory()/size()`——**零额外 open**（列表页从
+  1+2N 次 SD 访问降到 1 次）；名字仍做 basename 防御。
+- **`am_native_Fs.c`**：新增 `(Fs.entries dir) : ((名字 是否目录 字节数) …) | #null`，
+  名字压字符串、是否目录压 int 1/0、字节数走 `fs_push_size`（大文件是 float）。
+  枚举辅助函数改成"**32 项起步、容量不足扩容重试**"（不再"先计数再填充"），因此常见目录
+  **只枚举一次**（`dir=1`）；`ama_list_create` 失败路径的名字泄漏也一并修掉。
+- **`app/filemgr.scm` / `app/lib/filepicker.scm`**：`load_dir` / `p_load` 改用 `(Fs.entries)`，
+  条目直接是 `(名字 是否目录 字节数)` 三元表（正好是 `FSX.sort_entries` 与绘制侧的既有形状），
+  诊断行 `FM dir=/FM items`、`FP dir=/FP items` 格式不变（回归脚本照旧断言）。
+  filepicker 仍保留扩展名过滤与 `FPERR` 失败分支。
+
+## 2. 根路径可配置（构建期）＋ 根语义单点化
+
+- **`infer/platform.h`**：桌面/WASM 的默认根改为可覆盖宏
+  `NANO_ROOT_DIR`（默认 `/home/bd4sur/linglong`）：
+  `make tty CFLAGS+=-DNANO_ROOT_DIR='"/opt/linglong"'` 即可部署到任意路径。
+  没有做成**运行时**环境变量：C 侧 41 处都是 `PLATFORM_ROOT_DIR "/x"` 的字面量拼接，
+  运行时替换需要把它们全部改成函数调用，风险远大于收益（已在注释里写明取舍）。
+- **`ui_animac.h` / `ui_scheme_app.c`**：删掉各自"`PLATFORM_ROOT_DIR` 为空则当 `/`" 的重复特判，
+  直接用 `PLATFORM_ROOT_PATH`（掌机 `/`、桌面/WASM 资源目录）；`.ls` 的 `list_files` 也改用
+  `PLATFORM_ROOT_PATH`。解释器 base_dir 与列表根从此与 `am_native_Fs` 同一事实来源。
+
+## 3. 可量化的性能契约（新增回归）
+
+- **`hal_fs.h` 新增 `hal_fs_debug_get_counts(opens, stats, dirs)`**：两个 HAL 都只做三个静态计数器自增
+  （零分支成本），掌机上这直接对应 SD 访问次数。
+- **`tools/e2e/host/harness.c`**：`NANO_FS_COUNTERS=1` 时在 RESULT 段打印
+  `FSOPS open=N stat=N dir=N`。
+- **`test_filemgr.py` 新增 `[A2]` 组**：冷启动 filemgr（只列根目录）断言 **`dir=1`、`stat=0`、`open=0`**
+  —— 旧写法在同样场景是 `dir=1, stat=9, open=7`（本机资源根 9 个目录）。
+- **`test_hal_fs.py`（HAL 单测）新增**：`list_entries` 的计数/填充/`is_dir`/`size`/容量不足 `-3` 回滚/
+  缺目录 `-1`、计数器自增、严格模式下 `"<root>/."` 被拒；`test_key_fs` 的 `[2c]` 新增
+  `(Fs.entries)` 七条（条目表形状、文件 `0,1`、目录 `1,0`、点段等价、根、缺目录 `#null`）。
+
+## 4. 验证
+
+- 宿主：`test_hal_fs` **38/38**、`test_key_fs` **111/111**、`test_filemgr` **54/54**（含 `[A2]`）、
+  `test_app_launch` **23/23**、`test_app_exit` **36/36**、`test_ui_prompt` **11/11**、
+  `test_button` **35/35**、`test_qrcode` **29/29**、`test_touch_imu` **42/42**、`test_audio` **80/80**、
+  `tools/e2e/markdown/test_app.py` **114/114**（这份测试也一并改走 `host_build.py`，并修了两处
+  过期几何：选择器行高 18→24、设置面板行距随字模变化 → S5 用 `SET_ROW_Y_TINY`）；
+  `run_host_regress.sh` **42 个 App 全部 `err=none`**。
+- 浏览器（真 WASM，9002 服务）：`regress_filemgr` **63/63**（shell / chromium；firefox 62~63，
+  偶发失败项仍是 AGENTS 2026-11-23 记录的既有「取消后画面回到阅读页」帧哈希抖动）、
+  `regress_fmscroll` **42/42**、`regress_markdown` **123/123**、`regress_back` **24/24**、
+  `regress_launch` **37/37**、`regress_album_launch` **36/36**、`regress_musicbox_launch` **30/30**。
+- `NANO_ROOT_DIR` 覆盖实测：`-DNANO_ROOT_DIR='"/tmp/nano_root_probe"'` 编译后
+  `PLATFORM_ROOT_PATH=/tmp/nano_root_probe` 且 `fs_init()` 自动建出该目录。
+- ESP32：`hal_fs_m5esp.cpp` 与 `-DESP32` 下的 `am_native_Fs.c` 用桩头文件
+  `-fsyntax-only` 通过（真机行为仍需实测：根目录列表、`FSOPS` 诊断、`SD root not readable`）。
+
+## 5. 备注（给以后改这块的人）
+
+- `(Fs.list)` 保留（其它 App 仍在用）；新写列表页一律用 `(Fs.entries)`。
+- `list_entries` 的 `size` 取自枚举时的那次 stat，与随后 `(Fs.size)` 可能有一瞬差异——列表页只做展示，
+  打开文件前仍会用 `(Fs.size)` 做上限判断，属预期。
+- 若某个目录条目数 > 32768，`fs_list_alloc/fs_entries_alloc` 会返回 `#null`（六次 ×4 扩容仍不够）；
+  需要时继续放大 `FS_LIST_INIT_CAP`/重试次数即可。
+
 ------------------------------------
 
 # 2026-12-05（分子绘图：把大 π 键/共轭环共面作为第一性约束）

@@ -7,14 +7,33 @@
 extern "C" {
 #endif
 
-// 文件系统根目录（工作目录前缀，无尾斜杠）
-// - ESP32（Arduino/IDF，含 NANO_ESP32_S3/P4）：SD 卡根目录 → 空串，"/dict" 等路径直接落在 SD 根
-// - Linux：宿主文件系统下的独立工作目录
+// 业务资源根（**唯一事实来源**，两个宏不可互换）
+//
+//   PLATFORM_ROOT_DIR —— 字符串**前缀**（无尾斜杠），只用于 "PREFIX \"/sub\"" 拼接：
+//     ESP32（Arduino/IDF，含 NANO_ESP32_S3/P4）：SD 卡根目录 → 空串，"/dict" 等路径直接落在 SD 根；
+//     Linux/WASM：宿主文件系统下的独立工作目录。
+//   PLATFORM_ROOT_PATH —— 资源根的**规范路径**，可直接交给 hal_fs（open/opendir/mkdir/list）：
+//     ESP32 = "/"（SD 卷根；注意 FatFs 编译为 FF_FS_RPATH=0，**不认 "\." 这类点段**，
+//     必须是卷根本身）；其他平台 = PLATFORM_ROOT_DIR。
+//   凡"把资源根当目录/路径传"的地方一律用 PLATFORM_ROOT_PATH。
+//   （relative-path 解析统一由 am_native_Fs.c 的 am_native_fs_resolve() 做规范化，
+//     业务代码正常只需写相对路径、根写作 "."；它不是前缀而是"根路径"，不要互相替代。）
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32) || defined(ESP_PLATFORM) \
     || defined(NANO_ESP32_S3) || defined(NANO_ESP32_P4)
     #define PLATFORM_ROOT_DIR ""
+    #define PLATFORM_ROOT_PATH "/"
 #else
-    #define PLATFORM_ROOT_DIR "/home/bd4sur/linglong"
+    // 桌面/WASM/树莓派等：资源目录的默认位置。部署到别的路径（例如树莓派上放在
+    // /opt/linglong、或换一个用户名）时，**构建期**覆盖即可，不必改源码：
+    //   make tty CFLAGS+=-DNANO_ROOT_DIR='"/opt/linglong"'
+    // 为什么不做成运行时（环境变量）：C 侧 41 处路径都是 `PLATFORM_ROOT_DIR "/x"` 的
+    // 字面量拼接、还有 animac 解释器的 base_dir 等，运行时替换要把这些全部改成函数调用，
+    // 收益（一个开发期便利）远小于风险；需要多份资源目录时用不同构建或软链接。
+    #ifndef NANO_ROOT_DIR
+        #define NANO_ROOT_DIR "/home/bd4sur/linglong"
+    #endif
+    #define PLATFORM_ROOT_DIR NANO_ROOT_DIR
+    #define PLATFORM_ROOT_PATH PLATFORM_ROOT_DIR
 #endif
 
 // ===============================================================================
@@ -241,32 +260,16 @@ void platform_task_delay_ms(uint32_t ms);
     #define platform_memory_barrier()  // 其他平台按需实现
 #endif
 
-// 读取二进制文件到内存缓冲区
-int32_t platform_read_file_to_buffer(const char *filepath, uint8_t **buffer, size_t *size);
-
-// 将内存缓冲区写入文件（不存在则创建，存在则截断覆盖）。返回0成功，-1失败
-int32_t platform_write_buffer_to_file(const char *filepath, const uint8_t *buffer, size_t size);
-
-// 判断路径是否为目录（1-是，0-否或打开失败）
-int32_t platform_is_directory(const char *path);
-
-// 创建目录（已存在且为目录则视为成功）。返回0成功，-1失败
-int32_t platform_mkdir(const char *path);
-
-// 随机访问文件读取（单句柄：同一时刻仅支持一个打开的文件，供电子书等分块读取使用）
-int32_t  platform_file_open(const char *filepath);    // 0成功，-1失败
-uint32_t platform_file_size(void);                    // 当前打开文件的大小（字节）
-int32_t  platform_file_seek(uint32_t offset);         // 0成功，-1失败
-int32_t  platform_file_read(uint8_t *buffer, size_t size); // 实际读取字节数，-1失败
-void     platform_file_close(void);
+// 文件系统/随机访问等 HAL 原语：**声明统一由 hal_fs.h 提供**（此处不再重复声明，
+// 否则改签名时两处必然漂移——2026-12 给 list_files 加容量参数就踩过这个坑）。
+// 为兼容既有"只包含 platform.h 就调 HAL"的源码，这里直接 include。
+#include "hal_fs.h"
 
 // 设置时间
 void set_sys_time(int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute, int32_t second);
 
 // 初始化文件系统
 int32_t fs_init();
-
-int32_t list_files(const char *dir, char **filenames);
 
 // 振动(0-255)
 void set_vibration(uint32_t level);

@@ -107,14 +107,14 @@ static void ebook_free_list(void) {
 int32_t ui_ebook_menu_init(Key_Event *key_event, Global_State *global_state) {
     ebook_free_list();
 
-    int32_t total = list_files(PLATFORM_ROOT_DIR "/ebook", NULL);
+    int32_t total = list_files(PLATFORM_ROOT_DIR "/ebook", NULL, 0);
     if (total > 0) {
         char **names = (char **)platform_calloc((size_t)total, sizeof(char *));
         s_list_mb = (char **)platform_calloc((size_t)total, sizeof(char *));
         s_list_w  = (wchar_t **)platform_calloc((size_t)total, sizeof(wchar_t *));
         s_items   = (const wchar_t **)platform_calloc((size_t)total, sizeof(wchar_t *));
         if (names != NULL && s_list_mb != NULL && s_list_w != NULL && s_items != NULL
-            && list_files(PLATFORM_ROOT_DIR "/ebook", names) >= 0) {
+            && list_files(PLATFORM_ROOT_DIR "/ebook", names, total) >= 0) {
             for (int32_t i = 0; i < total; i++) {
                 if (names[i] == NULL) continue;
                 // 规范为带前缀的完整路径

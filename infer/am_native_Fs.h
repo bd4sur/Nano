@@ -23,12 +23,20 @@ extern "C" {
 //  App 侧组合这些原语完成，见 app/filemgr.scm）。
 //
 //  路径规则（易错，务必按此书写）：
-//    · 以 '/' 开头的路径 = **宿主绝对路径**，原样使用；
-//    · 其他路径 = **相对业务资源根**（PLATFORM_ROOT_DIR）：例如 "data/note.txt"
-//      在桌面/WASM 上落到 /home/bd4sur/linglong/data/note.txt，在 ESP32 上落到
-//      SD 卡根下的 /data/note.txt；
-//    · 含 ".." 的路径一律拒绝（不允许穿越出资源根）。
-//    App 请一律用相对路径，才能在「桌面 / 浏览器 / 掌机」三处通用。
+//    · 所有路径在进 HAL 之前**统一规范化**（折叠重复 '/'、丢弃 "." 段、去尾 '/'）；
+//      含 ".." **段**的路径一律拒绝（不允许穿越出资源根；注意是段级判定，
+//      文件名里带 ".."（如 "notes..txt"）是合法的）；
+//    · 相对路径 = **相对业务资源根**：例如 "data/note.txt" 在桌面/WASM 上落到
+//      /home/bd4sur/linglong/data/note.txt，在 ESP32 上落到 SD 卡根下的 /data/note.txt；
+//    · 资源根本身写作 "."（桌面/WASM 上是资源目录、ESP32 上是 SD 卷根 "/"）；
+//      App 只需要这一种写法，不必（也不应）自己拼平台相关路径。
+//    · 以 '/' 开头的路径 = **宿主绝对路径**，原样使用（规范化后）。该写法的含义随平台变化
+//      （掌机 = SD 卷根，桌面 = 宿主真根），**只用于 App 间传递**（启动参数约定为绝对路径，
+//      由 (Fs.abspath) 生成），业务代码请一律用相对路径。
+//
+//  实现约定（改这里之前先读 am_native_Fs.c 的 fs_normalize 注释）：
+//    ESP32 的 FatFs 编译为 FF_FS_RPATH = 0，"." / ".." **不是**合法路径段，
+//    所以绝不能让 "<根>/."、"dir/." 这类路径落到 hal_fs——设备上会直接打不开。
 //
 //  Scheme 接口（全部值型，压 1 值 + step 1 次；失败按软失败约定返回 #null / #f）：
 //
@@ -39,6 +47,12 @@ extern "C" {
 //                                                 上限约 64MB）；更大的文件返回 float，
 //                                                 以免按 27 位回绕成几十 MB
 //    (Fs.list dir)         : List | #null     —— 目录条目名（不含路径，按名字升序）；
+//                                                目录打不开 → #null
+//    (Fs.entries dir)      : List | #null     —— 目录条目 = `((名字 是否目录 字节数) …)`，
+//                                                一次枚举取齐（名字是基名；是否目录为 1/0；
+//                                                目录的字节数恒 0）。列表页用它可省掉每行
+//                                                两次 stat —— 掌机上那是每屏 ~2N 次 SD open
+//                                                （毫秒级），见 hal_fs.h 的 list_entries。
 //                                                目录打不开 → #null
 //    (Fs.mkdir path)       : Boolean          —— 创建目录（已存在视为成功）
 //    (Fs.read path)        : String | #null   —— 整文件读入并按 UTF-8 解码为字符串；
@@ -60,8 +74,9 @@ extern "C" {
 //    (Fs.rename old new)   : Boolean          —— 重命名 / 移动（文件或目录，同一资源根内）；
 //                                                目标已存在时**拒绍**（不静默覆盖）
 //    (Fs.abspath path)     : String | #null   —— 相对资源根的路径 → **宿主绝对路径**
-//                                                （已是 '/' 开头则原样返回；尾部 "/." 与多余
-//                                                '/' 归一化，故 (Fs.abspath ".") == 资源根）。
+//                                                （已是 '/' 开头则原样返回；输出恒为规范路径，
+//                                                故 (Fs.abspath ".") == 资源根本身，
+//                                                ESP32 上就是 "/"）。
 //                                                用途：把路径交给**别的 App**（App.launch 的
 //                                                启动参数约定为绝对路径，见 am_native_App.h）；
 //                                                非法/超长路径 → #null。
@@ -108,6 +123,9 @@ int32_t am_native_Fs_size(am_runtime_t *rt, am_process_t *proc);
 // (Fs.list dir:String) : List | #null
 int32_t am_native_Fs_list(am_runtime_t *rt, am_process_t *proc);
 
+// (Fs.entries dir:String) : List | #null —— ((名字 是否目录 字节数) …)
+int32_t am_native_Fs_entries(am_runtime_t *rt, am_process_t *proc);
+
 // (Fs.mkdir path:String) : Boolean
 int32_t am_native_Fs_mkdir(am_runtime_t *rt, am_process_t *proc);
 
@@ -128,8 +146,9 @@ int32_t am_native_Fs_append(am_runtime_t *rt, am_process_t *proc);
 // ---------------------------------------------------------------------------
 
 // 把 Scheme 路径字符串解析为 HAL 路径（规则见本文件头注释：相对业务资源根、
-// 以 '/' 开头视为绝对路径、拒绝含 ".." 的路径）。
-// 返回 true 成功；false 表示路径非法（空/超长/含 ".."）。out 需 >= 256 字节。
+// 以 '/' 开头视为绝对路径、拒绝含 ".." 段的路径）。
+// 输出**恒为规范路径**（无重复 '/'、无 "." 段、无尾 '/'）：它是唯一允许进 hal_fs 的形态。
+// 返回 true 成功；false 表示路径非法（空/超长/含 ".." 段）。out 需 >= 256 字节。
 bool am_native_fs_resolve(am_wstring_t *ws, char *out);
 
 // (Fs.remove path:String) : Boolean —— 删除文件或空目录
@@ -139,7 +158,7 @@ int32_t am_native_Fs_remove(am_runtime_t *rt, am_process_t *proc);
 int32_t am_native_Fs_rename(am_runtime_t *rt, am_process_t *proc);
 
 // (Fs.abspath path:String) : String | #null —— 资源根相对路径 → 宿主绝对路径
-//   （已在根外的绝对路径原样返回；尾部 "/." 与多余 '/' 归一化；非法/超长 → #null）
+//   （已在根外的绝对路径原样返回；输出恒为规范路径；非法/超长 → #null）
 int32_t am_native_Fs_abspath(am_runtime_t *rt, am_process_t *proc);
 
 #ifdef __cplusplus

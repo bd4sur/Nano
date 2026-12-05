@@ -381,7 +381,7 @@ static void scheme_app_scan(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "%s/app", PLATFORM_ROOT_DIR);  // ESP32 为 /app（SD 根）；桌面/WASM 为资源目录下 app/
 
-    int32_t n = list_files(dir, NULL);
+    int32_t n = list_files(dir, NULL, 0);
     if (n <= 0) {
         printf("[scheme-app] 扫描 %s：无条目或目录不存在\n", dir);
         s_list_empty = 1;
@@ -393,7 +393,7 @@ static void scheme_app_scan(void) {
         s_list_empty = 1;
         return;
     }
-    if (list_files(dir, names) < 0) {
+    if (list_files(dir, names, n) < 0) {
         free(names);
         s_list_empty = 1;
         return;
@@ -1217,10 +1217,11 @@ int32_t ui_scheme_app_init(Key_Event *key_event, Global_State *global_state) {
 // 冷启动当前 s_app 指向的实例：建池 → 建运行时 → 注册本地库 → 读源码加载进程
 static int32_t app_instance_cold_start(Global_State *global_state) {
 
-    // 工作目录宽前缀（带尾斜杠）
-    _mbstowcs(s_app_root, PLATFORM_ROOT_DIR, 126);
+    // 工作目录（带尾斜杠）：直接用**规范根路径**（掌机 "/"、桌面/WASM 资源目录），
+    // 不再各自实现一遍"前缀为空则当 /"（与 am_native_Fs 的根语义单一来源）。
+    _mbstowcs(s_app_root, PLATFORM_ROOT_PATH, 126);
     size_t rl = wcslen(s_app_root);
-    if (rl == 0) wcscpy(s_app_root, L"/");
+    if (rl == 0) wcscpy(s_app_root, L"/"); // 理论不可达：PATH 恒非空
     else if (s_app_root[rl - 1] != L'/') { s_app_root[rl] = L'/'; s_app_root[rl + 1] = L'\0'; }
 
     // 内存池自适应申请（同 ui_animac 策略：按最大连续块留安全余量）

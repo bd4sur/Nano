@@ -185,10 +185,11 @@ static int32_t ui_animac_reset_ctx() {
 
 int32_t ui_animac_init(Key_Event *key_event, Global_State *global_state) {
     gfx = global_state->gfx;
-    // 工作目录宽前缀（带尾斜杠）：ESP32 前缀为空 → 保持 L"/"（SD 根）
-    _mbstowcs(s_animac_root, PLATFORM_ROOT_DIR, 126);
+    // 工作目录（带尾斜杠）：直接用**规范根路径**（掌机 = "/"，桌面/WASM = 资源目录）。
+    // 这里以前是 "PLATFORM_ROOT_DIR 为空则当 /"，与 am_native_Fs 的根语义重复实现了一遍。
+    _mbstowcs(s_animac_root, PLATFORM_ROOT_PATH, 126);
     size_t rl = wcslen(s_animac_root);
-    if (rl == 0) wcscpy(s_animac_root, L"/");
+    if (rl == 0) wcscpy(s_animac_root, L"/"); // 理论不可达：PATH 恒非空
     else if (s_animac_root[rl - 1] != L'/') { s_animac_root[rl] = L'/'; s_animac_root[rl + 1] = L'\0'; }
     // 控制台工作缓冲区分配于 PSRAM（避免约 12KB 常驻内部 DRAM）
     if (s_animac_last_input == NULL)    s_animac_last_input    = (wchar_t *)platform_calloc(UI_STR_BUF_MAX_LENGTH, sizeof(wchar_t));
@@ -616,7 +617,7 @@ static int32_t ui_animac_handle_ui_command(Key_Event *key_event, Global_State *g
 
     // .ls：列出根目录文件
     if (wcscmp(cmd, L".ls") == 0) {
-        int32_t count = list_files(PLATFORM_ROOT_DIR "/", NULL);
+        int32_t count = list_files(PLATFORM_ROOT_PATH, NULL, 0);
         if (count < 0) {
             ui_animac_console_append(output, L"[ls] 无法打开SD卡根目录\n");
         }
@@ -625,7 +626,7 @@ static int32_t ui_animac_handle_ui_command(Key_Event *key_event, Global_State *g
         }
         else {
             char **names = (char **)platform_calloc((size_t)count, sizeof(char *));
-            if (names == NULL || list_files(PLATFORM_ROOT_DIR "/", names) < 0) {
+            if (names == NULL || list_files(PLATFORM_ROOT_PATH, names, count) < 0) {
                 ui_animac_console_append(output, L"[ls] 内存不足，无法列出文件\n");
             }
             else {

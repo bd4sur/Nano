@@ -153,14 +153,14 @@ void ui_musicbox_menu_init(Key_Event *key_event, Global_State *global_state) {
     s_volume = (global_state->volume > MUSICBOX_VOLUME_MAX)
              ? (uint8_t)MUSICBOX_VOLUME_MAX : (uint8_t)global_state->volume;
 
-    int32_t total = list_files(PLATFORM_ROOT_DIR "/music", NULL);
+    int32_t total = list_files(PLATFORM_ROOT_DIR "/music", NULL, 0);
     int32_t cap = (total > 0) ? total : 1; // 至少留 1 项放占位提示
     char **names = (char **)platform_calloc((size_t)cap, sizeof(char *));
     s_list_mb = (char **)platform_calloc((size_t)cap, sizeof(char *));
     s_list_w  = (wchar_t **)platform_calloc((size_t)cap, sizeof(wchar_t *));
     s_items   = (const wchar_t **)platform_calloc((size_t)cap, sizeof(wchar_t *));
     if (names != NULL && s_list_mb != NULL && s_list_w != NULL && s_items != NULL
-        && total > 0 && list_files(PLATFORM_ROOT_DIR "/music", names) >= 0) {
+        && total > 0 && list_files(PLATFORM_ROOT_DIR "/music", names, cap) >= 0) {
         for (int32_t i = 0; i < total; i++) {
             if (names[i] == NULL) continue;
             // 规范为带前缀的完整路径

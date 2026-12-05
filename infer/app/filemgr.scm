@@ -1,6 +1,6 @@
 ;@id=filemgr
 ;@title=文件管理
-;@version=2026-11-23
+;@version=2026-12-05
 ;; ============================================================================
 ;; filemgr.scm —— 文件管理器（灵机应用程序 · 完全权限版）
 ;;
@@ -378,12 +378,12 @@
 
 (define load_dir
   (lambda ()
-    (define raw (Fs.list cur))
+    ;; 一次枚举取齐「名字/是否目录/字节数」（(Fs.entries)，见 am_native_Fs.h）。
+    ;; 以前是 (Fs.list) + 逐项 (Fs.is_dir)（文件再加 (Fs.size)）：掌机上每项两次
+    ;; SD.open（毫秒级），一屏 6~9 项就是十几次；现在整个目录只走一次枚举。
+    (define raw (Fs.entries cur))
     (define n 0)
     (define i 0)
-    (define s "")
-    (define isd 0)
-    (define sz #f)
     (define keep (new_list))
     (set! rows (new_list))
     ;; 注意用 (list? raw) 而不是 (null?) —— null? 对 #null **和空表** 都为真，
@@ -392,21 +392,17 @@
         { (set! err 0)
           (set! n (length raw))
           (set! i 0)
+          ;; 条目已经是 (名字 是否目录 字节数) 三元表，直接搬进 keep（排序时按前两项比）。
+          ;; 字节数由本地库压入：超过 VM 立即数整数范围的大文件是 float（见 fs_push_size）。
           (while (< i n)
-            { (set! s (get_item raw i))
-              ;; 是否目录与文件大小在**载入时**算一次并缓存：ESP32 的 SD stat 有
-              ;; 毫秒级开销，60fps 逐帧重算承受不起（绘制只读缓存）
-              (set! isd (if (Fs.is_dir (FSX.join cur s)) 1 0))
-              (if (== isd 1)
-                  (push keep (mk3 s 1 0))
-                  { (set! sz (Fs.size (FSX.join cur s)))
-                    ;; sz 在 32 位宿主上可能是 float：VM 的 int 立即数只有约 64MB
-                    ;; 的正数范围，超过时本地库改压 float（见 am_native_Fs.c 的
-                    ;; fs_push_size），否则几百 MB 的模型文件会回绕成几十 MB。
-                    ;; 这里只缓存数值，比较与格式化（FSX.human_size）都按数值语义走。
-                    (push keep (mk3 s 0 (if (null? sz) 0 sz))) })
+            { (push keep (get_item raw i))
               (set! i (+ i 1)) })
-          (set! rows (FSX.sort_entries keep)) })
+          (set! rows (FSX.sort_entries keep)) }
+        ;; 读不出来（#null）：置 err → 绘制侧显示「目录无法读取」而不是「空目录」。
+        ;; 这是 2026-12 掌机根目录事故的教训：旧实现只在成功分支置 err=0，失败分支什么都不做，
+        ;; 于是"目录打不开"和"目录是空的"在界面上长得一模一样，故障被静默隐藏。
+        { (set! err 1)
+          (display "FMERR dir=") (display cur) (newline) })
     (clamp_sel)
     ;; 诊断行：目录名 + 条目数 + **排序后的条目表**（目录带尾 "/"，首项固定是 ".."）。
     ;; 端到端测试据此断言"目录在前 + 名字升序"，也方便排查"文件没出现/顺序不对"。

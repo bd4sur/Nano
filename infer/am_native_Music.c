@@ -812,7 +812,7 @@ static bool music_start_track(const char *path) {
 // music/ 目录下的 .wav/.mp3 文件名（platform_malloc 分配，调用方逐项 free + free 数组）
 static char **music_list_names(int32_t *out_n) {
     const char *dir = PLATFORM_ROOT_DIR "/music";
-    int32_t total = list_files(dir, NULL);
+    int32_t total = list_files(dir, NULL, 0);
     char **names;
     char **out;
     int32_t n = 0;
@@ -822,7 +822,7 @@ static char **music_list_names(int32_t *out_n) {
 
     names = (char **)platform_calloc((size_t)total, sizeof(char *));
     if (names == NULL) return NULL;
-    if (list_files(dir, names) < 0) { free(names); return NULL; }
+    if (list_files(dir, names, total) < 0) { free(names); return NULL; }
 
     out = (char **)platform_calloc((size_t)total, sizeof(char *));
     if (out == NULL) {

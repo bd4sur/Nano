@@ -111,33 +111,90 @@ static size_t fs_wstring_to_utf8(am_wstring_t *ws, char *out, size_t cap) {
     return n;
 }
 
+// 规范化一个路径字符串：折叠重复 '/'、丢弃 "." 段、**按段**拒绝 ".."、去尾 '/'。
+//
+// 为什么必须做（2026-12 掌机根目录打不开的根因）：
+//   · ESP32 的 FatFs 由 ESP-IDF 配置为 FF_FS_RPATH = 0，"." / ".." **不是**合法路径段
+//     （ff.c 的 create_name 里这条分支被 `#if FF_FS_RPATH != 0` 包住；关闭时走"剪掉尾部
+//     点与空格"，名字被剪成空 → FR_INVALID_NAME）；
+//   · 而 Scheme 侧约定"资源根写作 '.'"（见 app/lib/fsx.scm），于是 (Fs.list ".")
+//     在掌机上被拼成 "/."，SD.open 失败 → 根目录永远列不出来（桌面/WASM 无此问题）；
+//   · 另外 "/a//b"、"dir/."、尾 '/' 各平台容错程度不一，统一在这里收敛。
+//
+// 语义：输出保持输入的"绝对/相对"性质；相对路径归一化后为空（"."、"./"、""）→ "."。
+// 返回 false 表示路径非法（含 ".." 段 / 超长），调用方按软失败处理（不截断、不猜测）。
+static bool fs_normalize(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    const char *p = in;
+
+    if (!in || !out || cap < 4) return false;
+    if (p[0] == '/') out[o++] = '/';
+
+    while (*p) {
+        while (*p == '/') p++; // 跳过前导/重复分隔符
+        if (!*p) break;
+
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - seg);
+
+        if (n == 1 && seg[0] == '.') continue;                      // "." 段：丢弃（= 本目录）
+        if (n == 2 && seg[0] == '.' && seg[1] == '.') return false;  // ".." 段：拒绝（不穿越资源根）
+
+        if (o + 1 + n + 1 > cap) return false; // 超长：拒绝（静默截断会写错文件）
+        if (o > 0 && out[o - 1] != '/') out[o++] = '/';
+        memcpy(out + o, seg, n);
+        o += n;
+    }
+
+    if (o == 0) out[o++] = '.';
+    out[o] = '\0';
+    return true;
+}
+
 // 把相对路径解析为 HAL 路径（见头文件的路径规则）。
-// 返回 true 表示解析成功；路径非法（空、超长、含 ".."）返回 false。
+// 输出**恒为规范路径**：（absolute 原样规范化 / 相对路径拼到 PLATFORM_ROOT_PATH 上，
+// 资源根本身解析为 PLATFORM_ROOT_PATH——掌机是 "/"、桌面是资源目录，都能被 hal_fs 打开）。
+// 返回 true 表示解析成功；路径非法（空、超长、含 ".." 段）返回 false。
 bool am_native_fs_resolve(am_wstring_t *ws, char *out) {
     char raw[FS_PATH_MAX];
+    char rel[FS_PATH_MAX];
 
     if (fs_wstring_to_utf8(ws, raw, sizeof raw) == (size_t)-1) return false;
-    if (raw[0] == '\0') return false;
-    if (strstr(raw, "..") != NULL) return false; // 不允许穿越出资源根
+    if (raw[0] == '\0') return false; // 空串仍拒绝（历史约定：空路径是调用方 bug）
+    if (!fs_normalize(raw, rel, sizeof rel)) return false;
 
-    if (raw[0] == '/') {
-        memcpy(out, raw, strlen(raw) + 1);
+    if (rel[0] == '/') { // 宿主绝对路径：规范化后原样使用
+        size_t n = strlen(rel);
+        if (n + 1 > FS_PATH_MAX) return false;
+        memcpy(out, rel, n + 1);
         return true;
     }
-    int n = snprintf(out, FS_PATH_MAX, "%s/%s", PLATFORM_ROOT_DIR, raw);
+
+    // 相对路径：拼到**规范根路径**上；"." 表示资源根本身（不能用 DIR 前缀拼，否则得到 "/."）
+    int n = (strcmp(rel, ".") == 0)
+                ? snprintf(out, FS_PATH_MAX, "%s", PLATFORM_ROOT_PATH)
+                : snprintf(out, FS_PATH_MAX, "%s/%s", PLATFORM_ROOT_PATH, rel);
     return n > 0 && n < FS_PATH_MAX;
 }
 
 // 逐级创建父目录（例如 "data/a/b.txt" 会创建 <root>/data 与 <root>/data/a）。
 // 已存在的目录由 platform_mkdir 视为成功，故可无脑逐级调用。
+// 起点从资源根之后开始：只补资源根内部的层级，不去 mkdir 资源根的祖先
+// （例如桌面上的 /home、/home/bd4sur 既不该碰、在只读文件系统上也只会白费时间）。
 static void fs_make_parents(const char *path) {
     char buf[FS_PATH_MAX];
     size_t len = strlen(path);
+    size_t start = 1;
 
     if (len + 1 > sizeof buf) return;
     memcpy(buf, path, len + 1);
 
-    for (size_t i = 1; i < len; i++) {
+    // 资源根内部的路径：从根之后开始扫；根为 "/" 时 start=1（不尝试 mkdir 卷根）
+    size_t rl = strlen(PLATFORM_ROOT_PATH);
+    if (rl > 1 && strncmp(buf, PLATFORM_ROOT_PATH, rl) == 0) start = rl;
+
+    for (size_t i = start; i < len; i++) {
         if (buf[i] == '/') {
             buf[i] = '\0';
             platform_mkdir(buf);
@@ -147,16 +204,10 @@ static void fs_make_parents(const char *path) {
 }
 
 // 是否是「业务资源根本身」——删除/改名必须拒绝（否则整个资源目录会被干掉）。
-// fs_resolve 把 "." 解析成 "<root>/."、把 "" 拒绝掉，因此这三种写法都要认。
+// resolve 的输出已规范化（资源根恒等于 PLATFORM_ROOT_PATH，不再有 "<root>/." 这种写法），
+// 因此一次 strcmp 即可；这也顺带修掉了"根为空串时 strncmp(...,0) 恒真"的退化判定。
 static bool fs_is_root_path(const char *path) {
-    size_t rl = strlen(PLATFORM_ROOT_DIR);
-
-    if (strncmp(path, PLATFORM_ROOT_DIR, rl) != 0) return false;
-    const char *rest = path + rl; // "" / "/" / "/."
-    if (rest[0] == '\0') return true;
-    if (strcmp(rest, "/") == 0) return true;
-    if (strcmp(rest, "/.") == 0) return true;
-    return false;
+    return strcmp(path, PLATFORM_ROOT_PATH) == 0;
 }
 
 // 通知落盘层「旧路径已消失」（仅当平台提供了钩子；桌面/掌机为空操作）
@@ -219,6 +270,64 @@ static bool fs_write_raw(const char *path, const uint8_t *data, size_t size) {
     return true;
 }
 
+// 枚举一个目录并把条目名取到内存（每项 platform_malloc；调用方负责逐个 free 再 free(names)）。
+// 返回 NULL = 目录打不开/内存不足（*out_n 置 0）；空目录返回可 free 的非 NULL 数组且 *out_n=0。
+//
+// 为什么要这么写（2026-12）：`list_files` 是"先计数、再填充"的两趟枚举，两次调用之间
+// 目录若变大，旧实现会把多出来的条目写进按第一次计数分配的数组 —— 真越界。现在
+// hal_fs 按容量保护（超容返回 -3、不写越界），这里扩容重试，最多 3 次。
+#define FS_LIST_INIT_CAP (32) // 初始容量：常见目录一次枚举就够（dir 调用 = 1 次）
+
+static char **fs_list_alloc(const char *path, int32_t *out_n) {
+    *out_n = 0;
+
+    // 不再"先计数再填充"（那要两次枚举 = 掌机上两次 SD 打开目录）：直接从 32 起步，
+    // 容量不足（hal_fs 返回 -3，且不写越界）就扩容重试。32 项以内 → 恰好 1 次枚举。
+    int32_t cap = FS_LIST_INIT_CAP;
+    // 6 次 ×4：32 → 128 → 512 → 2048 → 8192 → 32768 项，够任何真实目录（超出才会失败）
+    for (int32_t attempt = 0; attempt < 6; attempt++, cap *= 4) {
+        char **names = (char **)platform_calloc((size_t)cap, sizeof(char *));
+        if (!names) return NULL;
+
+        int32_t got = list_files(path, names, cap);
+        if (got >= 0) {
+            *out_n = got;
+            return names;
+        }
+        free(names); // 条目本身已由 hal_fs 回滚释放
+        if (got != -3) return NULL; // -1 打不开 / -2 内存不足：不重试
+    }
+    return NULL;
+}
+
+// 枚举一个目录并取回「名字 / 是否目录 / 字节数」（hal_fs 的 list_entries）。
+// 与 fs_list_alloc 同样的容量保护 + 扩容重试（超容返回 -3 时 hal_fs 已回滚释放）。
+static hal_fs_entry_t *fs_entries_alloc(const char *path, int32_t *out_n) {
+    *out_n = 0;
+
+    // 与 fs_list_alloc 同一策略：32 起步、容量不足扩容重试 —— 常见目录只枚举一次。
+    int32_t cap = FS_LIST_INIT_CAP;
+    for (int32_t attempt = 0; attempt < 6; attempt++, cap *= 4) {
+        hal_fs_entry_t *ents = (hal_fs_entry_t *)platform_calloc((size_t)cap, sizeof(hal_fs_entry_t));
+        if (!ents) return NULL;
+
+        int32_t got = list_entries(path, ents, cap);
+        if (got >= 0) {
+            *out_n = got;
+            return ents;
+        }
+        free(ents); // 名字已由 hal_fs 回滚释放
+        if (got != -3) return NULL;
+    }
+    return NULL;
+}
+
+static void fs_entries_free(hal_fs_entry_t *ents, int32_t n) {
+    if (!ents) return;
+    for (int32_t i = 0; i < n; i++) free(ents[i].name);
+    free(ents);
+}
+
 // 目录树改名后的「落盘搬运」：把新树里的每个文件重新 put，并把旧路径的键删掉。
 // 为什么需要：WASM 的 IndexedDB 是按路径存的键值库，MEMFS 里改了名并不会影响它；
 // 不搬的话，刷新页面后旧路径的文件会从 store 里重新活过来、新路径反而消失。
@@ -234,13 +343,10 @@ static void fs_persist_move_tree(const char *old_path, const char *new_path, int
     if (!am_native_fs_on_write) return;
     if (depth > FS_PERSIST_MAX_DEPTH) return;
 
-    int32_t n = list_files(new_path, NULL);
-    if (n <= 0) return;
-
-    char **names = (char **)platform_calloc((size_t)n, sizeof(char *));
+    int32_t n = 0;
+    char **names = fs_list_alloc(new_path, &n);
     if (!names) return;
-    n = list_files(new_path, names);
-    if (n < 0) {
+    if (n == 0) {
         free(names);
         return;
     }
@@ -300,10 +406,27 @@ static int32_t fs_push_null(am_process_t *proc) {
 // 文件管理器「几百兆显示成几十兆」的根因）。超出范围时改用 float：wasm32 的
 // float 是单精度且尾数还会被类型标签截掉 5 位，但「人读尺寸」保留 1 位小数
 // 只需要几位有效数字，足够；而精确字节数在这种尺寸上本就不是 int 能表达的。
-static int32_t fs_push_size(am_process_t *proc, uint32_t size) {
+static am_value_t fs_make_size_value(uint32_t size) {
     if ((uint64_t)size <= (uint64_t)(UINTPTR_MAX >> 6))
-        return fs_push(proc, am_make_value_of_int((am_int_t)size));
-    return fs_push(proc, am_make_value_of_float((am_float_t)size));
+        return am_make_value_of_int((am_int_t)size);
+    return am_make_value_of_float((am_float_t)size);
+}
+
+static int32_t fs_push_size(am_process_t *proc, uint32_t size) {
+    return fs_push(proc, fs_make_size_value(size));
+}
+
+// 把一个已建好的 am_list 注册成堆对象并得到句柄（嵌套列表要用句柄值才能放进外层表）。
+static bool fs_list_to_handle(am_process_t *proc, am_list_t *lst, am_handle_t *out) {
+    am_handle_t hd = am_heap_alloc_handle(proc->vm_alloc, proc->heap_alloc, proc->heap);
+    if (hd == AM_HANDLE_NULL) return false;
+    if (am_heap_set(proc->vm_alloc, proc->heap_alloc, proc->heap, hd,
+                    am_make_value_of_ptr((am_object_t *)lst)) != 0) {
+        am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, hd);
+        return false;
+    }
+    *out = hd;
+    return true;
 }
 
 // 由 UTF-8 缓冲区构造 Scheme 字符串把柄（失败返回 AM_HANDLE_NULL）。
@@ -377,23 +500,14 @@ int32_t am_native_Fs_list(am_runtime_t *rt, am_process_t *proc) {
     if (!fs_pop_wstring(proc, &ws)) return -1;
     if (!am_native_fs_resolve(ws, path)) return fs_push_null(proc);
 
-    n = list_files(path, NULL);
-    if (n < 0) return fs_push_null(proc);
-
-    if (n > 0) {
-        names = (char **)platform_calloc((size_t)n, sizeof(char *));
-        if (!names) return fs_push_null(proc);
-        n = list_files(path, names); // 重新枚举并填充（hal_fs 契约：两次调用之间目录应稳定）
-        if (n < 0) {
-            free(names);
-            return fs_push_null(proc);
-        }
-    }
+    names = fs_list_alloc(path, &n); // 两趟枚举 + 容量保护 + 扩容重试
+    if (!names) return fs_push_null(proc);
 
     am_list_t *lst = am_list_create(proc->heap_alloc, n > 0 ? (size_t)n : 1,
                                     AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
     if (!lst) {
-        if (names) free(names);
+        for (int32_t i = 0; i < n; i++) free(names[i]); // 名字本体也要释放
+        free(names);
         return fs_push_null(proc);
     }
 
@@ -436,6 +550,89 @@ int32_t am_native_Fs_list(am_runtime_t *rt, am_process_t *proc) {
                     am_make_value_of_ptr((am_object_t *)lst)) != 0) {
         am_list_destroy(proc->heap_alloc, lst);
         am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, lhd);
+        return fs_push_null(proc);
+    }
+    return fs_push(proc, am_make_value_of_handle(lhd));
+}
+
+// (Fs.entries dir) : ((名字 是否目录 字节数) …) | #null
+//
+// 列表页的底座：一次枚举就把每一行需要的信息取齐（见 hal_fs.h 的 list_entries）。
+// 与 (Fs.list)+(Fs.is_dir)+(Fs.size) 逐项查相比，掌机上每屏省掉 ~2N 次 SD.open
+// （毫秒级），是文件管理器/文件选择器加载变快的关键。
+//   · 名字 = 基名；是否目录 = 1/0（与 app/lib/fsx.scm 的 sort_entries 约定一致）；
+//   · 字节数：目录恒 0；文件过大时按 float 压栈（见 fs_push_size 的说明）；
+//   · 目录打不开 → #null（与 (Fs.list) 同一软失败约定）。
+int32_t am_native_Fs_entries(am_runtime_t *rt, am_process_t *proc) {
+    am_wstring_t *ws = NULL;
+    char path[FS_PATH_MAX];
+    int32_t n = 0;
+    hal_fs_entry_t *ents = NULL;
+    am_list_t *lst = NULL;
+    (void)rt;
+
+    if (!fs_pop_wstring(proc, &ws)) return -1;
+    if (!am_native_fs_resolve(ws, path)) return fs_push_null(proc);
+
+    ents = fs_entries_alloc(path, &n);
+    if (!ents) return fs_push_null(proc);
+
+    lst = am_list_create(proc->heap_alloc, n > 0 ? (size_t)n : 1,
+                         AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
+    if (!lst) {
+        fs_entries_free(ents, n);
+        return fs_push_null(proc);
+    }
+
+    for (int32_t i = 0; i < n; i++) {
+        size_t blen = strlen(ents[i].name);
+        am_handle_t nhd = fs_make_string_handle(proc, ents[i].name, blen);
+        am_list_t *row = NULL;
+        am_list_t *grown = NULL;
+        am_handle_t rhd = AM_HANDLE_NULL;
+
+        if (nhd == AM_HANDLE_NULL) goto fail;
+        row = am_list_create(proc->heap_alloc, 3, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
+        if (!row) goto fail_free_name;
+
+        grown = am_list_push(proc->heap_alloc, row, am_make_value_of_handle(nhd));
+        if (!grown) { am_list_destroy(proc->heap_alloc, row); goto fail_free_name; }
+        row = grown;
+        nhd = AM_HANDLE_NULL; // 所有权已交给 row
+
+        grown = am_list_push(proc->heap_alloc, row, am_make_value_of_int(ents[i].is_dir ? 1 : 0));
+        if (!grown) { am_list_destroy(proc->heap_alloc, row); goto fail; }
+        row = grown;
+
+        grown = am_list_push(proc->heap_alloc, row, fs_make_size_value(ents[i].size));
+        if (!grown) { am_list_destroy(proc->heap_alloc, row); goto fail; }
+        row = grown;
+
+        if (!fs_list_to_handle(proc, row, &rhd)) { am_list_destroy(proc->heap_alloc, row); goto fail; }
+
+        grown = am_list_push(proc->heap_alloc, lst, am_make_value_of_handle(rhd));
+        if (!grown) {
+            am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, rhd);
+            goto fail;
+        }
+        lst = grown;
+        continue;
+
+    fail_free_name:
+        if (nhd != AM_HANDLE_NULL) {
+            am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, nhd);
+        }
+    fail:
+        fs_entries_free(ents, n);
+        am_list_destroy(proc->heap_alloc, lst);
+        return fs_push_null(proc);
+    }
+
+    fs_entries_free(ents, n);
+
+    am_handle_t lhd = AM_HANDLE_NULL;
+    if (!fs_list_to_handle(proc, lst, &lhd)) {
+        am_list_destroy(proc->heap_alloc, lst);
         return fs_push_null(proc);
     }
     return fs_push(proc, am_make_value_of_handle(lhd));
@@ -676,23 +873,14 @@ int32_t am_native_Fs_remove(am_runtime_t *rt, am_process_t *proc) {
 int32_t am_native_Fs_abspath(am_runtime_t *rt, am_process_t *proc) {
     am_wstring_t *ws = NULL;
     char path[FS_PATH_MAX];
-    size_t n = 0;
     (void)rt;
 
     if (!fs_pop_wstring(proc, &ws)) return -1;
+    // resolve 已输出规范路径（去重复 '/'、去 "." 段、去尾 '/'），这里不需要再归一化：
+    // (Fs.abspath ".") == PLATFORM_ROOT_PATH（掌机 "/"、桌面/WASM 资源目录）。
     if (!am_native_fs_resolve(ws, path)) return fs_push_null(proc);
 
-    // 归一化尾部：fs_resolve 把 "." 解析成 "<根>/."，把 "a/b/" 原样保留。
-    // 先去掉多余尾 '/'（根 "/" 自身保留），再去掉尾 "/."。
-    n = strlen(path);
-    while (n > 1 && path[n - 1] == '/') path[--n] = '\0';
-    if (n >= 2 && path[n - 1] == '.' && path[n - 2] == '/') {
-        path[n - 2] = '\0';
-        n -= 2;
-    }
-    if (n == 0) return fs_push_null(proc);
-
-    return fs_push_string(proc, path, n);
+    return fs_push_string(proc, path, strlen(path));
 }
 
 int32_t am_native_Fs_rename(am_runtime_t *rt, am_process_t *proc) {
@@ -752,6 +940,7 @@ static const am_native_func_entry_t am_native_Fs_funcs[] = {
     { L"is_dir", am_native_Fs_is_dir },
     { L"size",   am_native_Fs_size },
     { L"list",   am_native_Fs_list },
+    { L"entries", am_native_Fs_entries },
     { L"mkdir",  am_native_Fs_mkdir },
     { L"read",   am_native_Fs_read },
     { L"read_range", am_native_Fs_read_range },

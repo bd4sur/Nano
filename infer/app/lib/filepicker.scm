@@ -210,14 +210,16 @@
   (lambda () (+ (rows_count) 1)))
 
 ;; ---- 载入目录 ------------------------------------------------------------
-;; 目录一律列出（可进入）；文件按扩展名过滤。是否目录在**载入时**算一次并缓存，
-;; 绘制时不再逐行 stat——ESP32 的 SD stat 有毫秒级开销，60fps 逐帧做承受不起。
+;; 目录一律列出（可进入）；文件按扩展名过滤。是否目录由枚举一次带回来
+;; （(Fs.entries)，见 am_native_Fs.h）——以前是逐项 (Fs.is_dir)，掌机上每项一次 SD.open，
+;; 绘制时又不能再逐行 stat（毫秒级），所以列表加载会把整屏都拖慢。
 (define p_load
   (lambda ()
-    (define raw (Fs.list p_dir))
+    (define raw (Fs.entries p_dir))
     (define n 0)
     (define i 0)
     (define s "")
+    (define isd 0)
     (define keep (new_list))
     (set! p_rows (new_list))
     (set! p_sel 1)     ;; 默认选中第一条真实条目（0 是 ".."）
@@ -229,8 +231,9 @@
           (set! n (length raw))
           (set! i 0)
           (while (< i n)
-            { (set! s (get_item raw i))
-              (if (Fs.is_dir (FSX.join p_dir s))
+            { (set! s (get_item (get_item raw i) 0))
+              (set! isd (get_item (get_item raw i) 1))
+              (if (== isd 1)
                   (push keep (mk2 s 1))
                   (if (== (FSX.ext_match s p_exts) 1)
                       (push keep (mk2 s 0))

@@ -49,7 +49,7 @@ EM_JS(void, nano_fs_store_put_js, (const char *path_ptr, const uint8_t *data_ptr
 
 void am_native_fs_on_write(const char *path, const uint8_t *data, size_t size) {
     if (!path || (!data && size > 0)) return;
-    nano_fs_store_put_js(path, data, (int32_t)size, PLATFORM_ROOT_DIR);
+    nano_fs_store_put_js(path, data, (int32_t)size, PLATFORM_ROOT_PATH);
 }
 
 // ---------------------------------------------------------------------------
@@ -79,5 +79,5 @@ EM_JS(void, nano_fs_store_delete_js, (const char *path_ptr, const char *root_ptr
 
 void am_native_fs_on_remove(const char *path) {
     if (!path) return;
-    nano_fs_store_delete_js(path, PLATFORM_ROOT_DIR);
+    nano_fs_store_delete_js(path, PLATFORM_ROOT_PATH);
 }
