@@ -35,11 +35,17 @@
 ;;   ├───────────────────────┤          │
 ;;   │ 消息条 + 计时 220x20   │          │
 ;;   └───────────────────────┴──────────┘
-;;   右上角是统一的「退出」按钮（app/lib/exit.scm），面板里还有 预测/跳跃/帮助 三个按钮。
+;;   右上角是统一的「退出」按钮（app/lib/exit.scm），面板里还有 预测/跳跃/帮助/保存 四个按钮。
 ;;
 ;; 操作：
 ;;   · 方向键 / WASD / 触屏滑动：走一步（滑动是连续的，每滑过 14px 走一格）
-;;   · 点相邻格子：走一步；点面板按钮：预测 / 跳跃 / 帮助
+;;   · 点**相邻**格子：立即与它交互（拾取/开门/打怪/对话）或走上去
+;;   · 点**远处**格子：自动寻路走过去（BFS，路线上画亮点 + 终点方框），每 100ms 一格；
+;;     **自动行走只走"踩上去什么都不发生"的格子**（地面/可过栅栏），一遇到门/钥匙/道具/
+;;     怪物/NPC/商店/楼梯就停在那之前——交互必须由玩家自己再点一下（避免误触发）。
+;;     点了这些不可走的格子时，路线指向它**最近的可达邻格**；手动输入（方向键/按下屏幕）、
+;;     换层、弹模态框、某格走不动都会立刻作废整条路线。
+;;   · 点面板按钮：预测 / 跳跃 / 帮助 / 保存
 ;;   · 空格 / 回车 / 点画面：推进对话、确认菜单（↑↓ 或点行选择）
 ;;   · J 跳跃（需风之罗盘）、L 预测（需圣光徽）
 ;;   · 面板「保存」把当前进度写成 data/mtower/save-YYYYMMDD-HHMM.mt；启动时若发现存档，
@@ -53,6 +59,8 @@
 ;;     选项接上（5 楼老人 100 经验升级、5 楼商人卖钥匙、12 楼商人收钥匙、13 楼老人
 ;;     270 经验升三级；15 楼老人用 500 经验换圣光剑、15 楼商人用 500 金币换星光盾）。
 ;;   · 剧情文本按小屏重排并精简（仙子两段、公主结局、多层提示），信息点不变。
+;;   · **新增寻路自动行走**（上游没有）：触屏上没有方向键时逐格点很累，故加"点远处格自动走"，
+;;     并把"自动行走绝不代替玩家做交互"作为硬约束（见上）。
 ;;   · 死亡在本作里实际不会发生（开战前就挡住必败/同归于尽的局面），仍保留兜底弹窗。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数、没有一元取负、无 let/list/
@@ -180,7 +188,7 @@
 (define TXT_PRINCESS
   "勇士，你终于来了！\n谢谢你救我出去。")
 (define TXT_HELP
-  "移动：方向键 / WASD / 滑动屏幕，点相邻或同行/列格子走一步\nJ 跳跃 · L 预测（需罗盘/圣光徽）\n面板「保存」存进度 · 右上角退出\n\n门要对应钥匙；红宝石加攻、蓝宝石加防，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
+  "移动：方向键 / WASD / 滑动屏幕\n点相邻格交互 · 点远处格自动寻路\n寻路在门/道具/怪物/NPC 前停下\nJ 跳跃 · L 预测（罗盘/圣光徽）\n面板「保存」存进度 · 右上角退出\n\n门要对应钥匙；红宝石加攻、蓝宝石加防，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
 
 ;; ============================================================================
 ;; 全局状态
@@ -701,6 +709,7 @@
           (say "已经是最高层了")
           {
             (set! floor nf)
+            (cancel_walk)
             (if (> floor maxfloor) (set! maxfloor floor) #f)
             (place_on_floor floor)
             (set! d_map 1)
@@ -719,6 +728,7 @@
           (say "已经是最底层了")
           {
             (set! floor nf)
+            (cancel_walk)
             (place_on_floor_down floor)
             (set! d_map 1)
             (set! d_pan 1)
@@ -1234,6 +1244,7 @@
   (lambda (nf)
     {
       (set! floor nf)
+      (cancel_walk)
       (place_on_floor nf)
       (close_modal)
       (set! d_pan 1)
@@ -1576,6 +1587,7 @@
                       (set! i (+ i 1))
                     })
                   (set! mkind 0)
+                  (set! walk_path (newl))
                   (set! frame 0)
                   (set! toast "")
                   (set! toast_until 0)
@@ -1634,6 +1646,263 @@
       #t }))
 
 ;; ============================================================================
+;; 寻路：点地图任意格子 → 找一条路线、画出路线、自动走过去
+;; ============================================================================
+;;
+;; 需求约束（关键）：**自动行走必须先在任何会触发动作的格子之前停下**——门（会耗钥匙）、
+;; 道具（拾取）、怪物（开战）、NPC（对话）、商店、楼梯（换层）一律不进路径。路径只由
+;; "踩上去什么都不发生"的格子组成，所以自动走完也不会误触发任何交互；拾取/打怪/开门
+;; 仍要玩家自己再点一下（点相邻格 = 立刻交互，这条老路径不变）。
+;;
+;; 目标本身不可走时（点了道具/怪物/NPC/门）：走到它**距离最近的可达邻居**就停，
+;; 于是玩家接着点那个目标格即可完成交互。
+;;
+;; 算法：11x11 网格上的 BFS（四邻），距离/父指针各 121 个槽；路线从目标回溯再反转。
+;; 每 100ms 走一格；任何手动输入（方向键、按下屏幕）、模态框打开、楼层变化、
+;; 或某一格走不动（被事件打断）都会立刻作废整条路线。
+
+;; 允许自动通行的图块：地面 0、可过墙别名 119/129、可过的护栏 115（踩上去只是变成地面，
+;; 不产生任何交互）。其余一律不进路径。
+(define WALK_MS 100)      ; 自动行走每格间隔（ms）
+
+(define walkable_id
+  (lambda (id)
+    (or (or (== id 0) (== id 119)) (or (== id 129) (== id 115)))))
+
+(define pf_dist '())      ; 121 个距离（-1 = 未访问）
+(define pf_par '())       ; 121 个父格子下标
+(define pf_queue '())     ; BFS 队列
+(define pf_qh 0)          ; 队头游标
+
+(define walk_path '())    ; 待走的格子下标表（空表 = 没有自动行走）
+(define walk_at 0)        ; 下一格的时刻（ms）
+
+(define pf_reset
+  (lambda ()
+    {
+      (define i 0)
+      (set! pf_dist (newl))
+      (set! pf_par (newl))
+      (set! pf_queue (newl))
+      (set! pf_qh 0)
+      (set! i 0)
+      (while (< i 121)
+        {
+          (push pf_dist (- 0 1))
+          (push pf_par (- 0 1))
+          (set! i (+ i 1))
+        })
+    }))
+
+;; 尝试把一个邻格入队（未访问 + 可自动通行）
+(define pf_visit
+  (lambda (cell from d)
+    {
+      (define r 0)
+      (define c 0)
+      (if (and (>= cell 0) (< cell 121) (== (get_item pf_dist cell) (- 0 1)))
+          {
+            (set! r (Math.floor (/ cell 11)))
+            (set! c (- cell (* 11 r)))
+            (if (walkable_id (tile_get r c))
+                {
+                  (set_item! pf_dist cell d)
+                  (set_item! pf_par cell from)
+                  (push pf_queue cell)
+                }
+                #f)
+          }
+          #f)
+    }))
+
+;; 从玩家所在格做一次 BFS
+(define pf_search
+  (lambda ()
+    {
+      (define from 0)
+      (define d 0)
+      (define r 0)
+      (define c 0)
+      (define start (+ (* prow 11) pcol))
+      (pf_reset)
+      (set_item! pf_dist start 0)
+      (push pf_queue start)
+      (while (< pf_qh (length pf_queue))
+        {
+          (set! from (get_item pf_queue pf_qh))
+          (set! d (+ (get_item pf_dist from) 1))
+          (set! r (Math.floor (/ from 11)))
+          (set! c (- from (* 11 r)))
+          (if (> r 0) (pf_visit (- from 11) from d) #f)
+          (if (< r 10) (pf_visit (+ from 11) from d) #f)
+          (if (> c 0) (pf_visit (- from 1) from d) #f)
+          (if (< c 10) (pf_visit (+ from 1) from d) #f)
+          (set! pf_qh (+ pf_qh 1))
+        })
+    }))
+
+;; 从 BFS 结果回溯出 start→goal 的格子序列（不含起点）
+(define pf_path_to
+  (lambda (goal)
+    {
+      (define tmp (newl))
+      (define out (newl))
+      (define i 0)
+      (define cell goal)
+      (define start (+ (* prow 11) pcol))
+      (while (and (not (== cell (- 0 1))) (not (== cell start)))
+        {
+          (push tmp cell)
+          (set! cell (get_item pf_par cell))
+        })
+      (set! i (- (length tmp) 1))
+      (while (>= i 0)
+        {
+          (push out (get_item tmp i))
+          (set! i (- i 1))
+        })
+      out
+    }))
+
+;; 作废当前自动行走（手动输入 / 被打断时调用）
+(define cancel_walk
+  (lambda ()
+    (if (> (length walk_path) 0)
+        {
+          (set! walk_path (newl))
+          (set! d_map 1)
+        }
+        #f)))
+
+(define start_walk
+  (lambda (path)
+    {
+      (set! walk_path path)
+      (set! walk_at (+ (System.timestamp) 60))
+      (set! d_map 1)
+      (if (== (length path) 0)
+          (say "已经在目标旁边了，点目标格与它交互")
+          {
+            (display "MTWALK len=")
+            (display (length path))
+            (newline)
+          })
+    }))
+
+;; 走到 (tr,tc)：可走则直达；不可走则走到它最近的可达邻居（停在交互之前）
+(define goto_cell
+  (lambda (tr tc)
+    {
+      (define goal (+ (* tr 11) tc))
+      (define best (- 0 1))
+      (define bestd 100000)
+      (define d 0)
+      (define cell 0)
+      (define r 0)
+      (define c 0)
+      (pf_search)
+      (if (> (get_item pf_dist goal) (- 0 1))
+          (set! best goal)
+          {
+            ;; 目标本身不可走：在它的四个邻格里挑 BFS 距离最近的那个
+            (set! cell (- goal 11))
+            (if (and (>= tr 1) (> (get_item pf_dist cell) (- 0 1)))
+                (if (< (get_item pf_dist cell) bestd)
+                    {
+                      (set! bestd (get_item pf_dist cell))
+                      (set! best cell)
+                    }
+                    #f)
+                #f)
+            (set! cell (+ goal 11))
+            (if (and (< tr 10) (> (get_item pf_dist cell) (- 0 1)))
+                (if (< (get_item pf_dist cell) bestd)
+                    {
+                      (set! bestd (get_item pf_dist cell))
+                      (set! best cell)
+                    }
+                    #f)
+                #f)
+            (set! cell (- goal 1))
+            (if (and (>= tc 1) (> (get_item pf_dist cell) (- 0 1)))
+                (if (< (get_item pf_dist cell) bestd)
+                    {
+                      (set! bestd (get_item pf_dist cell))
+                      (set! best cell)
+                    }
+                    #f)
+                #f)
+            (set! cell (+ goal 1))
+            (if (and (< tc 10) (> (get_item pf_dist cell) (- 0 1)))
+                (if (< (get_item pf_dist cell) bestd)
+                    {
+                      (set! bestd (get_item pf_dist cell))
+                      (set! best cell)
+                    }
+                    #f)
+                #f)
+          })
+      (if (== best (- 0 1))
+          (say "没有可走的路（门/道具/怪物会挡路，先去处理它们）")
+          (start_walk (pf_path_to best)))
+    }))
+
+;; 每拍推进一格；走不动（被事件打断）或出现模态框就作废
+(define walk_tick
+  (lambda ()
+    {
+      (define cell 0)
+      (define r 0)
+      (define c 0)
+      (define pr 0)
+      (define pc 0)
+      (if (and (> (length walk_path) 0) (>= (System.timestamp) walk_at))
+          (if (not (== mkind 0))
+              (cancel_walk)
+              {
+                (set! cell (get_item walk_path 0))
+                (set! walk_path (cdr walk_path))
+                (set! r (Math.floor (/ cell 11)))
+                (set! c (- cell (* 11 r)))
+                (set! pr prow)
+                (set! pc pcol)
+                (try_step (- r prow) (- c pcol))
+                (if (and (== prow pr) (== pcol pc))
+                    {
+                      ;; 这一格没能走进去（被挡住或触发了别的动作）→ 停下
+                      (set! walk_path (newl))
+                      (set! d_map 1)
+                    }
+                    #f)
+                (set! walk_at (+ (System.timestamp) WALK_MS))
+                (set! d_map 1)
+              })
+          #f)
+    }))
+
+;; 在地图上画路线（每个待走格一个亮点，终点描一个方框）
+(define draw_walk_path
+  (lambda ()
+    {
+      (define i 0)
+      (define n (length walk_path))
+      (define cell 0)
+      (define r 0)
+      (define c 0)
+      (while (< i n)
+        {
+          (set! cell (get_item walk_path i))
+          (set! r (Math.floor (/ cell 11)))
+          (set! c (- cell (* 11 r)))
+          (Gfx.fill_dot_aa_mode (+ (* c TILE) 10) (+ (* r TILE) 10) 2.2 110 200 255 1)
+          (if (== i (- n 1))
+              (Gfx.draw_rect (* c TILE) (* r TILE) TILE TILE 110 200 255)
+              #f)
+          (set! i (+ i 1))
+        })
+    }))
+
+;; ============================================================================
 ;; 绘制
 ;; ============================================================================
 
@@ -1673,6 +1942,7 @@
             })
           (set! rr (+ rr 1))
         })
+      (if (> (length walk_path) 0) (draw_walk_path) #f)
       (Gfx.draw_sprite (get_item PSPR facing) (+ (* pcol TILE) 10) (+ (* prow TILE) 10))
       (if (and (> toast_until 0) (< (System.timestamp) toast_until))
           (draw_toast)
@@ -1935,12 +2205,13 @@
       (define dc (- c pcol))
       (cond
         ((and (== dr 0) (== dc 0)) #f)
+        ;; 相邻格：玩家亲自交互（拾取/开门/打怪/对话都走这条）
         ((and (<= (Math.abs dr) 1) (<= (Math.abs dc) 1))
-         (try_step (if (> dr 0) 1 (if (< dr 0) -1 0))
-                   (if (> dc 0) 1 (if (< dc 0) -1 0))))
-        ((== dr 0) (try_step 0 (if (> dc 0) 1 -1)))     ; 同一行 → 朝它走一格
-        ((== dc 0) (try_step (if (> dr 0) 1 -1) 0))     ; 同一列 → 朝它走一格
-        (else (say "点同一行/列或相邻格")))
+         (if (> (Math.abs dr) (Math.abs dc))
+             (try_step (if (> dr 0) 1 -1) 0)
+             (try_step 0 (if (> dc 0) 1 -1))))
+        ;; 远处：寻路 → 画路线 → 自动走（在道具/怪物/NPC/门之前停下）
+        (else (goto_cell r c)))
     }))
 
 (define tap_panel
@@ -2006,6 +2277,7 @@
                   (set! tdy0 tly)
                   (set! tpress_x tlx)
                   (set! tpress_y tly)
+                  (cancel_walk)
                 }
                 #f)
             (if (and (== tgest 1) (== mkind 0) (and (< tlx MAPW) (< tly MAPH)))
@@ -2043,10 +2315,8 @@
     (cond
       ((== mkind 0)
        (cond
-         ((or (== k 1) (== k 119)) (do_dir 1))
-         ((or (== k 2) (== k 115)) (do_dir 2))
-         ((or (== k 3) (== k 97)) (do_dir 3))
-         ((or (== k 4) (== k 100)) (do_dir 4))
+         ((or (or (== k 1) (== k 119)) (or (== k 2) (== k 115))) { (cancel_walk) (do_dir (if (or (== k 1) (== k 119)) 1 2)) })
+         ((or (or (== k 3) (== k 97)) (or (== k 4) (== k 100))) { (cancel_walk) (do_dir (if (or (== k 3) (== k 97)) 3 4)) })
          ((or (== k 76) (== k 108)) (try_forecast))
          ((or (== k 74) (== k 106)) (try_jump))
          (else #f)))
@@ -2184,6 +2454,7 @@
       (set! sword15 0)
       (set! shield15 0)
       (set! won 0)
+      (set! walk_path (newl))
       (set! mkind 0)
       (set! d_map 1)
       (set! d_pan 1)
@@ -2221,6 +2492,9 @@
               }
               #f)
           (set! anim_at (+ now ANIM_MS)))
+
+      ;; 自动行走（点地图远处格子后的寻路行走）
+      (walk_tick)
 
       ;; 战斗推进
       (if (== mkind 3) (battle_step) #f)
