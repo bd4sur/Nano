@@ -51,7 +51,9 @@
 ;;             饱和环（环己烷/环己烯/二氧六环）不在此列，仍按四面体角自然褶皱。
 ;;          于是甲烷是正四面体、苯环是平面六边形、炔烃是直线——而不是"把二维坐标
 ;;          抬到 z=0 揉一揉"。结果缓存（m_valid），结构一变就重算。
-;;        · 渲染：yaw/pitch 旋转 → 透视投影（cam/(cam+z)）→ 球体按深度排序（画家算法，
+;;        · 渲染：yaw/pitch 旋转 → **透视投影**（scale = CAM_D/(CAM_D+CAM_PERSP·z2)，
+;;          CAM_D=6.0、CAM_PERSP=3.0：前后相差一个键长的原子球半径比 ≈1.4:1，近大远小
+;;          肉眼可辨；CAM_PERSP=0 可切回正交）→ 球体按深度排序（画家算法，
 ;;          远先近后），球由 4 层同心圆 + 高光画成「有光照的球」，键画成圆头粗线。
 ;;        · 三种画法的球半径分别取范德华半径的 0.32 / 0.62 / 1.0 倍（填充模型不画键）。
 ;;        · **参考系**（帮助判断视角，键盘 g 开关，默认开）：赤道平面（世界 y = 0）上
@@ -2778,7 +2780,7 @@
           (set! rmax (max2 rmax
                        (+ (Math.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) rf)))
           (set! i (+ i 1))))
-      (set! m_rmax rmax)
+      (set! m_rmax (max2 0.6 rmax))
       (set! m_scale (min2 (/ (- (/ SW 2.0) 14.0) rmax)
                           (/ (- (/ (- BOT_Y TOP_H) 2.0) 12.0) rmax)))
       (set! m_valid 1)
@@ -3020,6 +3022,13 @@
 (define show_ref 1)            ; 1 = 显示网格与坐标轴
 (define m_rmax 1.0)            ; 模型包围半径（网格大小按它定标）
 
+;; 透视投影参数（以 C–C 键长为单位）：screen_scale = CAM_D / (CAM_D + CAM_PERSP·z2)
+;;   · CAM_D = 相机距离。3.2 替代原来的 9.0，让"近大远小"肉眼可辨；
+;;   · CAM_PERSP = 4.0 时，前后相差一个键长的两个原子球半径比 ≈ 1.6:1（远处明显变小）；
+;;     CAM_PERSP = 0 即退化成正交投影。
+(define CAM_D 6.0)
+(define CAM_PERSP 3.0)
+
 ;; 世界坐标 → 屏幕（与 draw_3d 同一套旋转/透视；返回 (px py z2)）
 (define w2s
   (lambda (x y z c1 s1 c2 s2 cx cy scale)
@@ -3032,7 +3041,7 @@
       (set! z2 (- (* z c1) (* x s1)))
       (set! y2 (- (* y c2) (* z2 s2)))
       (set! z2 (+ (* y s2) (* z2 c2)))
-      (set! sc (/ 9.0 (+ 9.0 z2)))
+      (set! sc (/ CAM_D (+ CAM_D (* CAM_PERSP z2))))
       (mk3 (+ cx (* (* x1 sc) scale)) (- cy (* (* y2 sc) scale)) z2))))
 
 ;; 屏幕线段裁剪（Liang–Barsky）：裁剪结果放在 clip_* 里，返回 #t/#f
@@ -3289,7 +3298,7 @@
           (set! z2 (- (* z c1) (* x s1)))
           (set! y2 (- (* y c2) (* z2 s2)))
           (set! z2 (+ (* y s2) (* z2 c2)))
-          (set! sc (/ 9.0 (+ 9.0 z2)))
+          (set! sc (/ CAM_D (+ CAM_D (* CAM_PERSP z2))))
           (push proj (cons (+ cx (* (* x1 sc) m_scale))
                        (cons (- cy (* (* y2 sc) m_scale))
                          (cons z2 (cons (* (* (get_item a 4) sc) m_scale) (new_list))))))
