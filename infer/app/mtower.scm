@@ -1,0 +1,1861 @@
+;@id=mtower
+;@title=魔塔
+;@version=2026-12-05
+;; ============================================================================
+;; 魔塔 v1.12 —— 灵机应用程序（Scheme App，WASM GUI 目标为主，全平台通用）
+;;
+;; 参照实现：https://github.com/gdut-yy/MagicTower （Java/Swing 仿制版 魔塔 v1.12）
+;;   · 素材（贴图/玩家精灵/应用图标）与 27 层关卡数据都由 tools/gen_mtower_assets.py
+;;     从该仓库离线导出（见该脚本头部的说明），产物已入库：
+;;        app/mt/t0/<id>.png  app/mt/t1/<id>.png   20x20 图块，两帧动画（原版 500ms 交替）
+;;        app/mt/p0..p3.png                        玩家四向精灵（RGBA，透明背景）
+;;        app/lib/mtower_maps.scm                  27 层 x 121 格关卡数据（行优先展平）
+;;     导出后运行期不再依赖上游仓库。
+;;   · 规则逐条对照上游 MTGame.interaction / BattleUtil / ForecastUtil / ShopUtil /
+;;     MapData（每层 11x11、初始属性、上下楼落点、怪物 33 种属性、商店选项与价格）。
+;;
+;; 图块 id 语义（= 上游同一张图的名字）：
+;;    0 地面      1 墙        2 黄门      3 蓝门      4 红门      5 石柱
+;;    6 黄钥匙    7 蓝钥匙    8 红钥匙    9 蓝宝石(+3防)  10 红宝石(+3攻)
+;;   11 小血瓶(+200生命)     12 大血瓶(+500生命)
+;;   13 上楼     14 下楼     15 护栏(不可过)  19 火海  20 星空  21/23 装饰墙
+;;   22 商店     24 仙子     25 小偷     26 神秘老人  27 商人  28 公主
+;;   30 小飞羽(升1级) 31 大飞羽(升3级) 32 幸运十字架 33 圣水瓶(生命x2)
+;;   34 圣光徽(L 预测) 35 风之罗盘(J 跳跃) 36 钥匙盒 38 星光神榔 39 金块(+300金)
+;;   40..70 怪物（属性见下方 MONS）  71 铁剑(+10攻) 73 钢剑(+30攻) 75 圣光剑(+120攻)
+;;   76 铁盾(+10防) 78 钢盾(+30防) 80 星光盾(+120防)
+;;   115 可过的栅栏  119/129 地面(别名)  181..199 龙/血影壁画（装饰，不可过）
+;;   202/203 炎之灵杖/心之灵杖  188 血影(怪物) 198 魔龙(怪物)
+;;   301 22层→24层  302 22层→25层  303 24层→22层  304 25层→22层  305 24层→26层
+;;
+;; 界面（320x240）：
+;;   ┌───────────────────────┬──────────┐
+;;   │ 地图 11x11（20px/格）  │ 状态面板  │  ← 220x220 地图 + 100px 面板
+;;   │ 220x220                │ 100x240  │
+;;   ├───────────────────────┤          │
+;;   │ 消息条 + 计时 220x20   │          │
+;;   └───────────────────────┴──────────┘
+;;   右上角是统一的「退出」按钮（app/lib/exit.scm），面板里还有 预测/跳跃/帮助 三个按钮。
+;;
+;; 操作：
+;;   · 方向键 / WASD / 触屏滑动：走一步（滑动是连续的，每滑过 14px 走一格）
+;;   · 点相邻格子：走一步；点面板按钮：预测 / 跳跃 / 帮助
+;;   · 空格 / 回车 / 点画面：推进对话、确认菜单（↑↓ 或点行选择）
+;;   · J 跳跃（需风之罗盘）、L 预测（需圣光徽）
+;;
+;; 与上游的差异（都是有意的取舍，规则不变）：
+;;   · 战斗不弹独立窗口、不逐回合等待玩家：胜负与损失对**必胜**局面是确定的
+;;     （上游只在"预测损失 < 当前生命"时才允许开战），故本作把回合演算压缩成
+;;     约 6 拍的 HP 竞速动画，结束即结算金币/经验，体感与观感保留、等待变短。
+;;   · 上游未接线的两个商店（神秘老人/商人：Tile 26/27）按 ShopUtil 里已经写好的
+;;     选项接上（5 楼老人 100 经验升级、5 楼商人卖钥匙、12 楼商人收钥匙、13 楼老人
+;;     270 经验升三级；15 楼老人用 500 经验换圣光剑、15 楼商人用 500 金币换星光盾）。
+;;   · 剧情文本按小屏重排并精简（仙子两段、公主结局、多层提示），信息点不变。
+;;   · 死亡在本作里实际不会发生（开战前就挡住必败/同归于尽的局面），仍保留兜底弹窗。
+;;
+;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数、没有一元取负、无 let/list/
+;; map/append、cond 每子句单个表达式、/ 与 mod 恒返回浮点、块内不 define（改在
+;; lambda 体首部 define，靠提升语义）、运行期不每拍造字符串（只有状态变化才重建）。
+;; ============================================================================
+
+(native Gfx)
+(native Math)
+(native String)
+(native System)
+(native Touch)
+(native Key)
+(native Table)
+(native App)   ; 只为 (App.modal_closed)：宿主模态框关掉时丢弃在途手势
+
+(import M "app/lib/mtower_maps.scm")
+(import EX "app/lib/exit.scm")
+
+;; ============================================================================
+;; 布局与常量
+;; ============================================================================
+
+(define SW (Gfx.width))
+(define SH (Gfx.height))
+
+(define TILE 20)          ; 每格边长（贴图已按这个尺寸导出）
+(define GRID 11)
+(define MAPW 220)         ; 11*20
+(define MAPH 220)
+(define PANX 220)         ; 状态面板左边界
+(define PANW 100)
+(define STRIPY 220)       ; 消息条
+(define STRIPH 20)
+
+(define TICK_MS 33)       ; 主节拍（约 30fps）
+(define ANIM_MS 500)      ; 图块两帧交替节奏（原版 Swing Timer = 500ms）
+(define DRAG_PX 14)       ; 滑动多少像素算走一格
+(define MSG_MS 2600)      ; 长消息浮条停留时间
+
+;; 配色（魔塔的深蓝灰基调）
+(define C_PAGE_R 8)   (define C_PAGE_G 10)  (define C_PAGE_B 16)
+(define C_PAN_R 18)   (define C_PAN_G 20)   (define C_PAN_B 28)
+(define C_LINE_R 58)  (define C_LINE_G 62)  (define C_LINE_B 80)
+(define C_LAB_R 130)  (define C_LAB_G 140)  (define C_LAB_B 162)
+(define C_VAL_R 232)  (define C_VAL_G 236)  (define C_VAL_B 244)
+(define C_GOLD_R 232) (define C_GOLD_G 196) (define C_GOLD_B 120)
+(define C_BTN_R 44)   (define C_BTN_G 48)   (define C_BTN_B 62)
+(define C_BOFF_R 26)  (define C_BOFF_G 29)  (define C_BOFF_B 38)
+(define C_MDL_R 12)   (define C_MDL_G 14)   (define C_MDL_B 22)
+(define C_SEL_R 52)   (define C_SEL_G 60)   (define C_SEL_B 82)
+(define C_OK_R 140)   (define C_OK_G 212)   (define C_OK_B 150)
+
+;; 玩家四向精灵（0 下 1 左 2 右 3 上）与贴图前缀
+(define PSPR '("app/mt/p0.png" "app/mt/p1.png" "app/mt/p2.png" "app/mt/p3.png"))
+(define PFX0 "app/mt/t0/")
+(define PFX1 "app/mt/t1/")
+
+;; 字模度量（boot 里按 (Gfx.font_info 1) 取；12px 抗锯齿：半角 7 / 全角 12 / 行高 15）
+(define f_sw 7)
+(define f_fw 12)
+(define f_lh 15)
+
+;; 怪物属性表 id -> (生命 攻击 防御 金币 经验 名字)（逐条照抄上游 MonsterData.java）
+(define MONS (Table.make))
+(Table.set MONS 40  '(50 20 1 1 1 "绿头怪"))
+(Table.set MONS 41  '(70 15 2 2 2 "红头怪"))
+(Table.set MONS 42  '(100 20 5 3 3 "小蝙蝠"))
+(Table.set MONS 43  '(200 35 10 5 5 "青头怪"))
+(Table.set MONS 44  '(110 25 5 5 4 "骷髅人"))
+(Table.set MONS 45  '(150 40 20 8 6 "骷髅士兵"))
+(Table.set MONS 46  '(300 75 45 13 10 "兽面人"))
+(Table.set MONS 47  '(450 150 90 22 19 "初级卫兵"))
+(Table.set MONS 48  '(150 65 30 10 8 "大蝙蝠"))
+(Table.set MONS 49  '(550 160 90 25 20 "红蝙蝠"))
+(Table.set MONS 50  '(1300 300 150 40 35 "白衣武士"))
+(Table.set MONS 51  '(700 250 125 32 30 "怪王"))
+(Table.set MONS 52  '(500 400 260 47 45 "红衣法师"))
+(Table.set MONS 53  '(15000 1000 1000 100 100 "红衣魔王"))
+(Table.set MONS 54  '(850 350 200 45 40 "金甲卫士"))
+(Table.set MONS 55  '(900 750 650 77 70 "金甲队长"))
+(Table.set MONS 56  '(400 90 50 15 12 "骷髅队长"))
+(Table.set MONS 57  '(1500 830 730 80 70 "灵法师"))
+(Table.set MONS 58  '(1200 980 900 88 75 "灵武士"))
+(Table.set MONS 59  '(30000 1700 1500 250 220 "冥灵魔王"))
+(Table.set MONS 60  '(250 120 70 20 17 "麻衣法师"))
+(Table.set MONS 61  '(2000 680 590 70 65 "冥战士"))
+(Table.set MONS 62  '(2500 900 850 84 75 "冥队长"))
+(Table.set MONS 63  '(125 50 25 10 7 "初级法师"))
+(Table.set MONS 64  '(100 200 110 30 25 "高级法师"))
+(Table.set MONS 65  '(500 115 65 15 15 "石头怪人"))
+(Table.set MONS 66  '(900 450 330 50 50 "兽面战士"))
+(Table.set MONS 67  '(1200 620 520 65 75 "双手剑士"))
+(Table.set MONS 68  '(1250 500 400 55 55 "冥卫兵"))
+(Table.set MONS 69  '(1500 560 460 60 60 "高级卫兵"))
+(Table.set MONS 70  '(3100 1150 1050 92 80 "影子战士"))
+(Table.set MONS 188 '(99999 5000 4000 0 0 "血影"))
+(Table.set MONS 198 '(99999 9999 5000 0 0 "魔龙"))
+
+;; 商店标题与选项（顺序/价格照抄上游 ShopUtil.shop 的 case 0..5）
+(define SHOP_TITLES '("神秘商店" "神秘老人" "商人" "神秘商店" "商人" "神秘老人"))
+(define SHOP_ROWS
+  '(
+    ("增加 800 生命（25 金）" "增加 4 点攻击（25 金）" "增加 4 点防御（25 金）" "离开商店")
+    ("提升一级（100 经验）" "增加 5 点攻击（30 经验）" "增加 5 点防御（30 经验）" "离开")
+    ("买 1 把黄钥匙（10 金）" "买 1 把蓝钥匙（50 金）" "买 1 把红钥匙（100 金）" "离开")
+    ("增加 4000 生命（100 金）" "增加 20 点攻击（100 金）" "增加 20 点防御（100 金）" "离开商店")
+    ("卖出黄钥匙（得 7 金）" "卖出蓝钥匙（得 35 金）" "卖出红钥匙（得 70 金）" "离开")
+    ("提升三级（270 经验）" "增加 17 点攻击（95 经验）" "增加 17 点防御（95 经验）" "离开")
+  ))
+
+;; 剧情文本（按上游 DialoguesBean 精简重排；\n 由排版器折行）
+(define TXT_FAIRY1
+  "你醒了。\n我是这座魔塔的守护仙子。\n你被小怪打昏，剑也被他们抢走了；公主还在塔里，凭你现在的力量打不过他们。\n先拿上这三把钥匙吧。你的剑在三楼，盾在五楼，幸运十字架在七楼。把它带回来，我便把力量借给你——只有我的魔力才能打开二十一层之门。")
+(define TXT_FAIRY2
+  "你把十字架带回来了！\n现在我把力量借给你：\n生命、攻击、防御各提升三分之一。\n记住：没有足够的实力，不要去二十一层。")
+(define TXT_FAIRY3 "找到中间镶着红宝石的十字架，带回来给我。")
+(define TXT_PRINCESS
+  "勇士，你终于来了！\n谢谢你救我出去。")
+(define TXT_HELP
+  "移动：方向键 / WASD / 滑动屏幕\n点相邻格子：走一步\nJ：楼层跳跃（需风之罗盘）\nL：怪物预测（需圣光徽）\n右上角：退出\n\n黄/蓝/红门要对应钥匙，红宝石加攻击、蓝宝石加防御，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
+
+;; ============================================================================
+;; 全局状态
+;; ============================================================================
+
+;; 关卡：27*121 个数字的**可变**副本（每次新开局从 M.MAPS 深拷贝）
+(define lv '())
+
+(define floor 0)      ; 当前楼层（0..26）
+(define maxfloor 0)   ; 到达过的最高楼层（跳跃面板用）
+(define prow 5)       ; 玩家所在行（0..10）
+(define pcol 9)       ; 玩家所在列
+(define facing 0)     ; 0 下 1 左 2 右 3 上
+
+(define level 1)
+(define hp 1000)
+(define atk 10)
+(define def 10)
+(define money 0)
+(define exp 0)
+(define ykey 0)
+(define bkey 0)
+(define rkey 0)
+
+;; 特殊道具（上游 ItemsBean）
+(define it_cross 0)
+(define it_forecast 0)
+(define it_jump 0)
+(define it_hammer 0)
+(define fairy_done 0)
+(define fairy_power 0)
+(define sword15 0)    ; 15 楼老人的圣光剑（一次性）
+(define shield15 0)   ; 15 楼商人的星光盾（一次性）
+(define won 0)
+
+;; 渲染脏标记（分块重绘：地图 121 张图每帧重画太贵，只在真变化时重画）
+(define d_map 1)
+(define d_pan 1)
+(define d_str 1)
+(define d_mdl 0)
+
+;; 动画帧（0/1）与切换时刻
+(define frame 0)
+(define anim_at 0)
+
+;; 消息
+(define msg "")
+(define toast "")
+(define toast_until 0)
+
+;; 计时
+(define t0 0)
+(define last_sec -1)
+(define time_str "00:00")
+
+;; 模态框：0 无 / 1 文本 / 2 菜单 / 3 战斗
+(define mkind 0)
+(define m_title "")
+(define m_lines '())
+(define m_page 0)
+(define m_pages 0)
+(define m_pg 11)      ; 文本页一页多少行（预测页用 7 行 = 一只怪物）
+(define m_rows '())
+(define m_data '())
+(define m_sel 0)
+(define m_act 0)      ; 1 跳跃 / 2 商店 / 3 重开
+(define shop_id 0)
+
+;; 战斗状态
+(define bm_id 0)
+(define bm_name "")
+(define bm_hp 0)
+(define bm_hp0 0)
+(define bm_php 0)
+(define bm_php0 0)
+(define bm_dp 0)      ; 玩家每回合对怪物的净伤害
+(define bm_dm 0)      ; 怪物每回合对玩家的净伤害
+(define bm_row 0)
+(define bm_col 0)
+(define bm_t0 0)
+(define bm_left 0)    ; 剩余回合
+(define bm_i 0)
+
+;; 触屏状态
+(define tprev 0)
+(define tgest 0)
+(define tdrag 0)
+(define tdx0 0)
+(define tdy0 0)
+(define tpress_x 0)
+(define tpress_y 0)
+(define tlx 0)
+(define tly 0)
+
+;; 键盘
+(define kc 0)
+(define rep_dir 0)     ; 当前按住的移动方向（0=无）：支持"按住连走"
+(define rep_at 0)      ; 下一次连走的时刻（ms）
+
+;; 排版/绘制临时量
+(define rr 0) (define cc 0) (define tid 0)
+(define sx 0) (define sy 0)
+(define ddx 0) (define ddy 0)
+(define ln 0) (define li 0)
+(define wr 0)
+
+;; 折行缓冲（wrap_text 的输出与中间行）
+(define wrap_out '())
+(define split_out '())
+
+(define _timer 0)
+
+;; ============================================================================
+;; 小工具
+;; ============================================================================
+
+;; 现造一个可变空表。**必须**这样建：`'()`/'(1 2 3) 这类 quote 字面量是编译期静态对象，
+;; 就地 push/set_item! 会永久改动那个共享对象（后果：下一次 reset 拿到的是"已经装过
+;; 内容"的表——本 App 的对话框文本曾经因此翻倍）。见 app/lib/button.scm 的同款说明。
+(define newl
+  (lambda ()
+    (cdr '(0))))
+
+;; 字符宽度（全角/半角），仅用于排版与截断
+(define chw
+  (lambda (cp)
+    (if (>= cp 8192) f_fw f_sw)))   ; 0x2000 及以上按全角算
+
+(define str_w
+  (lambda (s)
+    {
+      (set! ln (String.length s))
+      (set! li 0)
+      (set! wr 0)
+      (while (< li ln)
+        {
+          (set! wr (+ wr (chw (String.charCodeAt li s))))
+          (set! li (+ li 1))
+        })
+      wr
+    }))
+
+(define pad2
+  (lambda (v)
+    (if (< v 10)
+        (String.concat "0" (String.atom_to_string v))
+        (String.atom_to_string v))))
+
+;; 画一行（超宽则逐字截断，末尾加省略号；用于消息条）
+(define draw_text_clip
+  (lambda (s x y maxw r g b)
+    (if (<= (str_w s) maxw)
+        (Gfx.draw_text s x y r g b)
+        {
+          (set! ln (String.length s))
+          (set! li 0)
+          (set! wr 0)
+          (while (and (< li ln) (< (+ wr f_sw) maxw))
+            {
+              (Gfx.draw_text (String.charAt s li) (+ x wr) y r g b)
+              (set! wr (+ wr (chw (String.charCodeAt li s))))
+              (set! li (+ li 1))
+            })
+          (Gfx.draw_text "…" (+ x wr) y r g b)
+        })))
+
+;; 右对齐画一段（数字/时间）
+(define draw_text_r
+  (lambda (s right y r g b)
+    (Gfx.draw_text s (- right (str_w s)) y r g b)))
+
+;; 数值右对齐（非负整数；统一取整以免浮点尾巴）
+(define draw_int_r
+  (lambda (v right y r g b)
+    (draw_text_r (String.atom_to_string (Math.floor v)) right y r g b)))
+
+(define in_rect
+  (lambda (px py rx ry rw rh)
+    (and (and (>= px rx) (< px (+ rx rw)))
+         (and (>= py ry) (< py (+ ry rh))))))
+
+;; 贴图路径（frame 0/1）
+(define tpath
+  (lambda (id)
+    (if (== frame 0)
+        (String.concat PFX0 (String.concat (String.atom_to_string id) ".png"))
+        (String.concat PFX1 (String.concat (String.atom_to_string id) ".png")))))
+
+;; 一局新游戏的说明消息（短消息走消息条，长消息另开浮条）
+(define say
+  (lambda (s)
+    {
+      (set! msg s)
+      (if (> (str_w s) 150)
+          {
+            (set! toast s)
+            (set! toast_until (+ (System.timestamp) MSG_MS))
+            (set! d_map 1)
+          }
+          {
+            (set! toast "")
+            (set! toast_until 0)
+            (set! d_map 1)
+          })
+      (set! d_str 1)
+      (set! d_mdl 1)
+    }))
+
+;; ============================================================================
+;; 文本排版（折行/分页）——只在打开对话框时调用，不在每拍里造字符串
+;; ============================================================================
+
+;; 按 '\n' 切成行
+(define split_nl
+  (lambda (s)
+   {
+      (define i 0)
+      (define n (String.length s))
+      (define cur "")
+      (set! split_out (newl))
+      (while (< i n)
+        {
+          (if (String.equals (String.charAt s i) "\n")
+              {
+                (push split_out cur)
+                (set! cur "")
+              }
+              (set! cur (String.concat cur (String.charAt s i))))
+          (set! i (+ i 1))
+        })
+      (push split_out cur)
+      split_out
+    }))
+
+;; 不该出现在行首的标点（折行时宁可让上一行超出一格）
+(define no_start_cp
+  (lambda (cp)
+    (or (or (== cp 12290) (== cp 12288))     ; 。　
+        (or (== cp 65292) (== cp 65281))     ; ，！
+        (or (== cp 65311) (== cp 65289))     ; ？
+        (or (== cp 12289) (== cp 12539))     ; 、・
+        (or (== cp 65307) (== cp 65294))     ; ；．
+        (or (== cp 8230) (== cp 8212)))))    ; …—
+
+;; 折一行到 maxw（像素）
+(define wrap_one
+  (lambda (s maxw)
+    {
+      (define i 0)
+      (define n (String.length s))
+      (define cur "")
+      (define w 0)
+      (define cwv 0)
+      (while (< i n)
+        {
+          (set! cwv (chw (String.charCodeAt i s)))
+          (if (and (> w 0) (> (+ w cwv) maxw) (not (no_start_cp (String.charCodeAt i s))))
+              {
+                (push wrap_out cur)
+                (set! cur "")
+                (set! w 0)
+              }
+              #f)
+          (set! cur (String.concat cur (String.charAt s i)))
+          (set! w (+ w cwv))
+          (set! i (+ i 1))
+        })
+      (push wrap_out cur)
+    }))
+
+;; 折行后的行表
+(define wrap_text
+  (lambda (s maxw)
+    {
+      (define raw "")
+      (define i 0)
+      (set! wrap_out (newl))
+      (set! split_out (split_nl s))
+      (set! i 0)
+      (while (< i (length split_out))
+        {
+          (set! raw (get_item split_out i))
+          (wrap_one raw maxw)
+          (set! i (+ i 1))
+        })
+      wrap_out
+    }))
+
+;; ============================================================================
+;; 关卡数据
+;; ============================================================================
+
+(define tile_get
+  (lambda (r c)
+    (get_item lv (+ (* floor 121) (+ (* r 11) c)))))
+
+(define tile_set
+  (lambda (r c v)
+    (set_item! lv (+ (* floor 121) (+ (* r 11) c)) v)))
+
+;; 从 M.MAPS 深拷贝一份可变的关卡（上游数据仍留在模块里，可随时新开局）
+(define build_lv
+  (lambda ()
+    {
+      (define fi 0)
+      (define ci 0)
+      (define fl '())
+      (set! lv (newl))
+      (while (< fi M.N_FLOORS)
+        {
+          (set! fl (get_item M.MAPS fi))
+          (set! ci 0)
+          (while (< ci 121)
+            {
+              (push lv (+ 0 (get_item fl ci)))
+              (set! ci (+ ci 1))
+            })
+          (set! fi (+ fi 1))
+        })
+    }))
+
+(define monster_of
+  (lambda (id)
+    (Table.get MONS id)))
+
+(define is_monster
+  (lambda (id)
+    (if (== (typeof (Table.get MONS id)) "handle") #t #f)))
+
+;; ============================================================================
+;; 规则：预测 / 战斗
+;; ============================================================================
+
+;; 打它的预测损失；#f 表示打不过（攻击力不超过它的防御）
+(define forecast
+  (lambda (id)
+    {
+      (define m (monster_of id))
+      (define mhp (get_item m 0))
+      (define matk (get_item m 1))
+      (define mdef (get_item m 2))
+      (if (<= atk mdef)
+          #f
+          (if (>= def matk)
+              0
+              (* (Math.floor (/ mhp (- atk mdef))) (- matk def))))
+    }))
+
+(define battle_start
+  (lambda (id r c)
+    {
+      (define m (monster_of id))
+      (define mhp (get_item m 0))
+      (define matk (get_item m 1))
+      (define mdef (get_item m 2))
+      (set! bm_id id)
+      (set! bm_name (get_item m 5))
+      (set! bm_hp0 mhp)
+      (set! bm_hp mhp)
+      (set! bm_php0 hp)
+      (set! bm_php hp)
+      (set! bm_dp (- atk mdef))
+      (set! bm_dm (if (> matk def) (- matk def) 0))
+      (set! bm_row r)
+      (set! bm_col c)
+      (set! bm_t0 (System.timestamp))
+      (set! m_title "战斗")
+      ;; 回合数 = ceil(mhp / 每回合净伤害)；每拍推进约 1/6，最多 6 拍演完
+      (set! bm_left (Math.ceil (/ mhp bm_dp)))
+      (set! bm_i 0)
+      (set! mkind 3)
+      (set! d_mdl 1)
+      (display "MTMODAL kind=3 title=战斗 ") (display bm_name) (newline)
+    }))
+
+(define battle_finish
+  (lambda ()
+    {
+      (define m (monster_of bm_id))
+      (define s "")
+      (set! hp bm_php)
+      (set! money (+ money (get_item m 3)))
+      (set! exp (+ exp (get_item m 4)))
+      (tile_set bm_row bm_col 0)
+      (set! prow bm_row)
+      (set! pcol bm_col)
+      (set! mkind 0)
+      (set! d_map 1)
+      (set! d_pan 1)
+      (set! d_str 1)
+      (set! s (String.concat "击败 " (String.concat bm_name "！")))
+      (set! s (String.concat s "金币 +"))
+      (set! s (String.concat s (String.atom_to_string (get_item m 3))))
+      (set! s (String.concat s " 经验 +"))
+      (set! s (String.concat s (String.atom_to_string (get_item m 4))))
+      (say s)
+      (display "MTBATTLE id=") (display bm_id)
+      (display " hp=") (display hp)
+      (display " money=") (display money)
+      (display " exp=") (display exp) (newline)
+      (if (<= hp 0) (open_dead) #f)
+    }))
+
+;; 一拍战斗推进：每拍结算 chunk 个回合（玩家先手，怪物 HP<=0 后不再反击）
+(define battle_step
+  (lambda ()
+    {
+      (define chunk 0)
+      (if (< (- (System.timestamp) bm_t0) 140)
+          #f
+          {
+            (set! chunk (Math.ceil (/ (+ bm_left 5) 6)))
+            (if (< chunk 1) (set! chunk 1) #f)
+            (set! bm_i 0)
+            (while (and (< bm_i chunk) (> bm_hp 0))
+              {
+                (set! bm_hp (- bm_hp bm_dp))
+                (if (> bm_hp 0)
+                    (set! bm_php (- bm_php bm_dm))
+                    #f)
+                (set! bm_left (- bm_left 1))
+                (set! bm_i (+ bm_i 1))
+              })
+            (set! d_mdl 1)
+            (if (<= bm_hp 0) (battle_finish) #f)
+          })
+    }))
+
+;; ============================================================================
+;; 规则：交互（逐条对照上游 MTGame.interaction）
+;; ============================================================================
+
+;; 上游的坐标对是 (列, 行)：initPos/finPos 与 move(cx, cy) 的 cx 是列、cy 是行
+(define set_pos_pair
+  (lambda (pos)
+    {
+      (set! pcol (get_item pos 0))
+      (set! prow (get_item pos 1))
+      (set! d_map 1)
+    }))
+
+;; 落到第 nf 层：优先用上游 initPos（(列,行)）；24/25/26 层没有 initPos 项，
+;; 改用 301/302/305 暗道各自的落点（见 special_stair）。
+(define place_on_floor
+  (lambda (nf)
+    {
+      (define pos (get_item M.INITPOS nf))
+      (cond
+        ((and (list? pos) (>= (length pos) 2)) (set_pos_pair pos))
+        ((== nf 24) (move_to 1 5))
+        ((== nf 25) (move_to 5 1))
+        ((== nf 26) (move_to 10 5))
+        (else (move_to 5 5)))
+    }))
+
+;; 下楼回到第 nf 层：用 finPos（上游最后一项是空表，回退到 place_on_floor）
+(define place_on_floor_down
+  (lambda (nf)
+    {
+      (define pos (get_item M.FINPOS nf))
+      (if (and (list? pos) (>= (length pos) 2))
+          (set_pos_pair pos)
+          (place_on_floor nf))
+    }))
+
+(define move_to
+  (lambda (r c)
+    {
+      (set! prow r)
+      (set! pcol c)
+      (set! d_map 1)
+    }))
+
+(define gain_key
+  (lambda (kind n what)
+    {
+      (if (== kind 0) (set! ykey (+ ykey n)) #f)
+      (if (== kind 1) (set! bkey (+ bkey n)) #f)
+      (if (== kind 2) (set! rkey (+ rkey n)) #f)
+      (set! d_pan 1)
+      (say what)
+    }))
+
+;; 房间/道具拾取的通用收尾：格子清空 + 走上去
+(define take_tile
+  (lambda (r c)
+    {
+      (tile_set r c 0)
+      (move_to r c)
+    }))
+
+;; 上楼（13）/下楼（14）与三个特殊楼梯
+(define go_floor_up
+  (lambda ()
+    {
+      (define nf (+ floor 1))
+      (define pos '())
+      (if (>= nf M.N_FLOORS)
+          (say "已经是最高层了")
+          {
+            (set! floor nf)
+            (if (> floor maxfloor) (set! maxfloor floor) #f)
+            (place_on_floor floor)
+            (set! d_map 1)
+            (set! d_pan 1)
+            (display "MTFLOOR floor=") (display floor) (newline)
+            (say (String.concat "来到第 " (String.concat (String.atom_to_string floor) " 层")))
+          })
+    }))
+
+(define go_floor_down
+  (lambda ()
+    {
+      (define nf (- floor 1))
+      (define pos '())
+      (if (< nf 0)
+          (say "已经是最底层了")
+          {
+            (set! floor nf)
+            (place_on_floor_down floor)
+            (set! d_map 1)
+            (set! d_pan 1)
+            (display "MTFLOOR floor=") (display floor) (newline)
+            (say (String.concat "回到第 " (String.concat (String.atom_to_string floor) " 层")))
+          })
+    }))
+
+;; 特殊楼梯（22/24/25/26 层的暗道）
+(define special_stair
+  (lambda (id)
+    (cond
+      ((== id 301) { (set! floor (+ floor 2)) (move_to 1 5) })   ; 22 -> 24，落 (列5,行1)
+      ((== id 302) { (set! floor (+ floor 3)) (move_to 5 1) })   ; 22 -> 25，落 (列1,行5)
+      ((== id 303) { (set! floor (- floor 2)) (move_to 9 5) })   ; 24 -> 22，落 (列5,行9)
+      ((== id 304) { (set! floor (- floor 3)) (move_to 5 9) })   ; 25 -> 22，落 (列9,行5)
+      (else        { (set! floor (+ floor 2)) (move_to 10 5) })) ; 305: 24 -> 26，落 (列5,行10)
+    (if (> floor maxfloor) (set! maxfloor floor) #f)
+    (set! d_map 1)
+    (set! d_pan 1)
+    (display "MTFLOOR floor=") (display floor) (newline)
+    (say (String.concat "来到第 " (String.concat (String.atom_to_string floor) " 层")))))
+
+;; 层里 26/27 号 NPC（老人/商人）对应哪个商店；不上商店的层返回 -1
+(define npc_shop
+  (lambda (id)
+    (cond
+      ((and (== id 26) (== floor 5)) 1)
+      ((and (== id 26) (== floor 13)) 5)
+      ((and (== id 26) (== floor 15)) 6)
+      ((and (== id 26) (== floor 16)) 7)
+      ((and (== id 27) (== floor 5)) 2)
+      ((and (== id 27) (== floor 12)) 4)
+      ((and (== id 27) (== floor 15)) 8)
+      (else -1))))
+
+;; 尝试走进 (r,c)
+(define interact
+  (lambda (r c)
+    {
+      (set! tid (tile_get r c))
+      (cond
+        ;; ---- 地面 / 可过的墙别名 ----
+        ((or (== tid 0) (== tid 119))
+         (take_tile r c))
+        ((== tid 129) (take_tile r c))
+        ((== tid 115) (take_tile r c))
+        ;; ---- 门 ----
+        ((== tid 2)
+         (if (> ykey 0)
+             { (set! ykey (- ykey 1)) (take_tile r c) (set! d_pan 1) (say "用黄钥匙开了门") }
+             (say "需要黄钥匙")))
+        ((== tid 3)
+         (if (> bkey 0)
+             { (set! bkey (- bkey 1)) (take_tile r c) (set! d_pan 1) (say "用蓝钥匙开了门") }
+             (say "需要蓝钥匙")))
+        ((== tid 4)
+         (if (> rkey 0)
+             { (set! rkey (- rkey 1)) (take_tile r c) (set! d_pan 1) (say "用红钥匙开了门") }
+             (say "需要红钥匙")))
+        ;; ---- 钥匙 ----
+        ((== tid 6) { (take_tile r c) (gain_key 0 1 "得到一把黄钥匙！") })
+        ((== tid 7) { (take_tile r c) (gain_key 1 1 "得到一把蓝钥匙！") })
+        ((== tid 8) { (take_tile r c) (gain_key 2 1 "得到一把红钥匙！") })
+        ((== tid 36) { (take_tile r c) (gain_key 0 1 "得到钥匙盒：三色钥匙各 +1")
+                       (set! bkey (+ bkey 1)) (set! rkey (+ rkey 1)) (set! d_pan 1) })
+        ;; ---- 宝石 / 血瓶 ----
+        ((== tid 9)  { (take_tile r c) (set! def (+ def 3)) (set! d_pan 1)
+                       (say "蓝宝石：防御 +3") })
+        ((== tid 10) { (take_tile r c) (set! atk (+ atk 3)) (set! d_pan 1)
+                       (say "红宝石：攻击 +3") })
+        ((== tid 11) { (take_tile r c) (set! hp (+ hp 200)) (set! d_pan 1)
+                       (say "小血瓶：生命 +200") })
+        ((== tid 12) { (take_tile r c) (set! hp (+ hp 500)) (set! d_pan 1)
+                       (say "大血瓶：生命 +500") })
+        ;; ---- 楼层出入口 ----
+        ((== tid 13) (go_floor_up))
+        ((== tid 14) (go_floor_down))
+        ((and (>= tid 301) (<= tid 305)) (special_stair tid))
+        ;; ---- 飞羽 / 宝物 ----
+        ((== tid 30) { (take_tile r c)
+                       (set! level (+ level 1)) (set! hp (+ hp 1000))
+                       (set! atk (+ atk 7)) (set! def (+ def 7)) (set! d_pan 1)
+                       (say "小飞羽：等级 +1，生命 +1000，攻防 +7") })
+        ((== tid 31) { (take_tile r c)
+                       (set! level (+ level 3)) (set! hp (+ hp 3000))
+                       (set! atk (+ atk 21)) (set! def (+ def 21)) (set! d_pan 1)
+                       (say "大飞羽：等级 +3，生命 +3000，攻防 +21") })
+        ((== tid 32) { (take_tile r c) (set! it_cross 1) (set! d_pan 1)
+                       (say "得到幸运十字架！把它交给序章的仙子，她会提升你的能力。") })
+        ((== tid 33) { (take_tile r c) (set! hp (* hp 2)) (set! d_pan 1)
+                       (say "圣水瓶：生命值加倍！") })
+        ((== tid 34) { (take_tile r c) (set! it_forecast 1) (set! d_pan 1)
+                       (say "得到圣光徽：按 L（或面板「预测」）查看本层怪物。") })
+        ((== tid 35) { (take_tile r c) (set! it_jump 1) (set! d_pan 1)
+                       (say "得到风之罗盘：按 J（或面板「跳跃」）在到过的楼层间跳跃。") })
+        ((== tid 38) { (take_tile r c) (set! it_hammer 1) (set! d_pan 1)
+                       (say "得到星光神榔。") })
+        ((== tid 39) { (take_tile r c) (set! money (+ money 300)) (set! d_pan 1)
+                       (say "得到金块：金币 +300") })
+        ;; ---- 剑 / 盾 ----
+        ((== tid 71) { (take_tile r c) (set! atk (+ atk 10)) (set! d_pan 1) (say "得到铁剑：攻击 +10") })
+        ((== tid 73) { (take_tile r c) (set! atk (+ atk 30)) (set! d_pan 1) (say "得到钢剑：攻击 +30") })
+        ((== tid 75) { (take_tile r c) (set! atk (+ atk 120)) (set! d_pan 1) (say "得到圣光剑：攻击 +120") })
+        ((== tid 76) { (take_tile r c) (set! def (+ def 10)) (set! d_pan 1) (say "得到铁盾：防御 +10") })
+        ((== tid 78) { (take_tile r c) (set! def (+ def 30)) (set! d_pan 1) (say "得到钢盾：防御 +30") })
+        ((== tid 80) { (take_tile r c) (set! def (+ def 120)) (set! d_pan 1) (say "得到星光盾：防御 +120") })
+        ;; ---- 灵杖 ----
+        ((== tid 202) { (take_tile r c) (say "得到炎之灵杖。") })
+        ((== tid 203) { (take_tile r c) (say "得到心之灵杖。") })
+        ;; ---- 商店 / NPC ----
+        ((== tid 22)
+         (cond
+           ((== floor 3) (shop_open 0))
+           ((== floor 11) (shop_open 3))
+           (else (say "这里没有商店"))))
+        ((== tid 24) (fairy_talk))
+        ((== tid 25) { (take_tile r c)
+                       (open_text "小偷" "谢谢你救了我！\n我这就把这几层的路打通。") })
+        ((== tid 26) (npc_talk 26 r c))
+        ((== tid 27) (npc_talk 27 r c))
+        ((== tid 28) (princess_talk))
+        ;; ---- 怪物 ----
+        ((is_monster tid) (try_battle r c tid))
+        ;; ---- 其余（墙/石柱/护栏/火海/星空/壁画…）不可通过 ----
+        (else (say (if (== tid 1) "一堵石墙" "过不去"))))
+    }))
+
+;; 打怪：预测损失不小于当前生命则拦住（上游同一判据）
+(define try_battle
+  (lambda (r c id)
+    {
+      (define d (forecast id))
+      (cond
+        ((not d) (say "打不过它（攻击力不足）"))
+        ((>= d hp) (say "现在打它会没命，先去提升实力吧"))
+        (else (battle_start id r c)))
+    }))
+
+(define try_step
+  (lambda (dr dc)
+    {
+      (define nr (+ prow dr))
+      (define nc (+ pcol dc))
+      (cond
+        ((< nr 0) #f)
+        ((>= nr 11) #f)
+        ((< nc 0) #f)
+        ((>= nc 11) #f)
+        (else
+         {
+           (if (< dr 0) (set! facing 3) #f)
+           (if (> dr 0) (set! facing 0) #f)
+           (if (< dc 0) (set! facing 1) #f)
+           (if (> dc 0) (set! facing 2) #f)
+           (set! d_map 1)
+           (display "MTSTEP from=") (display prow) (display ",") (display pcol)
+           (display " to=") (display nr) (display ",") (display nc)
+           (display " tgt=") (display (tile_get nr nc)) (newline)
+           (interact nr nc)
+         }))
+    }))
+
+;; ============================================================================
+;; NPC / 剧情
+;; ============================================================================
+
+(define fairy_talk
+  (lambda ()
+    (if (== fairy_done 0)
+        {
+          (set! fairy_done 1)
+          ;; 上游 DialoguesBean(24)：说完把仙子从 (行8,列5) 挪到 (行8,列4)，
+          ;; 给玩家让开向上的通道（否则一楼的出口被仙子堵死）
+          (if (and (== floor 0) (== (tile_get 8 5) 24))
+              {
+                (tile_set 8 5 0)
+                (tile_set 8 4 24)
+              }
+              #f)
+          (set! ykey (+ ykey 1))
+          (set! bkey (+ bkey 1))
+          (set! rkey (+ rkey 1))
+          (set! d_pan 1)
+          (open_text "仙子" TXT_FAIRY1)
+        }
+        (if (and (== it_cross 1) (== fairy_power 0))
+            {
+              (set! fairy_power 1)
+              (set! hp (Math.floor (* hp (/ 4.0 3.0))))
+              (set! atk (Math.floor (* atk (/ 4.0 3.0))))
+              (set! def (Math.floor (* def (/ 4.0 3.0))))
+              (set! d_pan 1)
+              (open_text "仙子" TXT_FAIRY2)
+            }
+            (open_text "仙子" TXT_FAIRY3)))))
+
+(define npc_talk
+  (lambda (id r c)
+    {
+      (define sid (npc_shop id))
+      (cond
+        ((< sid 0)
+         ;; 这一层的老人/商人没有对应商店：照上游做法清掉图块并走上去（不会堵路）
+         {
+           (take_tile r c)
+           (say "他摇了摇头，什么也没说")
+         })
+        ((== sid 6)
+         (cond
+           ((== sword15 1) (open_text "神秘老人" "剑已经给你了，年轻人。"))
+           ((>= exp 500)
+            { (set! exp (- exp 500)) (set! atk (+ atk 120)) (set! sword15 1)
+              (set! d_pan 1)
+              (open_text "神秘老人" "这把圣光剑就给你了！\n攻击力 +120。") })
+           (else (open_text "神秘老人" "这把圣光剑可以加 120 点攻击，但要拿 500 点经验来换。你的经验还不够。"))))
+        ((== sid 7)
+         (cond
+           ((== it_hammer 1) (open_text "神秘老人" "神榔已经在你手里了，快去吧。"))
+           (else { (set! it_hammer 1) (set! d_pan 1)
+                   (open_text "神秘老人" "我已经快封不住它了……\n把这个星光神榔带上，快去吧！") })))
+        ((== sid 8)
+         (cond
+           ((== shield15 1) (open_text "商人" "货已经出手了。"))
+           ((>= money 500)
+            { (set! money (- money 500)) (set! def (+ def 120)) (set! shield15 1)
+              (set! d_pan 1)
+              (open_text "商人" "成交！星光盾归你了，\n防御力 +120。") })
+           (else (open_text "商人" "这是我这儿最好的盾，防御 +120，只要 500 金币。你钱不够。"))))
+        (else (shop_open sid)))
+    }))
+
+(define princess_talk
+  (lambda ()
+    (if (== won 0)
+        {
+          (set! won 1)
+          (open_text "公主" (String.concat TXT_PRINCESS (String.concat "\n\n" (fmt_stats))))
+          (set! m_act 9)
+        }
+        (open_text "公主" "快带我出去吧！"))))
+
+;; ============================================================================
+;; 模态框
+;; ============================================================================
+
+;; 战绩（通关/结局面板用）
+(define fmt_stats
+  (lambda ()
+    {
+      (define s "等级 ")
+      (set! s (String.concat s (String.atom_to_string level)))
+      (set! s (String.concat s " · 生命 "))
+      (set! s (String.concat s (String.atom_to_string hp)))
+      (set! s (String.concat s " · 用时 "))
+      (set! s (String.concat s time_str))
+      (set! s (String.concat s "\n攻击 "))
+      (set! s (String.concat s (String.atom_to_string atk)))
+      (set! s (String.concat s " · 防御 "))
+      (set! s (String.concat s (String.atom_to_string def)))
+      (set! s (String.concat s "\n金币 "))
+      (set! s (String.concat s (String.atom_to_string money)))
+      (set! s (String.concat s " · 经验 "))
+      (set! s (String.concat s (String.atom_to_string exp)))
+      s
+    }))
+
+(define close_modal
+  (lambda ()
+    {
+      (set! mkind 0)
+      (display "MTMODAL kind=0") (newline)
+      (set! d_map 1)
+      (set! d_pan 1)
+      (set! d_str 1)
+    }))
+
+;; 打开文本页（pg = 一页行数）
+(define open_text_n
+  (lambda (title body pg)
+    {
+      (set! mkind 1)
+      (set! m_title title)
+      (set! m_lines (wrap_text body 194))
+      (set! m_page 0)
+      (set! m_pg pg)
+      (set! m_act 0)
+      (display "MTMODAL kind=1 title=") (display title) (newline)
+      (set! m_pages (Math.ceil (/ (length m_lines) pg)))
+      (if (<= m_pages 0) (set! m_pages 1) #f)
+      (set! d_mdl 1)
+    }))
+
+(define open_text
+  (lambda (title body)
+    (open_text_n title body 11)))
+
+(define text_next
+  (lambda ()
+    {
+      (set! m_page (+ m_page 1))
+      (if (>= m_page m_pages)
+          (if (== m_act 9)
+              (open_menu "通关！" '("重新开始" "继续逛逛") '(0 1) 3)
+              (close_modal))
+          (set! d_mdl 1))
+    }))
+
+(define open_menu
+  (lambda (title rows data act)
+    {
+      (set! mkind 2)
+      (set! m_title title)
+      (set! m_rows rows)
+      (set! m_data data)
+      (set! m_act act)
+      (set! m_sel 0)
+      (set! d_mdl 1)
+      (display "MTMODAL kind=2 title=") (display title) (newline)
+    }))
+
+(define menu_move
+  (lambda (d)
+    {
+      (set! m_sel (+ m_sel d))
+      (if (< m_sel 0) (set! m_sel 0) #f)
+      (if (>= m_sel (length m_rows)) (set! m_sel (- (length m_rows) 1)) #f)
+      (set! d_mdl 1)
+    }))
+
+(define menu_confirm
+  (lambda ()
+    (cond
+      ((== m_act 1) (do_jump (get_item m_data m_sel)))
+      ((== m_act 2) (shop_buy m_sel))
+      ((== m_act 3)
+       (if (== m_sel 1)
+           (close_modal)
+           (newgame)))
+      (else (close_modal)))))
+
+;; ---- 商店 ----
+
+(define shop_open
+  (lambda (sid)
+    {
+      (set! shop_id sid)
+      (open_menu (get_item SHOP_TITLES sid) (get_item SHOP_ROWS sid) '(0 1 2 3) 2)
+      (display "MTSHOP sid=") (display sid) (newline)
+    }))
+
+;; 花钱/经验：够则扣掉并返回 #t
+(define spend_money
+  (lambda (cost)
+    (if (>= money cost)
+        {
+          (set! money (- money cost))
+          (set! d_pan 1)
+          #t
+        }
+        #f)))
+
+(define spend_exp
+  (lambda (cost)
+    (if (>= exp cost)
+        {
+          (set! exp (- exp cost))
+          (set! d_pan 1)
+          #t
+        }
+        #f)))
+
+(define shop_buy
+  (lambda (i)
+    (cond
+      ;; 离开（每个商店的第 4 项）
+      ((== i 3) (close_modal))
+      ((== shop_id 0)
+       (cond
+         ((== i 0) (if (spend_money 25) { (set! hp (+ hp 800)) (set! d_pan 1) (say "生命 +800") } (say "金币不足")))
+         ((== i 1) (if (spend_money 25) { (set! atk (+ atk 4)) (set! d_pan 1) (say "攻击 +4") } (say "金币不足")))
+         (else (if (spend_money 25) { (set! def (+ def 4)) (set! d_pan 1) (say "防御 +4") } (say "金币不足")))))
+      ((== shop_id 3)
+       (cond
+         ((== i 0) (if (spend_money 100) { (set! hp (+ hp 4000)) (set! d_pan 1) (say "生命 +4000") } (say "金币不足")))
+         ((== i 1) (if (spend_money 100) { (set! atk (+ atk 20)) (set! d_pan 1) (say "攻击 +20") } (say "金币不足")))
+         (else (if (spend_money 100) { (set! def (+ def 20)) (set! d_pan 1) (say "防御 +20") } (say "金币不足")))))
+      ((== shop_id 1)
+       (cond
+         ((== i 0) (if (spend_exp 100)
+                       { (set! level (+ level 1)) (set! hp (+ hp 1000))
+                         (set! atk (+ atk 7)) (set! def (+ def 7)) (set! d_pan 1)
+                         (say "等级 +1，生命 +1000，攻防 +7") }
+                       (say "经验不足")))
+         ((== i 1) (if (spend_exp 30) { (set! atk (+ atk 5)) (set! d_pan 1) (say "攻击 +5") } (say "经验不足")))
+         (else (if (spend_exp 30) { (set! def (+ def 5)) (set! d_pan 1) (say "防御 +5") } (say "经验不足")))))
+      ((== shop_id 5)
+       (cond
+         ((== i 0) (if (spend_exp 270)
+                       { (set! level (+ level 3)) (set! hp (+ hp 3000))
+                         (set! atk (+ atk 21)) (set! def (+ def 21)) (set! d_pan 1)
+                         (say "等级 +3，生命 +3000，攻防 +21") }
+                       (say "经验不足")))
+         ((== i 1) (if (spend_exp 95) { (set! atk (+ atk 17)) (set! d_pan 1) (say "攻击 +17") } (say "经验不足")))
+         (else (if (spend_exp 95) { (set! def (+ def 17)) (set! d_pan 1) (say "防御 +17") } (say "经验不足")))))
+      ((== shop_id 2)
+       (cond
+         ((== i 0) (if (spend_money 10) { (set! ykey (+ ykey 1)) (set! d_pan 1) (say "买了一把黄钥匙") } (say "金币不足")))
+         ((== i 1) (if (spend_money 50) { (set! bkey (+ bkey 1)) (set! d_pan 1) (say "买了一把蓝钥匙") } (say "金币不足")))
+         (else (if (spend_money 100) { (set! rkey (+ rkey 1)) (set! d_pan 1) (say "买了一把红钥匙") } (say "金币不足")))))
+      ((== shop_id 4)
+       (cond
+         ((== i 0) (if (> ykey 0) { (set! ykey (- ykey 1)) (set! money (+ money 7)) (set! d_pan 1) (say "卖出黄钥匙，金币 +7") } (say "没有黄钥匙")))
+         ((== i 1) (if (> bkey 0) { (set! bkey (- bkey 1)) (set! money (+ money 35)) (set! d_pan 1) (say "卖出蓝钥匙，金币 +35") } (say "没有蓝钥匙")))
+         (else (if (> rkey 0) { (set! rkey (- rkey 1)) (set! money (+ money 70)) (set! d_pan 1) (say "卖出红钥匙，金币 +70") } (say "没有红钥匙")))))
+      (else (say "")))
+    (set! d_mdl 1)))
+
+;; ---- 预测（L 键 / 面板按钮）----
+
+;; 一只怪物的预测文本（多行）；分步拼接，避免深层嵌套的 String.concat
+(define fmt_mon
+  (lambda (id)
+    {
+      (define m (monster_of id))
+      (define s "")
+      (define d (forecast id))
+      (set! s (String.concat (get_item m 5) "\n"))
+      (set! s (String.concat s (String.concat "生命 " (String.concat (String.atom_to_string (get_item m 0)) "\n"))))
+      (set! s (String.concat s (String.concat "攻击 " (String.concat (String.atom_to_string (get_item m 1)) "\n"))))
+      (set! s (String.concat s (String.concat "防御 " (String.concat (String.atom_to_string (get_item m 2)) "\n"))))
+      (set! s (String.concat s (String.concat "金币 " (String.concat (String.atom_to_string (get_item m 3)) "\n"))))
+      (set! s (String.concat s (String.concat "经验 " (String.concat (String.atom_to_string (get_item m 4)) "\n"))))
+      (set! s (String.concat s "损失 "))
+      (if d
+          (set! s (String.concat s (String.atom_to_string d)))
+          (set! s (String.concat s "打不过")))
+      (set! s (String.concat s "\n"))
+      s
+    }))
+
+(define try_forecast
+  (lambda ()
+    (if (== it_forecast 0)
+        (say "需要圣光徽才能预测")
+        {
+          (define i 0)
+          (define id 0)
+          (define txt "")
+          (define seen (Table.make))
+          (set! txt "")
+          (while (< i 121)
+            {
+              (set! id (get_item lv (+ (* floor 121) i)))
+              (if (and (is_monster id) (not (Table.contains seen id)))
+                  {
+                    (Table.set seen id 1)
+                    (set! txt (String.concat txt (fmt_mon id)))
+                  }
+                  #f)
+              (set! i (+ i 1))
+            })
+          (if (String.equals txt "") (say "本层没有怪物") (open_text_n "预测" txt 7))
+        })))
+
+;; ---- 跳跃（J 键 / 面板按钮）----
+
+(define try_jump
+  (lambda ()
+    (if (== it_jump 0)
+        (say "需要风之罗盘才能跳跃")
+        {
+          (set! mkind 4)
+          (display "MTMODAL kind=4 title=楼层跳跃") (newline)
+          (set! m_title "楼层跳跃")
+          (set! m_sel floor)
+          (set! d_mdl 1)
+        })))
+
+;; 跳跃网格几何：7 列 x 4 行，每格 28x24
+(define JGX 12)
+(define JGY 40)
+(define JGW 29)
+(define JGH 26)
+(define JGCOL 7)
+
+(define jump_cell_floor
+  (lambda (px py)
+    {
+      (define c (Math.floor (/ (- px JGX) JGW)))
+      (define r (Math.floor (/ (- py JGY) JGH)))
+      (define f (+ (* r JGCOL) c))
+      (if (and (>= f 0) (<= f maxfloor) (< f M.N_FLOORS) (< c JGCOL) (>= r 0))
+          f
+          (- 0 1))
+    }))
+
+;; 跳跃面板里的光标移动（按到过的楼层范围夹住）
+(define jump_cursor
+  (lambda (d)
+    {
+      (set! m_sel (+ m_sel d))
+      (if (< m_sel 0) (set! m_sel 0) #f)
+      (if (> m_sel maxfloor) (set! m_sel maxfloor) #f)
+      (set! d_mdl 1)
+    }))
+
+(define do_jump
+  (lambda (nf)
+    {
+      (set! floor nf)
+      (place_on_floor nf)
+      (close_modal)
+      (set! d_pan 1)
+      (display "MTFLOOR floor=") (display floor) (newline)
+      (say (String.concat "跳跃到第 " (String.concat (String.atom_to_string floor) " 层")))
+    }))
+
+;; ---- 结局 ----
+
+(define open_dead
+  (lambda ()
+    {
+      (set! d_pan 1)
+      (open_menu "你倒下了" '("重新开始") '(0) 3)
+    }))
+
+;; ============================================================================
+;; 绘制
+;; ============================================================================
+
+(define draw_btn
+  (lambda (x y w h label on)
+    {
+      (if (== on 1)
+          (Gfx.fill_rect x y w h C_BTN_R C_BTN_G C_BTN_B)
+          (Gfx.fill_rect x y w h C_BOFF_R C_BOFF_G C_BOFF_B))
+      (Gfx.draw_rect x y w h C_LINE_R C_LINE_G C_LINE_B)
+      (Gfx.draw_text label (+ x 6) (+ y 4) 226 232 242)
+    }))
+
+;; 地图：11x11 图块 + 玩家精灵 + 长消息浮条
+(define draw_map
+  (lambda ()
+    {
+      (Gfx.fill_rect 0 0 MAPW MAPH C_PAGE_R C_PAGE_G C_PAGE_B)
+      (set! rr 0)
+      (while (< rr GRID)
+        {
+          (set! cc 0)
+          (while (< cc GRID)
+            {
+              (set! tid (tile_get rr cc))
+              (set! sx (* cc TILE))
+              (set! sy (* rr TILE))
+              (if (not (Gfx.draw_image (tpath tid) sx sy TILE TILE))
+                  {
+                    ;; 贴图缺失兜底：墙深灰、其余深蓝
+                    (if (== tid 1)
+                        (Gfx.fill_rect sx sy TILE TILE 70 70 84)
+                        (Gfx.fill_rect sx sy TILE TILE 30 34 48))
+                  }
+                  #f)
+              (set! cc (+ cc 1))
+            })
+          (set! rr (+ rr 1))
+        })
+      (Gfx.draw_sprite (get_item PSPR facing) (+ (* pcol TILE) 10) (+ (* prow TILE) 10))
+      (if (and (> toast_until 0) (< (System.timestamp) toast_until))
+          (draw_toast)
+          #f)
+    }))
+
+(define draw_toast
+  (lambda ()
+    {
+      (define lines (wrap_text toast 196))
+      (define n (if (> (length lines) 3) 3 (length lines)))
+      (define i 0)
+      (Gfx.rounded_rect 6 150 208 (+ 12 (* n 15)) 6 6 6 6 10 12 20 110)
+      (Gfx.draw_rect 6 150 208 (+ 12 (* n 15)) C_GOLD_R C_GOLD_G C_GOLD_B)
+      (while (< i n)
+        {
+          (Gfx.draw_text (get_item lines i) 12 (+ 156 (* i 15)) C_VAL_R C_VAL_G C_VAL_B)
+          (set! i (+ i 1))
+        })
+    }))
+
+;; 面板里的一个特殊道具槽（16x16）：有则画贴图，无则画暗槽
+(define panel_item
+  (lambda (icon_id x have)
+    {
+      (Gfx.fill_rect x 166 16 16 26 29 38)
+      (if (== have 1)
+          (Gfx.draw_image (tpath icon_id) x 166 16 16)
+          #f)
+      (Gfx.draw_rect x 166 16 16 C_LINE_R C_LINE_G C_LINE_B)
+    }))
+
+;; 状态面板
+(define draw_panel
+  (lambda ()
+    {
+      (Gfx.fill_rect PANX 0 PANW SH C_PAN_R C_PAN_G C_PAN_B)
+      (Gfx.fill_rect PANX 0 1 SH C_LINE_R C_LINE_G C_LINE_B)
+      (Gfx.draw_text (String.concat "第" (String.concat (String.atom_to_string floor) "层"))
+                     (+ PANX 4) 4 C_GOLD_R C_GOLD_G C_GOLD_B)
+      (Gfx.draw_text "等级" (+ PANX 4) 26 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r level 314 26 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "生命" (+ PANX 4) 42 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r hp 314 42 C_OK_R C_OK_G C_OK_B)
+      (Gfx.draw_text "攻击" (+ PANX 4) 58 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r atk 314 58 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "防御" (+ PANX 4) 74 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r def 314 74 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "金币" (+ PANX 4) 90 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r money 314 90 C_GOLD_R C_GOLD_G C_GOLD_B)
+      (Gfx.draw_text "经验" (+ PANX 4) 106 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r exp 314 106 C_VAL_R C_VAL_G C_VAL_B)
+
+      ;; 三色钥匙：直接用小号贴图（图块 6/7/8）+ 数字，比色块好认
+      (Gfx.draw_image (tpath 6) 226 120 12 12)
+      (draw_int_r ykey 314 120 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_image (tpath 7) 226 136 12 12)
+      (draw_int_r bkey 314 136 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_image (tpath 8) 226 152 12 12)
+      (draw_int_r rkey 314 152 C_VAL_R C_VAL_G C_VAL_B)
+
+      ;; 特殊道具（十字架 / 圣光徽 / 罗盘 / 神榔）：拿到的画贴图，没拿到的留空槽
+      (panel_item 32 224 it_cross)
+      (panel_item 34 246 it_forecast)
+      (panel_item 35 268 it_jump)
+      (panel_item 38 290 it_hammer)
+
+      (draw_btn (+ PANX 2) 190 46 16 "预测" it_forecast)
+      (draw_btn (+ PANX 52) 190 46 16 "跳跃" it_jump)
+      (draw_btn (+ PANX 2) 210 96 16 "帮助" 1)
+    }))
+
+;; 底部消息条（左：消息；右：计时）
+(define draw_strip
+  (lambda ()
+    {
+      (Gfx.fill_rect 0 STRIPY MAPW STRIPH C_PAN_R C_PAN_G C_PAN_B)
+      (Gfx.fill_rect 0 STRIPY MAPW 1 C_LINE_R C_LINE_G C_LINE_B)
+      (draw_text_clip msg 4 (+ STRIPY 4) 150 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_text_r time_str 216 (+ STRIPY 4) C_LAB_R C_LAB_G C_LAB_B)
+    }))
+
+;; 模态框外框
+(define draw_mdl_frame
+  (lambda ()
+    {
+      (Gfx.fill_rect 2 2 216 216 C_MDL_R C_MDL_G C_MDL_B)
+      (Gfx.draw_rect 2 2 216 216 C_GOLD_R C_GOLD_G C_GOLD_B)
+      (Gfx.draw_text m_title 10 8 C_GOLD_R C_GOLD_G C_GOLD_B)
+      (Gfx.fill_rect 10 24 200 1 C_LINE_R C_LINE_G C_LINE_B)
+    }))
+
+;; 文本页（一页 11 行）
+(define draw_mdl_text
+  (lambda ()
+    {
+      (define i 0)
+      (define idx 0)
+      (define n (length m_lines))
+      (draw_mdl_frame)
+      (while (and (< i m_pg) (< (+ (* m_page m_pg) i) n))
+        {
+          (set! idx (+ (* m_page m_pg) i))
+          (Gfx.draw_text (get_item m_lines idx) 12 (+ 32 (* i f_lh)) C_VAL_R C_VAL_G C_VAL_B)
+          (set! i (+ i 1))
+        })
+      (draw_text_r (String.concat (String.atom_to_string (+ m_page 1))
+                    (String.concat "/" (String.atom_to_string m_pages)))
+                    208 204 C_LAB_R C_LAB_G C_LAB_B)
+      (Gfx.draw_text "点一下继续" 12 204 C_LAB_R C_LAB_G C_LAB_B)
+    }))
+
+;; 菜单页（跳跃 / 商店 / 重开）
+(define draw_mdl_menu
+  (lambda ()
+    {
+      (define i 0)
+      (define y 0)
+      (draw_mdl_frame)
+      (while (< i (length m_rows))
+        {
+          (set! y (+ 34 (* i 22)))
+          (if (== i m_sel)
+              (Gfx.fill_rect 8 y 204 20 C_SEL_R C_SEL_G C_SEL_B)
+              #f)
+          (Gfx.draw_text (get_item m_rows i) 14 (+ y 3)
+                         (if (== i m_sel) C_GOLD_R C_VAL_R)
+                         (if (== i m_sel) C_GOLD_G C_VAL_G)
+                         (if (== i m_sel) C_GOLD_B C_VAL_B))
+          (set! i (+ i 1))
+        })
+      (if (== m_act 2)
+          (Gfx.draw_text (String.concat "金币 " (String.concat (String.atom_to_string money)
+                          (String.concat "   经验 " (String.atom_to_string exp))))
+                         14 170 C_LAB_R C_LAB_G C_LAB_B)
+          #f)
+      (if (== m_act 1)
+          (Gfx.draw_text "到过的楼层都能跳" 14 170 C_LAB_R C_LAB_G C_LAB_B)
+          #f)
+      (Gfx.draw_text "↑↓ 选 · 点行或回车确认" 12 202 C_LAB_R C_LAB_G C_LAB_B)
+    }))
+
+;; 跳跃网格（mkind 4）：每格一个楼层号，到过的层才可点
+(define draw_mdl_jump
+  (lambda ()
+    {
+      (define f 0)
+      (define c 0)
+      (define r 0)
+      (define x 0)
+      (define y 0)
+      (draw_mdl_frame)
+      (set! f 0)
+      (while (< f M.N_FLOORS)
+        {
+          (set! r (Math.floor (/ f JGCOL)))
+          (set! c (- f (* r JGCOL)))
+          (set! x (+ JGX (* c JGW)))
+          (set! y (+ JGY (* r JGH)))
+          (if (<= f maxfloor)
+              {
+                (if (== f m_sel)
+                    (Gfx.fill_rect x y 28 24 C_SEL_R C_SEL_G C_SEL_B)
+                    (Gfx.fill_rect x y 28 24 26 30 42))
+                (Gfx.draw_rect x y 28 24 C_LINE_R C_LINE_G C_LINE_B)
+                (Gfx.draw_text (String.atom_to_string f) (+ x 8) (+ y 5)
+                               (if (== f m_sel) C_GOLD_R C_VAL_R)
+                               (if (== f m_sel) C_GOLD_G C_VAL_G)
+                               (if (== f m_sel) C_GOLD_B C_VAL_B))
+              }
+              {
+                (Gfx.fill_rect x y 28 24 20 22 30)
+                (Gfx.draw_text (String.atom_to_string f) (+ x 8) (+ y 5) 70 74 88)
+              })
+          (set! f (+ f 1))
+        })
+      (Gfx.draw_text "点楼层 · ↑↓←→ 选 · 回车确认" 12 202 C_LAB_R C_LAB_G C_LAB_B)
+    }))
+
+;; 战斗画面
+(define draw_mdl_battle
+  (lambda ()
+    {
+      (define m (monster_of bm_id))
+      (define w1 0)
+      (define w2 0)
+      (draw_mdl_frame)
+      (Gfx.draw_image (tpath bm_id) 12 30 44 44)
+      (Gfx.draw_rect 11 29 46 46 C_LINE_R C_LINE_G C_LINE_B)
+      (Gfx.draw_text bm_name 66 30 C_GOLD_R C_GOLD_G C_GOLD_B)
+      (Gfx.draw_text "生命" 66 48 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r bm_hp 206 48 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "攻击" 66 64 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r (get_item m 1) 206 64 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "防御" 66 80 C_LAB_R C_LAB_G C_LAB_B)
+      (draw_int_r (get_item m 2) 206 80 C_VAL_R C_VAL_G C_VAL_B)
+
+      (Gfx.draw_text "怪物" 12 100 C_LAB_R C_LAB_G C_LAB_B)
+      (Gfx.fill_rect 12 116 196 10 30 24 26)
+      (set! w1 (if (<= bm_hp 0) 0 (Math.floor (* 196 (/ bm_hp bm_hp0)))))
+      (Gfx.fill_rect 12 116 w1 10 216 96 96)
+      (draw_int_r bm_hp 208 130 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text "你" 12 146 C_LAB_R C_LAB_G C_LAB_B)
+      (Gfx.fill_rect 12 162 196 10 24 30 26)
+      (set! w2 (if (<= bm_php 0) 0 (Math.floor (* 196 (/ bm_php bm_php0)))))
+      (Gfx.fill_rect 12 162 w2 10 120 212 140)
+      (draw_int_r bm_php 208 176 C_VAL_R C_VAL_G C_VAL_B)
+      (Gfx.draw_text (String.concat "预测损失 " (if (forecast bm_id)
+                                                   (String.atom_to_string (forecast bm_id))
+                                                   "?"))
+                     12 196 C_LAB_R C_LAB_G C_LAB_B)
+    }))
+
+;; 一帧绘制（分块：只有对应脏标记置位时才重画该块）
+(define render
+  (lambda ()
+    {
+      (Gfx.set_font 1)   ; 钉住 12px 抗锯齿（宿主字模是跨 App 的单例状态）
+      (if (== d_map 1) (draw_map) #f)
+      (if (== d_pan 1) (draw_panel) #f)
+      (if (== d_str 1) (draw_strip) #f)
+      (if (== d_mdl 1)
+          (cond
+            ((== mkind 1) (draw_mdl_text))
+            ((== mkind 2) (draw_mdl_menu))
+            ((== mkind 3) (draw_mdl_battle))
+            ((== mkind 4) (draw_mdl_jump))
+            (else #f))
+          #f)
+      (EX.draw_button)
+      (Gfx.refresh)
+      (set! d_map 0)
+      (set! d_pan 0)
+      (set! d_str 0)
+      (set! d_mdl 0)
+    }))
+
+;; 需要整屏重画（退出确认框关掉之后补一次，擦掉对话框像素）
+(define redraw_all
+  (lambda ()
+    {
+      (set! d_map 1)
+      (set! d_pan 1)
+      (set! d_str 1)
+      (set! d_mdl 1)
+      (render)
+    }))
+
+;; ============================================================================
+;; 输入
+;; ============================================================================
+
+(define tap_map
+  (lambda (px py)
+    {
+      (define c (Math.floor (/ px TILE)))
+      (define r (Math.floor (/ py TILE)))
+      (define dr (- r prow))
+      (define dc (- c pcol))
+      (cond
+        ((and (== dr 0) (== dc 0)) #f)
+        ((and (<= (Math.abs dr) 1) (<= (Math.abs dc) 1))
+         (try_step (if (> dr 0) 1 (if (< dr 0) -1 0))
+                   (if (> dc 0) 1 (if (< dc 0) -1 0))))
+        ((== dr 0) (try_step 0 (if (> dc 0) 1 -1)))     ; 同一行 → 朝它走一格
+        ((== dc 0) (try_step (if (> dr 0) 1 -1) 0))     ; 同一列 → 朝它走一格
+        (else (say "点同一行/列或相邻格")))
+    }))
+
+(define tap_panel
+  (lambda (px py)
+    (cond
+      ((in_rect px py (+ PANX 2) 190 46 16) (try_forecast))
+      ((in_rect px py (+ PANX 52) 190 46 16) (try_jump))
+      ((in_rect px py (+ PANX 2) 210 96 16) (open_text "操作说明" TXT_HELP))
+      (else #f))))
+
+(define tap_act
+  (lambda (px py)
+    (cond
+      ((== mkind 1) (text_next))
+      ((== mkind 2)
+       {
+         (define i (Math.floor (/ (- py 34) 22)))
+         (if (and (>= i 0) (< i (length m_rows)))
+             {
+               (set! m_sel i)
+               (menu_confirm)
+             }
+             #f)
+       })
+      ((== mkind 4)
+       {
+         (define f (jump_cell_floor px py))
+         (if (>= f 0)
+             {
+               (set! m_sel f)
+               (do_jump f)
+             }
+             #f)
+       })
+      ((== mkind 3) #f)
+      ((< px MAPW) (tap_map px py))
+      ((< px SW) (tap_panel px py))
+      (else #f))))
+
+(define sample_touch
+  (lambda ()
+    {
+      ;; 宿主模态框（退出确认框）关闭的那一拍：把在途手势作废——用户点的是宿主的
+      ;; 按钮，手指可能还按着，不能让这一下变成地图上的"点按移动"。
+      (if (App.modal_closed)
+          {
+            (set! tgest 0)
+            (set! tprev 1)
+            (set! tdrag 1)
+          }
+          #f)
+      (if (Touch.is_pressed)
+          {
+            (set! tlx (Touch.x))
+            (set! tly (Touch.y))
+            (if (== tprev 0)
+                {
+                  (set! tprev 1)
+                  (set! tgest 1)
+                  (set! tdrag 0)
+                  (set! tdx0 tlx)
+                  (set! tdy0 tly)
+                  (set! tpress_x tlx)
+                  (set! tpress_y tly)
+                }
+                #f)
+            (if (and (== tgest 1) (== mkind 0) (and (< tlx MAPW) (< tly MAPH)))
+                {
+                  (set! ddy (- tly tdy0))
+                  (set! ddx (- tlx tdx0))
+                  (if (or (> (Math.abs ddx) DRAG_PX) (> (Math.abs ddy) DRAG_PX))
+                      {
+                        (if (> (Math.abs ddx) (Math.abs ddy))
+                            (if (> ddx 0) (try_step 0 1) (try_step 0 -1))
+                            (if (> ddy 0) (try_step 1 0) (try_step -1 0)))
+                        (set! tdx0 tlx)
+                        (set! tdy0 tly)
+                        (set! tdrag 1)
+                      }
+                      #f)
+                }
+                #f)
+          }
+          {
+            (if (== tprev 1)
+                {
+                  (set! tprev 0)
+                  (if (and (== tgest 1) (== tdrag 0))
+                      (tap_act tpress_x tpress_y)
+                      #f)
+                  (set! tgest 0)
+                }
+                #f)
+          })
+    }))
+
+(define key_act
+  (lambda (k)
+    (cond
+      ((== mkind 0)
+       (cond
+         ((or (== k 1) (== k 119)) (do_dir 1))
+         ((or (== k 2) (== k 115)) (do_dir 2))
+         ((or (== k 3) (== k 97)) (do_dir 3))
+         ((or (== k 4) (== k 100)) (do_dir 4))
+         ((or (== k 76) (== k 108)) (try_forecast))
+         ((or (== k 74) (== k 106)) (try_jump))
+         (else #f)))
+      ((== mkind 1)
+       (if (or (== k 13) (== k 32)) (text_next) #f))
+      ((== mkind 2)
+       (cond
+         ((or (== k 1) (== k 119)) (menu_move -1))
+         ((or (== k 2) (== k 115)) (menu_move 1))
+         ((or (== k 13) (== k 32)) (menu_confirm))
+         (else #f)))
+      ((== mkind 4)
+       (cond
+         ((or (== k 3) (== k 97)) (jump_cursor -1))
+         ((or (== k 4) (== k 100)) (jump_cursor 1))
+         ((or (== k 1) (== k 119)) (jump_cursor (- 0 JGCOL)))
+         ((or (== k 2) (== k 115)) (jump_cursor JGCOL))
+         ((or (== k 13) (== k 32)) (do_jump m_sel))
+         (else #f)))
+      (else #f))))
+
+;; 方向 1=上 2=下 3=左 4=右
+(define do_dir
+  (lambda (d)
+    (cond
+      ((== d 1) (try_step -1 0))
+      ((== d 2) (try_step 1 0))
+      ((== d 3) (try_step 0 -1))
+      ((== d 4) (try_step 0 1))
+      (else #f))))
+
+;; 按住方向键连走：按下沿由 (Key.take_press) 立即走一步，住手 320ms 后每 110ms 再走一步
+;; （桌面上 Swing 版的 KeyListener 靠系统的按键重复，行为正好是"按住连续走"）。
+(define key_repeat
+  (lambda ()
+    {
+      (define d 0)
+      (define now (System.timestamp))
+      (if (or (Key.is_down 1) (Key.is_down 119)) (set! d 1) #f)
+      (if (or (Key.is_down 2) (Key.is_down 115)) (set! d 2) #f)
+      (if (or (Key.is_down 3) (Key.is_down 97)) (set! d 3) #f)
+      (if (or (Key.is_down 4) (Key.is_down 100)) (set! d 4) #f)
+      (if (not (== d rep_dir))
+          {
+            (set! rep_dir d)
+            (set! rep_at (+ now 320))
+          }
+          (if (and (> d 0) (>= now rep_at))
+              {
+                (set! rep_at (+ now 110))
+                (do_dir d)
+              }
+              #f))
+    }))
+
+(define drain_keys
+  (lambda ()
+    {
+      (set! kc (Key.take_press))
+      (while (not (== kc 0))
+        {
+          (key_act kc)
+          (set! kc (Key.take_press))
+        })
+    }))
+
+;; ============================================================================
+;; 新开局 / 主循环 / 启动
+;; ============================================================================
+
+;; 启动自检：27 层用到的每个图块 id 是否都有贴图（缺了就打印出来，绘制侧有兜底色块）。
+;; 用 (Gfx.image_size) 只读文件头，代价很小；也能提前暴露"素材没挂上"这类问题。
+(define check_assets
+  (lambda ()
+    {
+      (define seen (Table.make))
+      (define i 0)
+      (define id 0)
+      (define miss "")
+      (define n 0)
+      (define p "")
+      (set! i 0)
+      (while (< i (* M.N_FLOORS 121))
+        {
+          (set! id (get_item lv i))
+          (if (Table.contains seen id)
+              #f
+              {
+                (Table.set seen id 1)
+                (set! n (+ n 1))
+                (set! p (String.concat PFX0 (String.concat (String.atom_to_string id) ".png")))
+                (if (null? (Gfx.image_size p))
+                    (set! miss (String.concat miss (String.concat (String.atom_to_string id) " ")))
+                    #f)
+              })
+          (set! i (+ i 1))
+        })
+      (set! i 0)
+      (while (< i 4)
+        {
+          (if (null? (Gfx.image_size (get_item PSPR i)))
+              (set! miss (String.concat miss "p"))
+              #f)
+          (set! i (+ i 1))
+        })
+      (display "MTASSETS ids=") (display n) (display " missing=[") (display miss) (display "]") (newline)
+    }))
+
+(define newgame
+  (lambda ()
+    {
+      (define pos '())
+      (build_lv)
+      (set! floor 0)
+      (set! maxfloor 0)
+      (set! pos (get_item M.INITPOS 0))
+      (set! pcol (get_item pos 0))
+      (set! prow (get_item pos 1))
+      (set! facing 0)
+      (set! level 1)
+      (set! hp 1000)
+      (set! atk 10)
+      (set! def 10)
+      (set! money 0)
+      (set! exp 0)
+      (set! ykey 0)
+      (set! bkey 0)
+      (set! rkey 0)
+      (set! it_cross 0)
+      (set! it_forecast 0)
+      (set! it_jump 0)
+      (set! it_hammer 0)
+      (set! fairy_done 0)
+      (set! fairy_power 0)
+      (set! sword15 0)
+      (set! shield15 0)
+      (set! won 0)
+      (set! mkind 0)
+      (set! d_map 1)
+      (set! d_pan 1)
+      (set! d_str 1)
+      (set! d_mdl 1)
+      (set! toast "")
+      (set! toast_until 0)
+      (set! msg "滑动/方向键移动")
+      (set! t0 (System.timestamp))
+      (set! last_sec -1)
+      (set! anim_at (+ (System.timestamp) ANIM_MS))
+      (display "MTNEW floor=0 row=") (display prow) (display " col=") (display pcol)
+      (display " tile=") (display (tile_get prow pcol)) (newline)
+    }))
+
+(define tick
+  (lambda ()
+    {
+      (define now 0)
+      (define sec 0)
+      (EX.check)
+      (drain_keys)
+      (if (== mkind 0) (key_repeat) (set! rep_dir 0))
+      (sample_touch)
+      (set! now (System.timestamp))
+
+      ;; 图块两帧动画（只在没有模态框时切，省得对话框下面白重画）
+      (if (== mkind 0)
+          (if (>= now anim_at)
+              {
+                (set! anim_at (+ now ANIM_MS))
+                (set! frame (if (== frame 0) 1 0))
+                (set! d_map 1)
+              }
+              #f)
+          (set! anim_at (+ now ANIM_MS)))
+
+      ;; 战斗推进
+      (if (== mkind 3) (battle_step) #f)
+
+      ;; 浮条超时
+      (if (and (> toast_until 0) (>= now toast_until))
+          {
+            (set! toast "")
+            (set! toast_until 0)
+            (set! d_map 1)
+            (set! d_mdl 1)
+          }
+          #f)
+
+      ;; 计时（秒变化才重画消息条）
+      (set! sec (Math.floor (/ (- now t0) 1000)))
+      (if (not (== sec last_sec))
+          {
+            (set! last_sec sec)
+            (set! time_str (String.concat (pad2 (Math.floor (/ sec 60)))
+                            (String.concat ":" (pad2 (Math.floor (mod sec 60))))))
+            (set! d_str 1)
+          }
+          #f)
+
+      (if (or (== d_map 1) (== d_pan 1) (== d_str 1) (== d_mdl 1))
+          (render)
+          #f)
+    }))
+
+(define boot
+  (lambda ()
+    {
+      (define fi '())
+      (set! fi (Gfx.font_info 1))
+      (if (null? fi)
+          #f
+          {
+            (set! f_sw (get_item fi 0))
+            (set! f_fw (get_item fi 1))
+            (set! f_lh (get_item fi 2))
+          })
+      (Gfx.set_font 1)
+      (newgame)
+      (check_assets)
+      (EX.install_with redraw_all)
+      (redraw_all)
+      (set! _timer (System.set_interval TICK_MS tick))
+      (display "MTSTAT floor=") (display floor)
+      (display " hp=") (display hp)
+      (display " tile=") (display (tile_get prow pcol))
+      (display " sw=") (display SW)
+      (display " sh=") (display SH) (newline)
+    }))
+
+(boot)
