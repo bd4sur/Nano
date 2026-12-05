@@ -53,8 +53,12 @@
 ;;          抬到 z=0 揉一揉"。结果缓存（m_valid），结构一变就重算。
 ;;        · 渲染：yaw/pitch 旋转 → **透视投影**（scale = CAM_D/(CAM_D+CAM_PERSP·z2)，
 ;;          CAM_D=12.0、CAM_PERSP=1.5：前后相差一个键长的原子球半径比 ≈1.2:1，近大远小
-;;          可辨但不过分（6.0/3.0 的版本太强，已回退）→ 球体按深度排序（画家算法，
-;;          远先近后），球由 4 层同心圆 + 高光画成「有光照的球」，键画成圆头粗线。
+;;          可辨但不过分（6.0/3.0 的版本太强，已回退）；
+;;        · **遮挡**：球与棍一起按深度排序（深度相同时球先画）；棍是三维圆柱体，
+;;          切成 16 段逐像素做深度测试——**穿过某个球的那部分被球挡住**，露在外面的
+;;          仍可见，**远处的球不会再盖住近处的棍**（旧版"先画全部棍再按深度画球"
+;;          导致遮挡关系完全反了）。球由 4 层同心圆 + 高光画成，棍按单/双/三键
+;;          画成 1~3 条平行粗线。
 ;;        · 三种画法的球半径分别取范德华半径的 0.32 / 0.62 / 1.0 倍（填充模型不画键）。
 ;;        · **参考系**（帮助判断视角，键盘 g 开关，默认开）：赤道平面（世界 y = 0）上
 ;;          裁在半径 R 圆内的网格 + 外面套三个正交大圆（陀螺仪骨架）+ 左下角一组
@@ -345,6 +349,8 @@
 (define mk2 (lambda (a b) (cons a (cons b (new_list)))))
 ;; 三元素表（诊断行用）
 (define mk3 (lambda (a b c) (cons a (cons b (cons c (new_list))))))
+;; 四元素表（绘制项：(类型 1=球/0=棍 深度z 编号 备用)）
+(define mk4 (lambda (a b c d) (cons a (cons b (cons c (cons d (new_list)))))))
 
 ;; 四舍五入到整数（/ 与 mod 恒返回浮点，绘图坐标都要这样收口）
 (define rnd (lambda (v) (Math.floor (+ v 0.5))))
@@ -2993,19 +2999,6 @@
                               (rnd (+ 150.0 (* cb 0.35))) 1)
           #f))))
 
-;; 三维键的一段（沿屏幕法线偏移 off 像素的粗线）
-(define thick
-  (lambda (x1 y1 x2 y2 nx ny off)
-    (begin
-      (Gfx.draw_line_aa_mode
-        (clx (rnd (+ x1 (* nx off)))) (cly (rnd (+ y1 (* ny off))))
-        (clx (rnd (+ x2 (* nx off)))) (cly (rnd (+ y2 (* ny off))))
-        2.0 150 158 176 1)
-      (Gfx.draw_line_aa_mode
-        (clx (rnd (+ x1 (* nx off)))) (cly (rnd (+ y1 (* ny off))))
-        (clx (rnd (+ x2 (* nx off)))) (cly (rnd (+ y2 (* ny off))))
-        1.0 150 158 176 1))))
-
 ;; ============================================================================
 ;; 三维参考系：地面网格 + 左下角坐标轴三叉
 ;;
@@ -3165,6 +3158,134 @@
       (set! status "拖动变换视角｜左下坐标轴(x红 y绿 z蓝)｜g 开关")
       #t)))
 
+;; 一根三维棍（球棍 / 比例模型）——带正确的"球 ↔ 棍"遮挡。
+;;
+;;   原实现"先画全部棍、再按深度画球"是错的：远处的球会把**近处的棍**盖住。
+;;   现在把棍按圆柱体处理，逐像素做深度测试：
+;;     · 把棍切成 16 段，每段以该段中心的深度 zt 参与比较；
+;;     · 像素落在该段粗线内（≈1.2px 宽）且不存在更近(z2 更大)的球使它落在球盘内 → 画。
+;;   穿过球的部分被球挡住、露在外面的仍可见。
+(define draw_bond3d_seg
+  (lambda (pk off)
+    (define bn (get_item bonds3 (get_item pk 2)))
+    (define p (get_item proj (get_item bn 0)))
+    (define q (get_item proj (get_item bn 1)))
+    (define za (get_item p 2))
+    (define zb (get_item q 2))
+    (define i 0)
+    (define t0 0.0)
+    (define tm 0.0)
+    (define x1 0.0)
+    (define y1 0.0)
+    (define x2 0.0)
+    (define y2 0.0)
+    (define zt 0.0)
+    (define xlo 0)
+    (define xhi 0)
+    (define ylo 0)
+    (define yhi 0)
+    (define k 0)
+    (define dy 0)
+    (define s 0)
+    (define sc 0.0)
+    (define dx 0.0)
+    (define ey 0.0)
+    (define dd 0.0)
+    (define vis #t)
+    (define px 0.0)
+    (define py 0.0)
+    (define len 1.0)
+    (define nx 0.0)
+    (define ny 0.0)
+    (begin
+      ;; 屏幕法线（单键加粗/双键三键平行线的偏移方向）
+      (set! len (Math.sqrt (+ (* (- (get_item q 0) (get_item p 0))
+                                  (- (get_item q 0) (get_item p 0)))
+                               (* (- (get_item q 1) (get_item p 1))
+                                  (- (get_item q 1) (get_item p 1))))))
+      (if (< len 1.0) (set! len 1.0) #f)
+      (set! nx (- 0.0 (/ (- (get_item q 1) (get_item p 1)) len)))
+      (set! ny (/ (- (get_item q 0) (get_item p 0)) len))
+      (while (< i 16)
+        (begin
+          (set! t0 (/ i 16.0))
+          (set! tm (+ t0 0.03125))
+          (set! x1 (+ (get_item p 0) (* t0 (- (get_item q 0) (get_item p 0)))))
+          (set! y1 (+ (get_item p 1) (* t0 (- (get_item q 1) (get_item p 1)))))
+          (set! x2 (+ (get_item p 0) (* (+ t0 0.0625) (- (get_item q 0) (get_item p 0)))))
+          (set! y2 (+ (get_item p 1) (* (+ t0 0.0625) (- (get_item q 1) (get_item p 1)))))
+          (set! x1 (+ x1 (* nx off)))
+          (set! y1 (+ y1 (* ny off)))
+          (set! x2 (+ x2 (* nx off)))
+          (set! y2 (+ y2 (* ny off)))
+          (set! zt (+ za (* tm (- zb za))))
+          (set! xlo (Math.floor (min2 x1 x2)))
+          (set! xhi (Math.ceil (max2 x1 x2)))
+          (set! ylo (Math.floor (min2 y1 y2)))
+          (set! yhi (Math.ceil (max2 y1 y2)))
+          (set! k xlo)
+          (while (<= k xhi)
+            (begin
+              (set! dy ylo)
+              (while (<= dy yhi)
+                (begin
+                  (set! px (+ k 0.5))
+                  (set! py (+ dy 0.5))
+                  (set! dd (pt_seg_dist px py x1 y1 x2 y2))
+                  (if (<= dd 1.9)
+                      (begin
+                        (set! vis #t)
+                        (set! s 0)
+                        (while (< s (length proj))
+                          (begin
+                            (if (> (get_item (get_item proj s) 2) zt)
+                                (begin
+                                  (set! sc (get_item (get_item proj s) 3))
+                                  (if (== style 0) (set! sc (* sc 0.32)) #f)
+                                  (if (== style 1) (set! sc (* sc 0.62)) #f)
+                                  (set! dx (- px (get_item (get_item proj s) 0)))
+                                  (set! ey (- py (get_item (get_item proj s) 1)))
+                                  (if (< (+ (* dx dx) (* ey ey)) (* sc sc))
+                                      (set! vis #f)
+                                      #f))
+                                #f)
+                            (set! s (+ s 1))))
+                        (if vis
+                            (Gfx.fill_rect k dy 1 1 156 196 224)
+                            #f))
+                      #f)
+                  (set! dy (+ dy 1))))
+              (set! k (+ k 1))))
+          (set! i (+ i 1))))
+      #t)))
+
+(define draw_bond3d
+  (lambda (pk)
+    (define bn (get_item bonds3 (get_item pk 2)))
+    (define ord (get_item bn 2))
+    (begin
+      ;; 每根键画成 ~2px 粗的实体棍（三条平行细线），多键再加偏移
+      (if (== ord 2)
+          (begin
+            (draw_bond3d_seg pk -1.9)
+            (draw_bond3d_seg pk -1.3)
+            (draw_bond3d_seg pk 1.3)
+            (draw_bond3d_seg pk 1.9))
+          (if (== ord 3)
+              (begin
+                (draw_bond3d_seg pk 0.0)
+                (draw_bond3d_seg pk -0.6)
+                (draw_bond3d_seg pk 0.6)
+                (draw_bond3d_seg pk -2.6)
+                (draw_bond3d_seg pk -2.0)
+                (draw_bond3d_seg pk 2.0)
+                (draw_bond3d_seg pk 2.6))
+              (begin
+                (draw_bond3d_seg pk 0.0)
+                (draw_bond3d_seg pk -0.6)
+                (draw_bond3d_seg pk 0.6))))
+      #t)))
+
 ;; 三维视图整屏
 (define draw_3d
   (lambda ()
@@ -3223,9 +3344,16 @@
           (set! sc (/ CAM_D (+ CAM_D (* CAM_PERSP z2))))
           (push proj (cons (+ cx (* (* x1 sc) m_scale))
                        (cons (- cy (* (* y2 sc) m_scale))
-                         (cons z2 (cons (* (* (get_item a 4) sc) m_scale) (new_list))))))
+                         (cons z2 (cons (* (* (get_item a 4) sc) m_scale)
+                               (cons (get_item a 4) (new_list)))))))
           (set! i (+ i 1))))
-      ;; 键（填充模型不画；先画键，球再覆盖上去）
+      ;; 球与棍一起按深度排序绘制（填充模型不画棍）
+      (set! packs (new_list))
+      (set! i 0)
+      (while (< i n)
+        (begin
+          (push packs (mk4 1 (get_item (get_item proj i) 2) i 0.0))
+          (set! i (+ i 1))))
       (if (== style 2)
           #f
           (begin
@@ -3236,56 +3364,45 @@
                 (set! bn (get_item bonds3 i))
                 (set! p (get_item proj (get_item bn 0)))
                 (set! q (get_item proj (get_item bn 1)))
-                (set! ord (get_item bn 2))
-                (set! ex (- (get_item q 0) (get_item p 0)))
-                (set! ey (- (get_item q 1) (get_item p 1)))
-                (set! el (Math.sqrt (+ (* ex ex) (* ey ey))))
-                (if (< el 1.0)
-                    (set! el 1.0)
-                    #f)
-                (set! nux (- 0.0 (/ ey el)))
-                (set! nuy (/ ex el))
-                (if (== ord 2)
-                    (begin
-                      (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy -2.0)
-                      (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy 2.0))
-                    (if (== ord 3)
-                        (begin
-                          (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy 0.0)
-                          (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy -3.0)
-                          (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy 3.0))
-                        (thick (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1) nux nuy 0.0)))
+                (push packs
+                      (mk4 0 (* 0.5 (+ (get_item p 2) (get_item q 2))) i 0.0))
                 (set! i (+ i 1))))))
-      ;; 深度排序（插入排序，远先近后：z2 大者先画）
-      (set! packs (new_list))
-      (set! i 0)
-      (while (< i n)
-        (begin
-          (push packs (mk2 (get_item (get_item proj i) 2) i))
-          (set! i (+ i 1))))
+      ;; 插入排序：先按深度（远的先画），深度相同时**球先画**（球棍模型惯例：
+      ;; 棍在球的后面、被球盖住，而不是把每个球沿键切开）
+      (set! n (length packs))
       (set! i 1)
       (while (< i n)
         (begin
           (set! pk (get_item packs i))
           (set! j (- i 1))
           (while (and (>= j 0)
-                      (< (get_item (get_item packs j) 0) (get_item pk 0)))
+                      (or (< (get_item (get_item packs j) 1) (get_item pk 1))
+                          (and (== (get_item (get_item packs j) 1) (get_item pk 1))
+                               (< (get_item (get_item packs j) 0) (get_item pk 0)))))
             (begin
               (set_item! packs (+ j 1) (get_item packs j))
               (set! j (- j 1))))
           (set_item! packs (+ j 1) pk)
           (set! i (+ i 1))))
-      ;; 画球
+      ;; 逐项绘制：球 = 4 层同心圆 + 高光；棍 = 按端点视角缩放的分段粗线。
+      ;; 棍是"圆柱体"，有实际半径：在屏幕上逐像素判定是否落在某个**更近**球内，
+      ;; 落在球内就不画 —— 于是远处的球不会盖住近处的棍，近处的球会挡住穿过的棍。
       (set! i 0)
       (while (< i n)
         (begin
-          (set! j (get_item (get_item packs i) 1))
-          (set! p (get_item proj j))
-          (set! b (get_item m_nodes j))
-          (set! sc (get_item p 3))
-          (if (== style 0) (set! sc (* sc 0.32)) #f)
-          (if (== style 1) (set! sc (* sc 0.62)) #f)
-          (draw_sphere (get_item p 0) (get_item p 1) sc (get_item b 0))
+          (set! pk (get_item packs i))
+          (if (== (get_item pk 0) 1)
+              (begin
+                (set! j (get_item pk 2))
+                (set! p (get_item proj j))
+                (set! b (get_item m_nodes j))
+                (set! sc (get_item p 3))
+                (if (== style 0) (set! sc (* sc 0.32)) #f)
+                (if (== style 1) (set! sc (* sc 0.62)) #f)
+                (draw_sphere (get_item p 0) (get_item p 1) sc (get_item b 0)))
+              (begin
+                (set! j (get_item pk 2))
+                (draw_bond3d (get_item packs i))))
           (set! i (+ i 1))))
       (draw_top)
       (draw_bottom)
