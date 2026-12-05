@@ -42,6 +42,8 @@
 ;;   · 点相邻格子：走一步；点面板按钮：预测 / 跳跃 / 帮助
 ;;   · 空格 / 回车 / 点画面：推进对话、确认菜单（↑↓ 或点行选择）
 ;;   · J 跳跃（需风之罗盘）、L 预测（需圣光徽）
+;;   · 面板「保存」把当前进度写成 data/mtower/save-YYYYMMDD-HHMM.mt；启动时若发现存档，
+;;     先弹「继续游戏（选择存档）/ 新游戏」——继续则用 app/lib/filepicker.scm 挑存档载入
 ;;
 ;; 与上游的差异（都是有意的取舍，规则不变）：
 ;;   · 战斗不弹独立窗口、不逐回合等待玩家：胜负与损失对**必胜**局面是确定的
@@ -65,10 +67,14 @@
 (native Touch)
 (native Key)
 (native Table)
-(native App)   ; 只为 (App.modal_closed)：宿主模态框关掉时丢弃在途手势
+(native App)   ; (App.modal_closed) 丢弃在途手势
+(native Time)  ; 存档文件名用 UTC 日数/日内秒（32 位宿主上 System.timestamp 会截断）
+(native Fs)    ; 存档读写（Fs.read/write/list/mkdir）
 
 (import M "app/lib/mtower_maps.scm")
 (import EX "app/lib/exit.scm")
+(import FSX "app/lib/fsx.scm")          ; join / ext_of（与文件管理器/选择器同一套路径规则）
+(import FP "app/lib/filepicker.scm")    ; 载入存档用的文件选择器（状态机 + 每拍 step）
 
 ;; ============================================================================
 ;; 布局与常量
@@ -87,6 +93,9 @@
 (define STRIPH 20)
 
 (define TICK_MS 33)       ; 主节拍（约 30fps）
+(define FAST_TICK_MS 16)  ; 文件选择器活动期间（组件要求 ~60Hz，拖动才跟手）
+(define SAVE_DIR "data/mtower")   ; 存档目录（相对业务资源根；Fs.write 会自动建父目录）
+(define SAVE_EXT "mt")            ; 存档扩展名（选择器的过滤串）
 (define ANIM_MS 500)      ; 图块两帧交替节奏（原版 Swing Timer = 500ms）
 (define DRAG_PX 14)       ; 滑动多少像素算走一格
 (define MSG_MS 2600)      ; 长消息浮条停留时间
@@ -171,7 +180,7 @@
 (define TXT_PRINCESS
   "勇士，你终于来了！\n谢谢你救我出去。")
 (define TXT_HELP
-  "移动：方向键 / WASD / 滑动屏幕\n点相邻格子：走一步\nJ：楼层跳跃（需风之罗盘）\nL：怪物预测（需圣光徽）\n右上角：退出\n\n黄/蓝/红门要对应钥匙，红宝石加攻击、蓝宝石加防御，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
+  "移动：方向键 / WASD / 滑动屏幕，点相邻或同行/列格子走一步\nJ 跳跃 · L 预测（需罗盘/圣光徽）\n面板「保存」存进度 · 右上角退出\n\n门要对应钥匙；红宝石加攻、蓝宝石加防，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
 
 ;; ============================================================================
 ;; 全局状态
@@ -283,6 +292,25 @@
 (define split_out '())
 
 (define _timer 0)
+(define cur_tick TICK_MS)   ; 当前定时器周期（set_tick 的幂等判据）
+
+;; 换定时器周期（幂等：值没变就不动）。文件选择器要 60Hz 才跟手，其余时间用 33ms；
+;; 上游运行时**同一进程只触发一个定时器回调**，所以这里换的是同一枚定时器。
+(define set_tick
+  (lambda (ms)
+    (if (== ms cur_tick)
+        #f
+        {
+          (System.clear_interval _timer)
+          (set! _timer (System.set_interval ms tick))
+          (set! cur_tick ms)
+        })))
+
+;; 存档 / 载入
+(define fp_on 0)            ; 1 = 文件选择器正占用屏幕与输入
+(define tk_i 0)             ; 存档文本的 token 游标
+(define tk_n 0)
+(define tk_toks '())
 
 ;; ============================================================================
 ;; 小工具
@@ -1030,6 +1058,10 @@
        (if (== m_sel 1)
            (close_modal)
            (newgame)))
+      ((== m_act 4)
+       (if (== m_sel 0)
+           (start_load_picker)
+           { (close_modal) (say "新游戏：祝你好运") }))
       (else (close_modal)))))
 
 ;; ---- 商店 ----
@@ -1219,6 +1251,389 @@
     }))
 
 ;; ============================================================================
+;; 存档：保存进度 / 启动时询问 / 用文件选择器载入
+;; ============================================================================
+;;
+;; 文件格式（纯文本，全部空白分隔，便于用 (String.parseNumber) 逐个读回）：
+;;     MT2 <楼层 行 列 等级 生命 攻击 防御 金币 经验 黄蓝红钥匙
+;;         十字架 圣光徽 罗盘 神榔 仙子已完成 仙子已加护 圣光剑 星光盾 通关
+;;         到过的最高层 已过秒数 变更条数>
+;;     <格子下标> <新图块 id>        × 变更条数
+;;
+;; 为什么只存"与原始关卡不同的格子"：开门、拾取、击杀在图块层面都表现为"某格从 X
+;; 变成 0"，一局下来通常只有几十到几百处差异，存档因此只有几百字节到几 KB，
+;; 不必把 27×121 个数字整体倾倒（那要多造十几 KB 短字符串，也更容易写错）。
+;;
+;; 文件名 save-YYYYMMDD-HHMM.mt：同一分钟内连续保存会覆盖同一份（不制造垃圾），
+;; 跨分钟自然形成多个快照，选择器里按名字升序排列即时间顺序。
+;; UTC 时间戳用 (Time.utc_days)/(Time.utc_sod)：32 位宿主（wasm32）上
+;; (System.timestamp) 的毫秒会被截断成 mod 2^27，还原不出日期（同 filemgr.scm）。
+
+;; 原始关卡的某一格（直接读 M.MAPS，不额外复制一份 27×121 的表）
+(define base_tile
+  (lambda (i)
+    {
+      (define f (Math.floor (/ i 121)))
+      (get_item (get_item M.MAPS f) (- i (* 121 f)))
+    }))
+
+;; 拼 "数值 + 空格"
+(define scat
+  (lambda (s v)
+    (String.concat (String.concat s (String.atom_to_string (Math.floor v))) " ")))
+
+;; UTC 时间戳 YYYYMMDD-HHMM（Howard Hinnant 的 days→y/m/d 整数算法）
+(define stamp_now
+  (lambda ()
+    {
+      (define z 0)
+      (define era 0)
+      (define doe 0)
+      (define t1 0)
+      (define t2 0)
+      (define yoe 0)
+      (define y 0)
+      (define doy 0)
+      (define mp 0)
+      (define dd 0)
+      (define mo 0)
+      (define sod 0)
+      (define hh 0)
+      (define mi 0)
+      (set! z (+ (Time.utc_days) 719468))
+      (set! era (Math.floor (/ z 146097)))
+      (set! doe (- z (* era 146097)))
+      (set! t1 (- doe (Math.floor (/ doe 1460))))
+      (set! t2 (+ t1 (Math.floor (/ doe 36524))))
+      (set! t1 (- t2 (Math.floor (/ doe 146096))))
+      (set! yoe (Math.floor (/ t1 365)))
+      (set! y (+ yoe (* era 400)))
+      (set! t1 (+ (* 365 yoe) (Math.floor (/ yoe 4))))
+      (set! t2 (- t1 (Math.floor (/ yoe 100))))
+      (set! doy (- doe t2))
+      (set! mp (Math.floor (/ (+ (* 5 doy) 2) 153)))
+      (set! dd (+ (- doy (Math.floor (/ (+ (* 153 mp) 2) 5))) 1))
+      (set! mo (if (< mp 10) (+ mp 3) (- mp 9)))
+      (if (<= mo 2) (set! y (+ y 1)) #f)
+      (set! sod (Time.utc_sod))
+      (set! hh (Math.floor (/ sod 3600)))
+      (set! mi (Math.floor (/ (mod sod 3600) 60)))
+      (String.concat (String.atom_to_string y)
+        (String.concat (pad2 mo)
+          (String.concat (pad2 dd)
+            (String.concat "-" (String.concat (pad2 hh) (pad2 mi))))))
+    }))
+
+;; 按空白切词（空格/制表/换行/回车）
+(define split_ws
+  (lambda (s)
+    {
+      (define i 0)
+      (define n (String.length s))
+      (define cur "")
+      (define out (newl))
+      (define cp 0)
+      (while (< i n)
+        {
+          (set! cp (String.charCodeAt i s))
+          (if (or (or (== cp 32) (== cp 10)) (or (== cp 13) (== cp 9)))
+              {
+                (if (> (String.length cur) 0) (push out cur) #f)
+                (set! cur "")
+              }
+              (set! cur (String.concat cur (String.charAt s i))))
+          (set! i (+ i 1))
+        })
+      (if (> (String.length cur) 0) (push out cur) #f)
+      out
+    }))
+
+;; 读一个数字 token（越界/解析失败 → 0），游标后移
+(define rnum
+  (lambda ()
+    {
+      (define v 0)
+      (if (>= tk_i tk_n)
+          #f
+          {
+            (set! v (String.parseNumber (get_item tk_toks tk_i)))
+            (if (undefined? v) (set! v 0) #f)
+          })
+      (set! tk_i (+ tk_i 1))
+      (Math.floor v)
+    }))
+
+;; 写存档（返回 (Fs.write) 的布尔）
+(define save_write
+  (lambda (path)
+    {
+      (define s "")
+      (define i 0)
+      (define n 0)
+      (define v 0)
+      (set! s "MT2 ")
+      (set! s (scat s floor))
+      (set! s (scat s prow))
+      (set! s (scat s pcol))
+      (set! s (scat s level))
+      (set! s (scat s hp))
+      (set! s (scat s atk))
+      (set! s (scat s def))
+      (set! s (scat s money))
+      (set! s (scat s exp))
+      (set! s (scat s ykey))
+      (set! s (scat s bkey))
+      (set! s (scat s rkey))
+      (set! s (scat s it_cross))
+      (set! s (scat s it_forecast))
+      (set! s (scat s it_jump))
+      (set! s (scat s it_hammer))
+      (set! s (scat s fairy_done))
+      (set! s (scat s fairy_power))
+      (set! s (scat s sword15))
+      (set! s (scat s shield15))
+      (set! s (scat s won))
+      (set! s (scat s maxfloor))
+      (set! s (scat s (Math.floor (/ (- (System.timestamp) t0) 1000))))
+      ;; 先数变更条数，再逐条写（头行要带这个数，载入时才知道后面有几对）
+      (set! i 0)
+      (set! n 0)
+      (while (< i (* M.N_FLOORS 121))
+        {
+          (if (not (== (get_item lv i) (base_tile i))) (set! n (+ n 1)) #f)
+          (set! i (+ i 1))
+        })
+      (set! s (String.concat (scat s n) "\n"))
+      (set! i 0)
+      (while (< i (* M.N_FLOORS 121))
+        {
+          (set! v (get_item lv i))
+          (if (not (== v (base_tile i)))
+              {
+                (set! s (scat s i))
+                (set! s (String.concat s (String.concat (String.atom_to_string v) "\n")))
+              }
+              #f)
+          (set! i (+ i 1))
+        })
+      (Fs.write path s)
+    }))
+
+;; 「保存」按钮：写一份带时间戳的存档
+(define do_save
+  (lambda ()
+    {
+      (define path "")
+      (Fs.mkdir SAVE_DIR)
+      (set! path (FSX.join SAVE_DIR
+                   (String.concat "save-" (String.concat (stamp_now) ".mt"))))
+      (if (save_write path)
+          {
+            (display "MTSAVE path=") (display path) (newline)
+            (say (String.concat "已保存 " path))
+          }
+          {
+            (display "MTSAVE fail") (newline)
+            (say "保存失败（写入被拒绝）")
+          })
+    }))
+
+;; 存档目录里是否已经有 .mt 存档（目录不存在/打不开 → #f）
+(define saves_any
+  (lambda ()
+    {
+      (define ls '())
+      (define i 0)
+      (define k 0)
+      (set! ls (Fs.list SAVE_DIR))
+      (if (list? ls)
+          {
+            (set! i 0)
+            (while (< i (length ls))
+              {
+                ;; FSX.ext_of 返回**带点**的扩展名（".mt"）；SAVE_EXT 是不带点的过滤串
+                (if (String.equals (FSX.ext_of (get_item ls i)) ".mt") (set! k 1) #f)
+                (set! i (+ i 1))
+              })
+          }
+          #f)
+      k
+    }))
+
+;; 载入选中的存档；损坏/版本不符时保留当前（新）局面并提示
+(define save_load
+  (lambda (path)
+    {
+      (define txt (Fs.read path))
+      (define toks '())
+      (define nf 0)
+      (define nr 0)
+      (define nc 0)
+      (define lv2 0)
+      (define hp2 0)
+      (define atk2 0)
+      (define def2 0)
+      (define mo2 0)
+      (define ex2 0)
+      (define yk2 0)
+      (define bk2 0)
+      (define rk2 0)
+      (define c1 0)
+      (define c2 0)
+      (define c3 0)
+      (define c4 0)
+      (define f1 0)
+      (define f2 0)
+      (define f3 0)
+      (define f4 0)
+      (define wn2 0)
+      (define mf2 0)
+      (define el2 0)
+      (define nch 0)
+      (define ok 0)
+      (define i 0)
+      (if (null? txt)
+          (say "读不到存档文件")
+          {
+            (set! toks (split_ws txt))
+            (set! tk_toks toks)
+            (set! tk_n (length toks))
+            (set! tk_i 1)
+            (if (and (> tk_n 25) (String.equals (get_item toks 0) "MT2"))
+                {
+                  (set! nf (rnum))
+                  (set! nr (rnum))
+                  (set! nc (rnum))
+                  (set! lv2 (rnum))
+                  (set! hp2 (rnum))
+                  (set! atk2 (rnum))
+                  (set! def2 (rnum))
+                  (set! mo2 (rnum))
+                  (set! ex2 (rnum))
+                  (set! yk2 (rnum))
+                  (set! bk2 (rnum))
+                  (set! rk2 (rnum))
+                  (set! c1 (rnum))
+                  (set! c2 (rnum))
+                  (set! c3 (rnum))
+                  (set! c4 (rnum))
+                  (set! f1 (rnum))
+                  (set! f2 (rnum))
+                  (set! f3 (rnum))
+                  (set! f4 (rnum))
+                  (set! wn2 (rnum))
+                  (set! mf2 (rnum))
+                  (set! el2 (rnum))
+                  (set! nch (rnum))
+                  (set! ok 1)
+                }
+                #f)
+            ;; 基本自洽性检查：越界就当成损坏（宁可让玩家继续新局，也不要把坏数据写进状态）
+            (if (== ok 1)
+                (if (or (or (< nf 0) (>= nf M.N_FLOORS))
+                        (or (or (< nr 0) (>= nr 11)) (or (< nc 0) (>= nc 11))))
+                    (set! ok 0)
+                    #f)
+                #f)
+            (if (and (== ok 1) (<= hp2 0)) (set! ok 0) #f)
+            (if (== ok 0)
+                {
+                  (display "MTLOAD bad ") (display path) (newline)
+                  (say "存档损坏或版本不符，继续新游戏")
+                }
+                {
+                  (set! floor nf)
+                  (set! prow nr)
+                  (set! pcol nc)
+                  (set! level (if (< lv2 1) 1 lv2))
+                  (set! hp hp2)
+                  (set! atk atk2)
+                  (set! def def2)
+                  (set! money mo2)
+                  (set! exp ex2)
+                  (set! ykey yk2)
+                  (set! bkey bk2)
+                  (set! rkey rk2)
+                  (set! it_cross c1)
+                  (set! it_forecast c2)
+                  (set! it_jump c3)
+                  (set! it_hammer c4)
+                  (set! fairy_done f1)
+                  (set! fairy_power f2)
+                  (set! sword15 f3)
+                  (set! shield15 f4)
+                  (set! won wn2)
+                  (set! maxfloor (if (> mf2 nf) mf2 nf))
+                  ;; 关卡差异
+                  (set! i 0)
+                  (while (< i nch)
+                    {
+                      (set! c1 (rnum))
+                      (set! c2 (rnum))
+                      (if (and (>= c1 0) (< c1 (* M.N_FLOORS 121)))
+                          (set_item! lv c1 c2)
+                          #f)
+                      (set! i (+ i 1))
+                    })
+                  (set! mkind 0)
+                  (set! frame 0)
+                  (set! toast "")
+                  (set! toast_until 0)
+                  (set! t0 (- (System.timestamp) (* el2 1000)))
+                  (set! last_sec -1)
+                  (set! anim_at (+ (System.timestamp) ANIM_MS))
+                  (set! d_map 1)
+                  (set! d_pan 1)
+                  (set! d_str 1)
+                  (set! d_mdl 1)
+                  (display "MTLOAD ok path=") (display path)
+                  (display " floor=") (display floor)
+                  (display " hp=") (display hp) (newline)
+                  (say (String.concat "已载入存档：第" (String.concat (String.atom_to_string floor) "层")))
+                })
+          })
+    }))
+
+;; 打开文件选择器挑存档（选择器自己画整屏、自己处理输入，期间节拍提到 60Hz）
+(define start_load_picker
+  (lambda ()
+    {
+      (set! mkind 0)
+      (set! d_mdl 0)
+      (set! fp_on 1)
+      (FP.start_at "选择存档" SAVE_EXT SAVE_DIR)   ; 直接从存档目录开始浏览
+      (set_tick FAST_TICK_MS)
+      (display "MTLOAD picker") (newline)
+    }))
+
+;; 选择器每拍：0 进行中 / 1 已选中 / 2 已取消
+(define fp_tick
+  (lambda ()
+    {
+      (define r (FP.step))
+      (define path "")
+      (if (== r 1)
+          {
+            (set! path (FP.result))
+            (FP.reset)
+            (set! fp_on 0)
+            (set_tick TICK_MS)
+            (save_load path)
+            (redraw_all)
+          }
+          (if (== r 2)
+              {
+                (FP.reset)
+                (set! fp_on 0)
+                (set_tick TICK_MS)
+                ;; 取消（右上角「取消」或硬 A/ESC）：回到"发现存档"的询问
+                (redraw_all)
+                (open_menu "发现存档" '("继续游戏（选择存档）" "新游戏") '(0 1) 4)
+              }
+              #f))
+      #t }))
+
+;; ============================================================================
 ;; 绘制
 ;; ============================================================================
 
@@ -1327,7 +1742,8 @@
 
       (draw_btn (+ PANX 2) 190 46 16 "预测" it_forecast)
       (draw_btn (+ PANX 52) 190 46 16 "跳跃" it_jump)
-      (draw_btn (+ PANX 2) 210 96 16 "帮助" 1)
+      (draw_btn (+ PANX 2) 210 46 16 "帮助" 1)
+      (draw_btn (+ PANX 52) 210 46 16 "保存" 1)
     }))
 
 ;; 底部消息条（左：消息；右：计时）
@@ -1532,7 +1948,8 @@
     (cond
       ((in_rect px py (+ PANX 2) 190 46 16) (try_forecast))
       ((in_rect px py (+ PANX 52) 190 46 16) (try_jump))
-      ((in_rect px py (+ PANX 2) 210 96 16) (open_text "操作说明" TXT_HELP))
+      ((in_rect px py (+ PANX 2) 210 46 16) (open_text "操作说明" TXT_HELP))
+      ((in_rect px py (+ PANX 52) 210 46 16) (do_save))
       (else #f))))
 
 (define tap_act
@@ -1782,7 +2199,8 @@
       (display " tile=") (display (tile_get prow pcol)) (newline)
     }))
 
-(define tick
+;; 常规一拍：输入 → 逻辑 → 绘制
+(define game_tick
   (lambda ()
     {
       (define now 0)
@@ -1833,6 +2251,14 @@
           #f)
     }))
 
+;; 每拍入口：文件选择器活动期间把屏幕与输入整个让给它（组件自己画、自己处理输入，
+;; 并且会消费 (App.back_requested)，所以那时**不能**再调 (EX.check)）。
+(define tick
+  (lambda ()
+    (if (== fp_on 1)
+        (fp_tick)
+        (game_tick))))
+
 (define boot
   (lambda ()
     {
@@ -1851,6 +2277,15 @@
       (EX.install_with redraw_all)
       (redraw_all)
       (set! _timer (System.set_interval TICK_MS tick))
+      ;; 启动时先看有没有存档：有就问"继续游戏 / 新游戏"（继续 → 文件选择器挑存档）
+      (if (== (saves_any) 1)
+          {
+            (display "MTBOOT saves=yes") (newline)
+            (open_menu "发现存档" '("继续游戏（选择存档）" "新游戏") '(0 1) 4)
+          }
+          {
+            (display "MTBOOT saves=no") (newline)
+          })
       (display "MTSTAT floor=") (display floor)
       (display " hp=") (display hp)
       (display " tile=") (display (tile_get prow pcol))
