@@ -43,7 +43,12 @@
 ;;          ③ BFS 逐个放置：新键方向 = 与已放置邻键成理想键角的**锥面求交**
 ;;             （3 个邻键时唯一解 = −(三向量之和)，即正四面体的第 4 个顶点）；
 ;;          ④ 能量最小化（键长/键角/非键排斥三条平方项 + 解析梯度下降），
-;;             负责环闭合与全局张力分配。
+;;             负责环闭合与全局张力分配；
+;;          ⑤ **共轭环（大 π 键）是第一性约束**：环内重键够多且环上都是 π 可共轭元素
+;;             → 整环**硬投影共面**（每次优化迭代做一次平面化），环原子理想键角取正多边形
+;;             内角（六元环 120°），环外 sp2 中心另加 improper 平面项——因此苯、吡啶、
+;;             吡咯、呋喃、噻吩、尿嘧啶这类环一定共面，苯酚/苯胺的取代基也落在环平面内；
+;;             饱和环（环己烷/环己烯/二氧六环）不在此列，仍按四面体角自然褶皱。
 ;;          于是甲烷是正四面体、苯环是平面六边形、炔烃是直线——而不是"把二维坐标
 ;;          抬到 z=0 揉一揉"。结果缓存（m_valid），结构一变就重算。
 ;;        · 渲染：yaw/pitch 旋转 → 透视投影（cam/(cam+z)）→ 球体按深度排序（画家算法，
@@ -282,6 +287,17 @@
 (define E_CL 6)
 (define E_BR 7)
 (define E_F 8)
+(define E_B 12)
+(define E_AL 16)
+(define E_SI 17)
+(define E_GA 31)
+(define E_AS 33)
+(define E_SE 34)
+(define E_IN 48)
+(define E_SB 50)
+(define E_TE 51)
+(define E_I 52)
+(define E_TL 66)
 
 ;; 常用基团：标签 / 原子（元素符号 + 相对锚点偏移）/ 内部键 (i j 键级)。
 ;; 锚点固定是第 0 个原子（接枝时它与母体成键）。
@@ -320,6 +336,8 @@
 
 ;; 两元素表（键记录 / 坐标对）
 (define mk2 (lambda (a b) (cons a (cons b (new_list)))))
+;; 三元素表（诊断行用）
+(define mk3 (lambda (a b c) (cons a (cons b (cons c (new_list))))))
 
 ;; 四舍五入到整数（/ 与 mod 恒返回浮点，绘图坐标都要这样收口）
 (define rnd (lambda (v) (Math.floor (+ v 0.5))))
@@ -424,7 +442,7 @@
 (define flat2 (new_list))     ; 每个原子的二维坐标（放置时的方位角偏好）
 (define gplaced (new_list))   ; 放置过程中的"已定位"标记
 (define ringl (new_list))     ; 每个原子所在最小环的大小（99 = 无环）
-(define arom (new_list))      ; 每个原子是否"芳香环上"（环内一单一双 + 六元环）
+(define arom (new_list))      ; 每个原子是否在共轭环上（环内键按 1.5 级均一化）
 (define m_nodes (new_list))   ; 模型节点：每项 (元素下标 x y z 范德华半径因子)
 (define proj (new_list))      ; 本帧投影结果：每项 (px py z 半径)
 (define packs (new_list))     ; 深度排序用：每项 (z 节点下标)
@@ -1318,8 +1336,15 @@
 ;;      排斥"把环的闭合键拉开到位，再加键角项一起收敛。初始构型已是化学正确的，
 ;;      这一步只做微调（并负责把环闭合、把张力摊到整圈）。
 ;;   ⑤ 多个互不相连的碎片：各自独立放置，最后按包围半径并排摆开，避免叠在一起。
+;;   ⑥ **共轭环（大 π 键）作为硬约束**（见下方 build_rings / planarize）：
+;;      环内重键足够多、且环上全是 π 可共轭元素（C/N/O/S/Se/Te/P/As/Sb/B/Si）的环，
+;;      判定为共轭环——环上原子理想键角取正多边形内角、每次优化迭代把整环投影回最佳
+;;      平面（Newell 法向），环外 sp2 中心加 improper 平面项。这是"苯环被取代基拧弯"
+;;      这类问题的正解：共面不是局部键角的副产品，而是显式约束。
 ;;
 ;;   已知限制：不识别手性中心与顺反异构（同一张图给出确定性的一种构型）；
+;;   没有显式的二面角（torsion）项，极拥挤的取代基体系（如相邻碳上各挂一个乙基）
+;;   仍会保留少量键角/键长应变（实测 22 原子极端用例 ang≈13°、len≈13°）；
 ;;   键级按用户所画，不自动判定共轭/共振（画成单键就是单键几何）。
 ;; ============================================================================
 
@@ -1540,6 +1565,12 @@
           (set! th (cond ((<= m 1) 1.9106)                               ; 端基
                          ((and (== m 2) (== nd 2)) 3.14159265358979)     ; O=C=O / 丙二烯中心：180°
                          ((>= mo 3) 3.14159265358979)                    ; sp：180°
+                         ;; 共轭环上的原子：理想键角 = 正多边形内角 180°−360°/n
+                         ;; （六元环 120°、五元环 108°）。三个角加起来正好 360°，
+                         ;; 取代基因此必然落在环平面内（苯酚的 C–O 在面内）。
+                         ((> (get_item pring i) 0)
+                          (- 3.14159265358979
+                             (/ 6.283185307179586 (get_item pring i))))
                          ((>= mo 2) 2.09439510239320)                    ; sp2：120°
                          ((== m 2) (DEG (e_ang2 ei)))                    ; 两配位单键（醚氧/硫醚/胺…）
                          ((== m 3) (DEG (e_ang3 ei)))                    ; 三配位单键（B/Al 120°、N/P…）
@@ -1598,44 +1629,375 @@
           (set! i (+ i 1))))
       #t)))
 
-;; ---- 芳香环判定：六元环上"一单一双"的原子（Kekulé 结构）-------------------
-;;   真实的苯环六个键等长（1.39~1.40Å，介于单双之间），而按 Kekulé 画法单双交替会
-;;   得到 1.32/1.52 的梅花形。这里把这类环上的键按 1.5 级处理（×0.935），苯环就是
-;;   正六边形；环己烷（全单键，环内键级和 = 2）不受影响。
-(define build_arom
-  (lambda ()
-    (define n (length atoms))
-    (define i 0)
+;; ---- 共轭环（"大 π 键"）识别与平面约束 --------------------------------
+;;
+;;   为什么必须单独做（本 App 的第二处化学修正）：
+;;     · 只按局部键角给约束时，"六元环共面"只是各角都等于 120° 的**间接**结果——优化器
+;;       在取代基的非键排斥干扰下很容易停在轻微褶皱的构型上（实测苯酚环原子偏离平面
+;;       达 0.10 键长、取代基 O 偏离环面 0.64 键长，几乎垂直于环面）；
+;;     · 真正的化学图像是**共轭体系（大 π 键）要求环骨架共面**：这是第一性约束，不是
+;;       局部键角的副产品。
+;;   做法：
+;;     ① 枚举环（每条键 + 绕开该键的最短路），环内双键数满足 2·db ≥ n−1 的视为
+;;        共轭/芳香环（苯、吡啶、吡咯、呋喃、噻吩…；环己烷 db=0、环己烯 db=1 不入选，
+;;        它们该是椅式/半椅式）；
+;;     ② 环上原子的理想键角改成**正多边形内角** 180°−360°/n（六元环 120°、五元环 108°），
+;;        取代基方向的三个角因此和为 360° → 取代基必然落在环平面内（苯酚的 C–O 在面内）；
+;;     ③ 每次优化迭代后把这些环**硬投影**到自身最佳平面上（Newell 法向 + 质心），
+;;        共面是约束而不是罚项，褶皱自由度被直接消掉；
+;;     ④ 环外的 sp2 中心（羰基、酰胺等）另加" improper "平面项（见 opt_step），
+;;        保证它们与所连三个原子共面。
+
+;; 每个原子所在"共轭环"的大小（0 = 不在共轭环上）
+(define pring (new_list))
+;; 枚举出的共轭环：每项是按环序排列的原子下标表
+(define rings (new_list))
+
+;; 按下标取键级（0 = 没有键）
+(define bond_ord_idx
+  (lambda (a b)
+    (define nb (get_item nbrs a))
+    (define m (length nb))
     (define k 0)
-    (define m 0)
-    (define j 0)
-    (define o 0)
-    (define sum 0)
-    (define inr 0)
-    (define rs 0)
-    (define nb #f)
+    (define r 0)
     (begin
-      (set! arom (new_list))
-      (while (< i n)
+      (while (< k m)
         (begin
-          (set! rs (get_item ringl i))
-          (set! nb (get_item nbrs i))
+          (if (== (get_item (get_item nb k) 0) b)
+              (begin (set! r (get_item (get_item nb k) 1)) break)
+              #f)
+          (set! k (+ k 1))))
+      r)))
+
+;; from → to 的最短路径（禁止直接走禁边 ban1-ban2）；返回路径原子表（to…from），
+;; 找不到返回空表
+(define bfs_path
+  (lambda (from to ban1 ban2)
+    (define n (length atoms))
+    (define dist (new_list))
+    (define par (new_list))
+    (define q (new_list))
+    (define i 0)
+    (define cur 0)
+    (define p 0)
+    (define nb #f)
+    (define m 0)
+    (define k 0)
+    (define j 0)
+    (define blocked #f)
+    (define path (new_list))
+    (begin
+      (while (< i n)
+        (begin (push dist -1) (push par -1) (set! i (+ i 1))))
+      (set_item! dist from 0)
+      (push q from)
+      (set! cur 0)
+      (while (< cur (length q))
+        (begin
+          (set! p (get_item q cur))
+          (set! nb (get_item nbrs p))
           (set! m (length nb))
-          (set! sum 0)
-          (set! inr 0)
           (set! k 0)
           (while (< k m)
             (begin
               (set! j (get_item (get_item nb k) 0))
-              (set! o (get_item (get_item nb k) 1))
-              (if (and (== rs 6) (== (get_item ringl j) 6))
+              (set! blocked (or (and (== p ban1) (== j ban2))
+                                (and (== p ban2) (== j ban1))))
+              (if (and (not blocked) (== (get_item dist j) -1))
                   (begin
-                    (set! inr (+ inr 1))
-                    (set! sum (+ sum o)))
+                    (set_item! dist j (+ (get_item dist p) 1))
+                    (set_item! par j p)
+                    (push q j))
                   #f)
               (set! k (+ k 1))))
-          (push arom (if (and (== inr 2) (== sum 3)) 1 0))
+          (set! cur (+ cur 1))))
+      (if (>= (get_item dist to) 0)
+          (begin
+            (set! p to)
+            (while (>= p 0)
+              (begin (push path p) (set! p (get_item par p)))))
+          #f)
+      path)))
+
+;; 能参与大 π 键的元素（环上出现它们才可能共轭）
+(define pi_cap
+  (lambda (ei)
+    (cond ((== ei E_C) #t)
+          ((== ei E_N) #t)
+          ((== ei E_O) #t)
+          ((== ei E_S) #t)
+          ((== ei E_SE) #t)
+          ((== ei E_TE) #t)
+          ((== ei E_P) #t)
+          ((== ei E_AS) #t)
+          ((== ei E_SB) #t)
+          ((== ei E_B) #t)
+          ((== ei E_SI) #t)
+          (else #f))))
+
+;; 给大 π 键供孤对电子的杂原子（吡咯型氮、呋喃氧、噻吩硫…）
+(define donor_het
+  (lambda (ei)
+    (cond ((== ei E_N) #t)
+          ((== ei E_O) #t)
+          ((== ei E_S) #t)
+          ((== ei E_SE) #t)
+          ((== ei E_TE) #t)
+          ((== ei E_P) #t)
+          ((== ei E_AS) #t)
+          ((== ei E_SB) #t)
+          ((== ei E_B) #t)
+          (else #f))))
+
+;; 枚举共轭（大 π 键）环；标记 pring（环上原子 → 环大小）与 arom（键长均一化）
+;;
+;;   判定：4..7 元环 + 环内至少一根重键 + **环上每个原子都是 sp2 可共轭者**。
+;;   于是苯、吡啶、吡咯、呋喃、噻吩、咪唑、尿嘧啶…都算共轭环（强行共面）；
+;;   环己烷（环上无重键）、环己烯/环己二烯/环戊二烯（有 sp3 碳）、1,4-二氧六环
+;;   （有 sp3 碳）都不算 —— 它们本来就该是椅式/信封式。
+(define build_rings
+  (lambda ()
+    (define n (length atoms))
+    (define i 0)
+    (define k 0)
+    (define a 0)
+    (define b 0)
+    (define bn #f)
+    (define path (new_list))
+    (define sz 0)
+    (define db 0)
+    (define idx 0)
+    (define ring (new_list))
+    (define keys (new_list))
+    (define key "")
+    (define t 0)
+    (define a2 0)
+    (define dup #f)
+    (define planar #f)
+    (define allsp2 #f)
+    (define het #f)
+    (define i2 0)
+    (define ei2 0)
+    (define nb2 #f)
+    (define m2 0)
+    (define d2 0)
+    (define p2 0)
+    (define q2 0)
+    (define v2 0)
+    (define srt (new_list))
+    (begin
+      (set! rings (new_list))
+      (set! pring (new_list))
+      (set! arom (new_list))
+      (while (< i n)
+        (begin
+          (push pring 0)
+          (push arom 0)
           (set! i (+ i 1))))
+      (set! keys (new_list))
+      (set! k 0)
+      (while (< k (length bonds3))
+        (begin
+          (set! bn (get_item bonds3 k))
+          (set! a (get_item bn 0))
+          (set! b (get_item bn 1))
+          (set! path (bfs_path b a a b))          ; 绕开 a-b 这条边
+          (set! sz (+ (length path) 1))
+          (if (and (>= (length path) 3) (<= sz 7))
+              (begin
+                ;; 环序：a → path 倒序（b…a 的前一个）
+                (set! ring (new_list))
+                (push ring a)
+                (set! idx (- (length path) 1))
+                (while (>= idx 0)
+                  (begin
+                    (push ring (get_item path idx))
+                    (set! idx (- idx 1))))
+                (set! ring (cdr ring))            ; 末尾又回到 a，去掉重复
+                ;; 环内重键数：路径上的相邻键 + 闭环那条键
+                (set! db 0)
+                (set! idx 0)
+                (while (< (+ idx 1) (length path))
+                  (begin
+                    (if (>= (bond_ord_idx (get_item path idx)
+                                          (get_item path (+ idx 1))) 2)
+                        (set! db (+ db 1))
+                        #f)
+                    (set! idx (+ idx 1))))
+                (if (>= (get_item bn 2) 2) (set! db (+ db 1)) #f)
+                ;; 环上原子：全部是 π 可共轭元素；不能有"明显的 sp3"（4 根以上全单键，
+                ;; 例如画了 H 的环上 CH2）
+                (set! allsp2 #t)
+                (set! het #f)
+                (set! idx 0)
+                (while (< idx (length ring))
+                  (begin
+                    (set! i2 (get_item ring idx))
+                    (set! ei2 (a_ei (get_item atoms i2)))
+                    (set! nb2 (get_item nbrs i2))
+                    (set! m2 (length nb2))
+                    (set! d2 0)
+                    (set! p2 0)
+                    (while (< p2 m2)
+                      (begin
+                        (if (>= (get_item (get_item nb2 p2) 1) 2)
+                            (set! d2 (+ d2 1))
+                            #f)
+                        (set! p2 (+ p2 1))))
+                    (if (not (pi_cap ei2)) (set! allsp2 #f) #f)
+                    (if (donor_het ei2) (set! het #t) #f)
+                    ;; 一票否决：4 根以上全单键 = 明显 sp3（环上 CH2/CHX2）
+                    (if (and (>= m2 4) (== d2 0)) (set! allsp2 #f) #f)
+                    (set! idx (+ idx 1))))
+                ;; 共轭判据：环内 ≥2 根重键；或 ≥1 根重键 + 环上有供孤对的杂原子
+                (set! planar (and allsp2 (or (>= db 2) (and (>= db 1) het))))
+                ;; 去重：把环原子下标**排序**后拼成串当键（否则同一环的不同旋转会被
+                ;; 当成不同环，本例一个六元环曾因此被收录 6 次）
+                (set! srt (new_list))
+                (set! idx 0)
+                (while (< idx (length ring))
+                  (begin
+                    (push srt (get_item ring idx))
+                    (set! idx (+ idx 1))))
+                (set! p2 0)
+                (while (< p2 (length srt))
+                  (begin
+                    (set! q2 0)
+                    (while (< q2 (- (- (length srt) p2) 1))
+                      (begin
+                        (if (> (get_item srt q2) (get_item srt (+ q2 1)))
+                            (begin
+                              (set! v2 (get_item srt q2))
+                              (set_item! srt q2 (get_item srt (+ q2 1)))
+                              (set_item! srt (+ q2 1) v2))
+                            #f)
+                        (set! q2 (+ q2 1))))
+                    (set! p2 (+ p2 1))))
+                (set! key "")
+                (set! idx 0)
+                (while (< idx (length srt))
+                  (begin
+                    (set! key (String.concat key
+                                 (String.atom_to_string (get_item srt idx))))
+                    (set! key (String.concat key ","))
+                    (set! idx (+ idx 1))))
+                (set! dup #f)
+                (set! t 0)
+                (while (< t (length keys))
+                  (begin
+                    (if (String.equals (get_item keys t) key) (set! dup #t) #f)
+                    (set! t (+ t 1))))
+                (if (and planar (not dup))
+                    (begin
+                      (push keys key)
+                      (push rings ring)
+                      (set! idx 0)
+                      (while (< idx (length ring))
+                        (begin
+                          (set! a2 (get_item ring idx))
+                          (if (or (== (get_item pring a2) 0)
+                                  (> (get_item pring a2) (length ring)))
+                              (set_item! pring a2 (length ring))
+                              #f)
+                          (set_item! arom a2 1)
+                          (set! idx (+ idx 1))))
+                      #t)
+                    #f))
+              #f)
+          (set! k (+ k 1))))
+      #t)))
+
+;; 把每个共轭环投影到它自身的最佳平面（Newell 法向）：共面是**硬约束**
+(define planarize
+  (lambda ()
+    (define nr (length rings))
+    (define s 0)
+    (define ring #f)
+    (define n 0)
+    (define i 0)
+    (define p #f)
+    (define q #f)
+    (define cx 0.0)
+    (define cy 0.0)
+    (define cz 0.0)
+    (define nx 0.0)
+    (define ny 0.0)
+    (define nz 0.0)
+    (define ax 0.0)
+    (define ay 0.0)
+    (define az 0.0)
+    (define bx 0.0)
+    (define by 0.0)
+    (define bz 0.0)
+    (define l 0.0)
+    (define d 0.0)
+    (define r2 0.0)
+    (begin
+      (while (< s nr)
+        (begin
+          (set! ring (get_item rings s))
+          (set! n (length ring))
+          (set! cx 0.0) (set! cy 0.0) (set! cz 0.0)
+          (set! i 0)
+          (while (< i n)
+            (begin
+              (set! p (apos (get_item ring i)))
+              (set! cx (+ cx (get_item p 0)))
+              (set! cy (+ cy (get_item p 1)))
+              (set! cz (+ cz (get_item p 2)))
+              (set! i (+ i 1))))
+          (set! cx (/ cx (* 1.0 n)))
+          (set! cy (/ cy (* 1.0 n)))
+          (set! cz (/ cz (* 1.0 n)))
+          ;; Newell 法向（面积加权，对近似平面很稳）
+          (set! nx 0.0) (set! ny 0.0) (set! nz 0.0)
+          (set! i 0)
+          (while (< i n)
+            (begin
+              (set! p (apos (get_item ring i)))
+              (set! q (apos (get_item ring (mod (+ i 1) n))))
+              (set! ax (- (get_item p 0) cx))
+              (set! ay (- (get_item p 1) cy))
+              (set! az (- (get_item p 2) cz))
+              (set! bx (- (get_item q 0) cx))
+              (set! by (- (get_item q 1) cy))
+              (set! bz (- (get_item q 2) cz))
+              (set! nx (+ nx (- (* ay bz) (* az by))))
+              (set! ny (+ ny (- (* az bx) (* ax bz))))
+              (set! nz (+ nz (- (* ax by) (* ay bx))))
+              (set! i (+ i 1))))
+          (set! l (Math.sqrt (+ (* nx nx) (+ (* ny ny) (* nz nz)))))
+          ;; 环的平均半径平方（Newell 法向量的大小 ≈ 2×投影面积）
+          (set! r2 0.0)
+          (set! i 0)
+          (while (< i n)
+            (begin
+              (set! p (apos (get_item ring i)))
+              (set! r2 (+ r2 (+ (* (- (get_item p 0) cx) (- (get_item p 0) cx))
+                                (+ (* (- (get_item p 1) cy) (- (get_item p 1) cy))
+                                   (* (- (get_item p 2) cz) (- (get_item p 2) cz))))))
+              (set! i (+ i 1))))
+          (set! r2 (/ r2 (* 1.0 n)))
+          ;; 只在环确实"像平面环"时投影：折叠/塌陷的瞬时构型下 Newell 法向会退化，
+          ;; 硬投影会把环压到垃圾平面上（实测裸苯环曾因此塌成三簇）
+          (if (and (> l 0.000001) (> l (* 2.0 r2)))
+              (begin
+                (set! nx (/ nx l))
+                (set! ny (/ ny l))
+                (set! nz (/ nz l))
+                (set! i 0)
+                (while (< i n)
+                  (begin
+                    (set! p (apos (get_item ring i)))
+                    (set! d (+ (* (- (get_item p 0) cx) nx)
+                               (+ (* (- (get_item p 1) cy) ny)
+                                  (* (- (get_item p 2) cz) nz))))
+                    (set_item! p 0 (- (get_item p 0) (* d nx)))
+                    (set_item! p 1 (- (get_item p 1) (* d ny)))
+                    (set_item! p 2 (- (get_item p 2) (* d nz)))
+                    (set! i (+ i 1)))))
+              #f)
+          (set! s (+ s 1))))
       #t)))
 
 ;; ---- 理想键长（内部单位：1.0 = C–C 单键 1.54Å）---------------------------
@@ -1647,7 +2009,7 @@
     (begin
       (if (== order 2) (set! li (* li 0.87)) #f)
       (if (== order 3) (set! li (* li 0.78)) #f)
-      ;; 芳香环上的键按 1.5 级处理（等长），与按哪种 Kekulé 画法无关
+      ;; 共轭环上的键按 1.5 级处理（等长），与按哪种 Kekulé 画法无关
       (if (and (<= order 2)
                (== (get_item arom i) 1)
                (== (get_item arom j) 1))
@@ -1959,6 +2321,7 @@
 
 (define KA 0.42)          ; 键角项权重
 (define KR 0.60)          ; 非键排斥权重
+(define KP 1.20)          ; 平面（improper）约束权重
 (define ETA 0.075)        ; 步长
 (define DMAX 0.09)        ; 每原子每轮最大位移（防大变形时一步迈过劲）
 
@@ -1966,7 +2329,9 @@
 (define fyv (new_list))
 (define fzv (new_list))
 
+(define opt_k 0)               ; 优化步计数（决定多久做一次硬平面化）
 (define con_angs (new_list))   ; 键角约束：(中心 邻1 邻2)
+(define con_imps (new_list))   ; 平面约束（improper）：(中心 邻1 邻2 邻3)
 (define con_reps (new_list))   ; 排斥对：(i j)
 
 (define force_init
@@ -2003,6 +2368,7 @@
     (define p 0)
     (define q 0)
     (define m 0)
+    (define nd 0)
     (define nb #f)
     (begin
       (set! con_angs (new_list))
@@ -2021,6 +2387,30 @@
                                  (cons (get_item (get_item nb q) 0) (new_list)))))
                   (set! q (+ q 1))))
               (set! p (+ p 1))))
+          (set! i (+ i 1))))
+      ;; 环外 sp2 中心（羰基、酰胺、烯烃端基…）：三个邻原子必须与中心共面。
+      ;; 环上的 sp2 原子由"共轭环硬投影 + 多边形内角"保证，这里跳过。
+      (set! con_imps (new_list))
+      (set! i 0)
+      (while (< i n)
+        (begin
+          (set! nb (get_item nbrs i))
+          (set! m (length nb))
+          (if (>= m 3)
+              (begin
+                (set! nd 0)
+                (set! p 0)
+                (while (< p m)
+                  (begin
+                    (if (>= (get_item (get_item nb p) 1) 2) (set! nd (+ nd 1)) #f)
+                    (set! p (+ p 1))))
+                (if (>= nd 1)
+                    (push con_imps
+                          (cons i (cons (get_item (get_item nb 0) 0)
+                                   (cons (get_item (get_item nb 1) 0)
+                                     (cons (get_item (get_item nb 2) 0) (new_list))))))
+                    #f))
+              #f)
           (set! i (+ i 1))))
       (set! con_reps (new_list))
       (set! i 0)
@@ -2127,6 +2517,61 @@
           #f)
       #t)))
 
+;; 一个"平面（improper）"约束的力：E = KP · V²，V = ua·(ub×uc)（三邻向量混合积）。
+;; 共面时 V=0；梯度 = ±2KP·V·(邻向量叉积)，解析可写。
+(define imp_force
+  (lambda (i a b c)
+    (define pa #f)
+    (define ua #f)
+    (define ub #f)
+    (define uc #f)
+    (define nbc #f)
+    (define nca #f)
+    (define nab #f)
+    (define V 0.0)
+    (define ea 0.0)
+    (define gax 0.0)
+    (define gay 0.0)
+    (define gaz 0.0)
+    (define gbx 0.0)
+    (define gby 0.0)
+    (define gbz 0.0)
+    (define gcx 0.0)
+    (define gcy 0.0)
+    (define gcz 0.0)
+    (begin
+      (set! pa (apos i))
+      (set! ua (v_sub (apos a) pa))
+      (set! ub (v_sub (apos b) pa))
+      (set! uc (v_sub (apos c) pa))
+      (set! nbc (v_cross ub uc))
+      (set! nca (v_cross uc ua))
+      (set! nab (v_cross ua ub))
+      (set! V (v_dot ua nbc))
+      (set! ea (* -2.0 (* KP V)))
+      (set! gax (* ea (get_item nbc 0)))
+      (set! gay (* ea (get_item nbc 1)))
+      (set! gaz (* ea (get_item nbc 2)))
+      (set! gbx (* ea (get_item nca 0)))
+      (set! gby (* ea (get_item nca 1)))
+      (set! gbz (* ea (get_item nca 2)))
+      (set! gcx (* ea (get_item nab 0)))
+      (set! gcy (* ea (get_item nab 1)))
+      (set! gcz (* ea (get_item nab 2)))
+      (set_item! fxv a (+ (get_item fxv a) gax))
+      (set_item! fyv a (+ (get_item fyv a) gay))
+      (set_item! fzv a (+ (get_item fzv a) gaz))
+      (set_item! fxv b (+ (get_item fxv b) gbx))
+      (set_item! fyv b (+ (get_item fyv b) gby))
+      (set_item! fzv b (+ (get_item fzv b) gbz))
+      (set_item! fxv c (+ (get_item fxv c) gcx))
+      (set_item! fyv c (+ (get_item fyv c) gcy))
+      (set_item! fzv c (+ (get_item fzv c) gcz))
+      (set_item! fxv i (- (get_item fxv i) (+ gax (+ gbx gcx))))
+      (set_item! fyv i (- (get_item fyv i) (+ gay (+ gby gcy))))
+      (set_item! fzv i (- (get_item fzv i) (+ gaz (+ gbz gcz))))
+      #t)))
+
 ;; 一个非键对（1-4 及更远）的排斥力
 (define rep_force
   (lambda (a b)
@@ -2196,6 +2641,16 @@
                 (ang_force (get_item bn 0) (get_item bn 1) (get_item bn 2))
                 (set! k (+ k 1)))))
           #f)
+      (if (== use_ang 1)
+          (begin
+            (set! k 0)
+            (while (< k (length con_imps))
+              (begin
+                (set! bn (get_item con_imps k))
+                (imp_force (get_item bn 0) (get_item bn 1)
+                           (get_item bn 2) (get_item bn 3))
+                (set! k (+ k 1)))))
+          #f)
       (set! k 0)
       (while (< k (length con_reps))
         (begin
@@ -2216,6 +2671,11 @@
           (set! pa (apos k))
           (v_shift! pa (v3 mx my mz) 1.0)
           (set! k (+ k 1))))
+      ;; 共轭环共面是硬约束：定期把环投影回自身最佳平面（内部有退化保护）。
+      ;; 每轮都投影会让"环上原子的位置"持续被拽动、拖慢环外键长的收敛，故每 4 轮一次，
+      ;; 收尾时再补一次（见 relax_geom / build3d）。
+      (set! opt_k (+ opt_k 1))
+      (if (== (mod opt_k 4) 0) (planarize) #f)
       mv)))
 
 ;; 优化主循环：先 80 轮（键长+排斥，负责关环/分开挤在一起的原子），
@@ -2227,10 +2687,9 @@
     (define n1 50)
     (define n2 160)
     (begin
-      ;; 原子多的分子把轮数压下来（时间预算），精度略降但仍在几度量级
-      (if (> (length atoms) 16)
-          (begin (set! n1 40) (set! n2 120))
-          #f)
+      ;; 原子多的分子把轮数略压（时间预算）：> 16 原子时键长阶段多跑几轮（关环更充分），
+      ;; 角度阶段保持 160 轮（共轭环的硬投影需要足够轮次摊平张力）
+      (if (> (length atoms) 16) (set! n1 50) #f)
       (while (< k n1)
         (begin
           (set! mv (opt_step 0))
@@ -2241,7 +2700,9 @@
       (while (< k n2)
         (begin
           (if (> mv 0.0008)
-              (begin (set! mv (opt_step 1)) (set! k (+ k 1)))
+              (begin
+                (set! mv (opt_step 1))
+                (set! k (+ k 1)))
               (set! k n2))
           #f))
       #t)))
@@ -2342,6 +2803,23 @@
     (define L 1.0)
     (define d 0.0)
     (define k 0)
+    (define s2 0)
+    (define rg #f)
+    (define m2 0)
+    (define cx 0.0)
+    (define cy 0.0)
+    (define cz 0.0)
+    (define nx 0.0)
+    (define ny 0.0)
+    (define nz 0.0)
+    (define ax 0.0)
+    (define ay 0.0)
+    (define az 0.0)
+    (define bx 0.0)
+    (define by 0.0)
+    (define bz 0.0)
+    (define e2 0.0)
+    (define e3 0.0)
     (begin
       (while (< i n)
         (begin
@@ -2385,7 +2863,56 @@
               (set! elen (* 100.0 (Math.abs (- (/ d L) 1.0))))
               #f)
           (set! k (+ k 1))))
-      (mk2 (rnd (* 57.29578 eang)) (rnd elen)))))
+      ;; 共轭环的平面度：最大偏离环面距离（单位 ≈ C–C 键长=1）×100
+      (set! s2 0)
+      (while (< s2 (length rings))
+        (begin
+          (set! rg (get_item rings s2))
+          (set! m2 (length rg))
+          (set! cx 0.0) (set! cy 0.0) (set! cz 0.0)
+          (set! p 0)
+          (while (< p m2)
+            (begin
+              (set! pi (apos (get_item rg p)))
+              (set! cx (+ cx (get_item pi 0)))
+              (set! cy (+ cy (get_item pi 1)))
+              (set! cz (+ cz (get_item pi 2)))
+              (set! p (+ p 1))))
+          (set! cx (/ cx (* 1.0 m2)))
+          (set! cy (/ cy (* 1.0 m2)))
+          (set! cz (/ cz (* 1.0 m2)))
+          (set! nx 0.0) (set! ny 0.0) (set! nz 0.0)
+          (set! p 0)
+          (while (< p m2)
+            (begin
+              (set! pi (apos (get_item rg p)))
+              (set! q (apos (get_item rg (mod (+ p 1) m2))))
+              (set! ax (- (get_item pi 0) cx))
+              (set! ay (- (get_item pi 1) cy))
+              (set! az (- (get_item pi 2) cz))
+              (set! bx (- (get_item q 0) cx))
+              (set! by (- (get_item q 1) cy))
+              (set! bz (- (get_item q 2) cz))
+              (set! nx (+ nx (- (* ay bz) (* az by))))
+              (set! ny (+ ny (- (* az bx) (* ax bz))))
+              (set! nz (+ nz (- (* ax by) (* ay bx))))
+              (set! p (+ p 1))))
+          (set! e2 (Math.sqrt (+ (* nx nx) (+ (* ny ny) (* nz nz)))))
+          (if (> e2 0.000001)
+              (begin
+                (set! nx (/ nx e2)) (set! ny (/ ny e2)) (set! nz (/ nz e2))
+                (set! p 0)
+                (while (< p m2)
+                  (begin
+                    (set! pi (apos (get_item rg p)))
+                    (set! dev (Math.abs (+ (* (- (get_item pi 0) cx) nx)
+                                           (+ (* (- (get_item pi 1) cy) ny)
+                                              (* (- (get_item pi 2) cz) nz)))))
+                    (if (> dev e3) (set! e3 dev) #f)
+                    (set! p (+ p 1)))))
+              #f)
+          (set! s2 (+ s2 1))))
+      (mk3 (rnd (* 57.29578 eang)) (rnd elen) (rnd (* 100.0 e3))))))
 
 ;; 构建整个三维构型
 (define build3d
@@ -2396,15 +2923,16 @@
       (set! t0 (System.timestamp))
       (build_flat2)
       (build_topo)
-      (build_gang)
       (build_ringl)
-      (build_arom)
+      (build_rings)
+      (build_gang)
       (build_excl)
       (place_atoms)
       (layout_comps)
       (build_constraints)
       (force_init)
       (relax_geom)
+      (planarize)
       (fit_model)
       (display "[chem] 3d atoms=")
       (display (length atoms))
@@ -2419,6 +2947,8 @@
       (display (get_item ge 0))
       (display " len=")
       (display (get_item ge 1))
+      (display " pla=")
+      (display (get_item ge 2))
       (newline)
       #t)))
 
