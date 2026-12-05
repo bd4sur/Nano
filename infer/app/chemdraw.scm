@@ -54,6 +54,11 @@
 ;;        · 渲染：yaw/pitch 旋转 → 透视投影（cam/(cam+z)）→ 球体按深度排序（画家算法，
 ;;          远先近后），球由 4 层同心圆 + 高光画成「有光照的球」，键画成圆头粗线。
 ;;        · 三种画法的球半径分别取范德华半径的 0.32 / 0.62 / 1.0 倍（填充模型不画键）。
+;;        · **参考系**（帮助判断视角，键盘 g 开关，默认开）：赤道平面（世界 y = 0）上
+;;          裁在半径 R 圆内的网格 + 外面套三个正交大圆（陀螺仪骨架）+ 左下角一组
+;;          20px 三色坐标轴（x 红 / y 绿 / z 蓝，与分子同用 yaw/pitch 旋转）。
+;;          网格与大圆的椭圆化程度、走向随视角变化，球面/骨架本身的朝向一目了然；
+;;          R 取包围半径的 1.10 倍，所以永远把分子框在里面。
 ;;   5) **保存到文件系统**：(Fs.write "data/molecule.txt") 写纯文本结构式文件
 ;;        （桌面 = /home/bd4sur/linglong/data/molecule.txt；浏览器 MEMFS 同路径并同步进
 ;;         IndexedDB，刷新不丢；掌机 = SD 卡 /data/molecule.txt）。格式：
@@ -2773,6 +2778,7 @@
           (set! rmax (max2 rmax
                        (+ (Math.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) rf)))
           (set! i (+ i 1))))
+      (set! m_rmax rmax)
       (set! m_scale (min2 (/ (- (/ SW 2.0) 14.0) rmax)
                           (/ (- (/ (- BOT_Y TOP_H) 2.0) 12.0) rmax)))
       (set! m_valid 1)
@@ -2998,6 +3004,214 @@
         (clx (rnd (+ x2 (* nx off)))) (cly (rnd (+ y2 (* ny off))))
         1.0 150 158 176 1))))
 
+;; ============================================================================
+;; 三维参考系：地面网格 + 左下角坐标轴三叉
+;;
+;;   三维视图里只有分子时很难判断"现在从哪个角度在看"，尤其分子本身高度对称
+;;   （苯环、甲烷）时几乎无法分辨视角。这里给两个视觉参照：
+;;     · **参考网格**：赤道平面（世界 y = 0，y 是屏幕"上"方向）上的一组弦（裁在半径
+;;       R 的圆内），外圈再套三个正交大圆——像一副陀螺仪骨架。视角一变，网格的走向、
+;;       疏密与大圆的椭圆化程度立刻变化，深度感和朝向都很直观；
+;;     · **坐标轴三叉**：左下角一组 20px 的三色轴（x 红 / y 绿 / z 蓝），与分子用
+;;       同一套 yaw/pitch 旋转（正交投影，不做透视），一眼看出模型坐标朝向。
+;;   两者可用键盘 g 开关（默认开）；绘制在分子之前，分子永远盖在网格上面。
+;; ============================================================================
+
+(define show_ref 1)            ; 1 = 显示网格与坐标轴
+(define m_rmax 1.0)            ; 模型包围半径（网格大小按它定标）
+
+;; 世界坐标 → 屏幕（与 draw_3d 同一套旋转/透视；返回 (px py z2)）
+(define w2s
+  (lambda (x y z c1 s1 c2 s2 cx cy scale)
+    (define x1 0.0)
+    (define y2 0.0)
+    (define z2 0.0)
+    (define sc 1.0)
+    (begin
+      (set! x1 (+ (* x c1) (* z s1)))
+      (set! z2 (- (* z c1) (* x s1)))
+      (set! y2 (- (* y c2) (* z2 s2)))
+      (set! z2 (+ (* y s2) (* z2 c2)))
+      (set! sc (/ 9.0 (+ 9.0 z2)))
+      (mk3 (+ cx (* (* x1 sc) scale)) (- cy (* (* y2 sc) scale)) z2))))
+
+;; 屏幕线段裁剪（Liang–Barsky）：裁剪结果放在 clip_* 里，返回 #t/#f
+(define clip_ok #f)
+(define clip_x1 0.0)
+(define clip_y1 0.0)
+(define clip_x2 0.0)
+(define clip_y2 0.0)
+
+(define clip_edge
+  (lambda (p q t0 t1)
+    ;; t0/t1 是"当前保留区间"，作为模块级临时量传递（Scheme 无多返回值）
+    (begin
+      #t)))
+
+(define clip_seg
+  (lambda (x1 y1 x2 y2)
+    (define dx (- x2 x1))
+    (define dy (- y2 y1))
+    (define t0 0.0)
+    (define t1 1.0)
+    (define p 0.0)
+    (define q 0.0)
+    (define r 0.0)
+    (define ok #t)
+    (define xmin 1.0)
+    (define ymin (+ TOP_H 1.0))
+    (define xmax (- SW 2.0))
+    (define ymax (- BOT_Y 2.0))
+    (begin
+      (set! clip_ok #f)
+      ;; 左边界
+      (set! p (- 0.0 dx))
+      (set! q (- x1 xmin))
+      (cond ((== p 0.0) (if (< q 0.0) (set! ok #f) #f))
+            ((< p 0.0) (begin
+                         (set! r (/ q p))
+                         (if (> r t1) (set! ok #f) (if (> r t0) (set! t0 r) #f))))
+            (else (begin
+                    (set! r (/ q p))
+                    (if (< r t0) (set! ok #f) (if (< r t1) (set! t1 r) #f)))))
+      ;; 右边界
+      (set! p dx)
+      (set! q (- xmax x1))
+      (cond ((== p 0.0) (if (< q 0.0) (set! ok #f) #f))
+            ((< p 0.0) (begin
+                         (set! r (/ q p))
+                         (if (> r t1) (set! ok #f) (if (> r t0) (set! t0 r) #f))))
+            (else (begin
+                    (set! r (/ q p))
+                    (if (< r t0) (set! ok #f) (if (< r t1) (set! t1 r) #f)))))
+      ;; 下边界
+      (set! p (- 0.0 dy))
+      (set! q (- y1 ymin))
+      (cond ((== p 0.0) (if (< q 0.0) (set! ok #f) #f))
+            ((< p 0.0) (begin
+                         (set! r (/ q p))
+                         (if (> r t1) (set! ok #f) (if (> r t0) (set! t0 r) #f))))
+            (else (begin
+                    (set! r (/ q p))
+                    (if (< r t0) (set! ok #f) (if (< r t1) (set! t1 r) #f)))))
+      ;; 上边界
+      (set! p dy)
+      (set! q (- ymax y1))
+      (cond ((== p 0.0) (if (< q 0.0) (set! ok #f) #f))
+            ((< p 0.0) (begin
+                         (set! r (/ q p))
+                         (if (> r t1) (set! ok #f) (if (> r t0) (set! t0 r) #f))))
+            (else (begin
+                    (set! r (/ q p))
+                    (if (< r t0) (set! ok #f) (if (< r t1) (set! t1 r) #f)))))
+      (if ok
+          (begin
+            (set! clip_x1 (+ x1 (* t0 dx)))
+            (set! clip_y1 (+ y1 (* t0 dy)))
+            (set! clip_x2 (+ x1 (* t1 dx)))
+            (set! clip_y2 (+ y1 (* t1 dy)))
+            (set! clip_ok #t))
+          #f)
+      clip_ok)))
+
+;; 赤道平面（y=0）的圆形网格：每条弦都裁到半径 R 的圆内，因此永远在画面里
+(define draw_eqgrid
+  (lambda (c1 s1 c2 s2 cx cy R)
+    (define i -2)
+    (define t 0.0)
+    (define h 0.0)
+    (define p #f)
+    (define q #f)
+    (begin
+      (while (<= i 2)
+        (begin
+          (set! t (* i (/ R 2.0)))
+          (set! h (Math.sqrt (max2 0.0 (- (* R R) (* t t)))))
+          ;; z = t 的弦（沿 x 方向）
+          (set! p (w2s (- 0.0 h) 0.0 t c1 s1 c2 s2 cx cy m_scale))
+          (set! q (w2s h 0.0 t c1 s1 c2 s2 cx cy m_scale))
+          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
+              (if (== i 0)
+                  (line clip_x1 clip_y1 clip_x2 clip_y2 62 76 102)
+                  (line clip_x1 clip_y1 clip_x2 clip_y2 32 40 54))
+              #f)
+          ;; x = t 的弦（沿 z 方向）
+          (set! p (w2s t 0.0 (- 0.0 h) c1 s1 c2 s2 cx cy m_scale))
+          (set! q (w2s t 0.0 h c1 s1 c2 s2 cx cy m_scale))
+          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
+              (if (== i 0)
+                  (line clip_x1 clip_y1 clip_x2 clip_y2 62 76 102)
+                  (line clip_x1 clip_y1 clip_x2 clip_y2 32 40 54))
+              #f)
+          (set! i (+ i 1))))
+      #t)))
+
+;; 一个大圆（axis: 0 = XY 平面、1 = YZ、2 = ZX），24 段折线
+(define draw_ring
+  (lambda (axis c1 s1 c2 s2 cx cy R cr cg cb)
+    (define k 0)
+    (define a0 0.0)
+    (define a1 0.0)
+    (define p #f)
+    (define q #f)
+    (begin
+      (set! k 0)
+      (while (< k 24)
+        (begin
+          (set! a0 (* 0.261799387799 k))
+          (set! a1 (* 0.261799387799 (+ k 1)))
+          (if (== axis 0)
+              (begin
+                (set! p (w2s (* R (Math.cos a0)) (* R (Math.sin a0)) 0.0
+                             c1 s1 c2 s2 cx cy m_scale))
+                (set! q (w2s (* R (Math.cos a1)) (* R (Math.sin a1)) 0.0
+                             c1 s1 c2 s2 cx cy m_scale)))
+              (if (== axis 1)
+                  (begin
+                    (set! p (w2s 0.0 (* R (Math.cos a0)) (* R (Math.sin a0))
+                                 c1 s1 c2 s2 cx cy m_scale))
+                    (set! q (w2s 0.0 (* R (Math.cos a1)) (* R (Math.sin a1))
+                                 c1 s1 c2 s2 cx cy m_scale)))
+                  (begin
+                    (set! p (w2s (* R (Math.cos a0)) 0.0 (* R (Math.sin a0))
+                                 c1 s1 c2 s2 cx cy m_scale))
+                    (set! q (w2s (* R (Math.cos a1)) 0.0 (* R (Math.sin a1))
+                                 c1 s1 c2 s2 cx cy m_scale)))))
+          (if (clip_seg (get_item p 0) (get_item p 1) (get_item q 0) (get_item q 1))
+              (line clip_x1 clip_y1 clip_x2 clip_y2 cr cg cb)
+              #f)
+          (set! k (+ k 1))))
+      #t)))
+
+;; 参考系：赤道网格 + 三个大圆 + 左下角坐标轴三叉
+(define draw_ref3d
+  (lambda (c1 s1 c2 s2)
+    (define cx (/ SW 2.0))
+    (define cy (/ (+ TOP_H BOT_Y) 2.0))
+    (define R 1.0)
+    (define ox 28.0)
+    (define oy (- BOT_Y 24.0))
+    (define len 20.0)
+    (begin
+      (set! R (* m_rmax 1.10))
+      (draw_eqgrid c1 s1 c2 s2 cx cy R)
+      (draw_ring 0 c1 s1 c2 s2 cx cy R 46 56 76)
+      (draw_ring 1 c1 s1 c2 s2 cx cy R 42 52 70)
+      (draw_ring 2 c1 s1 c2 s2 cx cy R 38 48 66)
+      ;; 坐标轴三叉（正交投影，不随透视缩放）
+      (line ox oy (+ ox (* c1 len)) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
+      (line ox oy ox (- oy (* c2 len)) 110 212 140)
+      (line ox oy (+ ox (* s1 len)) (+ oy (* (* c1 s2) len)) 120 170 255)
+      (Gfx.fill_circle_aa (rnd (+ ox (* c1 len))) (rnd (+ oy (- 0.0 (* (* s1 s2) len)))) 2
+                          226 96 96 1)
+      (Gfx.fill_circle_aa (rnd ox) (rnd (- oy (* c2 len))) 2 110 212 140 1)
+      (Gfx.fill_circle_aa (rnd (+ ox (* s1 len))) (rnd (+ oy (* (* c1 s2) len))) 2
+                          120 170 255 1)
+      (dtc "x" (+ ox (* c1 (+ len 7.0))) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
+      (dtc "y" ox (- (+ oy (* c2 (+ len 7.0))) 8.0) 110 212 140)
+      (dtc "z" (+ ox (* s1 (+ len 7.0))) (+ oy (* (* c1 s2) (+ len 7.0))) 120 170 255)
+      #t)))
+
 ;; 三维构型计算前的一帧提示（计算是阻塞的：先推屏，用户才看得到"正在计算"）
 (define draw_busy3d
   (lambda ()
@@ -3017,7 +3231,7 @@
     (begin
       (if (== m_valid 0) (draw_busy3d) #f)
       (set! view 1)
-      (set! status "拖动画面变换视角；底栏换画法")
+      (set! status "拖动变换视角｜网格+坐标轴(x红 y绿 z蓝)｜g 开关")
       #t)))
 
 ;; 三维视图整屏
@@ -3060,6 +3274,8 @@
       (set! s1 (Math.sin yaw))
       (set! c2 (Math.cos pitch))
       (set! s2 (Math.sin pitch))
+      ;; 参考系（地面网格 + 左下角坐标轴），先画：分子永远盖在它上面
+      (if (== show_ref 1) (draw_ref3d c1 s1 c2 s2) #f)
       ;; 投影：(px py z 半径)
       (set! n (length m_nodes))
       (set! proj (new_list))
@@ -3603,6 +3819,13 @@
       (if (== k 108) (begin (set! cur_ei E_CL) (set! mode 1)) #f)
       (if (== k 48) (begin (set! mode 0) (set! arm_id -1)) #f)
       (if (== k 100) (begin (set! mode 3) (set! arm_id -1)) #f)
+      (if (== k 103)
+          (begin
+            (if (== show_ref 1)
+                (begin (set! show_ref 0) (set! status "已隐藏网格与坐标轴"))
+                (begin (set! show_ref 1) (set! status "已显示网格与坐标轴")))
+            #f)
+          #f)
       (if (== k 101)
           (begin
             (if (== pt_open 1)
