@@ -49,15 +49,16 @@ extern uint32_t minimp3_scratch_size(void);
 // 参数与状态
 // ===========================================================================
 
-// 每块单声道 PCM 采样数（@44.1kHz ≈ 93ms；双槽队列 ≈ 0.19s 余量）
-#define MUSIC_PCM_BLOCK (4096)
-// 文件字节暂存容量（WAV 读块 / MP3 输入流共用；须 ≥ PCM_BLOCK × 4 字节）
-#define MUSIC_SCRATCH_CAP (16384)
+// 每块单声道 PCM 采样数（@44.1kHz ≈ 186ms；双槽队列 ≈ 0.37s 余量）。
+// 取 8192 是为覆盖 Scheme 绘制与 GC 的短时抖动；原生解码平均耗时远低于块时长。
+#define MUSIC_PCM_BLOCK (8192)
+// 文件字节暂存容量（WAV 读块 / MP3 输入流共用；WAV 16bit 立体声一块恰需 4×采样数）
+#define MUSIC_SCRATCH_CAP (MUSIC_PCM_BLOCK * 4)
 // 解码前最小输入水位（minimp3 需"完整一帧 + 下一帧头"做交叉验证，见 ui_musicbox.c 注释）
 #define MUSIC_MP3_MIN_BUF (2560)
 // 音量域（与 C 版音乐盒一致：0~128）
 #define MUSIC_VOL_MAX (128)
-// 每拍最多连续投放的块数（队列前瞻 0.3s / 一块 93ms → 3 块足够补满）
+// 每拍最多连续投放的块数（M5 双槽最多只需补 2 块；其余平台沿用同一上限）
 #define MUSIC_PUMP_MAX_BLOCKS (4)
 
 #define MUSIC_TYPE_WAV (1)

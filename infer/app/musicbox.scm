@@ -38,9 +38,9 @@
 ;;     音乐资源…"并每 500ms 重试 (Music.list)。
 ;;
 ;; 节拍与重绘策略：
-;;   33ms 一拍（≈30Hz）保证触屏点按采样足够密；画面**不必**每拍重绘——
-;;   只有交互（dirty）或播放中每 3 拍（≈100ms）刷新一次进度条。慢节奏重绘让
-;;   每帧留给解释器的时间片几乎都花在"用户能感知到的东西"上。
+;;   UI 33ms 一拍（≈30Hz）保证触屏点按采样足够密；音频供数另有独立 20ms 定时器，
+;;   不与进度刷新共用相位。只有交互（dirty）才全页重绘；播放中每 3 拍（≈100ms）
+;;   仅重绘进度面板，长绘制段内部与绘制结束后也协作补泵，避免双槽队列耗尽。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数；没有一元取负 → (- 0 x)；
 ;;   没有 let/list/map/append；define 只写在模块顶层或 lambda 体顶层（块内不 define）；
@@ -72,6 +72,7 @@
 
 (define TICK_MS 33)        ; 一拍 33ms（≈30Hz 输入采样）
 (define DRAW_EVERY 3)      ; 播放中每 3 拍（≈100ms）刷新一次进度
+(define AUDIO_TICK_MS 20)  ; 音频独立供数节拍：避开 33ms UI 节拍与 PCM 块边界抖动
 (define POLL_EVERY 15)     ; 音乐资源未就绪时每 15 拍（≈500ms）重试一次列目录
 (define POLL_MAX 400)      ; 最多重试次数（≈200s；下载 90MB 音频的宽容上限）
 (define DIAG_EVERY 30)     ; 诊断行间隔（≈1s）
@@ -198,6 +199,7 @@
 (define last_draw 0)
 (define dirty #t)               ; 需要重绘
 (define timer_id 0)
+(define audio_timer_id 0)
 (define tick_launched #f)       ; 本拍是否刚被拉起（决定要不要走 reopen_after_resume）
 
 ;; 触屏状态（与各 App 同一范式：按下记 arm，松手结算，拖出取消）
@@ -881,6 +883,8 @@
         #f)
     (set! tx (+ TRK_X fw))
     (set! tcy (+ TRK_Y (Math.floor (/ TRK_H 2))))
+    ;; 三层抗锯齿圆是进度面板的最大绘图开销；开始前先补泵，避免与前半段耗时相加。
+    (feed_audio)
     (Gfx.fill_circle_aa tx tcy (+ THUMB_R 3) ACC_R ACC_G ACC_B 40)
     (Gfx.fill_circle_aa tx tcy THUMB_R ACC_R ACC_G ACC_B 1)
     (Gfx.fill_circle_aa tx tcy (- THUMB_R 2) 250 250 252 1)))
@@ -993,11 +997,17 @@
 
 (define draw_play
   (lambda ()
+    ;; 全页绘制只用于交互/状态变化，但各段仍须协作补泵，不能假定"只卡一次"就无害。
     (draw_bg_gradient)
+    (feed_audio)
     (draw_topbar)
+    (feed_audio)
     (draw_card)
+    (feed_audio)
     (draw_progress)
+    (feed_audio)
     (draw_transport)
+    (feed_audio)
     (draw_volume)))
 
 (define draw
@@ -1260,10 +1270,19 @@
               }
               #f)
           #f)
-      ;; 重绘：交互后立即；播放中每 3 拍刷一次进度条
-      (if (or dirty (and playing (>= (- ntick last_draw) DRAW_EVERY)))
-          (draw)
-          #f)
+      ;; 重绘：交互/状态变化时全页立即重绘；播放中的周期刷新只覆盖进度面板。
+      ;; 两种绘制结束后都补泵；长绘制段内部另有协作补泵，不依赖下一拍及时到达。
+      ;; 列表页没有进度条，不因后台播放而周期重绘；选中/滚动变化仍由 dirty 驱动。
+      (if dirty
+          { (draw) (feed_audio) }
+          (if (and playing (and (== page PAGE_PLAY) (>= (- ntick last_draw) DRAW_EVERY)))
+              {
+                (draw_progress)
+                (Gfx.refresh)
+                (feed_audio)
+                (set! last_draw ntick)
+              }
+              #f))
       (diag)
     }))
 
@@ -1277,6 +1296,7 @@
       (display "[musicbox] bye") (newline)
       (Music.close)                 ; 停音频、关文件、释放缓冲（幂等）
       (System.clear_interval timer_id)
+      (System.clear_interval audio_timer_id)
     }))
 
 ;; 字模固定 12px 抗锯齿：本 App 的版面按它排（行内居中、播放页的 +2 墨迹补偿）。
@@ -1301,6 +1321,7 @@
 (if (launch_open) #f (refresh_list))
 (draw)
 (set! timer_id (System.set_interval TICK_MS tick))
+(set! audio_timer_id (System.set_interval AUDIO_TICK_MS feed_audio))
 (EX.install_with draw)
 (EX.on_exit on_exit)
 (display "[musicbox] start files=") (display nfiles) (newline)
