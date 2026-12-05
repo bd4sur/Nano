@@ -16,8 +16,20 @@ int32_t touch_init() {
 int32_t touch_read(int32_t *x, int32_t *y, int32_t *is_pressed) {
     m5::touch_detail_t touch_detail = M5.Touch.getDetail();
     if (touch_detail.isPressed()) {
+#if defined(NANO_PLATFORM_M5TAB5)
+        int32_t raw_x = touch_detail.x;
+        int32_t raw_y = touch_detail.y;
+        if (raw_x < TAB5_DISPLAY_X0 || raw_x >= TAB5_DISPLAY_X0 + SCREEN_WIDTH * TAB5_DISPLAY_SCALE ||
+            raw_y < TAB5_DISPLAY_Y0 || raw_y >= TAB5_DISPLAY_Y0 + SCREEN_HEIGHT * TAB5_DISPLAY_SCALE) {
+            if (is_pressed) *is_pressed = 0;
+            return 0;
+        }
+        if (x) *x = (raw_x - TAB5_DISPLAY_X0) / TAB5_DISPLAY_SCALE;
+        if (y) *y = (raw_y - TAB5_DISPLAY_Y0) / TAB5_DISPLAY_SCALE;
+#else
         if (x) *x = touch_detail.x;
         if (y) *y = touch_detail.y;
+#endif
         if (is_pressed) *is_pressed = 1;
     }
     else {

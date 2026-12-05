@@ -26,9 +26,13 @@ extern "C" {
 
 // #define NANO_PLATFORM_M5CORE2
 // #define NANO_PLATFORM_M5CORES3
+// #define NANO_PLATFORM_M5TAB5
 
-#if !defined(NANO_PLATFORM_M5CORE2) && !defined(NANO_PLATFORM_M5CORES3)
-    #if defined(ARDUINO_M5STACK_CORES3)
+#if !defined(NANO_PLATFORM_M5CORE2) && !defined(NANO_PLATFORM_M5CORES3) \
+    && !defined(NANO_PLATFORM_M5TAB5)
+    #if defined(ARDUINO_M5STACK_TAB5)
+        #define NANO_PLATFORM_M5TAB5
+    #elif defined(ARDUINO_M5STACK_CORES3)
         #define NANO_PLATFORM_M5CORES3
     #else
         #define NANO_PLATFORM_M5CORE2   // 默认（含 ARDUINO_M5STACK_CORE2 及非 Arduino 环境）
@@ -41,7 +45,24 @@ extern "C" {
 //       不得引用 ESP-IDF 类型（如 I2S_NUM_0 枚举），需要时在 .cpp 中强制转换。
 // ===============================================================================
 
-#if defined(NANO_PLATFORM_M5CORES3)
+#if defined(NANO_PLATFORM_M5TAB5)
+
+    // SD 卡 SPI 引脚（Tab5：SCK=43, MISO=39, MOSI=44, CS=42）
+    #define SD_SPI_CS_PIN    (42)
+    #define SD_SPI_SCK_PIN   (43)
+    #define SD_SPI_MISO_PIN  (39)
+    #define SD_SPI_MOSI_PIN  (44)
+
+    // MIPI-DSI 由 M5GFX 管理，无 SPI 时钟可覆盖。
+    #define DISPLAY_SPI_CLOCK_HZ  (0)
+
+    // 320x240 逻辑分辨率按 3 倍最近邻映射到 960x720；
+    // 1280x720 物理屏两侧各留 160 像素，保持 4:3 比例。
+    #define TAB5_DISPLAY_SCALE     (3)
+    #define TAB5_DISPLAY_X0        (160)
+    #define TAB5_DISPLAY_Y0        (0)
+
+#elif defined(NANO_PLATFORM_M5CORES3)
 
     // SD 卡 SPI 引脚（CoreS3：SCK=36, MISO=35, MOSI=37, CS=4，同 M5Unified 引脚表）
     #define SD_SPI_CS_PIN    (4)
@@ -91,7 +112,8 @@ extern "C" {
 // 实体键与触屏派生的虚拟键码同时存在时（如 NANO_TTY），运行时经 Key_Event.is_soft_key
 // 区分事件来源（见 ui.h / ui_app.c get_input_event）。
 // ===============================================================================
-#if defined(NANO_POD_LITE_RPI5) || defined(NANO_POD_RPI5) \
+#if defined(NANO_PLATFORM_M5TAB5) \
+    || defined(NANO_POD_LITE_RPI5) || defined(NANO_POD_RPI5) \
     || defined(NANO_POD_POCKETTERM35) \
     || defined(NANO_POD_LITE_CUBIE_A7Z) || defined(NANO_POD_CUBIE_A7Z) \
     || defined(NANO_POD_MP135) || defined(NANO_POD_LITE_MARGA) \
@@ -126,6 +148,13 @@ extern "C" {
 #else
     #define NANO_HAS_FACES_KBD (0)
 #endif
+
+// Tab5 Keyboard（I2C 0x6D，Ext.Port1：SDA=G0 / SCL=G1 / INT=G50）。
+#if defined(NANO_PLATFORM_M5TAB5)
+    #define NANO_HAS_TAB5_KBD (1)
+#else
+    #define NANO_HAS_TAB5_KBD (0)
+#endif
 // ===============================================================================
 // M5 掌机 ESP32 Arduino 构建目标判定（M5Core2/M5CoreS3）
 // 1-是；0-否。用于 ESP32 资源约束相关的条件编译（内存池上限、纹理分辨率等）。
@@ -134,7 +163,8 @@ extern "C" {
 // ARDUINO_ARCH_ESP32 仅 Arduino-ESP32 核心构建定义（纯 IDF 目标不含）。
 // ===============================================================================
 #if defined(ARDUINO_ARCH_ESP32) \
-    && (defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3))
+    && (defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3) \
+        || defined(NANO_PLATFORM_M5TAB5))
     #define NANO_IS_M5ESP (1)
 #else
     #define NANO_IS_M5ESP (0)
@@ -1027,13 +1057,14 @@ uint8_t platform_get_master_volume(void);
 // 玲珑：M5Stack Core2 / CoreS3（ESP32 掌机；显示/触屏/音频/IMU/电源均经
 // M5Unified 的 *_m5esp.cpp HAL 实现，引脚参数见文首 M5 引脚段）
 // ===============================================================================
-#elif defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3)
+#elif defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3) \
+      || defined(NANO_PLATFORM_M5TAB5)
 
     // 模型目录（ESP32 端本地推理经 nano_min 的 SD 业务路径，见 nano_min_esp32.cpp；
     // 本宏仅供 ui_llm.c 预设模型表编译，设备上不会按此路径打开文件）
     #define MODEL_ROOT_DIR "/home/bd4sur/ai/_model/Nano"
 
-    // 屏幕（M5GFX，ILI9342C 320x240）
+    // 屏幕（Core2/CoreS3 为 320x240；Tab5 由显示 HAL 三倍居中到物理屏）
     #define SCREEN_WIDTH  (320)
     #define SCREEN_HEIGHT (240)
 

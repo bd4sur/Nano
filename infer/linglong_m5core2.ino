@@ -15,6 +15,7 @@
 #include "hal_misc.h"
 #include "hal_power.h"
 #include "hal_faceskbd.h"
+#include "hal_tab5kbd.h"
 #include "ui_app.h"
 #include "platform.h"
 #include "celestial.h"
@@ -194,7 +195,7 @@ void setup() {
     Serial.printf("[fb] pre-alloc DMA free=%u largest=%u\n",
                   heap_caps_get_free_size(MALLOC_CAP_DMA),
                   heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-#if defined(NANO_PLATFORM_M5CORES3)
+#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5)
     uint16_t *frame_buffer_top = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!frame_buffer_top)
@@ -207,7 +208,7 @@ void setup() {
         frame_buffer_top = (uint16_t *)heap_caps_malloc(
             SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
 #endif
-#if defined(NANO_PLATFORM_M5CORES3)
+#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5)
     uint16_t *frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!frame_buffer_bottom)
@@ -245,6 +246,10 @@ void setup() {
     // Faces Keyboard3 硬件全键盘探测（CoreS3 + Faces Bottom3，内部 I2C 总线 0x08）；
     // 未插入时返回 -1，轮询自动停用，不影响启动
     faceskbd_init();
+#endif
+
+#if NANO_HAS_TAB5_KBD
+    tab5kbd_init();
 #endif
 
     //////////////////////////////////////////////////
@@ -285,6 +290,7 @@ void setup() {
     main_init(&key_event_1, global_state);
 
 
+
     // 全局主音量（ui_init 已初始化 global_state->volume；同时应用到扬声器硬件）
     audio_out_set_master_volume((uint8_t)global_state->volume);
 
@@ -313,11 +319,16 @@ void setup() {
     event_queue = xQueueCreate(8, sizeof(Key_Event)); // 触屏边沿事件入队后为触键混合排队留余量（原长度2）
 
 
-    // 创建 Core0 渲染任务（12KB栈：Animac解释器递归求值需要较大栈空间）
+    // 创建 Core0 渲染任务：Animac 递归求值在 ESP32-P4 上需要更大的原生栈。
+#if defined(NANO_PLATFORM_M5TAB5)
+    #define RENDER_TASK_STACK_BYTES (32768)
+#else
+    #define RENDER_TASK_STACK_BYTES (12280)
+#endif
     xTaskCreatePinnedToCore(
         core0_render_task,
         "render",
-        12280,     // 栈大小（12KB）
+        RENDER_TASK_STACK_BYTES,
         NULL,
         1,         // 低优先级（避免饿死Core1的中断）
         &core0_task_handle,
@@ -444,6 +455,24 @@ void loop() {
                 kbd_ev.is_softkbd = 1;
                 if (xQueueSend(event_queue, &kbd_ev, pdMS_TO_TICKS(1)) != pdTRUE) {
                     Serial.println("WARNING: event_queue faceskbd send timeout!");
+                }
+            }
+        }
+#endif
+
+#if NANO_HAS_TAB5_KBD
+        // Tab5 Keyboard：HID 事件映射为软键盘全键盘语义，实体键来源标记保持不变。
+        {
+            uint8_t tab5_key = NANO_KEY_IDLE;
+            while (tab5kbd_poll(&tab5_key)) {
+                if (LOCK_SCREEN_ACTIVE(global_state)) continue;
+                Key_Event kbd_ev = {0};
+                kbd_ev.key_code = tab5_key;
+                kbd_ev.key_edge = -1;
+                kbd_ev.is_soft_key = 0;
+                kbd_ev.is_softkbd = 1;
+                if (xQueueSend(event_queue, &kbd_ev, pdMS_TO_TICKS(1)) != pdTRUE) {
+                    Serial.println("WARNING: event_queue tab5kbd send timeout!");
                 }
             }
         }

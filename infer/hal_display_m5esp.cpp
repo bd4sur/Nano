@@ -4,6 +4,10 @@
 #include <Arduino.h>
 #include <esp32-hal-psram.h>
 #include "M5Unified.h"
+#if defined(NANO_PLATFORM_M5TAB5)
+#include "lgfx/v1/platforms/esp32p4/Panel_DSI.hpp"
+static constexpr uint32_t TAB5_DSI_NATIVE_WIDTH = 720;
+#endif
 
 M5GFX display;
 
@@ -24,6 +28,31 @@ void display_hal_refresh_rgb565(uint16_t *frame_buffer_rgb565, uint32_t fb_width
 // 窄带（光标/小图标等）按行 setAddrWindow + pushPixels，不依赖窗口内自动换行语义。
 static void display_push_band(uint16_t *buf, uint32_t fb_width, uint32_t half_base_y,
     uint32_t x0, uint32_t y0, uint32_t w, uint32_t rows) {
+#if defined(NANO_PLATFORM_M5TAB5)
+    // 直接生成原生 720x1280 RGB565 帧，避开 rotation=3 下逐像素 fp_copy。
+    auto *dsi = static_cast<lgfx::Panel_DSI *>(display.getPanel());
+    auto *fb = static_cast<uint16_t *>(dsi->config_detail().buffer);
+    if (!fb) return;
+
+    // rotation=3：逻辑 (x,y) → 原生 (display.width()-1-x, y)。
+    // 三个目标行连续；每个源像素只读一次，直接写九个输出像素。
+    const uint32_t native_row_max = (uint32_t)display.width() - 1;
+    for (uint32_t lx = x0; lx < x0 + w; lx++) {
+        uint16_t *d0 = fb + (native_row_max -
+            (TAB5_DISPLAY_X0 + lx * TAB5_DISPLAY_SCALE + 2)) * TAB5_DSI_NATIVE_WIDTH;
+        uint16_t *d1 = d0 + TAB5_DSI_NATIVE_WIDTH;
+        uint16_t *d2 = d1 + TAB5_DSI_NATIVE_WIDTH;
+        const uint16_t *src = buf + (y0 - half_base_y) * fb_width + lx;
+        for (uint32_t r = 0; r < rows; r++) {
+            const uint16_t px = src[r * fb_width];
+            const uint32_t c = TAB5_DISPLAY_Y0 + (y0 + r) * TAB5_DISPLAY_SCALE;
+            d0[c] = d0[c + 1] = d0[c + 2] = px;
+            d1[c] = d1[c + 1] = d1[c + 2] = px;
+            d2[c] = d2[c + 1] = d2[c + 2] = px;
+        }
+    }
+    // 直写不经过 M5GFX 窗口，但 cache 写回由外层统一带脏区 display() 完成。
+#else
     if (w == fb_width) {
         display.setAddrWindow(x0, y0, w, rows);
         display.pushPixels(buf + ((y0 - half_base_y) * fb_width + x0), w * rows);
@@ -33,6 +62,7 @@ static void display_push_band(uint16_t *buf, uint32_t fb_width, uint32_t half_ba
             display.pushPixels(buf + ((y0 + r - half_base_y) * fb_width + x0), w);
         }
     }
+#endif
 }
 
 void display_hal_refresh_rgb565_double(uint16_t *frame_buffer_rgb565_top, uint16_t *frame_buffer_rgb565_bottom,
@@ -62,12 +92,23 @@ void display_hal_refresh_rgb565_double(uint16_t *frame_buffer_rgb565_top, uint16
         display_push_band(frame_buffer_rgb565_bottom, fb_width, half_height, x0, band_y0, view_width, y1 - band_y0);
     }
 
+#if defined(NANO_PLATFORM_M5TAB5)
+    display.display(TAB5_DISPLAY_X0 + x0 * TAB5_DISPLAY_SCALE,
+                    TAB5_DISPLAY_Y0 + y0 * TAB5_DISPLAY_SCALE,
+                    view_width * TAB5_DISPLAY_SCALE, view_height * TAB5_DISPLAY_SCALE);
+#endif
     display.endWrite();            // 结束写入
 }
 void display_hal_init(void) {
+    // Tab5 原生面板为 720x1280；先旋转 M5.Display，保证显示与触控共享同一坐标系。
+#if defined(NANO_PLATFORM_M5TAB5)
+    M5.Display.setRotation(3);
+#endif
     display = M5.Display;
 
+#if !defined(NANO_PLATFORM_M5TAB5)
     display.begin();
+#endif
     // SPI写时钟按平台设置（DISPLAY_SPI_CLOCK_HZ 在 platform.h 中定义；0 = 使用 M5GFX 默认）
     // Core2 实测 60MHz 稳定（原装40MHz的1.5倍；80MHz出现闪屏/撕裂，信号完整性不足）；
     // CoreS3 未经真机验证，暂用默认值（DISPLAY_SPI_CLOCK_HZ = 0）。

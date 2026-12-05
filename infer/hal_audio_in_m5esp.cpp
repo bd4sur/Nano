@@ -22,7 +22,35 @@ static uint8_t s_restore_volume = 16; // 与 ui_init 的 volume 初值一致
 // 硬件资源：麦克风与扬声器共用同一 I2S 端口（Core2: I2S_NUM_0 / CoreS3: I2S_NUM_1），
 // 采集前 M5.Speaker.end() 让出、结束后 M5.Speaker.begin() 恢复。
 
-#if defined(NANO_PLATFORM_M5CORES3)
+#if defined(NANO_PLATFORM_M5TAB5)
+
+// Tab5 的 ES7210/ES8388 与 I2S 时钟由 M5Unified 板级驱动统一管理。
+static uint32_t s_sample_rate = 48000;
+
+int32_t mic_init(uint32_t sample_rate, uint8_t restore_volume) {
+    s_restore_volume = restore_volume;
+    s_sample_rate = sample_rate;
+    M5.Speaker.end();
+    M5.Mic.setSampleRate(s_sample_rate);
+    return M5.Mic.begin() ? 0 : -1;
+}
+
+int32_t mic_read(int16_t *buffer, uint32_t samples) {
+    if (!buffer || samples == 0 || !M5.Mic.isEnabled()) return -1;
+    if (!M5.Mic.record(buffer, samples, s_sample_rate)) return 0;
+    // record() 仅表示请求已排队；等待本次缓冲真正填满，保持 i2s_channel_read 的同步契约。
+    while (M5.Mic.isRecording()) vTaskDelay(1);
+    return (int32_t)samples;
+}
+
+int32_t mic_close() {
+    M5.Mic.end();
+    M5.Speaker.begin();
+    M5.Speaker.setVolume(s_restore_volume);
+    return 0;
+}
+
+#elif defined(NANO_PLATFORM_M5CORES3)
 
 // CoreS3 麦克风为 ES7210（4 通道 I2S ADC，I2C 地址 0x40，挂在内部 I2C 总线上），
 // 使用时需先经 I2C 写入初始化序列；数据走标准 I2S（非 PDM）。

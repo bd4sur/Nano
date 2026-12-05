@@ -72,7 +72,11 @@
 // ESP32（M5Core2/CoreS3，8MB PSRAM）：2026-12 CoreS3 实测，6MiB 可冷启动
 // g2048 并保留约 624KiB PSRAM；6.5MiB 启动后仅余约 112KiB，无法覆盖音频、
 // Raster 等 native 消费者，故取 6MiB（其他平台配置不变）。
-#if NANO_IS_M5ESP
+// Tab5（ESP32-P4，32MB PSRAM）：启动最大连续块约 31.5MiB，取 16MiB 后
+// 仍有约 15MiB 供显示、模型及其他 native 动态资源使用。
+#if defined(NANO_PLATFORM_M5TAB5)
+    #define MB_POOL_SIZE   (16ULL * 1024 * 1024)
+#elif NANO_IS_M5ESP
     #define MB_POOL_SIZE   (6ULL * 1024 * 1024)
 #elif defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)
     // 64 位宿主（PocketTerm35 / 树莓派 aarch64、桌面 x86_64）：见上面「80MB」条
