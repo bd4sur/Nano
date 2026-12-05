@@ -45,7 +45,7 @@
 ;;     怪物/NPC/商店/楼梯就停在那之前——交互必须由玩家自己再点一下（避免误触发）。
 ;;     点了这些不可走的格子时，路线指向它**最近的可达邻格**；手动输入（方向键/按下屏幕）、
 ;;     换层、弹模态框、某格走不动都会立刻作废整条路线。
-;;   · 点面板按钮：预测 / 跳跃 / 帮助 / 保存
+;;   · 点面板按钮：预测 / 跳跃 / 帮助 / 保存 / 特殊
 ;;   · 空格 / 回车 / 点画面：推进对话、确认菜单（↑↓ 或点行选择）
 ;;   · J 跳跃（需风之罗盘）、L 预测（需圣光徽）
 ;;   · 面板「保存」把当前进度写成 data/mtower/save-YYYYMMDD-HHMM.mt；启动时若发现存档，
@@ -61,6 +61,10 @@
 ;;   · 剧情文本按小屏重排并精简（仙子两段、公主结局、多层提示），信息点不变。
 ;;   · **新增寻路自动行走**（上游没有）：触屏上没有方向键时逐格点很累，故加"点远处格自动走"，
 ;;     并把"自动行走绝不代替玩家做交互"作为硬约束（见上）。
+;;   · **剧情补完**：上游只留下对话文本，没接动作。本作补上完整主线——
+;;     星光神榔 → 第4层小偷杰克修通第18层隐藏地面 → 两把红钥匙见公主
+;;     → 第21层冥灵魔王 → 回第18层通关；第2层老人/商人分别答谢钢剑/钢盾。
+;;     剧情状态只编码在图块差异里，旧存档无需迁移。
 ;;   · 死亡在本作里实际不会发生（开战前就挡住必败/同归于尽的局面），仍保留兜底弹窗。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数、没有一元取负、无 let/list/
@@ -188,7 +192,7 @@
 (define TXT_PRINCESS
   "勇士，你终于来了！\n谢谢你救我出去。")
 (define TXT_HELP
-  "移动：方向键 / WASD / 滑动屏幕\n点相邻格交互 · 点远处格自动寻路\n寻路在门/道具/怪物/NPC 前停下\nJ 跳跃 · L 预测（罗盘/圣光徽）\n面板「保存」存进度 · 右上角退出\n\n门要对应钥匙；红宝石加攻、蓝宝石加防，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。损失超过当前生命的怪物会拦住你。")
+  "移动：方向键/WASD/滑动\n点相邻格交互 · 点远处格自动寻路\n寻路在门/道具/怪物/NPC 前停下\nJ跳跃 · L预测（罗盘/圣光徽）\n「保存」存进度 · 「特殊」拉满\n神榔开18层路；杀21层魔王\n\n门要钥匙；宝石加攻防，血瓶加生命，飞羽升级，剑盾加攻防，金块换金币。\n损失≥当前生命的怪物会拦住你。")
 
 ;; ============================================================================
 ;; 全局状态
@@ -223,6 +227,23 @@
 (define sword15 0)    ; 15 楼老人的圣光剑（一次性）
 (define shield15 0)   ; 15 楼商人的星光盾（一次性）
 (define won 0)
+
+;; ---- 特殊模式（可开关的作弊开关）----
+;; 开启时把 攻击/防御/金币 一次拉满（同时给足三色钥匙，免得买完钥匙又掉档）；
+;; 关闭时撤销**本次拉满加的增量**并恢复开启前的数值——因此再开关不会无限刷钱。
+;; 只改数值，不删怪、不自动开门、不自动拾取：怪物仍然按原规则打（只是成本几乎为零）。
+(define cheat_on 0)
+(define cheat_da 0)   ; 本次开启增加的攻击
+(define cheat_dd 0)   ; …防御
+(define cheat_dm 0)   ; …金币
+(define cheat_dy 0)   ; …黄钥匙
+(define cheat_db 0)   ; …蓝钥匙
+(define cheat_dr 0)   ; …红钥匙
+
+(define CHEAT_ATK 10000)   ; 超过最高怪防（魔龙 5000）→ 任何怪都能打
+(define CHEAT_DEF 10000)   ; 超过最高怪攻（魔龙 9999）→ 任何怪都零损
+(define CHEAT_MONEY 99999)
+(define CHEAT_KEY 99)
 
 ;; 渲染脏标记（分块重绘：地图 121 张图每帧重画太贵，只在真变化时重画）
 (define d_map 1)
@@ -604,6 +625,13 @@
       (set! s (String.concat s " 经验 +"))
       (set! s (String.concat s (String.atom_to_string (get_item m 4))))
       (say s)
+      (if (and (== floor 21) (== bm_id 59))
+          {
+            (tile_set 1 4 13)
+            (display "MTSTORY boss21=dead") (newline)
+            (open_text "冥灵魔王" "啊……怎么可能，我怎么可能会被你打败！\n不，不要这样……\n\n公主还在第18层等你，回去接她吧。")
+          }
+          #f)
       (display "MTBATTLE id=") (display bm_id)
       (display " hp=") (display hp)
       (display " money=") (display money)
@@ -716,6 +744,7 @@
             (set! d_pan 1)
             (display "MTFLOOR floor=") (display floor) (newline)
             (say (String.concat "来到第 " (String.concat (String.atom_to_string floor) " 层")))
+            (story_floor)
           })
     }))
 
@@ -734,6 +763,7 @@
             (set! d_pan 1)
             (display "MTFLOOR floor=") (display floor) (newline)
             (say (String.concat "回到第 " (String.concat (String.atom_to_string floor) " 层")))
+            (story_floor)
           })
     }))
 
@@ -750,7 +780,8 @@
     (set! d_map 1)
     (set! d_pan 1)
     (display "MTFLOOR floor=") (display floor) (newline)
-    (say (String.concat "来到第 " (String.concat (String.atom_to_string floor) " 层")))))
+    (say (String.concat "来到第 " (String.concat (String.atom_to_string floor) " 层")))
+    (story_floor)))
 
 ;; 层里 26/27 号 NPC（老人/商人）对应哪个商店；不上商店的层返回 -1
 (define npc_shop
@@ -846,13 +877,15 @@
            ((== floor 11) (shop_open 3))
            (else (say "这里没有商店"))))
         ((== tid 24) (fairy_talk))
-        ((== tid 25) { (take_tile r c)
-                       (open_text "小偷" "谢谢你救了我！\n我这就把这几层的路打通。") })
+        ((== tid 25) (thief_talk r c))
         ((== tid 26) (npc_talk 26 r c))
         ((== tid 27) (npc_talk 27 r c))
         ((== tid 28) (princess_talk))
         ;; ---- 怪物 ----
         ((is_monster tid) (try_battle r c tid))
+        ;; ---- 第18层星空：提示缺失的修路剧情 ----
+        ((and (== floor 18) (== tid 20))
+         (say "星空封住了中央区域。把星光神榔交给第4层的小偷修路。"))
         ;; ---- 其余（墙/石柱/护栏/火海/星空/壁画…）不可通过 ----
         (else (say (if (== tid 1) "一堵石墙" "过不去"))))
     }))
@@ -890,6 +923,92 @@
            (display " tgt=") (display (tile_get nr nc)) (newline)
            (interact nr nc)
          }))
+    }))
+
+;; ============================================================================
+;; 剧情补完：第 18 层隐藏地面、最终 Boss、第 2 层答谢
+;; ============================================================================
+;;
+;; 上游 Java 版只留下了剧情文本，关键动作都没接线（DialoguesBean 里整段注释）。
+;; 这里把它们补成可玩的闭环：
+;;   星光神榔（第12层右上角 / 第16层老人）→ 第4层小偷杰克 → 修通第18层中央暗道
+;;   → 两把红钥匙开门见公主 → 公主请你先杀第21层的冥灵魔王
+;;   → 杀魔王后回第18层 → 通关结算。
+;;
+;; 剧情状态**不新增存档字段**：隐藏通道与 Boss 的生死都编码在图块差异里，旧存档直接可用。
+;;   · 第18层 (8,5)/(9,5) 从星空 20 改成地面 0：形成下方走廊 → 中央区域的通道；
+;;   · 第21层 (1,5) 原本是上楼 13，首次到这里换成冥灵魔王 59；击杀后该格变 0，
+;;     并在旁边 (1,4) 生成上楼 13。保存这些图块差异就能记住"魔王已死"。
+
+;; 读取/修改任意楼层的图块（tile_get/tile_set 只作用于当前层，这里需要跨层）
+(define tile_raw
+  (lambda (f r c)
+    (get_item lv (+ (* f 121) (+ (* r 11) c)))))
+
+(define tile_raw_set
+  (lambda (f r c v)
+    (set_item! lv (+ (* f 121) (+ (* r 11) c)) v)
+    (set! d_map 1)))
+
+(define path18_open
+  (lambda ()
+    (and (== (tile_raw 18 8 5) 0) (== (tile_raw 18 9 5) 0))))
+
+;; 有星光神榔就修通隐藏地面；已经修通则什么都不做
+(define open_hidden_18
+  (lambda ()
+    (if (and (== it_hammer 1) (not (path18_open)))
+        {
+          (tile_raw_set 18 8 5 0)
+          (tile_raw_set 18 9 5 0)
+          (display "MTSTORY open18") (newline)
+          #t
+        }
+        #f)))
+
+;; 第21层最终 Boss 是否已死（(1,5) 由 Boss 变成地面）
+(define boss21_done
+  (lambda ()
+    (== (tile_raw 21 1 5) 0)))
+
+;; 换层 / 读档后的剧情钩子
+(define story_floor
+  (lambda ()
+    {
+      (if (== floor 18)
+          (if (open_hidden_18)
+              (open_text "杰克" "哈，星光神榔果然好用！\n第十八层的隐藏地面已经修好了。\n带上两把红钥匙，去救公主吧！")
+              (if (not (path18_open))
+                  (say "中央被星空封住了。把星光神榔交给第4层的小偷，就能打开隐藏地面。")
+                  #f))
+          #f)
+      (if (== floor 21)
+          {
+            ;; 第一次到第21层：把原上楼位置换成最终 Boss（上游 MapData 为测试直接放了楼梯）
+            (if (== (tile_raw 21 1 5) 13)
+                {
+                  (tile_raw_set 21 1 5 59)
+                  (open_text "冥灵魔王" "哈哈哈……\n以为蝶仙给了你力量，就能打败我？\n废话少说，去死吧！")
+                }
+                #f)
+            ;; 已杀 Boss 但楼梯还没补上的旧存档：把上楼楼梯补在左边
+            (if (and (boss21_done) (== (tile_raw 21 1 4) 20))
+                (tile_raw_set 21 1 4 13)
+                #f)
+          }
+          #f)
+    }))
+
+;; 第4层小偷杰克：拿到神榔就兑现修路的承诺
+(define thief_talk
+  (lambda (r c)
+    {
+      (take_tile r c)
+      (if (open_hidden_18)
+          (open_text "杰克" "哈，快看，我找到了什么！\n太好了，星光神榔果然在你这里。\n我这就帮你修好第十八层的路面——通道已经打开了！")
+          (if (path18_open)
+              (open_text "杰克" "第十八层的路已经修好了。\n带两把红钥匙去救公主吧！")
+              (open_text "杰克" "你已经得救了！\n我叫杰克，是这附近有名的小偷。\n如果你能帮我找到一把嵌了红宝石的铁榔头（星光神榔），我就帮你打通第十八层的路。\n它就在第12层右上角；第16层的老人也知道它的下落。")))
     }))
 
 ;; ============================================================================
@@ -931,6 +1050,20 @@
     {
       (define sid (npc_shop id))
       (cond
+        ((and (== floor 2) (== id 26))
+         {
+           (take_tile r c)
+           (set! atk (+ atk 30))
+           (set! d_pan 1)
+           (open_text "神秘老人" "您已经得救了！\n哦，我的孩子，真是太感谢你了！\n这是我年轻时用过的钢剑，拿着它去解救公主吧！\n攻击力 +30。")
+         })
+        ((and (== floor 2) (== id 27))
+         {
+           (take_tile r c)
+           (set! def (+ def 30))
+           (set! d_pan 1)
+           (open_text "商人" "您已经得救了！\n我是个商人，不知为什么被抓到这里来了。\n这面钢盾本来准备卖钱，现在就送给你吧！\n防御力 +30。")
+         })
         ((< sid 0)
          ;; 这一层的老人/商人没有对应商店：照上游做法清掉图块并走上去（不会堵路）
          {
@@ -964,11 +1097,13 @@
 (define princess_talk
   (lambda ()
     (if (== won 0)
-        {
-          (set! won 1)
-          (open_text "公主" (String.concat TXT_PRINCESS (String.concat "\n\n" (fmt_stats))))
-          (set! m_act 9)
-        }
+        (if (boss21_done)
+            {
+              (set! won 1)
+              (open_text "公主" (String.concat TXT_PRINCESS (String.concat "\n\n" (fmt_stats))))
+              (set! m_act 9)
+            }
+            (open_text "公主" "啊，你是来救我的吗？\n我还不能就这样出去——我要看着那个大恶魔被杀死！\n他就在第21层，变身后的攻击和防御都会提升很多。\n请你先杀死冥灵魔王，再回来接我！"))
         (open_text "公主" "快带我出去吧！"))))
 
 ;; ============================================================================
@@ -1250,6 +1385,7 @@
       (set! d_pan 1)
       (display "MTFLOOR floor=") (display floor) (newline)
       (say (String.concat "跳跃到第 " (String.concat (String.atom_to_string floor) " 层")))
+      (story_floor)
     }))
 
 ;; ---- 结局 ----
@@ -1406,6 +1542,8 @@
       (set! s (scat s won))
       (set! s (scat s maxfloor))
       (set! s (scat s (Math.floor (/ (- (System.timestamp) t0) 1000))))
+      ;; 特殊模式不落盘：开关与增量只活在本次会话（见 toggle_cheat 的注释），
+      ;; 否则"拉满后再保存"会把作弊状态带进以后的正常游戏。
       ;; 先数变更条数，再逐条写（头行要带这个数，载入时才知道后面有几对）
       (set! i 0)
       (set! n 0)
@@ -1428,6 +1566,57 @@
           (set! i (+ i 1))
         })
       (Fs.write path s)
+    }))
+
+;; 「特殊」按钮：开启 → 拉满攻击/防御/金币；再点 → 撤销增量、恢复原值
+(define toggle_cheat
+  (lambda ()
+    {
+      (if (== cheat_on 0)
+          {
+            (set! cheat_da (if (< atk CHEAT_ATK) (- CHEAT_ATK atk) 0))
+            (set! cheat_dd (if (< def CHEAT_DEF) (- CHEAT_DEF def) 0))
+            (set! cheat_dm (if (< money CHEAT_MONEY) (- CHEAT_MONEY money) 0))
+            (set! cheat_dy (if (< ykey CHEAT_KEY) (- CHEAT_KEY ykey) 0))
+            (set! cheat_db (if (< bkey CHEAT_KEY) (- CHEAT_KEY bkey) 0))
+            (set! cheat_dr (if (< rkey CHEAT_KEY) (- CHEAT_KEY rkey) 0))
+            (set! atk (+ atk cheat_da))
+            (set! def (+ def cheat_dd))
+            (set! money (+ money cheat_dm))
+            (set! ykey (+ ykey cheat_dy))
+            (set! bkey (+ bkey cheat_db))
+            (set! rkey (+ rkey cheat_dr))
+            (set! cheat_on 1)
+            (say "特殊模式已开启：攻防与金币已拉满")
+          }
+          {
+            ;; 只把"当前值"扣回增量（若期间被消耗过，扣完可能为负，夹到 0）
+            (set! atk (- atk cheat_da))
+            (if (< atk 0) (set! atk 0) #f)
+            (set! def (- def cheat_dd))
+            (if (< def 0) (set! def 0) #f)
+            (set! money (- money cheat_dm))
+            (if (< money 0) (set! money 0) #f)
+            (set! ykey (- ykey cheat_dy))
+            (if (< ykey 0) (set! ykey 0) #f)
+            (set! bkey (- bkey cheat_db))
+            (if (< bkey 0) (set! bkey 0) #f)
+            (set! rkey (- rkey cheat_dr))
+            (if (< rkey 0) (set! rkey 0) #f)
+            (set! cheat_on 0)
+            (set! cheat_da 0)
+            (set! cheat_dd 0)
+            (set! cheat_dm 0)
+            (set! cheat_dy 0)
+            (set! cheat_db 0)
+            (set! cheat_dr 0)
+            (say "特殊模式已关闭：已恢复开启前的数值")
+          })
+      (set! d_pan 1)
+      (display "MTCHEAT on=") (display cheat_on)
+      (display " atk=") (display atk)
+      (display " def=") (display def)
+      (display " money=") (display money) (newline)
     }))
 
 ;; 「保存」按钮：写一份带时间戳的存档
@@ -1510,7 +1699,8 @@
             (set! tk_toks toks)
             (set! tk_n (length toks))
             (set! tk_i 1)
-            (if (and (> tk_n 25) (String.equals (get_item toks 0) "MT2"))
+            ;; MT2 头行 = 1 个版本号 + 24 个数值字段；至少 25 个 token（0 条图块差异也合法）
+            (if (and (>= tk_n 25) (String.equals (get_item toks 0) "MT2"))
                 {
                   (set! nf (rnum))
                   (set! nr (rnum))
@@ -1575,6 +1765,13 @@
                   (set! shield15 f4)
                   (set! won wn2)
                   (set! maxfloor (if (> mf2 nf) mf2 nf))
+                  (set! cheat_on 0)
+                  (set! cheat_da 0)
+                  (set! cheat_dd 0)
+                  (set! cheat_dm 0)
+                  (set! cheat_dy 0)
+                  (set! cheat_db 0)
+                  (set! cheat_dr 0)
                   ;; 关卡差异
                   (set! i 0)
                   (while (< i nch)
@@ -1602,6 +1799,7 @@
                   (display " floor=") (display floor)
                   (display " hp=") (display hp) (newline)
                   (say (String.concat "已载入存档：第" (String.concat (String.atom_to_string floor) "层")))
+                  (story_floor)
                 })
           })
     }))
@@ -1913,7 +2111,7 @@
           (Gfx.fill_rect x y w h C_BTN_R C_BTN_G C_BTN_B)
           (Gfx.fill_rect x y w h C_BOFF_R C_BOFF_G C_BOFF_B))
       (Gfx.draw_rect x y w h C_LINE_R C_LINE_G C_LINE_B)
-      (Gfx.draw_text label (+ x 6) (+ y 4) 226 232 242)
+      (Gfx.draw_text label (+ x 3) (+ y 4) 226 232 242)
     }))
 
 ;; 地图：11x11 图块 + 玩家精灵 + 长消息浮条
@@ -1995,7 +2193,6 @@
       (draw_int_r money 314 90 C_GOLD_R C_GOLD_G C_GOLD_B)
       (Gfx.draw_text "经验" (+ PANX 4) 106 C_LAB_R C_LAB_G C_LAB_B)
       (draw_int_r exp 314 106 C_VAL_R C_VAL_G C_VAL_B)
-
       ;; 三色钥匙：直接用小号贴图（图块 6/7/8）+ 数字，比色块好认
       (Gfx.draw_image (tpath 6) 226 120 12 12)
       (draw_int_r ykey 314 120 C_VAL_R C_VAL_G C_VAL_B)
@@ -2003,17 +2200,22 @@
       (draw_int_r bkey 314 136 C_VAL_R C_VAL_G C_VAL_B)
       (Gfx.draw_image (tpath 8) 226 152 12 12)
       (draw_int_r rkey 314 152 C_VAL_R C_VAL_G C_VAL_B)
-
       ;; 特殊道具（十字架 / 圣光徽 / 罗盘 / 神榔）：拿到的画贴图，没拿到的留空槽
       (panel_item 32 224 it_cross)
       (panel_item 34 246 it_forecast)
       (panel_item 35 268 it_jump)
       (panel_item 38 290 it_hammer)
+      (if (== cheat_on 1)
+          (Gfx.draw_text "特殊" (+ PANX 4) 196 C_GOLD_R C_GOLD_G C_GOLD_B)
+          #f)
 
       (draw_btn (+ PANX 2) 190 46 16 "预测" it_forecast)
       (draw_btn (+ PANX 52) 190 46 16 "跳跃" it_jump)
       (draw_btn (+ PANX 2) 210 46 16 "帮助" 1)
       (draw_btn (+ PANX 52) 210 46 16 "保存" 1)
+      ;; 特殊模式开关（第三行；开启时按钮亮起来）
+      (draw_btn (+ PANX 2) 230 96 16 (if (== cheat_on 1) "特殊·开" "特殊·关")
+                (if (== cheat_on 1) 1 0))
     }))
 
 ;; 底部消息条（左：消息；右：计时）
@@ -2221,6 +2423,7 @@
       ((in_rect px py (+ PANX 52) 190 46 16) (try_jump))
       ((in_rect px py (+ PANX 2) 210 46 16) (open_text "操作说明" TXT_HELP))
       ((in_rect px py (+ PANX 52) 210 46 16) (do_save))
+      ((in_rect px py (+ PANX 2) 230 96 16) (toggle_cheat))
       (else #f))))
 
 (define tap_act
@@ -2454,6 +2657,13 @@
       (set! sword15 0)
       (set! shield15 0)
       (set! won 0)
+      (set! cheat_on 0)
+      (set! cheat_da 0)
+      (set! cheat_dd 0)
+      (set! cheat_dm 0)
+      (set! cheat_dy 0)
+      (set! cheat_db 0)
+      (set! cheat_dr 0)
       (set! walk_path (newl))
       (set! mkind 0)
       (set! d_map 1)
