@@ -1,6 +1,6 @@
 ;@id=globe
 ;@title=玲珑地球仪
-;@version=2026-11-27
+;@version=2026-12-07
 ;; ============================================================================
 ;; 玲珑地球仪（Globe）—— 灵机应用程序
 ;;
@@ -10,7 +10,7 @@
 ;; 落在晨昏线的夜侧，大气散射的蓝色边缘与海面太阳反光随太阳方位实时变化。
 ;; 云层（低云 + 高空卷云）可开关；不做极光/闪电（按需求范围）。
 ;;
-;; 画面构成（320x240）：
+;; 画面构成（**屏幕尺寸自适应**；地球半径固定 90px，球心恒在屏幕正中）：
 ;;   · 地表：NASA Blue Marble（无云）1° 网格 —— 数据在 app/lib/earth_tex.scm（生成物）
 ;;   · 夜灯：NASA Black Marble 1° 网格 —— 同一份贴图的第四通道（含水面标记）
 ;;   · 大气：**视线方向的空气柱密度**（Kasten 型空气量）+ 大气自身照明 → 色调映射加色。
@@ -33,7 +33,7 @@
 ;;     底部信息行：左侧**视角读数**（纬度 N/S、经度 E/W、滚转角 R±），右端时间徽标
 ;;     （暂停或 ±h:mm，琥珀色；时间机器的键位仍在，只是不再占按钮）
 ;;   · 底部控制条（5 枚）：[-15°] [+15°] [复位] [有云/无云] [空间站]
-;;   · 右上角：「退出」（app/lib/exit.scm 画在 (270,3)）
+;;   · 右上角：「退出」（app/lib/exit.scm 画在右上角，随屏宽定位）
 ;;
 ;; 相机（视点在任意点、任意滚转角）：
 ;;   观察者在 (φ0, λ0) 正上方沿径向俯视球心（正交投影，视圆盘半径固定 = R 像素）。
@@ -111,17 +111,27 @@
 (import Orb "app/lib/orbit.scm")    ; 空间站 TLE + 本地轨道推算（开普勒 + J2）
 (import ET "app/lib/earth_tex.scm") ; 地表四通道贴图（生成物，见 tools/gen_earth_tex.py）
 
-;; ---- 版面 ------------------------------------------------------------------
+;; ---- 版面（屏幕尺寸自适应）-------------------------------------------------
+;;
+;; 地球的**绝对尺寸不变**：RAD 固定 90px，贴图/轨道/大气/极光的所有几何量都是 RAD
+;; 的倍数（比例同一把尺），所以换屏幕只是"球心挪到屏幕正中"，球本身一像素不变。
+;; 其余元素全部按 W/H 定位：时钟贴左上、退出按钮贴右上、信息行与控制条贴底边、
+;; 星图按面积撒点、空间站信息卡挂在**球心的左下**（与球/轨道环的相对关系不变）。
 
-(define W (Gfx.width))              ; 320
-(define H (Gfx.height))             ; 240
-(define CX 160.0)                   ; 球心（略高于正中：底部让出两行控制条）
-(define CY 104.0)
-(define RAD 90.0)                   ; 球半径（像素）
+(define W (Gfx.width))              ; 屏宽（Nano-WASM-GUI：480）
+(define H (Gfx.height))             ; 屏高（360）
+(define CX (/ W 2.0))               ; 球心 = 屏幕水平正中
+(define CY (/ H 2.0))               ; 球心 = 屏幕垂直正中
+(define RAD 90.0)                   ; 球半径（像素）—— **固定值**：不随屏幕缩放
 (define RINV (/ 1.0 RAD))           ; 1/R
 (define R2I (/ 1.0 (* RAD RAD)))    ; 1/R²
 (define DEG 57.29577951308232)      ; 180/π
 (define PI 3.141592653589793)
+
+;; 贴在屏幕角上的控件（随屏宽/屏高定位）
+(define EXIT_X (- W 50))            ; 右上角「退出/返回」按钮（46x16，贴右边）
+(define EXIT_Y 3)
+(define CLK_W 122)                  ; 左上角时钟带宽（两行日期/时刻 + 余量）
 
 ;; 渲染窗口：球体 + 球外 HALO_U（≈4px）的一层薄辉光
 (define HALO_U 0.045)               ; 球外辉光的径向厚度（归一化半径；≈4px）。
@@ -148,9 +158,11 @@
 (define ATM_LIFT_K 4.5)             ; 斜率（抬升后的照明在此饱和）
 (define EDGE_FADE 0.071)            ; 地表边缘羽化（最外 ~7px 淡出，交给大气接管）
 
-;; 渲染行范围与每拍行数（球 + 外圈，底部让出两行控制条）
-(define ROW_Y0 10)
-(define ROW_Y1 199)
+;; 渲染行范围与每拍行数（球 + 球外辉光的整圈，随球心/屏高走）
+(define ROW_Y0 (Math.ceil (- CY XMAXR)))
+(define ROW_Y1 (Math.ceil (+ CY XMAXR)))
+(if (< ROW_Y0 0) (set! ROW_Y0 0) #f)
+(if (> ROW_Y1 H) (set! ROW_Y1 H) #f)
 (define STRIP 10)                   ; 整质量：每拍画 10 行
 (define ST_PREV 4.0)                ; 粗预览采样步长（像素）：像素量 1/16 ⇒ 实测 ≈33ms/整帧
 
@@ -273,8 +285,6 @@
 (define ORB_G 232)                    ;   暗底上是一条鲜黄的细线，压在地球亮面上也不会
 (define ORB_B 60)                     ;   像加色混合那样过曝成白光
 (define DEGR (/ PI 180.0))          ; 度 → 弧度（着色内核只用 DEG）
-(define ST_CARD_X 6)                ; 左下角信息卡：左边界
-(define ST_CARD_Y 160)              ; 首行墨迹顶（三行：160 / 174 / 188）
 
 ;; 配色
 (define BG_R 1.0)                   ; 背景（近黑深蓝）
@@ -406,21 +416,24 @@
 (define star_y '())
 (define star_b '())
 
+;; 星数按屏幕面积定（320x240 ⇒ 200，与原版一致；480x360 ⇒ 450）
+(define STAR_N (Math.floor (/ (* W H) 384.0)))
+
 (define mkc_stars
   (lambda ()
     (define n 0)
     (define xx 0.0)
     (define yy 0.0)
     (define dd 0.0)
-    (while (< n 200) {
-      (set! xx (* (Math.random) 320.0))
-      (set! yy (* (Math.random) 240.0))
+    (while (< n STAR_N) {
+      (set! xx (* (Math.random) W))
+      (set! yy (* (Math.random) H))
       (set! dd (Math.sqrt (+ (* (- xx CX) (- xx CX)) (* (- yy CY) (- yy CY)))))
-      ;; 只取辉光窗（101.5px）之外、且避开 HUD 两条文字带与两行控制条的点；
+      ;; 只取辉光窗（1.2R = 108px）之外、且避开顶部/底部文字带与信息卡的点；
       ;; 左下角留给空间站信息卡（那块会被每秒重画，星点被擦掉就补不回来）
-      (if (and (> dd 108.0)
-               (and (> yy 33.0) (< yy 196.0))
-               (not (and (< xx 102.0) (> yy 150.0))))
+      (if (and (> dd (* RAD 1.2))
+               (and (> yy 33.0) (< yy (- INFO_Y 7)))
+               (not (and (< xx (+ ST_CARD_X 96)) (> yy (- ST_CARD_Y 10)))))
           {
             (push star_x (Math.floor xx))
             (push star_y (Math.floor yy))
@@ -522,21 +535,32 @@
     (display " paused=") (display paused)
     (newline)))
 
-;; ---- 底部控制条（5 枚按钮；右上角「退出」由 app/lib/exit.scm 画在 (270,3)）----
+;; ---- 底部控制条（5 枚按钮；右上角「退出」由 app/lib/exit.scm 画在右上角）----
 ;;
 ;; 索引：0 = [-15°]、1 = [+15°]、2 = [复位]、3 = [有云/无云]、4 = [空间站]。
 ;; 按下落在任一按钮上就不拖动；滚转键（0/1）按住 400ms 后每 120ms 连发一档，
 ;; 在其上**横向滑动 = 拨轮**（连续滚转，任意角度）。时间机器的 -2/+2/实时/暂停
 ;; 按钮已去掉，只留键位（←/→/↑/↓），状态显示在底部信息行右端的徽标里。
 
-(define BTN_Y 219)
 (define BTN_H 18)
-(define BTN_W 60)                   ; 5×60 + 4×4 = 316（两侧各留 4px）
-(define BTN_GAP 4)
 (define BTN_N 5)
-(define INFO_Y 203)                 ; 底部信息行（视角读数 + 时间徽标）：203..216
+(define BTN_GAP 4)
+(define BTN_X0 4)                   ; 两侧各留 4px
+(define BTN_Y (- H 21))             ; 控制条顶（下边留 3px）
+(define BTN_W (/ (- (- W 8) (* (- BTN_N 1) BTN_GAP)) BTN_N))  ; 五等分屏宽
+(define INFO_Y (- BTN_Y 16))        ; 底部信息行（视角读数 + 时间徽标）：14px 高
 
-(define btn_x (lambda (i) (+ 4 (* i (+ BTN_W BTN_GAP)))))
+;; 左下角空间站信息卡（三行）的位置：**挂在球心的左下**。原版面里球心在 (160,104)、
+;; 卡片在 (6,160)，即球心左下 154/56 px 处 —— 正好落在视圆盘之外、轨道环内侧的空隙
+;; 里。球心现在居中，卡片随之平移，与球/轨道环的相对关系逐像素不变。
+;; 例外：屏幕矮到球心左下会压到底部信息行（如 320x240：环卡下缘 220 > 信息行 203）时，
+;; 把卡片上提到信息行上方 —— 宁可行卡盖住视圆盘的一小角（那块本来就是不透明的
+;; 文字底），也不能两行字叠在一起。480x360 上两者不冲突，位置就是理想的球心左下。
+(define ST_CARD_X (- CX 154))       ; 左下角信息卡：左边界
+(define ST_CARD_Y (+ CY 56))        ; 首行墨迹顶（理想位置；必要时上提，见上）
+(if (> (+ ST_CARD_Y 44) (- INFO_Y 1)) (set! ST_CARD_Y (- INFO_Y 46)) #f)
+
+(define btn_x (lambda (i) (+ BTN_X0 (* i (+ BTN_W BTN_GAP)))))
 
 (define btn_label
   (lambda (i)
@@ -853,7 +877,7 @@
         #f)))
 
 ;; 只把矩形 [x0,x1)×[y0,y1) 里**落在渲染窗之外**的部分填回背景渐变（窗内不动，
-;; 留给着色内核重画）。球外除了背景没有别的内容：星点半径 > 108px，而轨道环
+;; 留给着色内核重画）。球外除了背景没有别的内容：星点半径 > 1.2R（108px），而轨道环
 ;; 最多到 ~97px（含抗锯齿溢出），所以"背景 = 那条渐变公式"在这里是精确的。
 (define st_bg_out
   (lambda (x0 y0 x1 y1)
@@ -938,9 +962,10 @@
   (lambda ()
     (st_bg_out st_bx0 st_by0 st_bx1 st_by1)))
 
-;; 信息卡的擦除矩形（三行，宽度比文字略宽）。**卡片整体落在轨道环内侧的空隙里**
-;; （三行右边界 78/82/96；而环在那三行上分别落在 x≈81/93/113 之外），所以擦除
-;; 蹭不到环，也就不必为它重跑着色内核。
+;; 信息卡的擦除矩形（三行，宽度比文字略宽）。理想位置下**卡片整体落在轨道环内侧的
+;; 空隙里**（三行右边界 78/82/96；而环在那三行上分别落在 x≈81/93/113 之外），所以擦除
+;; 蹭不到环，也就不必为它重跑着色内核。矮屏上卡片被上提到信息行上方（见 ST_CARD_Y），
+;; 那时它可能压住视圆盘的一小角 —— 那一片本来就由卡片自己（不透明文字底）接管。
 (define st_card_erase
   (lambda ()
     (bg_fill ST_CARD_X (- ST_CARD_Y 2) 72 16)
@@ -1023,7 +1048,7 @@
 ;; 图层刷新：只重画标记前后两个包围盒的并集那一小片（整帧场景 ~30 s 才重算一次）。
 ;; 行内先擦（st_repaint）→ 裁到这一带重画图层 → 补被这一带碰到的 UI。
 ;; 注意：按钮/退出按钮的圆角与抗锯齿边缘**不是**幂等绘制（重复画会越描越深），
-;; 所以只有真的碰到才补画；控制条（y≥219）永远不会被碰到，一律不碰。
+;; 所以只有真的碰到才补画；控制条（y ≥ BTN_Y）永远不会被碰到，一律不碰。
 (define st_patch
   (lambda ()
     (define y0 0)
@@ -1050,14 +1075,15 @@
     (st_repaint y0 y1 x0 x1)        ; 这一带先精确擦回背景状态
     (st_ring y0 y1)                 ; 环只补这一带（AA 线不受裁剪区约束 ⇒ 行裁剪）
     (st_marker)
-    (if (rect_hit x0 y0 x1 y1 4 156 100 204) (st_card) #f)
-    (if (rect_hit x0 y0 x1 y1 268 0 320 20)
-        (if (== hud_dim 0) (EX.draw_button_at 270 3) #f)
+    (if (rect_hit x0 y0 x1 y1 (- ST_CARD_X 2) (- ST_CARD_Y 4)
+                 (+ ST_CARD_X 94) (+ ST_CARD_Y 44)) (st_card) #f)
+    (if (rect_hit x0 y0 x1 y1 (- EXIT_X 2) 0 (+ EXIT_X 48) 21)
+        (if (== hud_dim 0) (EX.draw_button_at EXIT_X EXIT_Y) #f)
         #f)
-    (if (rect_hit x0 y0 x1 y1 4 200 320 218)
+    (if (rect_hit x0 y0 x1 y1 4 (- INFO_Y 3) W (+ INFO_Y 15))
         (if (== hud_dim 0) (draw_info) #f)
         #f)
-    (if (rect_hit x0 y0 x1 y1 4 0 84 34)
+    (if (rect_hit x0 y0 x1 y1 4 0 CLK_W 34)
         (if (== hud_dim 0) (draw_clock) #f)
         #f)
     (Gfx.refresh)
@@ -1627,6 +1653,7 @@
     (rnd_draw y0 yend 1.0)
     (set! rnd_y yend)
     (if (>= rnd_y ROW_Y1) (set! rnd_mode 0) #f)
+    (ui_repair y0 yend)             ; 这一带擦到的 HUD（矮屏上球会顶到文字带）
     ;; 分条重绘期间**不画**图层：抗锯齿线不是幂等的（重画会更实），所以环与标记都
     ;; 留到 rnd_finish 一次画完（此时每一行都已经落在刚算出的背景/地表上）。
     (Gfx.refresh)))
@@ -1642,10 +1669,11 @@
     (rnd_draw ROW_Y0 ROW_Y1 ST_PREV)
     (st_ring 0 H)
     (st_marker)
+    (ui_repair ROW_Y0 ROW_Y1)
     (st_mark_b)                     ; 下一帧要按**这一帧**的标记位置去擦（预览帧之间也在动）
     (Gfx.refresh)))
 
-;; 一帧整质量场景画完后的收尾（诊断行；渲染窗只到第 198 行，HUD 不会被它擦到）
+;; 一帧整质量场景画完后的收尾（诊断行；渲染窗只到第 ROW_Y1-1 行，球外的 HUD 不会被它擦到）
 (define rnd_finish
   (lambda ()
     ;; 球内那半已被分条重绘覆盖；球外的旧环/旧标记在这里擦掉，然后把环与标记
@@ -1657,7 +1685,7 @@
     (st_mark_b)
     (set! st_dd sim_d)
     (set! st_ds sim_s)
-    (st_card)
+    (ui_repair ROW_Y0 ROW_Y1)
     (display "[globe] scene done heap=")
     (display (get_item (System.memstat) 3)) (newline)))
 
@@ -1812,10 +1840,31 @@
 ;; 只擦 HUD 文字所在的小矩形（不碰球/辉光/控制条/退出按钮/空间站图层）
 (define clear_hud
   (lambda ()
-    (Gfx.fill_rect 4 1 112 16 BG_R BG_G BG_B)
-    (Gfx.fill_rect 4 16 96 16 BG_R BG_G BG_B)
+    (Gfx.fill_rect 4 1 (- CLK_W 4) 16 BG_R BG_G BG_B)
+    (Gfx.fill_rect 4 16 (- CLK_W 22) 16 BG_R BG_G BG_B)
     (Gfx.fill_rect 4 INFO_Y (- W 8) 14 BG_R BG_G BG_B)
     (st_card_erase)))
+
+;; 分条/粗预览重绘擦到的 HUD 补画。普通屏（480x360）上地球与文字带不重叠，这里一次
+;; 都不会命中；只在屏幕矮到"居中的地球顶到文字带"时才真的重画那一块（否则分条推进
+;; 会把时钟/信息行/信息卡擦掉再也补不回来）。
+;; 只用**幂等**的画法：reset 按钮/退出按钮的圆角与抗锯齿边缘重复画会变深，所以
+;; 仅在真被碰到时补一次（与 st_patch 同一策略）。
+(define ui_repair
+  (lambda (y0 y1)
+    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 4 0 CLK_W 34))
+        (draw_clock)
+        #f)
+    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 (- EXIT_X 2) 0 (+ EXIT_X 48) 21))
+        (EX.draw_button_at EXIT_X EXIT_Y)
+        #f)
+    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 4 (- INFO_Y 3) W (+ INFO_Y 15)))
+        (draw_info)
+        #f)
+    (if (rect_hit 0 y0 W y1 (- ST_CARD_X 2) (- ST_CARD_Y 4)
+                 (+ ST_CARD_X 94) (+ ST_CARD_Y 44))
+        (st_card)
+        #f)))
 
 ;; ---- 输入 ------------------------------------------------------------------
 
@@ -1990,10 +2039,17 @@
 (define draw_bg
   (lambda ()
     (define i 0)
-    (while (< i 40) {
-      (Gfx.fill_rect 0 (* i 6) W 6
+    (define y 0)
+    (define h 0)
+    ;; 横带固定 6px（bg_fill 的重填公式按 i = y/6 取色，两者必须同一条带划分），
+    ;; 带数按屏高算；末带可能不足 6px。
+    (while (< y H) {
+      (set! h 6)
+      (if (> (+ y 6) H) (set! h (- H y)) #f)
+      (Gfx.fill_rect 0 y W h
                      (+ BG_R (* i 0.02)) (+ BG_G (* i 0.035)) (+ BG_B (* i 0.09)))
       (set! i (+ i 1))
+      (set! y (+ y 6))
     })))
 
 ;; 同一套渐变重填一小块（供“只擦一小片”的场景更新用：空间站图层的行列重绘、
@@ -2019,7 +2075,7 @@
   (lambda ()
     (draw_bg)
     (draw_stars)
-    (EX.draw_button_at 270 3)
+    (EX.draw_button_at EXIT_X EXIT_Y)
     (draw_btns)
     ;; 先补 HUD（球体由随后的分条绘制补），退出确认框关掉后立刻恢复原样
     (draw_clock)
@@ -2108,6 +2164,15 @@
 ;; ---- 启动 ------------------------------------------------------------------
 
 (Gfx.set_font 1)            ; 12px 抗锯齿字模（HUD）
+;; 版面诊断行（e2e 用：断言屏幕尺寸自适应且地球半径固定 RAD）
+(display "[globe] layout=") (display (String.atom_to_string W)) (display "x")
+(display (String.atom_to_string H))
+(display " cx=") (display (Math.floor CX))
+(display " cy=") (display (Math.floor CY))
+(display " rad=") (display (String.atom_to_string RAD))
+(display " rows=") (display (String.atom_to_string ROW_Y0))
+(display "..") (display (String.atom_to_string ROW_Y1))
+(newline)
 (mkc_stars)
 (mkc_orb)                   ; 空间站图层缓存槽（一次性 push）
 (EX.install_with redraw_all)
@@ -2115,7 +2180,7 @@
 (time_live)                 ; 初始：显示实时
 (draw_bg)
 (draw_stars)
-(EX.draw_button_at 270 3)   ; 右上角「退出」
+(EX.draw_button_at EXIT_X EXIT_Y)   ; 右上角「退出」
 (draw_btns)
 (rnd_start)                 ; 第一帧场景（分条渐进，由定时器逐拍推进）
 (draw_clock)
