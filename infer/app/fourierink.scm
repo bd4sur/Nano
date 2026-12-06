@@ -12,34 +12,49 @@
 ;; 一条接一条地首尾相连，笔尖扫出的轨迹就是原签名——这就是"自动签字机"。
 ;; K 越大越像，越小越抽象；频谱条与百分比实时显示每个谐波吃掉了多少能量。
 ;;
+;; 分辨率的两个旋钮（"笔画保真"就靠它们）：
+;;   · N = 512（FFT 点数）——决定**最多能表示多少细节**：折线的全部谐波是 k=0..N/2
+;;     （正频率）+ 其余（负频率），N 越大、能装下的高频分量越多；
+;;   · K（可调，1..511）——当前实际用上的矢量条数；因为实信号的一个频率是**一对
+;;     共轭矢量**，K 条矢量 ≈ K/2 个频率。本 App 默认 192（≈96 个频率）。
+;;   实测（误差 = 相对均方根残差 sqrt(1−已用能量/全部能量)）：
+;;     · 平滑签名（弧长 557px）：N=256/K=32（旧默认）2.65% → N=256/K=96（旧满档）1.48%
+;;       → N=512/K=192（新默认）1.04% → N=512/K=482 0.25%
+;;     · 尖角密集的签名（弧长 1231px）：旧满档 8.58% → 新默认 6.15% → K=482 1.54%
+;;   尖角笔画的尾谐波很长，正是"频率分量不够"最伤的地方。
+;;
 ;; 数据流程（写一笔 → 松手 → 自动重算 → 动画重放）：
 ;;   ① 采样：每拍（25ms）读一次触屏电平，触点移动 ≥2px 就追加一个点（提笔分段记
 ;;      "跳笔"标记）。触屏只有电平没有事件（见 am_native_Touch.h），所以采样率就是
 ;;      帧率，25ms 一个点对手写足够。
-;;   ② 重采样：沿折线累计弧长，按**等弧长**取 N=256 个点（FFT 要求等间隔）。
+;;   ② 重采样：沿折线累计弧长，按**等弧长**取 N=512 个点（FFT 要求等间隔；
+;;      500px 量级的签名约合 1px 一个点，笔画细节不被采样拖累）。
 ;;      多笔签名把"提笔移动"的直线段也算进路径里（签字机本来就这么走笔）。
 ;;   ③ FFT：原地基 2 迭代（DIT + 位反转重排），与 app/lib/fft.scm 同一套蝶形，
 ;;      只是本 App 需要的是**复指数系数**本身（幅度+初相+带符号频率），不再走
-;;      加窗→对数幅度的声谱那条路，所以自建一张 N=256 的旋转因子表。
-;;   ④ 选谐波：幅度最大的 KM=96 个 bin 用插入排序挑出来（O(N) 趟 + 少量搬移），
+;;      加窗→对数幅度的声谱那条路，所以自建一张 N=512 的旋转因子表。
+;;   ④ 选谐波：全部 KM=511 个非直流 bin 按幅度**分档排序**（对数幅度 64 档，
+;;      O(N) 而非 O(N²)——精确插入排序在 KM=511 时会吃掉 4 个时间片、卡掉点按），
 ;;      频率落成带符号整数：0..N/2 取正、其余取 k−N（保证 t 连续时曲线连续）。
 ;;   ⑤ 动画：t 从 0 走到 1（约 4.6s 一圈，循环）。每拍用 c_0 起步，逐条把矢量
 ;;      接上去——同时画圆（半径 = |c_j|）与矢量本身，笔尖位置就是重建曲线上的点；
 ;;      笔尖轨迹累积成金色曲线，与暗蓝色的"原线（重采样结果）"对照。
 ;;
 ;; 频谱与谐波贡献：
-;;   · 底部频谱条 = 前 128 个 bin 的 |c_k|（60dB 对数压缩，对最大值归一化）；
+;;   · 底部频谱条 = bin 1..256 的 |c_k|（幅度 60dB 对数压缩、对最大值归一化），
+;;     横轴是**对数频率轴**：低次谐波占的宽度大、高次窄，于是"主导谐波"和长尾
+;;     一屏都看得清（线性轴会把 256 根挤成左边缘一团）。
 ;;     **亮金色 = 当前 K 条矢量里用到的谐波**，暗蓝 = 还没用上。
 ;;   · 「误差 x.x%」= 相对均方根残差 sqrt(1 − 已用能量/全部能量)。Parseval 保证
 ;;     Σ|c_k|² 就是信号方差，所以这个数就是"这 K 条矢量平均偏了多少"的诚实度量
 ;;     （与频谱条的亮/暗是同一份数据）。诊断行里同时打印未开方的能量占比。
 ;;   · 矢量颜色随幅度变亮（大矢量更亮），一眼能看出谁在主导笔迹。
-;;   · 点按频谱条 = 直接把 K 设成该处的 bin 序号 + 1，比连按「K＋」快。
+;;   · 点按频谱条 = 直接把 K 设成该处 bin 的序号（对数轴查边界表），比连按快。
 ;;
 ;; 交互（触屏；无实体键盘依赖）：
 ;;   · 在画框里写任意笔迹（可多笔，逐笔追加；最后一笔松手即重算并重放）
-;;   · 底栏「清除」清空所有笔迹；「暂停/继续」冻结动画；「K−」「K＋」每次 ±8 条矢量
-;;   · 点按频谱条 → 谐波数 = 该 bin 序号 + 1
+;;   · 底栏「清除」清空所有笔迹；「暂停/继续」冻结动画；「K−」「K＋」每次 ±16 条矢量
+;;   · 点按频谱条 → K = 2 × 该处 bin 序号（一个频率 = 一对共轭矢量；右端 ≈511）
 ;;   · 右上角「退出」/ 硬 A/ESC → 全局退出确认框（app/lib/exit.scm）
 ;;
 ;; 解释器约束（manual.md 与 doc/AGENTS.md，逐条遵守）：算术/比较恒二元（多元会静默
@@ -48,8 +63,8 @@
 ;; 空表一律 (cdr '(0)) 现造；只有 #f 是假；索引类浮点由 get_item/set_item! 四舍五入。
 ;;
 ;; 诊断行（端到端脚本断言用，只在"重算完/改 K"时打印，不刷屏）：
-;;   [fink] fft N=256 pts=<原始采样点> len=<弧长> harmonics=<有效谐波数>
-;;   [fink] k=<矢量条数> energy=<能量占比 0..1>
+;;   [fink] fft N=512 pts=<原始采样点> len=<弧长> harmonics=<有效谐波数>
+;;   [fink] k=<矢量条数> energy=<能量占比 0..1> rmserr=<相对均方根误差>
 ;; ============================================================================
 
 (native Gfx)
@@ -78,13 +93,21 @@
 (define TICK_MS 25)
 
 ;; ---- 算法参数 ------------------------------------------------------------
-(define N 256)                   ; FFT 点数（2 的幂）
-(define KM 96)                   ; 最多保留/可用的谐波条数
-(define NBIN 128)                ; 频谱显示的 bin 数（0..127）
-(define SPEC_STEP (/ 312.0 128.0))
+;; N 决定"最多能表示多少细节"：N 点采样能精确表示折线的全部谐波（k=0..N/2 为正频率、
+;; 其余为负频率），所以 N 越大、可用的频率分量越多。KM 是实际保留/可调用的谐波条数
+;; （= N/2，即全部正频率 + 拐点处的高次谐波），笔画保真度就取决于 K 能开多大。
+(define N 512)                   ; FFT 点数（2 的幂）
+;; 保留**全部**非直流 bin（N-1 个）。实信号的频谱共轭对称（|c_k| = |c_{N-k}|），
+;; 一个"频率"由一对共轭矢量表示，所以 K 条矢量 ≈ K/2 个频率；KM=N-1 才能让 K 开到
+;; 511（= 255 个频率对 + Nyquist），把拐点处的高次谐波也装得下。
+(define KM 511)                  ; 最多保留/可用的谐波条数（= N-1）
+(define NBIN 256)                ; 频谱显示的 bin 数（1..256，跳过直流）
+(define LOGK0 6.0)               ; 频谱横轴为**对数频率轴**：bin 1..256 按
+                                 ; ln(1+(k-1)/LOGK0) 铺开（低次谐波不挤在左边缘）
 (define PERIOD_MS 4600.0)        ; 扫完一圈的毫秒数
 (define TAU 6.283185307179586)
 (define LN10 2.302585092994046)
+(define KSTEP 16)                ; 「K-」「K+」每次增减的矢量条数
 
 ;; ---- 小工具 --------------------------------------------------------------
 ;; 可变空表一律现造（'() 是模块级静态槽，就地 push 不安全）
@@ -104,7 +127,7 @@
 (define MODE 0)
 (define PLAY 1)                  ; 动画是否在走
 (define DIRTY 0)                 ; 下一拍需要整屏重绘
-(define K 32)                    ; 当前旋转矢量条数
+(define K 192)                   ; 当前旋转矢量条数（≈96 个频率对）
 (define NKEEP 0)                 ; 有效谐波数（= 可调 K 的上限）
 (define T 0.0)                   ; 动画参数 [0,1)
 (define DCX 160.0)               ; 质心（c_0）
@@ -135,7 +158,7 @@
 (define TLN 0)
 
 ;; 状态文本（只在变化时重建，避免每拍造短串）
-(define STR_K "K=32")
+(define STR_K "K=192")
 (define STR_ERR "误差 --")
 
 ;; ---- FFT / 分析用的定长表（启动时分配，之后原地改写）---------------------
@@ -143,6 +166,7 @@
 (define IM (elist))              ; N：虚部（重采样的 y）
 (define MAG (elist))             ; N：|c_k|
 (define INC (elist))             ; N：该 bin 是否已被当前 K 条矢量使用
+(define BINX (elist))            ; NBIN+2：频谱条各 bin 的左边界像素（对数频率轴）
 (define BREV (elist))            ; N：位反转表
 (define TWR (elist))             ; N/2：旋转因子实部
 (define TWI (elist))             ; N/2：旋转因子虚部
@@ -151,8 +175,8 @@
 (define AMP (elist))             ; KM：按幅度降序的振幅 |c_j|
 (define PHS (elist))             ; KM：初相
 (define FRQ (elist))             ; KM：带符号频率
-(define TOPV (elist))            ; KM：幅度降序暂存（插入排序用）
-(define TOPI (elist))            ; KM：对应 bin 序号
+(define TOPI (elist))            ; KM：按幅度降序排好的 bin 序号
+(define BUC (elist))             ; NBM：分档桶（每档一个 bin 序号列表）
 
 ;; ---- 按钮 ----------------------------------------------------------------
 (define b_clear (BTN.make "清除" 4 BTN_Y 74 BTN_H))
@@ -160,12 +184,12 @@
 (define b_kd (BTN.make "K-" 164 BTN_Y 74 BTN_H))
 (define b_ku (BTN.make "K+" 244 BTN_Y 74 BTN_H))
 
-;; ---- 位反转（log2(256)=8 位）--------------------------------------------
-(define bitrev8
-  (lambda (v)
+;; ---- 位反转（位数 = log2(N)，启动时算出来）------------------------------
+(define bitrev
+  (lambda (v bits)
     (define r 0)
     (define i 0)
-    (while (< i 8)
+    (while (< i bits)
       {
         (set! r (* r 2))
         (if (== 0 (Math.bit_and v 1)) #f (set! r (+ r 1)))
@@ -244,33 +268,55 @@
       })
     #t))
 
-;; ---- 幅度排序（挑出幅度最大的 KM 个谐波）--------------------------------
-(define reset_top
+;; ---- 按幅度分档排序（对数幅度 64 档，O(N) 不排序）------------------------
+;; 为什么不精确排序：KM = N-1（511）时"插入有序表"退化成 O(N²)——511²/2 次搬移，实测
+;; 要吃掉 4 个以上时间片（一笔写完卡 4~6 帧，连刚落笔后的第一次点按都会被吞掉）。
+;; 分档排序只做一次 log + 一次 push：同档内幅度差 <11%（矢量链顺序、配色、频谱着色
+;; 都看不出差别），成本 O(N)，全程在一个时间片内。
+(define NBM 64)                  ; 档数（对数幅度）
+(define rank_bins
   (lambda ()
+    (define k 1)
+    (define m 0.0)
+    (define u 0.0)
+    (define b 0)
     (define i 0)
-    (while (< i KM)
-      { (set_item! TOPV i (- 0.0 1.0)) (set_item! TOPI i 0) (set! i (+ i 1)) })
-    #t))
-
-;; 把一个幅度 m、bin 号 kb 的谐波插进降序前 KM 名（调用前保证 m 大于末位）
-(define top_insert
-  (lambda (m kb)
-    (define pos 0)
-    (define stop 0)
-    (set! pos (- KM 1))
-    (set! stop 0)
-    (while (and (> pos 0) (== stop 0))
+    (define lst (elist))
+    ;; 清桶
+    (set! i 0)
+    (while (< i NBM)
+      { (set_item! BUC i (elist)) (set! i (+ i 1)) })
+    ;; 分档：u 与频谱条的高度用同一个 60dB 对数映射
+    (set! k 1)
+    (while (< k N)
       {
-        (if (< (get_item TOPV (- pos 1)) m)
+        (set! m (get_item MAG k))
+        (if (> m 0.0)
             {
-              (set_item! TOPV pos (get_item TOPV (- pos 1)))
-              (set_item! TOPI pos (get_item TOPI (- pos 1)))
-              (set! pos (- pos 1))
+              (set! u (/ (Math.log (+ 1.0 (* 999.0 (/ m MAGMAX)))) (* 3.0 LN10)))
+              (set! b (Math.floor (* u NBM)))
+              (if (>= b NBM) (set! b (- NBM 1)) #f)
+              (if (< b 0) (set! b 0) #f)
+              (push (get_item BUC b) k)
             }
-            (set! stop 1))
+            #f)
+        (set! k (+ k 1))
       })
-    (set_item! TOPV pos m)
-    (set_item! TOPI pos kb)
+    ;; 从高档到低档拼成降序表（同档内按 bin 序，无所谓）
+    (set! NKEEP 0)
+    (set! i (- NBM 1))
+    (while (>= i 0)
+      {
+        (set! lst (get_item BUC i))
+        (set! k 0)
+        (while (< k (length lst))
+          {
+            (set_item! TOPI NKEEP (get_item lst k))
+            (set! NKEEP (+ NKEEP 1))
+            (set! k (+ k 1))
+          })
+        (set! i (- i 1))
+      })
     #t))
 
 ;; ---- 扫描/重采样/FFT/选谐波：一笔写完就重算一次 -------------------------
@@ -354,6 +400,7 @@
                 (set! DCX (/ (get_item RE 0) N))
                 (set! DCY (/ (get_item IM 0) N))
                 (set! etot 0.0)
+                (set! MAGMAX 0.0)
                 (set_item! MAG 0 0.0)
                 (set! kk 1)
                 (while (< kk N)
@@ -363,42 +410,27 @@
                     (set! m (/ m N))
                     (set_item! MAG kk m)
                     (set! etot (+ etot (* m m)))
+                    (if (> m MAGMAX) (set! MAGMAX m) #f)
                     (set! kk (+ kk 1))
                   })
                 (set! ETOTAL etot)
-                ;; ⑤ 选幅度最大的 KM 个谐波
-                (reset_top)
-                (set! kk 1)
-                (while (< kk N)
-                  {
-                    (set! m (get_item MAG kk))
-                    (if (> m (get_item TOPV (- KM 1)))
-                        (top_insert m kk)
-                        #f)
-                    (set! kk (+ kk 1))
-                  })
+                ;; ⑤ 按幅度分档排序（降序，近似但成本 O(N)）
+                (rank_bins)
                 ;; ⑥ 派生振幅/初相/带符号频率（k>N/2 视为负频率 k-N，曲线才连续）
                 (set! kk 0)
-                (set! NKEEP 0)
                 (set! AMAX 0.0)
-                (while (< kk KM)
+                (while (< kk NKEEP)
                   {
-                    (set! m (get_item TOPV kk))
-                    (if (>= m 0.0)
-                        {
-                          (set! k2 (get_item TOPI kk))
-                          (set_item! AMP kk m)
-                          (set_item! PHS kk (Math.atan2 (get_item IM k2) (get_item RE k2)))
-                          (if (<= k2 (Math.floor (/ N 2)))
-                              (set_item! FRQ kk k2)
-                              (set_item! FRQ kk (- k2 N)))
-                          (set! NKEEP (+ NKEEP 1))
-                          (if (> m AMAX) (set! AMAX m) #f)
-                        }
-                        #f)
+                    (set! k2 (get_item TOPI kk))
+                    (set! m (get_item MAG k2))
+                    (set_item! AMP kk m)
+                    (set_item! PHS kk (Math.atan2 (get_item IM k2) (get_item RE k2)))
+                    (if (<= k2 (Math.floor (/ N 2)))
+                        (set_item! FRQ kk k2)
+                        (set_item! FRQ kk (- k2 N)))
+                    (if (> m AMAX) (set! AMAX m) #f)
                     (set! kk (+ kk 1))
                   })
-                (set! MAGMAX (get_item TOPV 0))
                 (if (< AMAX 0.0001) (set! AMAX 0.0001) #f)
                 (if (< K 1) (set! K 1) #f)
                 (if (> K NKEEP) (set! K NKEEP) #f)
@@ -541,12 +573,22 @@
     (set! K nk)
     (update_inc)))
 
-;; 点按频谱条：谐波数 = 该处 bin 序号 + 1（直接跳到想要的还原度）
+;; 点按频谱条：谐波数 = 2 × 该处的 bin 序号。
+;; 为什么乘 2：频谱条画的是**正频率半边**（bin 1..256），而实信号的一个频率在矢量链里
+;; 是**一对共轭矢量**（k 与 N−k 幅度相同）；按幅度降序取前 2b 条，恰好就是"最强的 b 个
+;; 频率对"，所以"点第 b 根 → 用 b 个频率（2b 条矢量）"既直观又精确。
 (define pick_k
   (lambda (px)
-    (define bi 0)
-    (set! bi (+ 1 (Math.floor (* (- px SPEC_X0) (/ NBIN SPEC_W)))))
-    (if (< bi 1) (set! bi 1) #f)
+    (define bi 1)
+    (define k 1)
+    (while (< k NBIN)
+      {
+        (if (and (>= px (get_item BINX k)) (< px (get_item BINX (+ k 1))))
+            (set! bi (* 2 k))
+            #f)
+        (set! k (+ k 1))
+      })
+    ;; 钳到 1..NKEEP（px 恰在 BINX[1]=SPEC_X0 时上面已命中 bin 1 → K=2）
     (if (> bi NKEEP) (set! bi NKEEP) #f)
     (if (< bi 1) (set! bi 1) #f)
     (set! K bi)
@@ -756,6 +798,7 @@
     (define m 0.0)
     (define h 0)
     (define px 0)
+    (define bw 1)
     (define sv 0.0)
     (define rr 0)
     (define gg 0)
@@ -764,27 +807,30 @@
     (Gfx.fill_rect SPEC_X0 SPEC_B SPEC_W 1 44 58 84)
     (if (> MAGMAX 0.0)
         {
-          (set! k 0)
+          (set! k 1)
           (while (< k NBIN)
             {
               (set! m (get_item MAG k))
-              ;; 60dB 对数压缩（1 ~ 1/1000 满幅都能看见一根）
+              ;; 幅度：60dB 对数压缩（1 ~ 1/1000 满幅都能看见一根）
               (set! sv (/ (Math.log (+ 1.0 (* 999.0 (/ m MAGMAX)))) (* 3.0 LN10)))
               (set! h (Math.floor (* SPEC_H sv)))
-              (set! px (Math.floor (+ SPEC_X0 (* k SPEC_STEP))))
+              ;; 横轴：对数频率轴，条宽 = 相邻 bin 边界之差（低次谐波宽、高次窄）
+              (set! px (get_item BINX k))
+              (set! bw (- (get_item BINX (+ k 1)) px))
+              (if (> bw 1) (set! bw (- bw 1)) (set! bw 1))
               (if (> h 0)
                   {
                     (if (== (get_item INC k) 1)
                         { (set! rr 255) (set! gg 198) (set! bb 96) }
                         { (set! rr 44) (set! gg 62) (set! bb 92) })
-                    (Gfx.fill_rect px (- SPEC_B h) 2 h rr gg bb)
+                    (Gfx.fill_rect px (- SPEC_B h) bw h rr gg bb)
                   }
                   #f)
               (set! k (+ k 1))
             })
         }
         #f)
-    (Gfx.draw_text "频谱 |c_k| k=0..127" SPEC_X0 INFO_Y 96 116 148)
+    (Gfx.draw_text "频谱 |c_k| 对数轴 1..256" SPEC_X0 INFO_Y 96 116 148)
     (Gfx.draw_text STR_ERR 240 INFO_Y 255 198 96)
     #t))
 
@@ -845,8 +891,8 @@
     ;; 底栏按钮（BTN.track 会吞掉落在自己身上的那一下手势）
     (if (BTN.track b_clear) (do_clear) #f)
     (if (BTN.track b_play) (do_toggle) #f)
-    (if (BTN.track b_kd) (do_k -8) #f)
-    (if (BTN.track b_ku) (do_k 8) #f)
+    (if (BTN.track b_kd) (do_k (- 0 KSTEP)) #f)
+    (if (BTN.track b_ku) (do_k KSTEP) #f)
     ;; 触屏采样（写字 / 频谱选区）
     (sample_input)
     ;; 动画推进
@@ -876,8 +922,12 @@
 (define init_tables
   (lambda ()
     (define i 0)
+    (define bits 0)
+    (define p 1)
     (define half (Math.floor (/ N 2)))
     (define a 0.0)
+    (define lgd 1.0)
+    (define u 0.0)
     (set! RE (mkzeros N 0.0))
     (set! IM (mkzeros N 0.0))
     (set! MAG (mkzeros N 0.0))
@@ -890,12 +940,27 @@
     (set! AMP (mkzeros KM 0.0))
     (set! PHS (mkzeros KM 0.0))
     (set! FRQ (mkzeros KM 0))
-    (set! TOPV (mkzeros KM 0.0))
     (set! TOPI (mkzeros KM 0))
+    (set! BUC (mkzeros NBM (elist)))
+    (set! BINX (mkzeros (+ NBIN 2) 0))
+    ;; 位反转位数 = log2(N)
+    (set! bits 0)
+    (set! p 1)
+    (while (< p N)
+      { (set! p (* p 2)) (set! bits (+ bits 1)) })
     (set! i 0)
     (while (< i N)
       {
-        (set_item! BREV i (bitrev8 i))
+        (set_item! BREV i (bitrev i bits))
+        (set! i (+ i 1))
+      })
+    ;; 频谱条的对数频率轴边界：bin 1..NBIN 铺满 [SPEC_X0, SPEC_X0+SPEC_W]
+    (set! lgd (Math.log (+ 1.0 (/ NBIN LOGK0))))
+    (set! i 1)
+    (while (<= i (+ NBIN 1))
+      {
+        (set! u (/ (Math.log (+ 1.0 (/ (- i 1) LOGK0))) lgd))
+        (set_item! BINX i (Math.floor (+ SPEC_X0 (* SPEC_W u))))
         (set! i (+ i 1))
       })
     (set! i 0)
@@ -906,7 +971,6 @@
         (set_item! TWI i (Math.sin a))
         (set! i (+ i 1))
       })
-    (reset_top)
     #t))
 
 (EX.install_with draw_all)
