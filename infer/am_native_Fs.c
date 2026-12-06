@@ -171,10 +171,17 @@ bool am_native_fs_resolve(am_wstring_t *ws, char *out) {
         return true;
     }
 
-    // 相对路径：拼到**规范根路径**上；"." 表示资源根本身（不能用 DIR 前缀拼，否则得到 "/."）
-    int n = (strcmp(rel, ".") == 0)
-                ? snprintf(out, FS_PATH_MAX, "%s", PLATFORM_ROOT_PATH)
-                : snprintf(out, FS_PATH_MAX, "%s/%s", PLATFORM_ROOT_PATH, rel);
+    // 相对路径：拼到规范根路径上；根为 "/" 时不能再补一个分隔符。
+    int n;
+    if (strcmp(rel, ".") == 0) {
+        n = snprintf(out, FS_PATH_MAX, "%s", PLATFORM_ROOT_PATH);
+    }
+    else if (strcmp(PLATFORM_ROOT_PATH, "/") == 0) {
+        n = snprintf(out, FS_PATH_MAX, "/%s", rel);
+    }
+    else {
+        n = snprintf(out, FS_PATH_MAX, "%s/%s", PLATFORM_ROOT_PATH, rel);
+    }
     return n > 0 && n < FS_PATH_MAX;
 }
 

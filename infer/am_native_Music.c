@@ -11,9 +11,8 @@
 //                        ├── 乒乓双缓冲 + 背压（audio_out_queue_free → enqueue）
 //                        └── hal_fs 随机访问（平台无关：MEMFS / SD / 真实文件系统）
 //
-//  本文件只做「资源路径解析 → 打开 → 解码 → 喂 HAL → 报告标量状态」，
-//  文件系统与扬声器全部经 HAL（hal_fs / hal_audio_out），因此桌面 / WASM /
-//  掌机三处行为一致，无平台分支。
+//  文件系统与扬声器统一经 HAL（hal_fs / hal_audio_out）；ESP32 的独立 SD 流由
+//  nano_min_esp32.cpp 提供，避免依赖 stdio/VFS。
 ////////////////////////////////////////////////////////////////////////////
 
 #include <math.h>
@@ -35,6 +34,12 @@
 #include "platform.h"
 
 #include "vendor/minimp3.h"
+
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+void *nm_sd_open(const char *path, int32_t rw);
+int32_t nm_sd_pwrite(void *f, const void *buf, uint32_t size, uint64_t offset);
+void nm_sd_close(void *f);
+#endif
 
 // ---------------------------------------------------------------------------
 // minimp3 实现单元（ui_musicbox_mp3.c）导出的外部 scratch 注入接口。
@@ -1268,7 +1273,11 @@ int32_t am_native_Music_pcm_save(am_runtime_t *rt, am_process_t *proc) {
     char path[256];
     uint8_t hdr[44];
     uint32_t data_bytes;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    void *f;
+#else
     FILE *f;
+#endif
 
     (void)rt;
     if (!music_pop_wstring(proc, &ws)) return -1;
@@ -1276,7 +1285,11 @@ int32_t am_native_Music_pcm_save(am_runtime_t *rt, am_process_t *proc) {
     if (!am_native_fs_resolve(ws, path)) return music_push_bool(proc, false);
 
     music_make_parents(path);
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    f = nm_sd_open(path, 2); // rw=2：创建/截断，与 fopen("wb") 同义
+#else
     f = fopen(path, "wb");
+#endif
     if (f == NULL) return music_push_bool(proc, false);
 
     data_bytes = s_src_total * 2u;
@@ -1293,12 +1306,19 @@ int32_t am_native_Music_pcm_save(am_runtime_t *rt, am_process_t *proc) {
     memcpy(hdr + 36, "data", 4);
     music_put_le32(hdr + 40, data_bytes);
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    int32_t write_rc = nm_sd_pwrite(f, hdr, (uint32_t)sizeof hdr, 0);
+    if (write_rc == 0) write_rc = nm_sd_pwrite(f, s_src, data_bytes, (uint64_t)sizeof hdr);
+    nm_sd_close(f);
+    if (write_rc != 0) return music_push_bool(proc, false);
+#else
     if (fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) { fclose(f); return music_push_bool(proc, false); }
     if (fwrite(s_src, sizeof(int16_t), s_src_total, f) != (size_t)s_src_total) {
         fclose(f);
         return music_push_bool(proc, false);
     }
     fclose(f);
+#endif
 
     // WASM：把整份 WAV 交给持久化钩子（IndexedDB），刷新页面后缓存仍在
 #if defined(__GNUC__)

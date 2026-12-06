@@ -592,6 +592,18 @@ void load_llm_from_buffer(LLM *llm, Tokenizer *tk, uint8_t *buffer, uint32_t max
 
 
 void load_llm(LLM *llm, Tokenizer *tk, char *model_path, uint32_t max_seq_len) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    // Arduino SD 不保证 stdio/VFS 可用；缓冲区所有权与 platform_calloc 版本一致，交由 free_llm 释放。
+    uint8_t *buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(model_path, &buffer, &file_size) != 0) {
+        fprintf(stderr, "Couldn't open model file %s\n", model_path);
+        exit(EXIT_FAILURE);
+    }
+    llm->file_size = file_size;
+    llm->buffer = buffer;
+    load_llm_from_buffer(llm, tk, buffer, max_seq_len);
+#else
     // 获得文件长度
     FILE *_file = fopen(model_path, "rb");
     if (!_file) { fprintf(stderr, "Couldn't open file %s\n", model_path); exit(EXIT_FAILURE); }
@@ -624,6 +636,7 @@ void load_llm(LLM *llm, Tokenizer *tk, char *model_path, uint32_t max_seq_len) {
     load_llm_from_buffer(llm, tk, buffer, max_seq_len);
 
     fclose(file);
+#endif
 #endif
 }
 
@@ -773,6 +786,15 @@ void parse_lora_file(uint8_t* buffer, LoRA *lora, LLM *llm) {
 }
 
 LoRA *load_lora(LLM *llm, char *lora_path) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    uint8_t *lora_buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(lora_path, &lora_buffer, &file_size) != 0) {
+        fprintf(stderr, "Couldn't open LoRA module file %s\n", lora_path);
+        exit(EXIT_FAILURE);
+    }
+    return load_lora_from_buffer(llm, lora_buffer);
+#else
     FILE *file = fopen(lora_path, "rb");
     if (!file) { fprintf(stderr, "Couldn't open LoRA module file %s\n", lora_path); exit(EXIT_FAILURE); }
 
@@ -794,6 +816,7 @@ LoRA *load_lora(LLM *llm, char *lora_path) {
     malloc_fwd_buffer_with_lora(llm, &p_lora->config);
 
     return p_lora;
+#endif
 }
 
 LoRA *load_lora_from_buffer(LLM *llm, uint8_t *buffer) {

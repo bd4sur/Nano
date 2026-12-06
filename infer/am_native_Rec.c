@@ -7,7 +7,7 @@
 //                        │
 //                        ├── hal_audio_in（mic_init / mic_read / mic_close）
 //                        ├── vendor/aqua_mp3（Aqua MP3 编码器，320kbps CBR，单声道）
-//                        └── hal_fs（platform_mkdir / fopen 流式追加 / 落盘钩子）
+//                        └── hal_fs（platform_mkdir / 流式写入 / 落盘钩子）
 //
 //  取数—编码—落盘的节奏全由 App 驱动（(Rec.pump n) 一次一小块），本库不建线程、
 //  不注册定时器：wasm32 是单线程，任何"后台编码"都只会表现为界面卡顿。
@@ -50,6 +50,16 @@
 #include "platform.h"        // PLATFORM_ROOT_DIR
 #include "utils.h"           // _mbstowcs（locale 无关）
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+// 与 nano_min 共用独立 SD 句柄，避免把录音流绑定到 stdio 或全局单句柄。
+void *nm_sd_open(const char *path, int32_t rw);
+int32_t nm_sd_write(void *f, const void *buf, uint32_t size);
+int32_t nm_sd_flush(void *f);
+void nm_sd_close(void *f);
+int32_t nm_sd_remove(const char *path);
+int32_t nm_sd_exists(const char *path);
+#endif
+
 // ===========================================================================
 // 目标格式（需求给定，不做成参数；见头文件的说明）
 // ===========================================================================
@@ -88,7 +98,7 @@ static int32_t rec_mic_read(int16_t *buffer, uint32_t samples) {
 
 static int32_t  s_state = 0;        // 1 = 录音中
 static AquaEncoder *s_enc = NULL;   // 编码器上下文（含跨帧状态，约 9KB；见 rec_alloc_workspace）
-static FILE    *s_fp = NULL;        // 输出文件（流式追加；收尾时 fclose）
+static void    *s_fp = NULL;        // 输出文件（ESP32=独立 SD 句柄；其他=FILE*）
 static char     s_rel[REC_PATH_MAX];// 资源根相对路径（"music/rec-….mp3"）
 static char     s_abs[REC_PATH_MAX];// 宿主绝对路径
 static int32_t  s_frames = 0;       // 已编成的帧数
@@ -262,12 +272,58 @@ static bool rec_alloc_workspace(void) {
 // 文件命名与落盘
 // ===========================================================================
 
-// path 是否已存在（fopen 探测：不占 platform_file_open 的全局单句柄）
+// path 是否已存在（不占 platform_file_open 的全局单句柄）
 static bool rec_file_exists(const char *path) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    return nm_sd_exists(path) != 0;
+#else
     FILE *f = fopen(path, "rb");
     if (f == NULL) return false;
     fclose(f);
     return true;
+#endif
+}
+
+static void *rec_open_output(const char *path) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    return nm_sd_open(path, 2); // 创建/截断，与 fopen("wb") 同义
+#else
+    return fopen(path, "wb");
+#endif
+}
+
+static bool rec_write_output(const void *data, uint32_t size) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    return nm_sd_write(s_fp, data, size) == 0;
+#else
+    return fwrite(data, 1, size, s_fp) == size;
+#endif
+}
+
+static int32_t rec_flush_output(void) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    return nm_sd_flush(s_fp);
+#else
+    return fflush(s_fp);
+#endif
+}
+
+static void rec_close_output(void) {
+    if (s_fp == NULL) return;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    nm_sd_close(s_fp);
+#else
+    fclose(s_fp);
+#endif
+    s_fp = NULL;
+}
+
+static void rec_remove_output(const char *path) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    (void)nm_sd_remove(path);
+#else
+    (void)remove(path);
+#endif
 }
 
 // 确保 music/ 目录存在（已存在视为成功）
@@ -306,7 +362,7 @@ static bool rec_make_path(char *rel, size_t relcap, char *abs, size_t abscap) {
 // 把整份录音交回"落盘钩子"（WASM：写进 IndexedDB，刷新页面后仍由 loader 挂载回来）。
 // 只有钩子存在时才读回——其它平台零开销，也不占瞬时内存。
 static void rec_persist(const char *abs) {
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(ESP32) && !defined(ARDUINO_ARCH_ESP32)
     FILE *f;
     long sz;
     uint8_t *buf;
@@ -340,10 +396,7 @@ static void rec_finish(int32_t *out_frames, int32_t *out_bytes) {
     int32_t frames = s_frames;
     int32_t bytes = s_bytes;
 
-    if (s_fp != NULL) {
-        fclose(s_fp);          // 库缓冲在 fclose 时冲刷到文件
-        s_fp = NULL;
-    }
+    rec_close_output();
     if (s_state) {
         mic_close();
         s_state = 0;
@@ -352,7 +405,7 @@ static void rec_finish(int32_t *out_frames, int32_t *out_bytes) {
         rec_persist(s_abs);
     }
     else if (s_abs[0] != '\0') {
-        remove(s_abs);         // 没录到任何东西：不留 0 字节的残骸
+        rec_remove_output(s_abs); // 没录到任何东西：不留 0 字节的残骸
     }
     s_rel[0] = '\0';          // 本次录音的路径到此失效（调用方已先取走副本）
     s_abs[0] = '\0';
@@ -430,7 +483,7 @@ static int32_t rec_encode_frame(void) {
         return -1;
     }
     nbytes = aqua_bw_nbytes(&bw);
-    if (nbytes > 0 && fwrite(aqua_bw_packed(&bw), 1, (size_t)nbytes, s_fp) != (size_t)nbytes) {
+    if (nbytes > 0 && !rec_write_output(aqua_bw_packed(&bw), (uint32_t)nbytes)) {
         aqua_bw_free(&bw);
         return -1;
     }
@@ -442,7 +495,7 @@ static int32_t rec_encode_frame(void) {
     // 每 8 帧（≈209ms）刷一次库缓冲：录音期间"已经落盘"的窗口不超过 200ms，
     // 即使进程被强杀（关闭页面）也只丢最后不足 0.2 秒。逐帧 fflush 对 SD 卡
     // 是 38 次/秒的小写，不值；8 帧一批足够。
-    if ((s_frames & 7) == 0 && fflush(s_fp) != 0) return -1;
+    if ((s_frames & 7) == 0 && rec_flush_output() != 0) return -1;
 
     // 当前帧成为下一帧的"上一帧"（编码器要求逐帧连续，见 aqua_encoder.h）
     memcpy(s_prev, s_cur, REC_FRAME * sizeof(double));
@@ -484,7 +537,7 @@ int32_t am_native_Rec_start(am_runtime_t *rt, am_process_t *proc) {
         return rec_push_null(proc);                   // 没有麦克风：App 显示降级画面
     }
 
-    s_fp = fopen(s_abs, "wb");
+    s_fp = rec_open_output(s_abs);
     if (s_fp == NULL) {
         mic_close();
         rec_free_workspace();
@@ -495,10 +548,9 @@ int32_t am_native_Rec_start(am_runtime_t *rt, am_process_t *proc) {
 
     if (!aqua_encoder_init(s_enc, REC_CHANNELS, SAMPLE_RATE_44100, BIT_RATE_320K) ||
         !aqua_encoder_reset(s_enc, REC_CHANNELS, SAMPLE_RATE_44100, BIT_RATE_320K)) {
-        fclose(s_fp);
-        s_fp = NULL;
+        rec_close_output();
         mic_close();
-        remove(s_abs);
+        rec_remove_output(s_abs);
         rec_free_workspace();
         s_rel[0] = '\0';
         s_abs[0] = '\0';

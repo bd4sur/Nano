@@ -32,6 +32,11 @@
 #include "infer.h"
 #include "tokenizer.h"
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+// 与 nano_min 共用独立 SD 句柄后端；Arduino SD 不保证可经 stdio/VFS 打开。
+int32_t nm_sd_exists(const char *path);
+#endif
+
 // ===============================================================================
 // 模型加载配置（由 App 以**值**的形式传入）
 //
@@ -351,10 +356,14 @@ static bool chat_parse_cfg(am_process_t *proc, chat_load_cfg_t *cfg) {
 }
 
 static bool chat_file_exists(const char *path) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    return nm_sd_exists(path) != 0;
+#else
     FILE *fp = fopen(path, "rb");
     if (fp == NULL) return false;
     fclose(fp);
     return true;
+#endif
 }
 
 // 当前会话已生成的文本（宽字符 → UTF-8），并剔除结尾的特殊词元标记。

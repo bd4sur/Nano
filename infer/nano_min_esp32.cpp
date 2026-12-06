@@ -1,9 +1,8 @@
+// nano_min_esp32.cpp - ESP32 独立 SD 文件原语（Arduino SD 库，C++ 垫片）
 //
-// nano_min_esp32.cpp - nano_min 引擎文件原语的 ESP32 实现（Arduino SD 库，C++ 垫片）
-//
-//   为什么需要本文件：nano_min.c 是纯 C，而部分 Arduino-ESP32 内核的 SD 库并未把
-//   "/sdcard" 挂载点注册进 VFS（fopen("/sdcard/...") 报 ENOENT），设备上唯一可靠的
-//   文件途径是 SD 库 API 本身（与 hal_fs_m5esp.cpp 一致）。SD.h 为 C++，故有此垫片。
+//   为什么需要本文件：部分 Arduino-ESP32 内核的 SD 库并未把 "/sdcard" 挂载点注册进 VFS
+//   （fopen("/sdcard/...") 报 ENOENT），设备上唯一可靠的文件途径是 SD 库 API 本身。
+//   SD.h 为 C++，故以此 C ABI 垫片供 nano_min 及其他需要独立流句柄的原生模块使用。
 //
 //   路径语义：直接使用业务路径（SD 卡根目录相对，如 "/llm/nano_min_work.tmp"）。
 //   调用前应用须已完成 fs_init()（即 SD.begin）。
@@ -14,11 +13,14 @@
 
 extern "C" {
 
-// rw=0：只读打开；rw=1：读写打开（不截断——KV/logits 区域按位置整体覆写，
-// 读取范围不会超过已写入范围，因此无需截断）
+// rw=0：只读；rw=1：读写（不截断）；rw=2：只写（不存在则创建，存在则截断）。
+// rw=1 的 KV/logits 区域按位置整体覆写，读取范围不会超过已写入范围，因此无需截断。
 void *nm_sd_open(const char *path, int32_t rw) {
     File *fp = new File();
-    if (rw) {
+    if (rw == 2) {
+        *fp = SD.open(path, FILE_WRITE);
+    }
+    else if (rw) {
         // 注意：Arduino FS 的 "r+" 不会创建文件（其 create 参数仅创建目录），须先以 "w" 创建
         if (!SD.exists(path)) {
             File fc = SD.open(path, FILE_WRITE);
@@ -59,6 +61,21 @@ int32_t nm_sd_pwrite(void *f, const void *buf, uint32_t size, uint64_t offset) {
     size_t w = fp->write((const uint8_t *)buf, size);
     fp->flush(); // 保证后续读立即可见
     return (w == size) ? 0 : -1;
+}
+
+// 顺序写入：供录音等流式生产者使用；显式 flush 由调用方按批次决定。
+int32_t nm_sd_write(void *f, const void *buf, uint32_t size) {
+    File *fp = (File *)f;
+    if (!fp) return -1;
+    size_t w = fp->write((const uint8_t *)buf, size);
+    return (w == size) ? 0 : -1;
+}
+
+int32_t nm_sd_flush(void *f) {
+    File *fp = (File *)f;
+    if (!fp) return -1;
+    fp->flush();
+    return 0;
 }
 
 void nm_sd_close(void *f) {

@@ -76,7 +76,7 @@ struct NM_File {
 // 不能走 stdio/POSIX 的 "/sdcard" VFS 路径：部分 Arduino-ESP32 内核未将 SD 挂载点注册进 VFS，
 // fopen("/sdcard/...") 会报 ENOENT；设备上唯一可靠的途径是 SD 库 API 本身。
 // 路径直接使用业务路径（SD 根相对，如 "/llm/nano_min_work.tmp"），不添加任何前缀。
-void   *nm_sd_open(const char *path, int32_t rw); // rw=0 只读；rw=1 读写（不存在则创建，不截断）
+void   *nm_sd_open(const char *path, int32_t rw); // rw=0 只读；rw=1 读写不截断；rw=2 创建/截断
 int32_t nm_sd_pread (void *f, void *buf, uint32_t size, uint64_t offset);
 int32_t nm_sd_pwrite(void *f, const void *buf, uint32_t size, uint64_t offset);
 void    nm_sd_close(void *f);

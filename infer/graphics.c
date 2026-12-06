@@ -3028,12 +3028,25 @@ void gfx_dithering(Nano_GFX *gfx) {
 
 
 
-// 读取图像文件的原始尺寸：stbi_info 只解析文件头（PNG 的 IHDR、JPEG 的 SOFn 等），
-// 不解码像素、不分配位图，因此可以在排版阶段（每帧可能调用多次）安全使用。
+// 非 ESP32 直接由 stbi_info 只解析文件头；ESP32 为绕开 stdio/VFS，经 HAL 读入压缩字节后
+// 用 stbi_info_from_memory 获取尺寸。两条路径都不解码像素、不分配 RGB/RGBA 位图。
 int32_t gfx_image_info(const char *img_path, uint32_t *out_width, uint32_t *out_height) {
     if (img_path == NULL || out_width == NULL || out_height == NULL) return -1;
     int w = 0, h = 0, channels = 0;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    // Arduino SD 未注册进 stdio/VFS；必须经 HAL 读字节，不能调用 stbi_info(filename)。
+    uint8_t *file_buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) != 0) return -1;
+    int ok = 0;
+    if (file_size > 0 && file_size <= INT32_MAX) {
+        ok = stbi_info_from_memory(file_buffer, (int)file_size, &w, &h, &channels);
+    }
+    free(file_buffer);
+    if (!ok) return -1;
+#else
     if (!stbi_info(img_path, &w, &h, &channels)) return -1;
+#endif
     if (w <= 0 || h <= 0) return -1;
     *out_width = (uint32_t)w;
     *out_height = (uint32_t)h;
@@ -3065,6 +3078,15 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
         }
     }
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    uint8_t *file_buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) != 0) return NULL;
+    if (file_size == 0 || file_size > UINT32_MAX) {
+        free(file_buffer);
+        return NULL;
+    }
+#else
     int img_w, img_h, channels;
 
     // 加载图像文件，获取 RGB 数据（3通道）
@@ -3073,14 +3095,30 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
         // 加载失败（文件不存在/格式不支持）：交给调用方兜底
         return NULL;
     }
+#endif
 
     // 分配缩放后图像的内存（RGB888 格式，3字节/像素）
     uint8_t *draw_data = (uint8_t *)platform_malloc((size_t)width * (size_t)height * 3);
     if (draw_data == NULL) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        free(file_buffer);
+#else
         stbi_image_free(img_data);
+#endif
         return NULL;
     }
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    // 复用带 32KB 栈任务的解码＋缩放助手，保持既有 RGB/LRU 语义。
+    uint32_t decoded_w = 0, decoded_h = 0;
+    int32_t decode_rc = gfx_decode_image_buffer(file_buffer, (uint32_t)file_size,
+                                                width, height, draw_data, &decoded_w, &decoded_h);
+    free(file_buffer);
+    if (decode_rc != 0) {
+        free(draw_data);
+        return NULL;
+    }
+#else
     // 缩放图像到目标尺寸
     stbir_resize_uint8_linear(
         img_data, img_w, img_h, 0,           // 输入图像数据、宽、高、行跨度（0表示连续）
@@ -3090,6 +3128,7 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
 
     // 释放原始图像数据
     stbi_image_free(img_data);
+#endif
 
     // 存入缓存（缓存接管内存所有权）
     add_to_cache(img_path, draw_data, width, height);
@@ -3783,8 +3822,21 @@ static SpriteCacheEntry *sprite_cache_get(const char *img_path) {
     slot->stamp = ++s_sprite_stamp;
     slot->valid = 1;
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+    int32_t img_w = 0, img_h = 0;
+    unsigned char *img_data = NULL;
+    uint8_t *file_buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) == 0 &&
+        file_size > 0 && file_size <= UINT32_MAX) {
+        // 与 C 图标共用 32KB 栈的 RGBA 内存解码路径，避免 stbi_load(filename) 走 stdio。
+        img_data = gfx_decode_image_rgba(file_buffer, (uint32_t)file_size, &img_w, &img_h);
+    }
+    if (file_buffer != NULL) free(file_buffer);
+#else
     int img_w = 0, img_h = 0, channels = 0;
     unsigned char *img_data = stbi_load(img_path, &img_w, &img_h, &channels, 4);
+#endif
     if (img_data != NULL && img_w > 0 && img_h > 0) {
         slot->rgba = img_data;
         slot->width = img_w;

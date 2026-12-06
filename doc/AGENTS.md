@@ -22861,3 +22861,35 @@ App 不能这么写**。
     点屏幕重跑、ESC → 宿主三按钮退出确认框，逐项截图核对，无 pageerror；
   - 帧缓冲画面判据（供将来回归写死）：标题 `灵机跑分` 在 (8,3)，总分数字 16px 金色
     居中于 y≈31，「项目/千单位/秒/得分」表头 y=44，九行 y=59 起每行 15px，页脚分割线 y=196。
+
+# 2026-12-07（一）ESP32 文件 I/O 统一修复：Gfx 图片、路径、Chat/Music/Rec 与模型加载
+
+## 根因与影响
+
+- `graphics.c` 的 `stbi_info/stbi_load(filename)` 最终走 stdio `fopen`，绕过 Arduino SD HAL；
+  CoreP4X 上因此出现 album 图片不可读、ripple/glass 底图失败、mtower/goldminer 素材静默缺失。
+  C splash 走 `platform_read_file_to_buffer + stbi_load_from_memory`，所以同一壁纸反而正常。
+- `am_native_fs_resolve()` 在根为 `/` 时用 `"%s/%s"` 拼相对路径，额外产生前导 `//`；
+  这是独立规范缺陷，不能替代图片 I/O 修复。
+- 同类 stdio 风险还包括 Chat 模型存在性、Music WAV 写入、Rec 流式录音及 `infer.c` 的
+  模型/LoRA 加载；只修图片会留下后续加载失败。
+
+## 修复
+
+- `graphics.c` 三处共享入口全部在 ESP32 改为 HAL 读原始字节：图片头用
+  `stbi_info_from_memory`；RGB 缩放纹理复用 `gfx_decode_image_buffer`；RGBA 精灵复用
+  `gfx_decode_image_rgba`。后两者继续使用既有 32KB 栈任务，缓存与失败语义不变。
+- `am_native_fs_resolve()` 对根 `/` 特判为 `"/%s"`，其它根仍插一个分隔符，恢复
+  `Fs.abspath("image/a.png") == "/image/a.png"`。
+- `nano_min_esp32.cpp` 的独立 SD 句柄增加 `rw=2`（创建/截断）、顺序写与显式 flush；
+  Chat/Music/Rec 复用该后端。Rec 保持每 8 帧 flush、关闭冲刷、失败残骸和空文件清理。
+- `infer.c` 的模型与 LoRA 在 ESP32 改用 HAL 读入内存，非 ESP32 的 stdio/mmap 路径不变。
+
+## 验证
+
+- PlatformIO `m5corep4x` 全量编译链接通过；同时验证 ESP32 上 `int32_t` 与 stb `int` 的
+  指针类型差异，精灵尺寸在 ESP32 单独使用 `int32_t`。
+- `make -j16 pod` 原生宿主构建通过，覆盖非 ESP32 条件分支。
+- 一次性 C 探针直接编译真实 `am_native_Fs.c` 并模拟 ESP32 根 `/`：`.`、相对/绝对路径、
+  重复斜杠、尾斜杠、空路径与 `..` 拒绝全部通过；探针及二进制已删除。
+- 本轮未做 CoreP4X 真机图片、模型加载或录音验证，需后续烧录后逐项确认。
