@@ -26,6 +26,16 @@ int32_t touch_read(int32_t *x, int32_t *y, int32_t *is_pressed) {
         }
         if (x) *x = (raw_x - TAB5_DISPLAY_X0) / TAB5_DISPLAY_SCALE;
         if (y) *y = (raw_y - TAB5_DISPLAY_Y0) / TAB5_DISPLAY_SCALE;
+#elif defined(NANO_PLATFORM_M5COREP4X)
+        int32_t raw_x = touch_detail.x;
+        int32_t raw_y = touch_detail.y;
+        if (raw_x < COREP4X_DISPLAY_X0 || raw_x >= COREP4X_DISPLAY_X0 + SCREEN_WIDTH ||
+            raw_y < COREP4X_DISPLAY_Y0 || raw_y >= COREP4X_DISPLAY_Y0 + SCREEN_HEIGHT) {
+            if (is_pressed) *is_pressed = 0;
+            return 0;
+        }
+        if (x) *x = raw_x - COREP4X_DISPLAY_X0;
+        if (y) *y = raw_y - COREP4X_DISPLAY_Y0;
 #else
         if (x) *x = touch_detail.x;
         if (y) *y = touch_detail.y;

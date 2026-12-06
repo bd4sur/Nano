@@ -80,6 +80,10 @@ extern "C" {
     // MIPI-DSI 由 M5GFX 管理，无 SPI 时钟可覆盖。
     #define DISPLAY_SPI_CLOCK_HZ  (0)
 
+    // 480x480 物理屏中央放置 320x240 逻辑画面：左右各 80，上下各 120。
+    #define COREP4X_DISPLAY_X0  (80)
+    #define COREP4X_DISPLAY_Y0  (120)
+
 
 #elif defined(NANO_PLATFORM_M5TAB5)
 
@@ -1088,14 +1092,9 @@ uint8_t platform_get_master_volume(void);
     // 本宏仅供 ui_llm.c 预设模型表编译，设备上不会按此路径打开文件）
     #define MODEL_ROOT_DIR "/home/bd4sur/ai/_model/Nano"
 
-    // CoreP4X 直接使用物理 480x480；Core2/CoreS3 为 320x240，Tab5 由 HAL 等比居中。
-#if defined(NANO_PLATFORM_M5COREP4X)
-    #define SCREEN_WIDTH  (480)
-    #define SCREEN_HEIGHT (480)
-#else
+    // M5 各机型统一使用 320x240 逻辑分辨率；Tab5/CoreP4X 由 HAL 映射并居中到物理屏。
     #define SCREEN_WIDTH  (320)
     #define SCREEN_HEIGHT (240)
-#endif
 
     // IMU（Core2: MPU6886；CoreS3: BMI270；CoreP4X: LSM6DS3TR-C，经 M5Unified）
     #define IMU_ENABLED
