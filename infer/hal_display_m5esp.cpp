@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <esp32-hal-psram.h>
 #include "M5Unified.h"
-#if defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
 #include "lgfx/v1/platforms/esp32p4/Panel_DSI.hpp"
 static constexpr uint32_t TAB5_DSI_NATIVE_WIDTH = 720;
 #endif
@@ -52,6 +52,22 @@ static void display_push_band(uint16_t *buf, uint32_t fb_width, uint32_t half_ba
         }
     }
     // 直写不经过 M5GFX 窗口，但 cache 写回由外层统一带脏区 display() 完成。
+#elif defined(NANO_PLATFORM_M5COREP4X)
+    // CoreP4X 默认内部旋转为 180°：逻辑 (x,y) → 原生 (width-1-x, height-1-y)。
+    // 直接写原生 RGB565 帧，避开 M5GFX 每像素 fp_copy 调用。
+    auto *dsi = static_cast<lgfx::Panel_DSI *>(display.getPanel());
+    auto *fb = static_cast<uint16_t *>(dsi->config_detail().buffer);
+    if (!fb) return;
+    const uint32_t native_width = (uint32_t)display.width();
+    const uint32_t native_height = (uint32_t)display.height();
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint16_t *src = buf + (y0 + r - half_base_y) * fb_width + x0;
+        uint16_t *dst = fb + (native_height - 1 - (y0 + r)) * native_width
+                            + (native_width - 1 - x0);
+        for (uint32_t x = 0; x < w; x++) {
+            *dst-- = src[x];
+        }
+    }
 #else
     if (w == fb_width) {
         display.setAddrWindow(x0, y0, w, rows);
