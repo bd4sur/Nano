@@ -131,20 +131,27 @@ int32_t am_native_String_atom_to_string(am_runtime_t *rt, am_process_t *proc) {
 
     if (am_value_is_uint(v)) {
         am_uint_t n = am_runtime_number_to_uint(v);
-        swprintf(buf, 128, L"%lu", (uint64_t)n);
-        return native_push_wstring_buf(proc, buf, wcslen(buf));
+        // %llu 必须与 unsigned long long 实参严格匹配。ILP32 目标上
+        // am_uint_t 只有 32 位，若继续使用 %lu 会与强转后的 64 位实参
+        // 类型不一致（未定义行为），进而错读变参槽。
+        int len = swprintf(buf, 128, L"%llu", (unsigned long long)n);
+        if (len < 0 || len >= 128) return -1;
+        return native_push_wstring_buf(proc, buf, (size_t)len);
     }
 
     if (am_value_is_int(v)) {
         am_int_t n = am_runtime_number_to_int(v);
-        swprintf(buf, 128, L"%ld", (int64_t)n);
-        return native_push_wstring_buf(proc, buf, wcslen(buf));
+        // 同上：%lld 对应 long long，不能使用依赖 long 位宽的 %ld。
+        int len = swprintf(buf, 128, L"%lld", (long long)n);
+        if (len < 0 || len >= 128) return -1;
+        return native_push_wstring_buf(proc, buf, (size_t)len);
     }
 
     if (am_value_is_float(v)) {
         am_float_t f = am_runtime_number_to_float(v);
-        swprintf(buf, 128, L"%g", (double)f);
-        return native_push_wstring_buf(proc, buf, wcslen(buf));
+        int len = swprintf(buf, 128, L"%g", (double)f);
+        if (len < 0 || len >= 128) return -1;
+        return native_push_wstring_buf(proc, buf, (size_t)len);
     }
 
     if (am_value_is_symbol(v)) {
