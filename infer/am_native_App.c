@@ -34,7 +34,8 @@
 #elif defined(NANO_TTY)
     #define APP_PLATFORM_NAME L"tty"
 #elif defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3) || \
-      defined(NANO_PLATFORM_M5TAB5) || defined(NANO_ESP32_S3) || defined(NANO_ESP32_P4)
+      defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X) || \
+      defined(NANO_ESP32_S3) || defined(NANO_ESP32_P4)
     #define APP_PLATFORM_NAME L"m5esp"
 #else
     #define APP_PLATFORM_NAME L"linux"

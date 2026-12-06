@@ -186,7 +186,7 @@ void setup() {
 
     esp_task_wdt_deinit();
 
-    // 尽早分配帧缓冲区（双缓冲，每块76.8KB）：优先 DMA 可寻址的内部 RAM。
+    // 尽早分配帧缓冲区（双缓冲，容量随逻辑分辨率）：优先 DMA 可寻址的内部 RAM。
     // Core2 启动期连续内部 RAM 不足时逐块回退到 PSRAM；CoreS3 两个半屏都固定放在
     // PSRAM。实测只移动一个半屏时，另一个 76800B DMA 半屏仍会把 106484B 大块切碎，
     // 系统初始化后最大内部空闲块仅 31732B，小于图片解码任务的 32768B 栈。
@@ -195,7 +195,7 @@ void setup() {
     Serial.printf("[fb] pre-alloc DMA free=%u largest=%u\n",
                   heap_caps_get_free_size(MALLOC_CAP_DMA),
                   heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
     uint16_t *frame_buffer_top = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!frame_buffer_top)
@@ -208,7 +208,7 @@ void setup() {
         frame_buffer_top = (uint16_t *)heap_caps_malloc(
             SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
 #endif
-#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5CORES3) || defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
     uint16_t *frame_buffer_bottom = (uint16_t *)heap_caps_malloc(
         SCREEN_WIDTH * (SCREEN_HEIGHT / 2) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!frame_buffer_bottom)
@@ -320,7 +320,7 @@ void setup() {
 
 
     // 创建 Core0 渲染任务：Animac 递归求值在 ESP32-P4 上需要更大的原生栈。
-#if defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
     #define RENDER_TASK_STACK_BYTES (32768)
 #else
     #define RENDER_TASK_STACK_BYTES (12280)

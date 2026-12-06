@@ -87,7 +87,7 @@ static void misc_led_set_raw(int32_t on, int32_t color, uint8_t brightness) {
     M5.Led.display();
 }
 
-#elif defined(NANO_PLATFORM_M5TAB5)
+#elif defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
 
 void misc_led_init(void) {
 }
@@ -138,7 +138,7 @@ void misc_led_poll(void) {
 // ---------------- 振动马达 ----------------
 // 振动(0-255)
 void set_vibration(uint32_t level) {
-#if defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
     (void)level;
 #else
     M5.Power.setVibration(level);

@@ -96,6 +96,8 @@ void display_hal_refresh_rgb565_double(uint16_t *frame_buffer_rgb565_top, uint16
     display.display(TAB5_DISPLAY_X0 + x0 * TAB5_DISPLAY_SCALE,
                     TAB5_DISPLAY_Y0 + y0 * TAB5_DISPLAY_SCALE,
                     view_width * TAB5_DISPLAY_SCALE, view_height * TAB5_DISPLAY_SCALE);
+#elif defined(NANO_PLATFORM_M5COREP4X)
+    display.display(x0, y0, view_width, view_height);
 #endif
     display.endWrite();            // 结束写入
 }
@@ -106,7 +108,7 @@ void display_hal_init(void) {
 #endif
     display = M5.Display;
 
-#if !defined(NANO_PLATFORM_M5TAB5)
+#if !defined(NANO_PLATFORM_M5TAB5) && !defined(NANO_PLATFORM_M5COREP4X)
     display.begin();
 #endif
     // SPI写时钟按平台设置（DISPLAY_SPI_CLOCK_HZ 在 platform.h 中定义；0 = 使用 M5GFX 默认）

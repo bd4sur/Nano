@@ -22,9 +22,9 @@ static uint8_t s_restore_volume = 16; // 与 ui_init 的 volume 初值一致
 // 硬件资源：麦克风与扬声器共用同一 I2S 端口（Core2: I2S_NUM_0 / CoreS3: I2S_NUM_1），
 // 采集前 M5.Speaker.end() 让出、结束后 M5.Speaker.begin() 恢复。
 
-#if defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
 
-// Tab5 的 ES7210/ES8388 与 I2S 时钟由 M5Unified 板级驱动统一管理。
+// Tab5/CoreP4X 的音频 ADC、Codec 与 I2S 时钟由 M5Unified 板级驱动统一管理。
 static uint32_t s_sample_rate = 48000;
 
 int32_t mic_init(uint32_t sample_rate, uint8_t restore_volume) {

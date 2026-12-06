@@ -97,7 +97,7 @@ static void wr_render(Nano_GFX *gfx) {
     int32_t map_index = old_index;      // 振幅场索引
     for (int32_t sy = 0; sy < WR_SIM_H; sy++) {
         // 本模拟格对应的 2x2 帧缓冲块的首行行指针（每行一次函数指针调用，兼容单/双缓冲；
-        // 上下两行相邻且同处一个半屏——半屏分界 120 为偶数，故块内两行必在同一缓冲）。
+        // 上下两行相邻且同处一个半屏——半屏分界为偶数，故块内两行必在同一缓冲）。
         // 仅 RGB565 帧缓冲可取行指针直写；其余色彩模式（如 RGB888）为 NULL，逐像素经图形层转换写入
         uint32_t fb_off = 0;
         uint16_t *fb_row = NULL;
@@ -259,7 +259,7 @@ int32_t ui_ripple_init(Key_Event *key_event, Global_State *global_state) {
     s_wr.old_index = WR_SIM_W;                      // 旧页基址（跳过上填充行）
     s_wr.new_index = WR_SIM_W * (WR_SIM_H + 3);     // 新页基址（另一页 + 上填充行）
 
-    // ---- 从 SD 卡读取 /wallpaper/wp.png 并解码缩放为 320x240 纹理（PSRAM） ----
+    // ---- 从 SD 卡读取 /wallpaper/wp.png 并解码缩放为当前逻辑分辨率纹理（PSRAM） ----
     uint8_t *file_buffer = NULL;
     size_t   file_size = 0;
     uint8_t *rgb888 = NULL;

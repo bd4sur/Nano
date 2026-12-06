@@ -6,6 +6,10 @@
 #include <SPI.h>
 #include <SD.h>
 #include <string.h>
+#if defined(NANO_PLATFORM_M5COREP4X)
+#include <M5Unified.h>
+#include <utility/M5IOE1_Class.hpp>
+#endif
 
 // SD 卡 SPI 引脚宏（SD_SPI_*_PIN）在 platform.h 中按 NANO_PLATFORM_* 定义
 
@@ -23,9 +27,37 @@ void hal_fs_debug_get_counts(uint32_t *opens, uint32_t *stats, uint32_t *dirs) {
 
 int32_t fs_init() {
     // SD Card Initialization
+#if defined(NANO_PLATFORM_M5COREP4X)
+    // M5 复位不会断开 microSD 的 3V3_L3B，热复位后卡可能停留在异常总线状态。
+    // 先将信号线拉低避免断电期间倒灌，再将 L3B 断电 100ms、重新上电并等待稳定。
+    auto& ioe = M5.getIOExpander(0);
+    const bool power_config_ok =
+        ioe.setHighImpedance(m5::M5IOE1_Class::gpio12, false) &&
+        ioe.setDirection(m5::M5IOE1_Class::gpio12, true);
+    if (!power_config_ok) {
+        printf("L3B power config failed\n");
+        return -1;
+    }
+    pinMode(SD_SPI_CS_PIN, OUTPUT);
+    pinMode(SD_SPI_MOSI_PIN, OUTPUT);
+    pinMode(SD_SPI_SCK_PIN, OUTPUT);
+    digitalWrite(SD_SPI_CS_PIN, LOW);
+    digitalWrite(SD_SPI_MOSI_PIN, LOW);
+    digitalWrite(SD_SPI_SCK_PIN, LOW);
+    if (!ioe.digitalWrite(m5::M5IOE1_Class::gpio12, false)) {
+        printf("L3B power off failed\n");
+        return -1;
+    }
+    delay(100);
+    if (!ioe.digitalWrite(m5::M5IOE1_Class::gpio12, true)) {
+        printf("L3B power on failed\n");
+        return -1;
+    }
+    delay(300);
+#endif
     SPI.begin(SD_SPI_SCK_PIN, SD_SPI_MISO_PIN, SD_SPI_MOSI_PIN, SD_SPI_CS_PIN);
 
-    if (!SD.begin(SD_SPI_CS_PIN, SPI, 25000000)) {
+    if (!SD.begin(SD_SPI_CS_PIN, SPI, SD_SPI_CLOCK_HZ)) {
         printf("Card failed, or not present");
         return -1;
     }

@@ -46,10 +46,13 @@ extern "C" {
 // #define NANO_PLATFORM_M5CORE2
 // #define NANO_PLATFORM_M5CORES3
 // #define NANO_PLATFORM_M5TAB5
+// #define NANO_PLATFORM_M5COREP4X
 
 #if !defined(NANO_PLATFORM_M5CORE2) && !defined(NANO_PLATFORM_M5CORES3) \
-    && !defined(NANO_PLATFORM_M5TAB5)
-    #if defined(ARDUINO_M5STACK_TAB5)
+    && !defined(NANO_PLATFORM_M5TAB5) && !defined(NANO_PLATFORM_M5COREP4X)
+    #if defined(ARDUINO_M5STACK_COREP4X)
+        #define NANO_PLATFORM_M5COREP4X
+    #elif defined(ARDUINO_M5STACK_TAB5)
         #define NANO_PLATFORM_M5TAB5
     #elif defined(ARDUINO_M5STACK_CORES3)
         #define NANO_PLATFORM_M5CORES3
@@ -64,7 +67,21 @@ extern "C" {
 //       不得引用 ESP-IDF 类型（如 I2S_NUM_0 枚举），需要时在 .cpp 中强制转换。
 // ===============================================================================
 
-#if defined(NANO_PLATFORM_M5TAB5)
+#if defined(NANO_PLATFORM_M5COREP4X)
+
+    // SD 卡 SPI 引脚（CoreP4X：SCK=LPG10, MISO=LPG8, MOSI=LPG7, CS=G50）
+    #define SD_SPI_CS_PIN    (50)
+    #define SD_SPI_SCK_PIN   (10)
+    #define SD_SPI_MISO_PIN  (8)
+    #define SD_SPI_MOSI_PIN  (7)
+    // 官方 CoreP4X microSD 示例使用 4MHz；其他 M5 平台沿用 25MHz 默认值。
+    #define SD_SPI_CLOCK_HZ (4000000)
+
+    // MIPI-DSI 由 M5GFX 管理，无 SPI 时钟可覆盖。
+    #define DISPLAY_SPI_CLOCK_HZ  (0)
+
+
+#elif defined(NANO_PLATFORM_M5TAB5)
 
     // SD 卡 SPI 引脚（Tab5：SCK=43, MISO=39, MOSI=44, CS=42）
     #define SD_SPI_CS_PIN    (42)
@@ -120,6 +137,10 @@ extern "C" {
     #define MIC_PIN_CLK      (0)
     #define MIC_PIN_DATA_IN  (34)
 
+#endif
+
+#ifndef SD_SPI_CLOCK_HZ
+    #define SD_SPI_CLOCK_HZ (25000000)
 #endif
 
 
@@ -183,7 +204,7 @@ extern "C" {
 // ===============================================================================
 #if defined(ARDUINO_ARCH_ESP32) \
     && (defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3) \
-        || defined(NANO_PLATFORM_M5TAB5))
+        || defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X))
     #define NANO_IS_M5ESP (1)
 #else
     #define NANO_IS_M5ESP (0)
@@ -1061,17 +1082,22 @@ uint8_t platform_get_master_volume(void);
 // M5Unified 的 *_m5esp.cpp HAL 实现，引脚参数见文首 M5 引脚段）
 // ===============================================================================
 #elif defined(NANO_PLATFORM_M5CORE2) || defined(NANO_PLATFORM_M5CORES3) \
-      || defined(NANO_PLATFORM_M5TAB5)
+      || defined(NANO_PLATFORM_M5TAB5) || defined(NANO_PLATFORM_M5COREP4X)
 
     // 模型目录（ESP32 端本地推理经 nano_min 的 SD 业务路径，见 nano_min_esp32.cpp；
     // 本宏仅供 ui_llm.c 预设模型表编译，设备上不会按此路径打开文件）
     #define MODEL_ROOT_DIR "/home/bd4sur/ai/_model/Nano"
 
-    // 屏幕（Core2/CoreS3 为 320x240；Tab5 由显示 HAL 三倍居中到物理屏）
+    // CoreP4X 直接使用物理 480x480；Core2/CoreS3 为 320x240，Tab5 由 HAL 等比居中。
+#if defined(NANO_PLATFORM_M5COREP4X)
+    #define SCREEN_WIDTH  (480)
+    #define SCREEN_HEIGHT (480)
+#else
     #define SCREEN_WIDTH  (320)
     #define SCREEN_HEIGHT (240)
+#endif
 
-    // IMU（Core2: MPU6886；CoreS3: BMI270，经 M5Unified）
+    // IMU（Core2: MPU6886；CoreS3: BMI270；CoreP4X: LSM6DS3TR-C，经 M5Unified）
     #define IMU_ENABLED
 
     // UPS（电量/充电状态经 M5.Power，见 hal_power_m5esp.cpp）
