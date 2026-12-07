@@ -32,6 +32,8 @@
 ;;   右上/左下/右下三块读数；整幅天空（背景+网格+轨迹+日月盘）只在事件时重画：
 ;;   进页 / 切模型 / 切日轨迹 / 改时刻 / 背景粗表过时 / 日月标记移动 1 像素 /
 ;;   轨迹推进一批。按钮按下只重画底栏，模态框打开/步进只叠画遮罩+面板（不重画天空）。
+;;   昂贵绘制前有视觉提示：整幅天空重绘前顶栏蓝条「正在计算...」；轨迹分拍建表中
+;;   左列显示「轨迹推算中」（见 busy_show / draw_sky_info）。
 ;;
 ;; ---- 单页排版（320x240，12px 平滑字模：全角 12px / 半角 7px / 行高 15px）------
 ;;
@@ -1782,6 +1784,10 @@
     (Gfx.draw_text "UTC+8" 3 52 118 136 160)
     (if (== trk_polar 1) { (Gfx.draw_text "极昼" 3 66 150 158 172) } #f)
     (if (== trk_polar 2) { (Gfx.draw_text "极夜" 3 66 150 158 172) } #f)
+    ;; 周日轨迹还在分拍推算：给个常驻提示（随整幅重绘刷新，建完自动消失）
+    (if (and (== trk_building 1) (== sun_track 1))
+        { (Gfx.draw_text "轨迹推算中" 3 66 255 220 120) }
+        #f)
     (draw_sky_phase_text)
     (draw_sky_sun_text)
     (draw_sky_moon_text)
@@ -2179,6 +2185,16 @@
 ;; 每拍与启动/退出
 ;; ============================================================================
 
+;; 昂贵绘制前的忙提示：顶部蓝色小条先上屏，绘制期间一直可见
+;; （与宿主玲珑仪的 gfx_draw_busy 同位置/同配色：顶栏正中 100x14）。
+;; 只用于“事件触发的整幅天空重绘”；轨迹分拍推进时不显示，避免每拍闪一下。
+(define busy_show
+  (lambda () {
+    (Gfx.fill_rect 110 0 100 14 17 85 238)
+    (Gfx.draw_text_centered 1 "正在计算..." 160 7 255 255 255 1)
+    (Gfx.refresh)
+  }))
+
 ;; 整屏重绘：内容 +「退出」按钮 + 推屏。
 ;; 也被 (EX.install_with ...) 在"留下/后台恢复"之后调用，用来擦掉确认框残影。
 (define redraw_all
@@ -2186,6 +2202,13 @@
     (draw_page)
     (EX.draw_button)
     (Gfx.refresh)
+  }))
+
+;; 后台恢复/“留下”后的重绘：天空页也先给个忙提示（这一帧一样是整幅天空）
+(define redraw_all_busy
+  (lambda () {
+    (if (== page 1) (busy_show) #f)
+    (redraw_all)
   }))
 
 ;; ---- 每拍（100ms）--------------------------------------------------------
@@ -2208,9 +2231,10 @@
     (define sec_changed (if (== s last_sec) 0 1))
     (set! last_sec s)
     (define need_full 0)
+    (define busy_hint 0)
     ;; 交互整幅重绘请求（换页/切模型/切日轨迹/开合模态框…）
     (if (== page_dirty 1)
-        { (set! page_dirty 0) (set! need_full 1) }
+        { (set! page_dirty 0) (set! need_full 1) (set! busy_hint 1) }
         #f)
     (if (== page 0)
         { ;; ---- 数据页：1 Hz 整页重绘（文字为主）----
@@ -2238,19 +2262,20 @@
               { (astro_compute)
                 (set! sky_astro_s s)
                 (if (== time_dirty 1)
-                    { (set! time_dirty 0) (set! need_full 1) }
+                    { (set! time_dirty 0) (set! need_full 1) (set! busy_hint 1) }
                     #f)
                 (if (if (== bg_model BG_OFF) #f (== (bg_stale) 1))
-                    (set! need_full 1) #f)
+                    { (set! need_full 1) (set! busy_hint 1) } #f)
                 ;; 标记真的移动了 1 像素（或穿地平线换了画法）才值得整幅重画
                 (if (or (not (== (sun_marker_x) sky_sun_x))
                         (not (== (sun_marker_y) sky_sun_y)))
-                    (set! need_full 1) #f)
+                    { (set! need_full 1) (set! busy_hint 1) } #f)
                 (if (or (not (== (moon_marker_x) sky_moon_x))
                         (not (== (moon_marker_y) sky_moon_y)))
-                    (set! need_full 1) #f)
+                    { (set! need_full 1) (set! busy_hint 1) } #f)
                 ;; 跨本地日：轨迹要换整条（draw_sky 里按 trk_day != v_ldays 重建）
-                (if (not (== trk_day v_ldays)) (set! need_full 1) #f)
+                (if (not (== trk_day v_ldays))
+                    { (set! need_full 1) (set! busy_hint 1) } #f)
                 (if (== need_full 0)
                     { (set! clock_dirty 1) (set! skytext_dirty 1) }
                     #f) }
@@ -2264,7 +2289,8 @@
         })
     ;; ---- 绘制 ----
     (if (== need_full 1)
-        { (redraw_all)
+        { (if (and (== busy_hint 1) (== page 1) (== modal_open 0)) (busy_show) #f)
+          (redraw_all)
           (set! bar_dirty 0) (set! modal_dirty 0) (set! exit_dirty 0)
           (set! clock_dirty 0) (set! skytext_dirty 0)
           (set! modal_scrim_dirty 0) }
@@ -2312,4 +2338,4 @@
 
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 redraw_all 擦掉对话框残影）
-(EX.install_with redraw_all)
+(EX.install_with redraw_all_busy)
