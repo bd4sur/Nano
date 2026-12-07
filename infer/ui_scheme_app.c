@@ -164,9 +164,9 @@ static int32_t s_list_empty = 0;                // app 目录下没有 .scm（�
 static int32_t s_list_touch_guard = 0;
 static uint64_t s_list_touch_guard_until_ms = 0;  // 抑制窗口（超时兜底解除，防止永久吞触摸）
 
-// 宿主自己发起的“退出当前实例”请求（非 App 侧发起）。目前只有一个来源：
-//   **加载失败时按硬 A/ESC**（没有 Scheme 代码可接管返回请求，旧实现直接改 STATE）。
-// 走本请求位而不是直接改 STATE，是为了让所有退出都汇到帧末的同一个漏斗
+// 宿主自己发起的“退出当前实例”请求（非 App 侧发起）。来源：
+//   **加载失败时按硬 A/ESC，或点击错误画面右上角“返回”按钮**（没有 Scheme 代码可接管返回请求，
+//   旧实现直接改 STATE）。走本请求位而不是直接改 STATE，是为了让所有退出都汇到帧末的同一个漏斗
 // （ui_scheme_app_perform_exit）——“退出 > 拉起 > 切后台”的排序也只有一处。
 static int32_t s_host_exit_request = 0;
 
@@ -1434,6 +1434,51 @@ static void app_drain_output_fifo(void) {
     }
 }
 
+// ===============================================================================
+// 加载失败画面的右上角返回按钮
+//
+// 加载失败实例没有 Scheme 运行时，不能依赖 App 自己画“退出”热区。按钮几何在绘制与
+// 事件命中之间共用；点击走 s_host_exit_request 的帧末退出漏斗（与硬 A 同一条路径）。
+// ===============================================================================
+#define SCHEME_ERR_BACK_BTN_W (64)
+#define SCHEME_ERR_BACK_BTN_H (28)
+#define SCHEME_ERR_BACK_BTN_MARGIN (8)
+
+typedef struct {
+    int32_t x, y, w, h;
+} Scheme_Error_Back_Rect;
+
+static void scheme_error_back_rect(const Nano_GFX *gfx, Scheme_Error_Back_Rect *r) {
+    r->w = SCHEME_ERR_BACK_BTN_W;
+    r->h = SCHEME_ERR_BACK_BTN_H;
+    r->x = (int32_t)gfx->width - SCHEME_ERR_BACK_BTN_MARGIN - r->w;
+    r->y = SCHEME_ERR_BACK_BTN_MARGIN;
+}
+
+static int32_t scheme_error_back_hit(const Nano_GFX *gfx, int32_t x, int32_t y) {
+    Scheme_Error_Back_Rect r;
+    scheme_error_back_rect(gfx, &r);
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void scheme_error_draw_back_button(Nano_GFX *gfx) {
+    Scheme_Error_Back_Rect r;
+    scheme_error_back_rect(gfx, &r);
+
+    // 深色描边 + 高饱和蓝底 + 左侧 chevron，保证在黑色错误页上醒目且像可点击按钮。
+    gfx_draw_rounded_rectangle(gfx, r.x - 1, r.y - 1, r.w + 2, r.h + 2,
+                               8, 8, 8, 8, 11, 42, 82, 1);
+    gfx_draw_rounded_rectangle(gfx, r.x, r.y, r.w, r.h,
+                               7, 7, 7, 7, 23, 105, 210, 1);
+    const int32_t cy = r.y + r.h / 2;
+    gfx_draw_line(gfx, (uint32_t)(r.x + 17), (uint32_t)(cy - 5),
+                  (uint32_t)(r.x + 12), (uint32_t)cy, 255, 255, 255, 1);
+    gfx_draw_line(gfx, (uint32_t)(r.x + 12), (uint32_t)cy,
+                  (uint32_t)(r.x + 17), (uint32_t)(cy + 5), 255, 255, 255, 1);
+    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, (wchar_t *)L"返回",
+                                r.x + 40, cy, 255, 255, 255, 1);
+}
+
 int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_state) {
     Nano_GFX *gfx = global_state->gfx;
     if (s_app == NULL) return 0;
@@ -1464,7 +1509,9 @@ int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_st
             wchar_t hint[160];
             swprintf(hint, 160, L"请检查资源目录 %ls", hint_rel_w);
             gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12, hint, 8, 120, 180, 180, 180, 1);
-            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12, L"按 A 返回", 8, 200, 180, 180, 180, 1);
+            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12,
+                               L"点右上角「返回」或按 A 退出", 8, 200, 180, 180, 180, 1);
+            scheme_error_draw_back_button(gfx);
             gfx_refresh(gfx);
             s_app->error_drawn = 1;
         }
@@ -1944,6 +1991,15 @@ int32_t ui_scheme_app_event_handler(Key_Event *key_event, Global_State *global_s
         am_native_app_set_back_request(s_app->rt);
         return 0;
     }
+    // 加载失败：右上角“返回”按钮（绘制与命中共享同一矩形）。
+    // 按下点与松手点都在按钮内才算点击；成功后走与硬 A 相同的帧末退出漏斗。
+    if (s_app->load_failed
+        && (key_event->touch_edge & TOUCH_EDGE_UP)
+        && scheme_error_back_hit(global_state->gfx, key_event->touch_down_x, key_event->touch_down_y)
+        && scheme_error_back_hit(global_state->gfx, key_event->touch_x, key_event->touch_y)) {
+        s_host_exit_request = 1;
+        return 0;
+    }
     if ((key_event->key_edge == -1 || key_event->key_edge == -2) && key_event->key_code == NANO_KEY_esc) {
         if (s_app->load_failed || s_app->rt == NULL) {
             // 加载失败/无运行时：没有 Scheme 代码可以接管返回请求 → 宿主自己退出本实例。
@@ -1978,7 +2034,7 @@ int32_t ui_scheme_app_should_exit(Global_State *global_state) {
 
     if (s_app == NULL) return 0;
 
-    // 宿主自己发起的退出（目前只有“加载失败时按 A”）：取走即清零，立即走退出流程。
+    // 宿主自己发起的退出（加载失败时按 A / 点右上角返回按钮）：取走即清零，立即走退出流程。
     // 放在 rt 判空之前——加载失败的实例本来就可能没有运行时。
     if (s_host_exit_request) {
         s_host_exit_request = 0;
