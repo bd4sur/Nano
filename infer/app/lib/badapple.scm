@@ -1,8 +1,18 @@
-;@id=badapple
-;@title=BadApple
-;@version=2026-11-17
 ;; ============================================================================
-;; Bad Apple!! —— 灵机应用程序（Scheme 版 BadApple 播放器）
+;; Bad Apple!! —— 灵机 App 库（app/lib/badapple.scm，Scheme 版 BadApple 播放器）
+;;
+;; 来源：原独立 App `infer/app/badapple.scm` **整文件搬迁**，播放时序、帧数据解码、
+;; 绘制与「载入中/缺帧数据」提示一字未改。它现在由入口 App `infer/app/vcodec.scm`
+;; 的 BadApple 按钮调用（见文件末尾「库接口」）。
+;;
+;; 与原 app/badapple.scm 的差别（都只为“成为库”所必需，不涉及播放/绘制语义）：
+;;   1. 元数据三行（;@id= / ;@title= / ;@version=）去掉——库不是 App，不进主菜单；
+;;   2. 原启动段（(EX.install) + (tick)）包进 (boot) 并不再自动执行；库被 import 时
+;;      不装定时器、不刷屏；
+;;   3. (tick) 增加 active 守卫；driven=1 时不自挂 (System.set_timeout)，改由宿主
+;;      App 的每拍定时器调用（绝对时刻表逻辑仍是原来的）；
+;;   4. (draw_scene)/(draw_message2) 各增加一个 overlay 回调钩子，供宿主画「返回」
+;;      按钮（默认 #f，独立运行 boot 时行为与原来完全相同）。
 ;;
 ;; 对标的 C 实现：infer/ui_app.c 的 STATE_BADAPPLE + ui_app_badapple_render_frame()
 ;;   画法完全一致：清屏 → 屏心 64×64 二值位图（白点）→ 底部居中「帧号 / 总帧数」。
@@ -37,6 +47,7 @@
 ;; 重试；文件被截断/缺失则显示提示而不是崩溃。
 ;;
 ;; 退出：装 app/lib/exit.scm（硬 A/ESC 与右上角「退出」按钮 → 宿主全局确认框）。
+;; 作为 vcodec 的子页时，宿主另画左上角「返回」按钮/按键，回到编码演示。
 ;; ============================================================================
 
 (native Fs)
@@ -85,6 +96,11 @@
 (define n -1)           ;; 当前帧号（整数；-1 = 尚未画过任何一帧）
 (define _timer 0)       ;; 当前挂着的定时器编号（只作诊断用）
 (define dbg 0)          ;; 1 = 打印诊断行（控制台可见，便于回归脚本断言）
+
+;; ---- 库模式（由 app/vcodec.scm 驱动；原独立 App 的定时器链保留在 boot 中）----
+(define active 0)       ;; 1 = 正在播放；0 = 库被 import 但未被宿主启用
+(define driven 0)       ;; 1 = 由宿主每拍调用 tick（不自挂定时器）；0 = 原 set_timeout 自链
+(define overlay_fn #f)  ;; 每帧额外覆盖层（宿主设置，例如左上角「返回」按钮）
 
 ;; ---- 小工具 ----------------------------------------------------------------
 ;; 字符 → 记录里的数值（编码时 A[v] = chr(base_char + v)）
@@ -152,6 +168,7 @@
     (Gfx.clear)
     (draw_bitmap fi)
     (draw_label fi)
+    (if overlay_fn (overlay_fn) #f)
     (EX.draw_button)
     (Gfx.refresh)
   }))
@@ -164,6 +181,7 @@
     (Gfx.draw_text line1 (center_x line1) (- (Math.floor (/ SH 2)) 22) 220 226 240)
     (if (String.equals line2 "") #f (Gfx.draw_text line2 (center_x line2)
                                                        (- (Math.floor (/ SH 2)) 4) 150 158 175))
+    (if overlay_fn (overlay_fn) #f)
     (EX.draw_button)
     (Gfx.refresh)
   }))
@@ -204,6 +222,9 @@
 ;;      因此定时器触发的帧边界量化不会累积成漂移。
 (define tick
   (lambda () {
+    (if (== active 0)
+        0
+      {
     (EX.check)
     (if (== ready 0) (try_load) #f)
     (if (== ready 1)
@@ -241,11 +262,48 @@
           (define el2 (- (System.timestamp) t0))
           (define delay (- (* SLOT_MS (+ n 1)) el2))
           (if (< delay 0) (set! delay 0) #f)
-          (set! _timer (System.set_timeout delay tick))
+          (if (== driven 1)
+              #f
+              (set! _timer (System.set_timeout delay tick)))
         }
-        (set! _timer (System.set_timeout 200 tick)))
+        (if (== driven 1)
+            #f
+            (set! _timer (System.set_timeout 200 tick))))
+      })
   }))
 
-;; ---- 启动 ----------------------------------------------------------------
-(EX.install)
-(tick)
+;; ---- 原独立 App 启动段（作为库不再自动执行）--------------------------------
+(define boot
+  (lambda () {
+    (set! active 1)
+    (set! driven 0)
+    (EX.install)
+    (tick)
+  }))
+
+;; ---- 库接口（入口 app/vcodec.scm 用）---------------------------------------
+;; vcodec 的 BadApple 子页在进入时调用 (BAP.start)，之后每拍调用 (BAP.tick)；
+;; 离开时调用 (BAP.stop)。start 只复位播放状态，真正的载入/绘制仍在 tick 里完成，
+;; 所以与独立 App 走的是同一条路径（try_load → draw_scene → 帧号推进）。
+(define on_draw
+  (lambda (fn)
+    (set! overlay_fn fn)))
+
+(define start
+  (lambda () {
+    (set! active 1)
+    (set! driven 1)
+    (set! ready 0)
+    (set! waits 0)
+    (set! t0 0)
+    (set! n -1)
+    (set! _timer 0)
+  }))
+
+(define stop
+  (lambda () {
+    (set! active 0)
+    (set! driven 0)
+    (if (> _timer 0) (System.clear_timeout _timer) #f)
+    (set! _timer 0)
+  }))

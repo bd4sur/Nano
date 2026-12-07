@@ -466,7 +466,7 @@ void init_game_menu(Key_Event *key_event, Global_State *global_state) {
         // 原“粒子生命”入口已移除：C 版（STATE_PARTICLELIFE）退场，粒子生命仅保留
         // Scheme 实现（app/lib/alife_particle.scm —— 同上，已并入 app/emergence.scm）
         // 原“Bad Apple!”入口已移除：C 版（STATE_BADAPPLE）退场，Bad Apple 仅保留
-        // Scheme 实现（app/badapple.scm，经“灵机应用程序”入口启动）
+        // Scheme 实现（app/lib/badapple.scm，作为 app/vcodec.scm 的「BA」子页启动）
     };
     global_state->w_menu_main->title = L"小游戏";
     global_state->w_menu_main->items = game_menu_items;

@@ -25,7 +25,8 @@ extern "C" {
 // 启动）。保留编号空缺避免冲突。
 #define STATE_README            (25)
 // 编号 26 已退役：原 C 版 Bad Apple（STATE_BADAPPLE）已移除，Bad Apple 仅保留
-// Scheme 实现（app/badapple.scm，经“灵机应用程序”入口启动）。保留编号空缺避免冲突。
+// Scheme 实现（app/lib/badapple.scm，作为 app/vcodec.scm 的「BA」子页启动）。
+// 保留编号空缺避免冲突。
 // 编号 27 已退役：原 C 版康威生命游戏（STATE_GAMEOFLIFE）已移除，生命游戏仅保留
 // Scheme 实现（app/lib/alife_gol.scm，2026-11 起由 app/emergence.scm 的「生命游戏」
 // 页承载）。保留编号空缺避免冲突。

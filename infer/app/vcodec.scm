@@ -1,6 +1,6 @@
 ;@id=vcodec
 ;@title=视频编码
-;@version=2026-11-17
+;@version=2026-12-07
 ;; ============================================================================
 ;; vcodec.scm —— 视频编码教学演示（灵机 Scheme App / Nano-WASM-GUI 目标）
 ;;
@@ -18,6 +18,11 @@
 ;;     ⑥ 解码   把码流喂给**解码器**逐帧重建并 10fps 播放，与源帧并排对比
 ;;
 ;;   交互闭环：编码（可暂停）→ 任意面板观察 → 改 λ/Q 立即重编 → 解码播放。
+;;
+;;   BadApple 子页：底部按钮条右侧的「BA」按钮（或键盘 b/B）进入原版 Bad Apple!!
+;;   播放器；播放页左上「返回」（或 b/B）回到编码演示，右上「退出」仍走全局退出
+;;   确认框。播放器本体是库 app/lib/badapple.scm（原独立 App 整文件搬迁，播放/
+;;   绘制逻辑未改），由本 App 的定时器每拍驱动。
 ;;
 ;; 二、码流语法（简化但可完整解码；比特按 MSB 优先、每帧字节对齐）
 ;;   帧头： ftype(1) qscale(6)                  ftype 0=I 帧 1=P 帧
@@ -88,6 +93,7 @@
 (native Diag)          ;; (Diag.ms) 单调毫秒：节拍/耗时测量用它（System.timestamp 做区间测量不可靠）
 
 (import BA "app/lib/badapple/meta.scm")
+(import BAP "app/lib/badapple.scm")   ;; BadApple 播放器（原独立 App，现为库；底部 BA 按钮进入）
 (import EX "app/lib/exit.scm")
 
 ;; ============================================================================
@@ -542,6 +548,16 @@
 (define src_f -1)               ;; asrc 缓存的帧号
 (define auto_sel 1)             ;; 1=自动选中当前帧失真最大的块（用户一点选就关掉）
 (define dbg 0)
+
+;; ---- BadApple 子页（库 app/lib/badapple.scm 的宿主）----
+(define ba_mode 0)              ;; 1 = 正在播放 BadApple（本 App 的定时器每拍驱动库的 tick）
+(define ba_started 0)           ;; 1 = 本轮已调用过 (BAP.start)
+(define BA_BTN_X 250)           ;; 底部 4 枚按钮与「退出」之间的空位
+(define BA_BTN_W 20)
+(define BA_RET_X 4)             ;; 播放页左上角「返回」按钮（库的 overlay 钩子绘制）
+(define BA_RET_Y 2)
+(define BA_RET_W 46)
+(define BA_RET_H 16)
 
 ;; ============================================================================
 ;; §5 比特读写
@@ -2080,6 +2096,10 @@
       (dtc (get_item labels i) (+ x 30) (+ BY 5) 226 232 242)
       (set! i (+ i 1))
     })
+    ;; BadApple 入口：4 枚按钮（x=4..250）与「退出」（x=270..316）之间的空位。
+    (Gfx.rounded_rect BA_BTN_X (+ BY 2) BA_BTN_W (- BH 3) 4 4 4 4 46 52 66 1)
+    (Gfx.rounded_rect (+ BA_BTN_X 1) (+ BY 3) (- BA_BTN_W 2) (- BH 5) 3 3 3 3 34 39 51 1)
+    (dtc "BA" (+ BA_BTN_X 10) (+ BY 5) 226 232 242)
     (EX.draw_button_at (- SW 50) (+ BY 2))
   }))
 
@@ -2742,7 +2762,9 @@
     (cond
       ((< py TAB_H)
        { (set! panel (celli (/ px 53) 0 5)) (set! dirty 1) (set! need_analyze 1) })
-      ((and (>= py BY) (< px 266))
+      ((and (>= py BY) (>= px BA_BTN_X) (< px (+ BA_BTN_X BA_BTN_W)))
+       (set! ba_mode 1))
+      ((and (>= py BY) (< px BA_BTN_X))
        {
          (set! ai (celli (/ (- px 4) 62) 0 3))
          (do_action panel ai)
@@ -2798,6 +2820,7 @@
       ((== k 13) (do_action panel 0))
       ((== k 32) (do_action panel 0))
       ((== k 114) (restart_encode))
+      ((or (== k 98) (== k 66)) (set! ba_mode 1))   ;; b / B：BadApple 播放器
       ((== k 91) (do_action 4 0))
       ((== k 93) (do_action 4 1))
       ((== k 44) (do_action 4 2))
@@ -2826,6 +2849,49 @@
     })
   }))
 
+;; ---- BadApple 子页的宿主胶水 -------------------------------------------------
+;; 库仍走原来的 try_load → draw_scene → 绝对时刻表；只是定时器由本 App 的 1ms
+;; 周期定时器代替（BAP.driven=1 时库不自挂 set_timeout）。这样整个 App 仍只有一个
+;; 定时器，不会与 vcodec 自己的 tick 抢调度。
+;; 返回：左上角「返回」按钮由库的 overlay 钩子画进同一帧，点按或 b/B 回到编码演示；
+;; 右上角「退出」仍由库调用 app/lib/exit.scm，走宿主的全局退出确认框（退出整个 App）。
+(define ba_overlay
+  (lambda () {
+    ;; EX 模块的按钮几何是共享的：vcodec 常态把它放在底部右侧，而 BadApple 原版把
+    ;;「退出」放在右上角。这里每帧重新定位一次（同时刷新宿主热区），播放页才是原版
+    ;; 版面；返回编码演示时 draw_all 会再把它放回底部。
+    (EX.draw_button_at (- SW 50) 2)
+    (rc BA_RET_X BA_RET_Y BA_RET_W BA_RET_H 60 62 74)
+    (frc BA_RET_X BA_RET_Y BA_RET_W BA_RET_H 120 124 140)
+    (dtc "返回" (+ BA_RET_X (Math.floor (/ BA_RET_W 2))) (+ BA_RET_Y 2) 225 228 235)
+  }))
+
+(define ba_return_pressed
+  (lambda () {
+    (define r 0)
+    (define k 0)
+    (if (Touch.take_press)
+        (if (hit (Touch.x) (Touch.y) BA_RET_X BA_RET_Y BA_RET_W BA_RET_H)
+            (set! r 1)
+            #f)
+        #f)
+    (set! k (Key.take_press))
+    (while (not (== k 0)) {
+      (if (or (== k 98) (== k 66)) (set! r 1) #f)
+      (set! k (Key.take_press))
+    })
+    r
+  }))
+
+(define ba_end
+  (lambda () {
+    (BAP.stop)
+    (set! ba_mode 0)
+    (set! ba_started 0)
+    (set! dirty 1)
+    (draw_all)
+  }))
+
 ;; ============================================================================
 ;; §14 主循环
 ;; ============================================================================
@@ -2850,6 +2916,16 @@
         #f
       {
     (set! _in_tick 1)
+    (if (== ba_mode 1)
+        {
+          (if (== ba_started 0)
+              { (BAP.on_draw ba_overlay) (BAP.start) (set! ba_started 1) }
+              #f)
+          (BAP.tick)
+          (if (== (ba_return_pressed) 1) (ba_end) #f)
+          (set! _in_tick 0)
+        }
+        {
     (set! _tc (+ _tc 1))
     (if (== dbg 1)
         (if (== (Math.round (mod _tc 20)) 0)
@@ -2890,6 +2966,7 @@
     ;; 下一拍上屏，而不是把一部分中间状态直接丢掉。
     (if (== dirty 1) (draw_all) #f)
     (set! _in_tick 0)
+        })
       })
   }))
 
