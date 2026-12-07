@@ -6,14 +6,15 @@
 ;;
 ;; 本 App 把原先独立的 sky.scm / sky2.scm / sky3.scm 合并，并补上 C 版另外两种
 ;; 大气散射算法：
-;;   模型 1「解析」  ← sky.scm   （celestial.c scatter_model_1：Rayleigh+Mie 解析式）
-;;   模型 2「单次」  ← sky2.scm  （scatter_model_2：Nishita 单次散射 4×4 积分）
-;;   模型 3「多次」  ← sky3.scm  （scatter_model_3：一阶 + 二阶多次散射）
-;;   模型 4「LUT」   ← cloud.c   （Bruneton/Hillaire LUT 大气 + ACES；不含体积云）
-;;   模型 5「海洋」  ← celestial_ocean.c（Hillaire LUT 天空 + AgX；不含海面）
+;;   模型 1「瑞利-米氏解析」← sky.scm（scatter_model_1：Rayleigh+Mie 解析式）
+;;   模型 2「Nishita 单次」← sky2.scm（Nishita 单次散射 4×4 积分）
+;;   模型 3「Nishita 多次」← sky3.scm（一阶 + 二阶多次散射）
+;;   模型 4「Bruneton/Hillaire LUT」← cloud.c（透射率+多重散射 LUT，ACES；不含体积云）
+;;   模型 5「Hillaire 天空 LUT」← celestial_ocean.c（天空视图 LUT，AgX；不含海面）
 ;;
 ;; 五种模型共享同一套视角、太阳位置、HUD、时钟、退出/后台与触屏交互：
-;;   · 屏幕左上「模型1/5 解析」按钮：点按循环切换模型（1→2→3→4→5→1）；
+;;   · 屏幕左上「模型n/5」按钮：点按循环切换模型（1→2→3→4→5→1）；
+;;     完整算法名显示在按钮下方一行。
 ;;   · 左右边缘的 −10 / +10 按钮：把时刻前后移动 10 分钟，进入「手动」模式
 ;;     （不再跟随实时太阳，右下时钟冻结在所选时刻）；
 ;;   · 长按任一时刻按钮 0.7 s：偏移归零，回到实时跟随；
@@ -88,7 +89,7 @@
 (define HOLD_CHECK_MS 700)          ; 停留期间检查太阳位置的间隔
 
 ;; ---- 当前模型 --------------------------------------------------------------
-;; 0 = 解析（scatter_model_1），1 = 单次（scatter_model_2），2 = 多次（scatter_model_3）。
+;; 0 = 瑞利-米氏解析，1 = Nishita 单次，2 = Nishita 多次，3/4 = LUT 大气。
 (define model 0)
 (define MODEL_BTN_X 4)
 (define MODEL_BTN_Y 2)
@@ -854,9 +855,9 @@
   }))
 
 ;; ---- 模型 4/5：LUT 大气散射（cloud.c / celestial_ocean.c 的 Scheme 移植）----
-;; 模型 4「LUT」参照 cloud.c 的 Bruneton/Hillaire 大气：球面大气、臭氧层、
+;; 模型 4「Bruneton/Hillaire LUT」参照 cloud.c 的 Bruneton/Hillaire 大气：球面大气、臭氧层、
 ;;   Rayleigh/Mie 密度剖面、地面反照率、透射率 LUT + 多重散射 LUT、ACES 色调映射。
-;; 模型 5「海洋」参照 celestial_ocean.c 的 Hillaire 天空视图 LUT：相同的
+;; 模型 5「Hillaire 天空 LUT」参照 celestial_ocean.c 的 Hillaire 天空视图 LUT：相同的
 ;;   Rayleigh/臭氧介质（默认清透空气、Mie=0）、多重散射 LUT、AgX 色调映射。
 ;; 两者共用本节的 LUT/球面求交/介质/相位/色调映射代码；逐模型只切换参数。
 ;; 为控制 Scheme 侧成本，LUT 分辨率取 32×8（透射率）与 8×8（多重散射），
@@ -1531,19 +1532,19 @@
               (String.concat ":" (pad2 ss)))))))))))
   }))
 
-;; 模型名（用于左上按钮）
+;; 模型名（完整算法名；左上按钮只显示“模型n/5”，完整名单独一行）
 (define model_name
   (lambda ()
-    (if (== model 0) "解析"
-        (if (== model 1) "单次"
-            (if (== model 2) "多次"
-                (if (== model 3) "LUT" "海洋"))))))
+    (if (== model 0) "瑞利-米氏解析散射(Kasten-Young大气质量)"
+        (if (== model 1) "Nishita单次散射(4x4路径积分)"
+            (if (== model 2) "Nishita一阶+二阶多次散射(9方向)"
+                (if (== model 3) "Bruneton/Hillaire透射率+多重散射LUT(ACES)"
+                    "Hillaire天空视图LUT(AgX)"))))))
 
 (define model_label
   (lambda ()
     (String.concat "模型"
-      (String.concat (String.atom_to_string (+ model 1))
-        (String.concat "/5 " (model_name))))))
+      (String.concat (String.atom_to_string (+ model 1)) "/5"))))
 
 ;; 左上模型按钮：点按循环切换。按钮 x≤88、y≤18，整块落在天空圆外的黑区。
 (define draw_model_button
@@ -1676,9 +1677,10 @@
 (define draw_caption
   (lambda () {
     (draw_model_button)
+    (Gfx.draw_text (model_name) 4 21 190 210 235)
     (Gfx.draw_text (String.concat "太阳高度" (String.concat (deg_signed1 sun_alt_deg)
                      (String.concat "  方位" (String.concat (fixed1 sun_az) "°"))))
-                   4 21 214 224 238)
+                   4 36 214 224 238)
     (Gfx.draw_text "玲珑天象仪(基于灵机解释器)" 4 225 170 185 205)
     (draw_manual_hint)
     (set! last_sec -1)
