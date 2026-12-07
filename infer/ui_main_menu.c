@@ -447,10 +447,64 @@ static void menu_table_build(void) {
            builtin_added, (int)(UI_APP_MENU_BUILTIN_NUM - builtin_added), app_num, s_menu_item_num);
 }
 
+#if defined(NANO_PLATFORM_M5COREP4X)
+// CoreP4X 的 app/ 扫描与图标探测会阻塞渲染任务；在阻塞前把顶部提示条推到屏上。
+// 视觉：深海军蓝渐变 + 青色底边 + 左侧发光加载徽标 + 右侧“请稍候”，
+// 不使用虚假百分比，仅表达“系统正在处理”。
+static void menu_draw_loading_banner(Global_State *global_state) {
+    Nano_GFX *gfx = global_state->gfx;
+    if (gfx == NULL) return;
+
+    const int32_t bar_h = 30;
+    const int32_t bottom = bar_h - 1;
+
+    // 深海军蓝纵向渐变：顶部更深，底部略亮，保证亮/暗主题下都有足够分离度。
+    for (int32_t y = 0; y < bar_h; y++) {
+        uint8_t r = (uint8_t)(10 + 12 * y / bottom);
+        uint8_t g = (uint8_t)(18 + 32 * y / bottom);
+        uint8_t b = (uint8_t)(32 + 48 * y / bottom);
+        gfx_draw_line(gfx, 0, y, gfx->width - 1, y, r, g, b, 1);
+    }
+
+    // 底部 2px 强调线：暗青打底 + 高亮青色，形成清晰的“处理中”信号。
+    gfx_draw_line(gfx, 0, bar_h - 2, gfx->width - 1, bar_h - 2, 21, 74, 108, 1);
+    gfx_draw_line(gfx, 0, bottom, gfx->width - 1, bottom, 44, 183, 255, 1);
+
+    // 左侧发光加载徽标：圆角蓝色块 + 三点省略号。
+    gfx_fill_glow_anti_aliasing(gfx, 19.0f, 15.0f, 14.0f,
+                                44, 183, 255, 0.35f, 4);
+    gfx_draw_rounded_rectangle(gfx, 10, 6, 18, 18, 5, 5, 5, 5,
+                               30, 111, 232, 1);
+    gfx_fill_dot_anti_aliasing(gfx, 15.0f, 15.0f, 1.3f, 160, 210, 255, 1);
+    gfx_fill_dot_anti_aliasing(gfx, 19.0f, 15.0f, 1.5f, 255, 255, 255, 1);
+    gfx_fill_dot_anti_aliasing(gfx, 23.0f, 15.0f, 1.3f, 160, 210, 255, 1);
+
+    // 主文案（16px 抗锯齿）与右侧辅助文案（12px 低饱和）。
+    const int32_t sep_x = gfx->width - 62;
+    const int32_t right_cx = gfx->width - 32;
+    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16,
+                                (wchar_t *)L"正在加载主菜单",
+                                gfx->width / 2, 15,
+                                245, 250, 255, 1);
+    gfx_draw_line(gfx, sep_x, 7, sep_x, 22, 52, 85, 120, 1);
+    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12,
+                                (wchar_t *)L"请稍候",
+                                right_cx, 15,
+                                168, 199, 230, 1);
+
+    gfx_refresh(gfx);
+}
+#endif
+
 // 进入主菜单：重建条目表（含灵机 App 目录扫描与后台运行角标刷新），复位触摸跟踪，
 // 并夹住滚动位置（**不强制回顶**：从 App 退出/切后台回来时仍停在刚才那一屏，
 // 方便连续操作；滚动位置只在超出新内容高度时才被收拢）。
 void ui_main_menu_entry(Global_State *global_state) {
+#if defined(NANO_PLATFORM_M5COREP4X)
+    // 先把提示条推到屏上，再开始阻塞扫描；后续菜单整屏重绘会覆盖它。
+    menu_draw_loading_banner(global_state);
+#endif
+
     menu_table_build();
 
     int32_t keep_scroll_px = s_app_menu_scroll.scroll_px;
