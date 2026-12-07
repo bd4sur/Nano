@@ -12,15 +12,26 @@
 ;; 这里只负责「读系统时间 → 驱动库 → 用 Gfx 绘制文字与天空页背景」。
 
 ;; 天空页背景（2026-12-07）：来自 app/lib/atmos.scm 的大气散射算法库。
-;;   · 默认 bg_model=0（瑞利-米氏解析，最快）；按 6px 粗采样 + 双线性放大，
-;;     只画在天空圆盘内，保持全亮度（不加暗遮罩）；
+;;   · 默认 bg_model=2（「模型3/5」Nishita多次）；按 6px 粗采样 + 双线性放大，
+;;     只画在天空圆盘内，保持全亮度（不加暗遮罩）；循环里还可选「散射关」
+;;     （不调 Atmos，圆盘内画暗蓝底，只留网格/日月/轨迹）；
 ;;   · 坐标网格用加色方式叠加，颜色 (8,16,32)，参照 celestial.c 赤道网格；
-;;   · 左上「模型n/5」按钮循环 5 种 Atmos 模型；左侧「设定时间」按钮打开
-;;     YYYY-MM-DD hh:mm 模态输入框（0-9 / 左移 / 右移 / 确认 / 取消）；
-;;   · 天空页所有按钮（含页签、模态键）复用 app/lib/button.scm。
+;;   · 底栏（数据页/天空页共用，无边框按钮同 app/waterpool_raster.scm）：
+;;     [模型n/5][设定时间][日轨迹][实时] 手动?   [数据][天空]；
+;;     设定时间打开加减步进器模态框（年/月/日/时/分 五列；点 +/- 单步、长按连发；
+;;     「此刻」取系统当前时刻，「取消」不改，「确认」生效）；日轨迹开关周日弧线；
+;;     实时从手动时刻回到当前时刻并恢复时钟运行；
+;;   · 所有按钮（含页签、模态框）复用 app/lib/button.scm 的命中/点按，绘制走
+;;     draw_flat_btn（三态：常态/选中/按下，无描边），按下必有高亮。
 ;;
 ;; 输入：当前系统时间（本地库 Time：UTC 整数日 + 当日秒）+ 项目默认观测点
 ;;       南京 119.0°E / 32.0°N / UTC+8（取自 ui_app.c 中 global_state 的初值）。
+;;
+;; 刷新节奏（P0「惰性天空」）：输入仍每 100ms 采样；数据页 1 Hz 整页重绘（全是文字）。
+;;   天空页只画会变的部分：时钟文字 1 Hz；日月位置每 SKY_ASTRO_SEC(20s) 重算并只重画
+;;   右上/左下/右下三块读数；整幅天空（背景+网格+轨迹+日月盘）只在事件时重画：
+;;   进页 / 切模型 / 切日轨迹 / 改时刻 / 背景粗表过时 / 日月标记移动 1 像素 /
+;;   轨迹推进一批。按钮按下只重画底栏，模态框打开/步进只叠画遮罩+面板（不重画天空）。
 ;;
 ;; ---- 单页排版（320x240，12px 平滑字模：全角 12px / 半角 7px / 行高 15px）------
 ;;
@@ -39,12 +50,14 @@
 ;;   y=184 节气   霜降 10-23 17:36   下朔 11-09 15:04
 ;;   y=201 ─────
 ;;   y=207 VSOP87 黄经 206.703°   日地 0.9959 AU
+;;   y=221 [模型n/5][设定时间][日轨迹][实时] 手动?   [数据][天空]
 ;;
 ;; 排版约定：
 ;;   · 标签列固定在 x=6（暗灰蓝），字段名（高度/方位/…）中灰，数值按主题着色；
 ;;   · 数值列左边界对齐（x=44 起；月相/月盘/VSOP 组的数值列按字段名宽度顺延），
 ;;     数值、日期、时刻一律**分片绘制**（符号/整数/小数/单位各一片，降垃圾量），见下；
-;;   · 分组用 1px 暗分隔线，行距 18px；内容占满 y=3..236，无留白；
+;;   · 分组用 1px 暗分隔线，行距 18px；数据行占满 y=3..220（无留白）；
+;;     底部 y=221..237 是底栏（与页签同高），数据页/天空页共用；
 ;;   · 右上角 280..316 / 2..18 留给「退出」按钮（app/lib/exit.scm），标题宽 219px 不冲突。
 ;;
 ;; ---- 与合并前的关系 --------------------------------------------------------
@@ -81,7 +94,7 @@
 (import Ephem "app/lib/ephem.scm")
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
 (import Atmos "app/lib/atmos.scm") ; 天空页背景：大气散射算法库
-(import BTN "app/lib/button.scm") ; 天空页/模态框按钮控件
+(import BTN "app/lib/button.scm") ; 底栏/模态框按钮控件
 
 ;; ============================================================================
 ;; 排版常量
@@ -176,7 +189,7 @@
 (define v_vsop_r 0.0)               ; 日地距离（AU）
 (define v_ldays 0)                  ; 本地民用日编号（天空页按它缓存周日轨迹）
 
-;; 时刻偏移 / 手动模式（天空页「设定时间」模态框）
+;; 时刻偏移 / 手动模式（底栏「设定时间」加减步进器模态框，两页共用）
 (define manual 0)
 (define manual_days 0)
 (define manual_sod 0.0)
@@ -202,17 +215,13 @@
                     ((< e 337.5) "残月")
                     (else "新月（朔）"))))
 
-;; 读时 → 驱动星历库 → 把结果**快照**进 v_*（此后本帧不再依赖 ephem 的模块状态，
-;; 农历推算可以随意改写时间基/黄经中间量而不影响本组数值）。
-(define astro_compute
+;; 只刷新本地民用时（UTC+8 的年月日时分秒 + 本地日号）：便宜、不动日月位置。
+;; 天空页的 1 Hz 时钟文字只需要它，不必每秒重算整套星历。
+(define time_compute
   (lambda () {
     (now_shifted)
     (define udays ep_cur_days)
     (define usod ep_cur_sod)
-    ;; 库的时间基（UT）
-    (Ephem.set_time udays usod)
-    (Ephem.set_gmst)
-    ;; 本地民用时（UTC+8）用于显示
     (define ldays udays)
     (define lsod (+ usod Ephem.TZ_SEC))
     (if (>= lsod 86400) { (set! lsod (- lsod 86400)) (set! ldays (+ ldays 1)) })
@@ -224,6 +233,18 @@
     (set! v_mi (Math.floor (/ (- lsod (* v_h 3600.0)) 60.0)))
     (set! v_s (- lsod (+ (* v_h 3600.0) (* v_mi 60.0))))
     (set! v_ldays ldays)
+  }))
+
+;; 读时 → 驱动星历库 → 把结果**快照**进 v_*（此后本帧不再依赖 ephem 的模块状态，
+;; 农历推算可以随意改写时间基/黄经中间量而不影响本组数值）。
+(define astro_compute
+  (lambda () {
+    (time_compute)
+    (define udays ep_cur_days)
+    (define usod ep_cur_sod)
+    ;; 库的时间基（UT）
+    (Ephem.set_time udays usod)
+    (Ephem.set_gmst)
     ;; 日月位置与各种角度
     (Ephem.moon_equatorial)
     (Ephem.sun_equatorial)
@@ -957,6 +978,7 @@
     (mfd Y_VSOP 146 "日地")
     (set_ink 150 160 170)
     (draw_fix Y_VSOP 174 v_vsop_r 4 1 " AU")
+    (draw_ep_buttons)
     (draw_tabs)
   }))
 
@@ -979,9 +1001,14 @@
 (define SKY_R30 57)               ; 2R/3（高度 30° 圈）
 
 ;; 天空页背景：Atmos 算法库的粗采样网格（双线性放大；圆外钳到地平线）
-(define bg_model 0)               ; 当前背景模型（0..4，按钮切换）
+(define BG_OFF 5)                 ; bg_model=5：关闭大气散射（圆盘内画暗底）
+(define bg_model 2)               ; 0..4 = 5 种 Atmos 模型；5 = 关闭（默认「模型3/5」）
+(define sun_track 1)              ; 1 = 显示太阳周日轨迹（含升落标记与时刻）
 (define BG_SS 6)                  ; 背景采样步长（px）
-(define BG_SUN_EPS 0.25)          ; 太阳移动超过该角度才重建背景
+;; 太阳移动多少才值得重建背景粗表：白天放宽（1.5° ≈ 6 分钟），
+;; 近地平线（黎明/黄昏）收紧（0.5° ≈ 2 分钟）——那一段颜色变化最快。
+(define bg_eps
+  (lambda () (if (< (Math.abs v_sun_alt) 12.0) 0.5 1.5)))
 (define PI 3.141592653589793)
 ;; 坐标网格：celestial.c 赤道网格颜色 (8,16,32)，加色叠加
 (define GRID_R 8) (define GRID_G 16) (define GRID_B 32)
@@ -989,72 +1016,132 @@
 (define bg_last_model -1)
 (define bg_last_alt 999.0)
 (define bg_last_az 0.0)
+;; 上一次整幅重绘时日月标记的屏幕坐标：天空页 20s 重算后据此判断“要不要整幅重画”
+(define sky_sun_x -9999) (define sky_sun_y -9999)
+(define sky_moon_x -9999) (define sky_moon_y -9999)
 (define BG_NX (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
 (define BG_NY (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
 (define BG_N (* BG_NX BG_NY))
 
-;; 天空页按钮：模型切换 / 设定时间；模态框数字键与动作键全部复用 BTN 控件
-(define modal_open 0)
-(define modal_text "")
-(define modal_cursor 0)
-(define modal_err "")
-(define modal_edit_positions '(0 1 2 3 5 6 8 9 11 12 14 15))
+;; 底栏（两页共用；无边框按钮，样式同 app/waterpool_raster.scm 的控件栏）：
+;;   [模型n/5][设定时间][日轨迹][实时]  手动?          [数据][天空]
+;; y=221..237，按钮高 16、圆角 7、无描边：常态 34/46/62，选中（实时/日轨迹/页签）
+;; 28/104/92，按下 116/172/226（见 draw_flat_btn）。
+(define BAR_Y 221)
+(define BAR_H 16)
+(define BAR_TXT_Y 223)            ; 12px 字模墨迹顶（仅「手动」文字用）
+(define BAR_MANUAL_X 205)         ; 「手动」标记（24px，到 229；页签从 244 起）
 
-(define model_btn (BTN.make "模型1/5" 3 62 82 16))
-(define time_btn (BTN.make "设定时间" 3 94 68 24))
+(define modal_open 0)
+(define modal_scrim_dirty 0)      ; 1 = 刚打开模态框：补画一次遮罩+面板+退出按钮
+;; 模态框里正在编辑的**本地（UTC+8）**年月日时分（整数，步进器直接改这些）
+(define t_y 1970)
+(define t_m 1)
+(define t_d 1)
+(define t_h 0)
+(define t_mi 0)
+;; 长按连发状态（0..9 为步进键，见 step_apply）
+(define t_rep_btn -1)
+(define t_rep_n 0)
+(define t_rep_fired 0)
+
+;; ---- 绘制调度（P0：惰性天空）--------------------------------------------
+;; 整幅重绘只由 page_dirty（事件：换页/切模型/切日轨迹/开合模态框/改时刻）触发；
+;; 其余都是局部刷新：
+;;   bar_dirty    底栏按钮按下/松开 → 只重画底栏
+;;   modal_dirty  模态框面板内容     → 只重画面板
+;;   exit_dirty   右上「退出」按下   → 只重画那枚按钮
+;;   clock_dirty  天空页 1 Hz 时钟   → 只擦左上时钟块
+;;   skytext_dirty 天空页日月读数    → 只擦右上/左下/右下三块读数
+(define bar_dirty 0)
+(define modal_dirty 0)
+(define exit_dirty 0)
+(define clock_dirty 0)
+(define skytext_dirty 0)
+(define SKY_ASTRO_SEC 20)         ; 天空页日月位置的重算间隔（秒）
+(define sky_astro_s -999999)      ; 上次天空重算的 UTC 当日秒
+
+;; 底栏四枚按钮宽度 = 12px 字模的文本步进宽 + 两侧各 4px（互不重叠、也无模型名标签）
+(define model_btn (BTN.make "模型3/5" 4 BAR_Y 53 BAR_H))
+(define time_btn (BTN.make "设定时间" 61 BAR_Y 56 BAR_H))
+(define track_btn (BTN.make "日轨迹" 121 BAR_Y 44 BAR_H))
+(define live_btn (BTN.make "实时" 169 BAR_Y 32 BAR_H))
 (define tab_data_btn (BTN.make "数据" TAB_X0 TAB_Y TAB_W TAB_H))
 (define tab_sky_btn (BTN.make "天空" TAB_X1 TAB_Y TAB_W TAB_H))
 
-;; 主页面按钮样式
-(BTN.set_bg model_btn 20 26 38)
-(BTN.set_active_bg model_btn 116 172 226)
-(BTN.set_text_color model_btn 190 210 235)
-(BTN.set_border model_btn 110 140 180)
-(BTN.set_radius model_btn 4)
-(BTN.set_bg time_btn 20 26 38)
-(BTN.set_active_bg time_btn 116 172 226)
-(BTN.set_text_color time_btn 190 210 235)
-(BTN.set_border time_btn 110 140 180)
-(BTN.set_radius time_btn 4)
-(BTN.set_bg tab_data_btn 40 42 52)
-(BTN.set_active_bg tab_data_btn 46 92 140)
-(BTN.set_text_color tab_data_btn 245 250 255)
-(BTN.set_border tab_data_btn 96 100 116)
-(BTN.set_radius tab_data_btn 3)
-(BTN.set_bg tab_sky_btn 40 42 52)
-(BTN.set_active_bg tab_sky_btn 46 92 140)
-(BTN.set_text_color tab_sky_btn 245 250 255)
-(BTN.set_border tab_sky_btn 96 100 116)
-(BTN.set_radius tab_sky_btn 3)
-
-(define modal_style
-  (lambda (b) {
-    (BTN.set_bg b 30 36 52)
-    (BTN.set_active_bg b 116 172 226)
-    (BTN.set_text_color b 235 240 255)
-    (BTN.set_border b 100 120 160)
-    (BTN.set_radius b 4)
-    (BTN.set_font b 1)
+;; ---- 无边框按钮（水球控件栏同款三态）--------------------------------------
+;; BTN 只负责命中/按住/点按记账；绘制统一走这里：不画描边，圆角 7。
+;;   draw_flat_btn      底栏（纯黑底）用**不透明**的三态色 27/36/49、22/82/72、
+;;                      109/162/213（= 原来 alpha 200/240 叠在纯黑上的实测值）。
+;;                      不透明才能“只重画按钮矩形”而不与旧像素二次混合（按下高亮局部刷新）。
+;;   draw_flat_btn_blend 模态框内用（面板每次整块重画，半透明水球色视觉一致）。
+(define draw_flat_btn_paint
+  (lambda (b cr cg cb cm) {
+    (Gfx.rounded_rect (BTN.x_of b) (BTN.y_of b) (BTN.w_of b) (BTN.h_of b)
+                      7 7 7 7 cr cg cb cm)
+    (Gfx.draw_text_centered 1 (BTN.clip_label b)
+      (+ (BTN.x_of b) (Math.floor (/ (BTN.w_of b) 2)))
+      (+ (BTN.y_of b) (Math.floor (/ (BTN.h_of b) 2)))
+      240 246 255 1)
   }))
 
+(define draw_flat_btn
+  (lambda (b selected) {
+    (define pressed (BTN.armed b))
+    (define cr 27) (define cg 36) (define cb 49)
+    (if pressed
+        { (set! cr 109) (set! cg 162) (set! cb 213) }
+        (if selected { (set! cr 22) (set! cg 82) (set! cb 72) } #f))
+    (draw_flat_btn_paint b cr cg cb 1)
+  }))
+
+(define draw_flat_btn_blend
+  (lambda (b selected) {
+    (define pressed (BTN.armed b))
+    (define cr 34) (define cg 46) (define cb 62) (define cm 200)
+    (if pressed
+        { (set! cr 116) (set! cg 172) (set! cb 226) (set! cm 240) }
+        (if selected { (set! cr 28) (set! cg 104) (set! cb 92) } #f))
+    (draw_flat_btn_paint b cr cg cb cm)
+  }))
+
+;; 模态框步进器布局：五列（年/月/日/时/分），每列 [列名] / [+] / [值] / [−]。
+(define MCOL_N 5)
+(define MCOL_X0 10)
+(define MCOL_GAP 5)
+(define MCOL_W 56)
+(define MCOL_LBL_Y 60)            ; 列名（12px 字模墨迹顶）
+(define MCOL_UP_Y 74)
+(define MCOL_VAL_Y 96)
+(define MCOL_DN_Y 124)
+(define MSTEP_H 20)
+(define MVAL_H 26)
+(define MACT_Y 152)
+(define MACT_W 88)
+(define MACT_H 24)
+
+(define col_labels '("年" "月" "日" "时" "分"))
+(define mcol_x (lambda (c) (+ MCOL_X0 (* c (+ MCOL_W MCOL_GAP)))))
+
+;; 按钮表：0..9 = 五列 × (上+, 下−)，10..12 = (此刻, 取消, 确认)
 (define make_modal_buttons
   (lambda () {
     (define out (cdr (cons 0 '())))
-    (define i 0)
-    (while (< i 10) {
-      (define b (BTN.make (String.atom_to_string i)
-                   (+ 28 (* (mod i 5) 50))
-                   (+ 82 (* (Math.floor (/ i 5)) 30)) 44 24))
-      (modal_style b)
-      (push out b)
-      (set! i (+ i 1))
+    (define c 0)
+    (while (< c MCOL_N) {
+      (define x (mcol_x c))
+      (define bup (BTN.make "" x MCOL_UP_Y MCOL_W MSTEP_H))
+      (define bdn (BTN.make "" x MCOL_DN_Y MCOL_W MSTEP_H))
+      (push out bup)
+      (push out bdn)
+      (set! c (+ c 1))
     })
-    (define acts '("左移" "右移" "取消" "确认"))
+    (define acts '("此刻" "取消" "确认"))
+    (define axs '(16 112 208))
     (define j 0)
-    (while (< j 4) {
+    (while (< j 3) {
       (define b2 (BTN.make (get_item acts j)
-                   (+ 28 (* j 64)) 152 58 24))
-      (modal_style b2)
+                   (get_item axs j) MACT_Y MACT_W MACT_H))
       (push out b2)
       (set! j (+ j 1))
     })
@@ -1173,19 +1260,28 @@
     (set! bg_sun_z (Math.sin er))
   }))
 
-;; 只有模型/太阳明显变化时才重建背景颜色网格；否则复用缓存，10Hz 的天
-;; 空页轨迹推算不会反复重建 LUT。
+;; 背景粗表是否已过时（与 bg_check 同一判据）。
+;; 天空页的周期重算据此决定“要不要整幅重绘”，而不是每秒都重画。
+(define bg_stale
+  (lambda () {
+    (define need 0)
+    (define eps (bg_eps))
+    (if (> (Math.abs (- v_sun_alt bg_last_alt)) eps) (set! need 1) #f)
+    (define daz (- v_sun_az bg_last_az))
+    (if (> daz 180.0) (set! daz (- daz 360.0)) #f)
+    (if (< daz -180.0) (set! daz (+ daz 360.0)) #f)
+    (if (> (Math.abs daz) eps) (set! need 1) #f)
+    need
+  }))
+
+;; 只有模型/太阳明显变化时才重建背景颜色网格；否则复用缓存。
 (define bg_check
   (lambda () {
     (bg_sun_update)
     (define need 0)
     (if (== bg_valid 0) (set! need 1) #f)
     (if (not (== bg_last_model bg_model)) (set! need 1) #f)
-    (if (> (Math.abs (- v_sun_alt bg_last_alt)) BG_SUN_EPS) (set! need 1) #f)
-    (define daz (- v_sun_az bg_last_az))
-    (if (> daz 180.0) (set! daz (- daz 360.0)) #f)
-    (if (< daz -180.0) (set! daz (+ daz 360.0)) #f)
-    (if (> (Math.abs daz) BG_SUN_EPS) (set! need 1) #f)
+    (if (== (bg_stale) 1) (set! need 1) #f)
     (if (== need 1)
         { (Atmos.setup bg_model SKY_R bg_sun_x bg_sun_y bg_sun_z v_sun_alt)
           (bg_fill)
@@ -1224,7 +1320,7 @@
   }))
 
 ;; 在天空圆盘内双线性放大背景；圆外像素不画
-(define draw_sky_bg
+(define bg_draw_atmos
   (lambda () {
     (bg_check)
     (define bg_py (- SKY_CY SKY_R))
@@ -1273,6 +1369,14 @@
       (set! bg_py (+ bg_py 1))
     })
   }))
+
+;; 关闭大气散射：圆盘内一层暗蓝（保留圆盘轮廓/网格/日月/轨迹）
+(define bg_fill_off
+  (lambda () (Gfx.fill_circle SKY_CX SKY_CY SKY_R 10 12 20)))
+
+(define draw_sky_bg
+  (lambda ()
+    (if (== bg_model BG_OFF) (bg_fill_off) (bg_draw_atmos))))
 
 (define trk_begin
   (lambda (ldays) {
@@ -1327,6 +1431,9 @@
                   (set! trk_rise_ok 1)
                   (set! trk_rise_str (hhmm cr_off))
                   (set! trk_rise_az cr_az)
+                  ;; 端点屏幕坐标当场算好：分批建表期间弧线不必等 trk_finish 才接上端点
+                  (set! trk_rise_x (Math.round (sky_x cr_az 0.0)))
+                  (set! trk_rise_y (Math.round (sky_y cr_az 0.0)))
                 }
                 #f)
             (if (and (>= trk_prev_alt SUN_H0) (< cur_alt SUN_H0))
@@ -1335,6 +1442,8 @@
                   (set! trk_set_ok 1)
                   (set! trk_set_str (hhmm cr_off))
                   (set! trk_set_az cr_az)
+                  (set! trk_set_x (Math.round (sky_x cr_az 0.0)))
+                  (set! trk_set_y (Math.round (sky_y cr_az 0.0)))
                 }
                 #f)
           }
@@ -1443,18 +1552,29 @@
   }))
 
 ;; 太阳：地平以上画红色圆面；以下在对应方位的地平圈上画空心标记
+;; 日/月标记的屏幕坐标：地平线上用实际高度，地平线下用同方位的地平圈点。
+(define sun_marker_x
+  (lambda () (Math.round (if (>= v_sun_alt 0.0)
+                             (sky_x v_sun_az v_sun_alt) (sky_x v_sun_az 0.0)))))
+(define sun_marker_y
+  (lambda () (Math.round (if (>= v_sun_alt 0.0)
+                             (sky_y v_sun_az v_sun_alt) (sky_y v_sun_az 0.0)))))
+(define moon_marker_x
+  (lambda () (Math.round (if (>= v_moon_alt 0.0)
+                             (sky_x v_moon_az v_moon_alt) (sky_x v_moon_az 0.0)))))
+(define moon_marker_y
+  (lambda () (Math.round (if (>= v_moon_alt 0.0)
+                             (sky_y v_moon_az v_moon_alt) (sky_y v_moon_az 0.0)))))
+
 (define draw_sun
   (lambda () {
     (if (>= v_sun_alt 0.0)
         {
-          (Gfx.fill_circle (Math.round (sky_x v_sun_az v_sun_alt))
-                           (Math.round (sky_y v_sun_az v_sun_alt)) 5 240 76 52)
-          (Gfx.draw_circle (Math.round (sky_x v_sun_az v_sun_alt))
-                           (Math.round (sky_y v_sun_az v_sun_alt)) 7 150 62 48)
+          (Gfx.fill_circle (sun_marker_x) (sun_marker_y) 5 240 76 52)
+          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) 7 150 62 48)
         }
         {
-          (Gfx.draw_circle (Math.round (sky_x v_sun_az 0.0))
-                           (Math.round (sky_y v_sun_az 0.0)) 4 146 78 62)
+          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) 4 146 78 62)
         })
   }))
 
@@ -1526,61 +1646,84 @@
 ;; 月亮：地平以上按月相绘制；以下画空心标记
 (define draw_moon
   (lambda () {
-    (define mx (Math.round (sky_x v_moon_az v_moon_alt)))
-    (define my (Math.round (sky_y v_moon_az v_moon_alt)))
     (if (>= v_moon_alt 0.0)
-        (draw_moon_disc mx my 7)
+        (draw_moon_disc (moon_marker_x) (moon_marker_y) 7)
         {
-          (Gfx.draw_circle (Math.round (sky_x v_moon_az 0.0))
-                           (Math.round (sky_y v_moon_az 0.0)) 4 104 106 118)
+          (Gfx.draw_circle (moon_marker_x) (moon_marker_y) 4 104 106 118)
         })
   }))
 
 ;; ---- 天空页交互按钮 --------------------------------------------------------
-(define bg_model_label
+;; 模型按钮文字：0..4 → 模型n/5；5 → 散射关（右侧不再有模型名标签）
+(define model_btn_label
   (lambda ()
-    (if (== bg_model 0) "瑞利-米氏"
-        (if (== bg_model 1) "Nishita单次"
-            (if (== bg_model 2) "Nishita多次"
-                (if (== bg_model 3) "LUT大气" "Hillaire天空"))))))
+    (if (== bg_model BG_OFF) "散射关"
+        (String.concat "模型"
+          (String.concat (String.atom_to_string (+ bg_model 1)) "/5")))))
 
-(define ep_manual_txt (lambda () "手动"))
-
-;; 模型按钮：循环 5 种 Atmos 背景
+;; 模型按钮：模型1/5 → … → 模型5/5 → 散射关 → 模型1/5 …
 (define model_btn_click
   (lambda () {
-    (if (== bg_model 4) (set! bg_model 0) (set! bg_model (+ bg_model 1)))
+    (if (>= bg_model BG_OFF)
+        (set! bg_model 0)
+        (set! bg_model (+ bg_model 1)))
     (set! bg_valid 0)
     (set! page_dirty 1)
   }))
 
+;; 日轨迹按钮：显示/隐藏太阳周日轨迹（轨迹仍在后台分拍推算，切回即可见）
+(define track_btn_click
+  (lambda () {
+    (set! sun_track (- 1 sun_track))
+    (set! page_dirty 1)
+  }))
+
+;; 实时按钮：回到当前时刻并恢复时钟运行（手动模式 → 实时）
+;; 只有**从手动态离开**时才丢弃当日轨迹/大气缓存；本来就是实时则只强制重算一次。
+(define real_time_btn_click
+  (lambda () {
+    (set! manual 0)
+    (set! time_dirty 1)
+    (set! page_dirty 1)
+  }))
+
+;; 底栏：[模型n/5][设定时间][日轨迹][实时] +「手动」标记（页签由 draw_tabs 画）
 (define draw_ep_buttons
   (lambda () {
-    (BTN.set_label model_btn (String.concat "模型"
-                     (String.concat (String.atom_to_string (+ bg_model 1)) "/5")))
-    (BTN.draw_state model_btn (BTN.armed model_btn))
-    (BTN.draw_state time_btn (BTN.armed time_btn))
+    (BTN.set_label model_btn (model_btn_label))
+    (draw_flat_btn model_btn #f)
+    (draw_flat_btn time_btn #f)
+    (draw_flat_btn track_btn (== sun_track 1))
+    (draw_flat_btn live_btn (== manual 0))
     (if (== manual 1)
-        { (Gfx.draw_text (ep_manual_txt) 3 80 224 196 128) }
-        { (Gfx.draw_text (bg_model_label) 3 80 150 170 200) })
+        { (Gfx.draw_text "手动" BAR_MANUAL_X BAR_TXT_Y 255 224 128) }
+        #f)
   }))
 
 ;; 指标栏（要求：太阳高/方在左下、月亮高/方在右下、月亮相位在右上；至少含当前时间）
-(define draw_sky_info
+;; 天空页的信息栏拆成四块，便于“只擦这一块再画”：
+;;   · 时钟块（左上 y=22..51）—— 1 Hz 局部更新；
+;;   · 月相块（右上 y=20..113）、太阳块（左下 y=176..219）、月亮块（右下 y=176..219）
+;;     —— 随天空重算（10~30s）局部更新。
+;; 这些块都在圆盘外（纯黑底）上，所以擦除就是 fill_rect 黑底，不需要保存背景。
+(define draw_sky_clock_text
   (lambda () {
-    ;; 标题（与数据页一致）
-    (Gfx.draw_text TITLE LX Y_TITLE 255 255 255)
-    ;; 左上：日期 / 时刻 / 时区
     (Gfx.draw_text (clock_date) 3 24 130 200 255)
     (Gfx.draw_text (pad2 v_h) 3 38 205 225 245)
     (Gfx.draw_text ":" 17 38 205 225 245)
     (Gfx.draw_text (pad2 v_mi) 24 38 205 225 245)
     (Gfx.draw_text ":" 38 38 205 225 245)
     (Gfx.draw_text (pad2 v_s) 45 38 205 225 245)
-    (Gfx.draw_text "UTC+8" 3 52 118 136 160)
-    (if (== trk_polar 1) { (Gfx.draw_text "极昼" 3 66 150 158 172) } #f)
-    (if (== trk_polar 2) { (Gfx.draw_text "极夜" 3 66 150 158 172) } #f)
-    ;; 右上：月亮相位参数（标题/数值分行，避免"照亮 100.0%"这类宽度溢出 316）
+  }))
+
+(define draw_sky_clock
+  (lambda () {
+    (Gfx.fill_rect 0 22 100 30 0 0 0)
+    (draw_sky_clock_text)
+  }))
+
+(define draw_sky_phase_text
+  (lambda () {
     (Gfx.draw_text "月相" 250 24 150 158 172)
     (Gfx.draw_text "照亮" 250 38 150 158 172)
     (set_ink 235 235 235)
@@ -1589,7 +1732,16 @@
     (set_ink 235 235 235)
     (draw_fix 82 250 v_phase 1 3 "°")
     (Gfx.draw_text (phase_name v_elong) 250 98 235 235 160)
-    ;; 左下：太阳高度 / 方位
+  }))
+
+(define draw_sky_phase
+  (lambda () {
+    (Gfx.fill_rect 246 20 74 94 0 0 0)
+    (draw_sky_phase_text)
+  }))
+
+(define draw_sky_sun_text
+  (lambda () {
     (Gfx.draw_text "太阳" 3 180 255 205 70)
     (Gfx.draw_text "高" 3 194 150 158 172)
     (set_ink 255 232 140)
@@ -1597,7 +1749,16 @@
     (Gfx.draw_text "方" 3 208 150 158 172)
     (set_ink 255 232 140)
     (draw_fix 208 23 v_sun_az 1 3 "°")
-    ;; 右下：月亮高度 / 方位
+  }))
+
+(define draw_sky_sun
+  (lambda () {
+    (Gfx.fill_rect 0 176 76 44 0 0 0)
+    (draw_sky_sun_text)
+  }))
+
+(define draw_sky_moon_text
+  (lambda () {
     (Gfx.draw_text "月亮" 250 180 130 200 255)
     (Gfx.draw_text "高" 250 194 150 158 172)
     (set_ink 180 220 255)
@@ -1607,6 +1768,33 @@
     (draw_fix 208 270 v_moon_az 1 3 "°")
   }))
 
+(define draw_sky_moon
+  (lambda () {
+    (Gfx.fill_rect 246 176 74 44 0 0 0)
+    (draw_sky_moon_text)
+  }))
+
+;; 整幅重绘时的信息栏（一次画全）
+(define draw_sky_info
+  (lambda () {
+    (Gfx.draw_text TITLE LX Y_TITLE 255 255 255)
+    (draw_sky_clock_text)
+    (Gfx.draw_text "UTC+8" 3 52 118 136 160)
+    (if (== trk_polar 1) { (Gfx.draw_text "极昼" 3 66 150 158 172) } #f)
+    (if (== trk_polar 2) { (Gfx.draw_text "极夜" 3 66 150 158 172) } #f)
+    (draw_sky_phase_text)
+    (draw_sky_sun_text)
+    (draw_sky_moon_text)
+  }))
+
+;; 天空重算后的局部刷新（三个数值块；时钟另由 draw_sky_clock 每秒更新）
+(define draw_sky_astro_text
+  (lambda () {
+    (draw_sky_phase)
+    (draw_sky_sun)
+    (draw_sky_moon)
+  }))
+
 (define draw_sky
   (lambda () {
     (if (not (== trk_day v_ldays)) { (trk_begin v_ldays) } #f)
@@ -1614,14 +1802,17 @@
     (draw_sky_bg)
     (draw_sky_info)
     (sky_grid)
-    (draw_sun_track)
-    (if (== trk_rise_ok 1) { (draw_rise_set trk_rise_az trk_rise_str 232 186 96) } #f)
-    (if (== trk_set_ok 1) { (draw_rise_set trk_set_az trk_set_str 232 156 96) } #f)
+    (if (== sun_track 1)
+        { (draw_sun_track)
+          (if (== trk_rise_ok 1) { (draw_rise_set trk_rise_az trk_rise_str 232 186 96) } #f)
+          (if (== trk_set_ok 1) { (draw_rise_set trk_set_az trk_set_str 232 156 96) } #f) }
+        #f)
     (draw_sun)
     (draw_moon)
+    (set! sky_sun_x (sun_marker_x)) (set! sky_sun_y (sun_marker_y))
+    (set! sky_moon_x (moon_marker_x)) (set! sky_moon_y (moon_marker_y))
     (draw_ep_buttons)
     (draw_tabs)
-    (if (== modal_open 1) { (draw_modal) } #f)
   }))
 
 ;; ============================================================================
@@ -1630,8 +1821,8 @@
 
 (define draw_tabs
   (lambda () {
-    (BTN.draw_state tab_data_btn (== page 0))
-    (BTN.draw_state tab_sky_btn (== page 1))
+    (draw_flat_btn tab_data_btn (== page 0))
+    (draw_flat_btn tab_sky_btn (== page 1))
   }))
 
 (define reset_page_btns
@@ -1647,178 +1838,342 @@
     (if (not (== p page))
         { (set! page p)
           (set! page_dirty 1)
+          (set! time_dirty 1)     ; 进页先重算一次（数据页含农历；天空页含日月）
           (reset_page_btns) }
         #f)))
 
 (define reset_modal_btns
   (lambda () {
     (define i 0)
-    (while (< i 14) {
+    (while (< i 13) {
       (BTN.reset (get_item modal_btns i))
       (set! i (+ i 1))
     })
   }))
 
+;; 模态框预览："YYYY-MM-DD hh:mm"（五列拼成的一行）
 (define modal_time_text
   (lambda () {
-    (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (padz (String.atom_to_string (Math.floor v_y)) 4) "-") (padz (String.atom_to_string (Math.floor v_m)) 2)) "-") (padz (String.atom_to_string (Math.floor v_d)) 2)) " ") (padz (String.atom_to_string (Math.floor v_h)) 2)) ":") (padz (String.atom_to_string (Math.floor v_mi)) 2))
+    (String.concat (padz (String.atom_to_string t_y) 4)
+      (String.concat "-"
+        (String.concat (pad2 t_m)
+          (String.concat "-"
+            (String.concat (pad2 t_d)
+              (String.concat " "
+                (String.concat (pad2 t_h)
+                  (String.concat ":" (pad2 t_mi)))))))))
   }))
+
+;; 第 c 列的数值文本（年 4 位，其余 2 位）
+(define modal_col_text
+  (lambda (c)
+    (if (== c 0) (padz (String.atom_to_string t_y) 4)
+        (if (== c 1) (pad2 t_m)
+            (if (== c 2) (pad2 t_d)
+                (if (== c 3) (pad2 t_h) (pad2 t_mi)))))))
 
 (define modal_open_dialog
   (lambda () {
-    (set! modal_text (modal_time_text))
-    (set! modal_cursor 0)
-    (set! modal_err "")
+    (set! t_y v_y)
+    (set! t_m v_m)
+    (set! t_d v_d)
+    (set! t_h v_h)
+    (set! t_mi v_mi)
+    (set! t_rep_btn -1)
+    (set! t_rep_n 0)
+    (set! t_rep_fired 0)
     (set! modal_open 1)
+    (set! modal_scrim_dirty 1)
+    (set! modal_dirty 1)
     (reset_modal_btns)
     (reset_page_btns)
+  }))
+
+(define modal_close
+  (lambda () {
+    (set! modal_open 0)
+    (set! t_rep_btn -1)
+    (set! t_rep_n 0)
+    (set! t_rep_fired 0)
+    (reset_modal_btns)
     (set! page_dirty 1)
   }))
 
-(define modal_edit_pos
-  (lambda () (get_item modal_edit_positions modal_cursor)))
-
-(define modal_set_digit
-  (lambda (d) {
-    (define pos (modal_edit_pos))
-    (set! modal_text (String.concat (String.slice modal_text 0 pos)
-                       (String.concat (String.atom_to_string d)
-                         (String.slice modal_text (+ pos 1) 16))))
-    (if (< modal_cursor 11) (set! modal_cursor (+ modal_cursor 1)) #f)
-    (set! modal_err "")
-    (set! page_dirty 1)
+;; 年/月改变后，把日夹回该月的合法范围
+(define modal_clamp_day
+  (lambda () {
+    (define dim (Math.floor (Ephem.month_days t_y t_m)))
+    (if (< t_d 1) (set! t_d 1) #f)
+    (if (> t_d dim) (set! t_d dim) #f)
   }))
 
-(define modal_move
-  (lambda (dir) {
-    (if (< dir 0)
-        { (if (> modal_cursor 0) (set! modal_cursor (- modal_cursor 1)) #f) }
-        { (if (< modal_cursor 11) (set! modal_cursor (+ modal_cursor 1)) #f) })
-    (set! page_dirty 1)
+;; 单步：col 0=年 1=月 2=日 3=时 4=分；dir 为 +1 / -1。
+;; 步进规则同 C 版设置页：年夹在 [1970,2099]、月/日/时/分循环；分钟跨 0/59 时进位到小时。
+(define modal_step
+  (lambda (col dir) {
+    (define dim 31)
+    (define nm 0)
+    (if (== col 0)
+        { (set! t_y (+ t_y dir))
+          (if (< t_y 1970) (set! t_y 1970) #f)
+          (if (> t_y 2099) (set! t_y 2099) #f)
+          (modal_clamp_day) }
+        #f)
+    (if (== col 1)
+        { (set! t_m (+ t_m dir))
+          (if (< t_m 1) (set! t_m 12) #f)
+          (if (> t_m 12) (set! t_m 1) #f)
+          (modal_clamp_day) }
+        #f)
+    (if (== col 2)
+        { (set! dim (Math.floor (Ephem.month_days t_y t_m)))
+          (if (> dir 0)
+              (if (>= t_d dim) (set! t_d 1) (set! t_d (+ t_d 1)))
+              (if (<= t_d 1) (set! t_d dim) (set! t_d (- t_d 1)))) }
+        #f)
+    (if (== col 3)
+        { (set! t_h (+ t_h dir))
+          (if (< t_h 0) (set! t_h 23) #f)
+          (if (> t_h 23) (set! t_h 0) #f) }
+        #f)
+    (if (== col 4)
+        { (set! nm (+ t_mi dir))
+          (if (>= nm 60) { (set! t_mi 0) (set! t_h (+ t_h 1)) } #f)
+          (if (< nm 0) { (set! t_mi 59) (set! t_h (- t_h 1)) } #f)
+          (if (and (>= nm 0) (< nm 60)) (set! t_mi nm) #f)
+          (if (< t_h 0) (set! t_h 23) #f)
+          (if (> t_h 23) (set! t_h 0) #f) }
+        #f)
+    (set! modal_dirty 1)
+  }))
+
+;; 0..9 → 列（i/2）与方向（偶数 = +，奇数 = −）
+(define step_apply
+  (lambda (i) {
+    (define col (Math.floor (/ i 2)))
+    (if (== (mod i 2) 0) (modal_step col 1) (modal_step col -1))
+  }))
+
+;; 「此刻」：把字段改成系统当前本地（UTC+8）时刻
+(define modal_now
+  (lambda () {
+    (define ldays (Time.utc_days))
+    (define lsod (+ (Time.utc_sod) Ephem.TZ_SEC))
+    (if (>= lsod 86400)
+        { (set! lsod (- lsod 86400)) (set! ldays (+ ldays 1)) }
+        #f)
+    (Ephem.civil ldays)
+    (set! t_y (Ephem.get_civ_y))
+    (set! t_m (Ephem.get_civ_m))
+    (set! t_d (Ephem.get_civ_d))
+    (set! t_h (Math.floor (/ lsod 3600.0)))
+    (set! t_mi (Math.floor (/ (- lsod (* t_h 3600.0)) 60.0)))
+    (set! modal_dirty 1)
   }))
 
 (define modal_confirm
   (lambda () {
-    (define y (String.parseNumber (String.slice modal_text 0 4)))
-    (define m (String.parseNumber (String.slice modal_text 5 7)))
-    (define d (String.parseNumber (String.slice modal_text 8 10)))
-    (define hh (String.parseNumber (String.slice modal_text 11 13)))
-    (define mi (String.parseNumber (String.slice modal_text 14 16)))
-    (define ok 1)
-    (if (undefined? y) (set! ok 0) #f)
-    (if (undefined? m) (set! ok 0) #f)
-    (if (undefined? d) (set! ok 0) #f)
-    (if (undefined? hh) (set! ok 0) #f)
-    (if (undefined? mi) (set! ok 0) #f)
-    (if (== ok 1)
-        {
-          (if (< y 1.0) (set! ok 0) #f)
-          (if (> y 9999.0) (set! ok 0) #f)
-          (if (< m 1.0) (set! ok 0) #f)
-          (if (> m 12.0) (set! ok 0) #f)
-          (if (< hh 0.0) (set! ok 0) #f)
-          (if (> hh 23.0) (set! ok 0) #f)
-          (if (< mi 0.0) (set! ok 0) #f)
-          (if (> mi 59.0) (set! ok 0) #f)
-          (if (== ok 1)
-              {
-                (if (< d 1.0) (set! ok 0) #f)
-                (if (> d (Ephem.month_days (Math.floor y) (Math.floor m))) (set! ok 0) #f)
-              }
-              #f)
-        }
-        #f)
-    (if (== ok 1)
-        {
-          (normalize_time (Ephem.days_from_civil (Math.floor y) (Math.floor m) (Math.floor d))
-            (- (+ (* hh 3600.0) (* mi 60.0)) Ephem.TZ_SEC))
-          (set! manual_days nrm_dn)
-          (set! manual_sod nrm_sod)
-          (set! manual 1)
-          (set! ep_cur_days nrm_dn)
-          (set! ep_cur_sod nrm_sod)
-          (set! time_dirty 1)
-          (set! trk_day -999999)
-          (set! trk_building 0)
-          (set! bg_valid 0)
-          (set! modal_open 0)
-          (reset_modal_btns)
-          (set! page_dirty 1)
-        }
-        {
-          (set! modal_err "时间格式/范围无效")
-          (set! page_dirty 1)
-        })
+    (modal_clamp_day)
+    (normalize_time (Ephem.days_from_civil (Math.floor t_y) (Math.floor t_m) (Math.floor t_d))
+      (- (+ (* t_h 3600.0) (* t_mi 60.0)) Ephem.TZ_SEC))
+    (set! manual_days nrm_dn)
+    (set! manual_sod nrm_sod)
+    (set! manual 1)
+    (set! ep_cur_days nrm_dn)
+    (set! ep_cur_sod nrm_sod)
+    (set! time_dirty 1)
+    (modal_close)
   }))
 
+;; 动作键：0=此刻 1=取消 2=确认
 (define modal_action
   (lambda (i) {
-    (if (< i 10)
-        { (modal_set_digit i) }
-        { (if (== i 10)
-              { (modal_move -1) }
-              { (if (== i 11)
-                    { (modal_move 1) }
-                    { (if (== i 12)
-                          { (set! modal_open 0) (reset_modal_btns) (set! page_dirty 1) }
-                          { (modal_confirm) }) }) }) })
+    (if (== i 0) (modal_now)
+        (if (== i 1) (modal_close)
+            (modal_confirm)))
+  }))
+
+;; 长按加减号连发：按住 4 拍（≈400ms）后开始，每 2 拍（≈200ms）一步。
+;; 已连发过的手势在松手时不再额外计入一步（松手那一下由 modal_poll 处理）。
+(define modal_repeat
+  (lambda () {
+    (define held -1)
+    (define i 0)
+    (while (< i 10) {
+      (if (BTN.armed (get_item modal_btns i)) (set! held i) #f)
+      (set! i (+ i 1))
+    })
+    (if (< held 0)
+        { (set! t_rep_btn -1)
+          (set! t_rep_n 0)
+          (set! t_rep_fired 0) }
+        { (if (== held t_rep_btn)
+              { (set! t_rep_n (+ t_rep_n 1))
+                (if (>= t_rep_n 4)
+                    (if (== (mod t_rep_n 2) 0)
+                        { (step_apply held) (set! t_rep_fired 1) }
+                        #f)
+                    #f) }
+              { (set! t_rep_btn held)
+                (set! t_rep_n 0)
+                (set! t_rep_fired 0) }) })
+  }))
+
+;; ---- 按下高亮：本 App 只在需要时重绘，armed 变化必须补一次 page_dirty --------
+;; 否则按下色要等下一次秒跳才上屏（等于看不见），按下后没等到重绘的画面也就没反馈。
+(define bar_armed_prev 0)
+(define modal_armed_prev 0)
+(define exit_armed_prev 0)
+
+(define bar_armed_any
+  (lambda () {
+    (define a 0)
+    (if (BTN.armed model_btn) (set! a 1) #f)
+    (if (BTN.armed time_btn) (set! a 1) #f)
+    (if (BTN.armed track_btn) (set! a 1) #f)
+    (if (BTN.armed live_btn) (set! a 1) #f)
+    (if (BTN.armed tab_data_btn) (set! a 1) #f)
+    (if (BTN.armed tab_sky_btn) (set! a 1) #f)
+    a
+  }))
+
+(define modal_armed_any
+  (lambda () {
+    (define a 0)
+    (define i 0)
+    (while (< i 13) {
+      (if (BTN.armed (get_item modal_btns i)) (set! a 1) #f)
+      (set! i (+ i 1))
+    })
+    a
+  }))
+
+;; 右上角「退出」按钮（app/lib/exit.scm 默认 46x16 @ (320-50, 2) = 270..316 / 2..18）
+(define exit_armed_now
+  (lambda () {
+    (define tx (Touch.x))
+    (define ty (Touch.y))
+    (if (Touch.is_pressed)
+        (if (and (>= tx 270) (and (< tx 316) (and (>= ty 2) (< ty 18)))) 1 0)
+        0)
   }))
 
 (define modal_poll
   (lambda () {
     (define hit -1)
     (define i 0)
-    (while (< i 14) {
+    (while (< i 10) {
       (define b (get_item modal_btns i))
       (if (BTN.track b) (set! hit i) #f)
       (set! i (+ i 1))
     })
-    (if (>= hit 0) (modal_action hit) #f)
+    (if (>= hit 0)
+        {
+          ;; 连发过的手势已经在按住期间走过步，松手不再重复
+          (if (and (== hit t_rep_btn) (== t_rep_fired 1)) #f (step_apply hit))
+          (set! t_rep_btn -1)
+          (set! t_rep_n 0)
+          (set! t_rep_fired 0)
+        }
+        { (modal_repeat) })
+    (define j 0)
+    (while (< j 3) {
+      (define ba (get_item modal_btns (+ 10 j)))
+      (if (BTN.track ba) (modal_action j) #f)
+      (set! j (+ j 1))
+    })
+    ;; 按下/松开 → 立刻重绘（否则按下高亮要等下一次秒跳才可见）
+    (define ma (modal_armed_any))
+    (if (not (== ma modal_armed_prev))
+        { (set! modal_armed_prev ma) (set! modal_dirty 1) }
+        #f)
     ;; 模态框期间吞掉落在按钮外的按下/松开沿，避免关闭后漏给底层
     (Touch.take_press)
     (Touch.take_release)
   }))
 
-(define draw_modal
+;; 加减号（矢量绘制，与 C 版设置页同一手法；按钮标签留空）
+(define draw_step_glyph
+  (lambda (b plus) {
+    (define cx (+ (BTN.x_of b) (Math.floor (/ (BTN.w_of b) 2))))
+    (define cy (+ (BTN.y_of b) (Math.floor (/ (BTN.h_of b) 2))))
+    (Gfx.fill_rect (- cx 5) (- cy 1) 11 2 235 240 255)
+    (if plus (Gfx.fill_rect (- cx 1) (- cy 5) 2 11 235 240 255) #f)
+  }))
+
+;; 全屏暗遮罩：只在“整幅重绘”时画一次；面板局部刷新时保留它。
+(define draw_modal_scrim
+  (lambda () (Gfx.rounded_rect 0 0 320 240 0 0 0 0 4 6 10 210)))
+
+;; 模态框面板（不透明）：局部刷新只重画这块，天空与遮罩原样保留。
+(define draw_modal_panel
   (lambda () {
-    (Gfx.rounded_rect 0 0 320 240 0 0 0 0 4 6 10 210)
-    (Gfx.rounded_rect 16 12 288 216 10 10 10 10 36 44 62 1)
-    (Gfx.rounded_rect 17 13 286 214 9 9 9 9 22 28 40 1)
-    (Gfx.draw_text "设定时间" 28 20 235 240 255)
-    (Gfx.fill_rect 28 40 264 22 12 16 26)
-    (Gfx.draw_text modal_text 34 44 235 240 255)
-    (define pos (get_item modal_edit_positions modal_cursor))
-    (Gfx.fill_rect (+ 34 (* pos 7)) 43 2 16 130 180 255)
-    (if (String.equals modal_err "")
-        { (Gfx.draw_text "0-9 输入  ·  左移/右移  ·  确认" 28 68 130 150 180) }
-        { (Gfx.draw_text modal_err 28 68 255 120 120) })
-    (define i 0)
-    (while (< i 14) {
-      (define b (get_item modal_btns i))
-      (BTN.draw_state b (BTN.armed b))
-      (set! i (+ i 1))
+    (Gfx.rounded_rect 8 8 304 224 10 10 10 10 36 44 62 1)
+    (Gfx.rounded_rect 9 9 302 222 9 9 9 9 22 28 40 1)
+    (Gfx.draw_text "设定时间" 20 16 235 240 255)
+    (Gfx.draw_text "UTC+8" 264 16 130 150 180)
+    ;; 预览：完整日期 + 时分
+    (Gfx.rounded_rect 16 34 288 20 5 5 5 5 12 16 26 1)
+    (Gfx.draw_text_centered 1 (modal_time_text) 160 44 235 240 255 1)
+    ;; 五列步进器：列名 / + / 值 / −
+    (define c 0)
+    (while (< c MCOL_N) {
+      (define x (mcol_x c))
+      (define cx (+ x (Math.floor (/ MCOL_W 2))))
+      (define bup (get_item modal_btns (* c 2)))
+      (define bdn (get_item modal_btns (+ (* c 2) 1)))
+      (Gfx.draw_text_centered 1 (get_item col_labels c) cx MCOL_LBL_Y 150 158 172 1)
+      (draw_flat_btn_blend bup #f)
+      (draw_step_glyph bup #t)
+      (Gfx.rounded_rect x MCOL_VAL_Y MCOL_W MVAL_H 5 5 5 5 52 64 86 1)
+      (Gfx.rounded_rect (+ x 1) (+ MCOL_VAL_Y 1) (- MCOL_W 2) (- MVAL_H 2)
+                        4 4 4 4 18 22 32 1)
+      (Gfx.draw_text_centered 2 (modal_col_text c) cx (+ MCOL_VAL_Y 13) 245 248 255 1)
+      (draw_flat_btn_blend bdn #f)
+      (draw_step_glyph bdn #f)
+      (set! c (+ c 1))
     })
-    (Gfx.draw_text "YYYY-MM-DD hh:mm" 28 188 110 120 145)
+    ;; 动作行：此刻 / 取消 / 确认（确认用选中色作主操作）
+    (define a 0)
+    (while (< a 3) {
+      (define ba (get_item modal_btns (+ 10 a)))
+      (draw_flat_btn_blend ba (== a 2))
+      (set! a (+ a 1))
+    })
+    (Gfx.draw_text_centered 1 "长按加减号可连续调整" 160 194 130 150 180 1)
   }))
 
 (define ui_poll
   (lambda () {
+    ;; 退出按钮的按下高亮（模态框期间也照常判定）
+    (define ea (exit_armed_now))
+    (if (not (== ea exit_armed_prev))
+        { (set! exit_armed_prev ea) (set! exit_dirty 1) }
+        #f)
     (if (== modal_open 1)
         { (modal_poll) }
         {
-          (if (== page 1)
-              { (if (BTN.track model_btn) (model_btn_click) #f)
-                (if (BTN.track time_btn) (modal_open_dialog) #f) }
-              #f)
+          ;; 底栏模型/设定时间/日轨迹/实时两页都可用（数据页也会跟着改时刻）
+          (if (BTN.track model_btn) (model_btn_click) #f)
+          (if (BTN.track time_btn) (modal_open_dialog) #f)
+          (if (BTN.track track_btn) (track_btn_click) #f)
+          (if (BTN.track live_btn) (real_time_btn_click) #f)
           (if (BTN.track tab_data_btn) (select_page 0) #f)
           (if (BTN.track tab_sky_btn) (select_page 1) #f)
+          ;; 底栏按钮按下/松开 → 立刻重绘按下高亮
+          (define ba (bar_armed_any))
+          (if (not (== ba bar_armed_prev))
+              { (set! bar_armed_prev ba) (set! bar_dirty 1) }
+              #f)
         })
   }))
 
-;; 页分发
+;; 页分发（模态框盖在当前页之上，两页都适用）
 (define draw_page
-  (lambda ()
-    (if (== page 0) (draw_data) (draw_sky))))
+  (lambda () {
+    (if (== page 0) (draw_data) (draw_sky))
+    (if (== modal_open 1) { (draw_modal_scrim) (draw_modal_panel) } #f)
+  }))
 
 ;; ============================================================================
 ;; 每拍与启动/退出
@@ -1834,51 +2189,113 @@
   }))
 
 ;; ---- 每拍（100ms）--------------------------------------------------------
-
-;; 上一次绘制时的 UTC 当日秒（"秒数变了才重算+重绘"）与定时器编号
+;; 输入/按钮/模态框仍每拍服务；绘制按需：
+;;   · 数据页：保持 1 Hz 整页重绘（画面全是文字，便宜）；
+;;   · 天空页：1 Hz 只重画左上时钟文字；日月位置每 SKY_ASTRO_SEC(20s) 重算并只重画
+;;     右上/左下/右下三块读数；整幅天空只在事件时重画（进页/切模型/切日轨迹/改时刻/
+;;     背景粗表过时/轨迹推进一批）；
+;;   · 交互：换页/切模型/切日轨迹仍整页重绘；按钮按下只重画底栏；模态框打开只叠画
+;;     遮罩+面板、步进只重画面板；退出按钮按下只重画那枚按钮。
 (define last_sec -1)
 (define update_timer 0)
 
-;; 每拍：
-;;   ① 退出检查（硬 A/ESC + 右上角按钮）；
-;;   ② 页签点按 → 换页（置 page_dirty）；
-;;   ③ 年表推算推进（每拍 4 步，约 1.3 s 算完；进度只在数据页显示）；
-;;   ④ 秒数变了 / 换了页 / 数据页在推算中 → 重绘一次（1 Hz，推算期约 10 Hz）。
 (define tick
   (lambda () {
     (EX.check)
     (ui_poll)
-    (define trk_moved (if (== page 1) (trk_step) 0))
-    (define building (build_batch))
     (define s (Time.utc_sod))
+    (define jump (if (> (Math.abs (- s last_sec)) 2) 1 0))   ; 时钟被拨动/后台恢复
     (define sec_changed (if (== s last_sec) 0 1))
     (set! last_sec s)
-    (define need 0)
-    ;; 实时模式按秒重算；手动模式只在按钮改时刻（time_dirty）时重算
-    (if (or (and (== manual 0) (== sec_changed 1)) (== time_dirty 1))
-        {
-          (set! time_dirty 0)
-          (astro_compute)
-          (lunar_refresh)
-          (set! need 1)
-        }
-        #f)
+    (define need_full 0)
+    ;; 交互整幅重绘请求（换页/切模型/切日轨迹/开合模态框…）
     (if (== page_dirty 1)
-        {
-          (set! page_dirty 0)
-          (set! need 1)
-        }
+        { (set! page_dirty 0) (set! need_full 1) }
         #f)
-    (if (== building 1)
-        {
-          ;; 本拍刚好算完年表 → 立刻补算农历结果，本拍就把数字画出来
-          (if (== tbl_ready 1) { (lunar_refresh) })
-          (if (== page 0) { (set! need 1) })
+    (if (== page 0)
+        { ;; ---- 数据页：1 Hz 整页重绘（文字为主）----
+          (define building (if (== modal_open 1) 0 (build_batch)))
+          (if (== modal_open 0)
+              (if (or (and (== manual 0) (== sec_changed 1)) (== time_dirty 1))
+                  { (set! time_dirty 0)
+                    (astro_compute)
+                    (lunar_refresh)
+                    (set! need_full 1) }
+                  #f)
+              #f)
+          (if (== building 1)
+              { (if (== tbl_ready 1) { (lunar_refresh) })
+                (set! need_full 1) }
+              #f)
         }
-        #f)
-    ;; 天空页：轨迹推算每拍推进一批 → 逐拍重绘（弧线长出来的过程可见）
-    (if (== trk_moved 1) { (set! need 1) } #f)
-    (if (== need 1) (redraw_all) #f)
+        { ;; ---- 天空页：惰性绘制 ----
+          (define due (if (>= (Math.abs (- s sky_astro_s)) SKY_ASTRO_SEC) 1 0))
+          (define do_astro
+            (if (or (== time_dirty 1)
+                    (and (== manual 0) (or (== due 1) (== jump 1))))
+                1 0))
+          (if (== do_astro 1)
+              { (astro_compute)
+                (set! sky_astro_s s)
+                (if (== time_dirty 1)
+                    { (set! time_dirty 0) (set! need_full 1) }
+                    #f)
+                (if (if (== bg_model BG_OFF) #f (== (bg_stale) 1))
+                    (set! need_full 1) #f)
+                ;; 标记真的移动了 1 像素（或穿地平线换了画法）才值得整幅重画
+                (if (or (not (== (sun_marker_x) sky_sun_x))
+                        (not (== (sun_marker_y) sky_sun_y)))
+                    (set! need_full 1) #f)
+                (if (or (not (== (moon_marker_x) sky_moon_x))
+                        (not (== (moon_marker_y) sky_moon_y)))
+                    (set! need_full 1) #f)
+                ;; 跨本地日：轨迹要换整条（draw_sky 里按 trk_day != v_ldays 重建）
+                (if (not (== trk_day v_ldays)) (set! need_full 1) #f)
+                (if (== need_full 0)
+                    { (set! clock_dirty 1) (set! skytext_dirty 1) }
+                    #f) }
+              { (if (and (== manual 0) (== sec_changed 1))
+                    { (time_compute) (set! clock_dirty 1) }
+                    #f) })
+          ;; 日轨迹：只在天空页、显示、且没被模态框挡住时推进
+          (if (and (== sun_track 1) (== modal_open 0))
+              (if (== (trk_step) 1) (set! need_full 1) #f)
+              #f)
+        })
+    ;; ---- 绘制 ----
+    (if (== need_full 1)
+        { (redraw_all)
+          (set! bar_dirty 0) (set! modal_dirty 0) (set! exit_dirty 0)
+          (set! clock_dirty 0) (set! skytext_dirty 0)
+          (set! modal_scrim_dirty 0) }
+        {
+          (define any 0)
+          (if (== modal_scrim_dirty 1)
+              { ;; 刚打开：底栏回到常态，再叠遮罩/面板/退出按钮（不重画天空）
+                (draw_ep_buttons) (draw_tabs)
+                (draw_modal_scrim) (draw_modal_panel)
+                (EX.draw_button)
+                (set! any 1) }
+              (if (and (== modal_open 1) (== modal_dirty 1))
+                  { (draw_modal_panel) (set! any 1) }
+                  #f))
+          (if (and (== modal_open 0) (== bar_dirty 1))
+              { (draw_ep_buttons) (draw_tabs) (set! any 1) }
+              #f)
+          (if (and (== page 1) (and (== modal_open 0) (== clock_dirty 1)))
+              { (draw_sky_clock) (set! any 1) }
+              #f)
+          (if (and (== page 1) (and (== modal_open 0) (== skytext_dirty 1)))
+              { (draw_sky_astro_text) (set! any 1) }
+              #f)
+          (if (== exit_dirty 1)
+              { (EX.draw_button) (set! any 1) }
+              #f)
+          (set! bar_dirty 0) (set! modal_dirty 0) (set! exit_dirty 0)
+          (set! clock_dirty 0) (set! skytext_dirty 0)
+          (set! modal_scrim_dirty 0)
+          (if (== any 1) (Gfx.refresh) #f)
+        })
   }))
 
 ;; ---- 启动 ----------------------------------------------------------------
