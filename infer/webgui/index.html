@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Nano WASM GUI</title>
+<title>LLOS WASM GUI</title>
 <style>
   /* 浅色亮色主题：白底 + 中性灰文本 + 蓝色强调 */
   html, body {
@@ -348,7 +348,7 @@
 <input type="file" id="upload-input" multiple style="display:none">
 <script>
 "use strict";
-// Nano WASM GUI 页面胶水层：
+// LLOS WASM GUI 页面胶水层：
 //   - WASM 内运行完整 GUI（业务代码与 nano_tty/nano_web 同源），本页只做「显示器+输入设备」；
 //   - 显示：rAF 节奏读 wasm 线性内存中的 RGBA 帧缓冲（epoch 计数判新帧，静态零拷贝）；
 //   - 触屏：Pointer Events → ccall wasm_gui_on_touch；键盘：keydown 映射 → wasm_gui_on_key；
@@ -639,7 +639,7 @@ function nanoMicRead(ptr, samples) {
   return samples;
 }
 
-// ---------------- Emscripten Module 配置（先于 nano_gui.js 加载） ----------------
+// ---------------- Emscripten Module 配置（先于 llos_gui.js 加载） ----------------
 // 资源外置挂载（不打进 .data）：runtime 就绪后按 manifest.json 清单从本服务器
 // 拉取业务资源写入 MEMFS（路径与 PLATFORM_ROOT_DIR=/home/bd4sur/linglong 一致）；
 // 优先级 1（图标/壁纸/app 源码等启动必需）就绪后才 callMain 启动；其余一切
@@ -666,7 +666,7 @@ function setBar(el, frac, indeterminate) {
 function wasmInstantiateWithProgress(imports, successCallback) {
   (async () => {
     try {
-      const url = (Module.locateFile) ? Module.locateFile("nano_gui.wasm") : "nano_gui.wasm";
+      const url = (Module.locateFile) ? Module.locateFile("llos_gui.wasm") : "llos_gui.wasm";
       const buf = await nanoFetchWithProgress(url, (recv, total) => {
         if (total > 0) {
           setBar(wasmBar, recv / total, false);
@@ -2125,7 +2125,7 @@ window.addEventListener("resize", () => { if (fmTree && resPanel.classList.conta
 <script src="vfs.js"></script>
 <!-- 加载器（WASM 下载进度 + 资源挂载；node 可测） -->
 <script src="loader.js"></script>
-<!-- Emscripten 产物（build_wasm_gui.sh 生成）：nano_gui.js + nano_gui.wasm -->
-<script src="nano_gui.js"></script>
+<!-- Emscripten 产物（build_wasm_gui.sh 生成）：llos_gui.js + llos_gui.wasm -->
+<script src="llos_gui.js"></script>
 </body>
 </html>

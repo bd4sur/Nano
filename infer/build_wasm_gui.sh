@@ -2,7 +2,7 @@
 # build_wasm_gui.sh —— Nano-WASM-GUI 构建脚本（Emscripten）
 #
 # 把 infer/ 的完整 GUI 业务代码编译为浏览器内运行的 WebAssembly：
-#   产物：infer/webgui/{nano_gui.js, nano_gui.wasm, index.html, loader.js, manifest.json}
+#   产物：infer/webgui/{llos_gui.js, llos_gui.wasm, index.html, loader.js, manifest.json}
 #   运行：cd infer/webgui && python3 ../tools/https_static_server.py 9002 .（或任意静态 HTTP 服务）
 #
 # 与 build_wasm.sh（LLM-only 的 main_wasm.c/wasi-sdk 路线，产物在 infer/web/）互不相关。
@@ -10,7 +10,7 @@
 # 业务资源【不打进产物】（隐私要求）：不使用 --preload-file，改为运行时从外部 HTTP
 # 「挂载」——本脚本把 linglong 资源软链接为 webgui/files 并生成 manifest.json 清单；
 # 页面启动时经 fetch 拉取写入 MEMFS（见 webgui/loader.js 与下方第 41 行起的说明）。
-# 故 nano_gui.wasm / nano_gui.js 中不含任何业务文件内容与用户文件名
+# 故 llos_gui.wasm / llos_gui.js 中不含任何业务文件内容与用户文件名
 # （审计记录见 doc/AGENTS.md 2026-10-13 条目）。
 #
 # 工具链：Ubuntu noble deb 解包版 emscripten 3.1.6（安装于 /home/bd4sur/app/emscripten-deb，
@@ -233,7 +233,7 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
     ui_softkbd.c \
     ui_water.c \
     ui_scheme_app.c \
-    -o "$OUT_DIR/nano_gui.js" \
+    -o "$OUT_DIR/llos_gui.js" \
     -s WASM=1 \
     -s ALLOW_MEMORY_GROWTH=1 \
     -s INITIAL_MEMORY=402653184 \
@@ -243,5 +243,5 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
     -s EXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,FS,callMain \
     -s EXPORTED_FUNCTIONS=_main,_wasm_gui_get_fb_rgba,_wasm_gui_get_fb_epoch,_wasm_gui_get_fb_width,_wasm_gui_get_fb_height,_wasm_gui_on_touch,_wasm_gui_on_key,_wasm_gui_on_key_event,_wasm_gui_on_orientation,_wasm_gui_input_tick,_wasm_gui_get_state
 
-echo "built: $OUT_DIR/nano_gui.js / nano_gui.wasm（资源外置：$OUT_DIR/files → $LINGLONG）"
-ls -lh "$OUT_DIR"/nano_gui.js "$OUT_DIR"/nano_gui.wasm "$OUT_DIR"/manifest.json | awk '{print " ", $5, $9}'
+echo "built: $OUT_DIR/llos_gui.js / llos_gui.wasm（资源外置：$OUT_DIR/files → $LINGLONG）"
+ls -lh "$OUT_DIR"/llos_gui.js "$OUT_DIR"/llos_gui.wasm "$OUT_DIR"/manifest.json | awk '{print " ", $5, $9}'

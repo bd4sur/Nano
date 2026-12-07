@@ -1,7 +1,7 @@
 // loader.js —— Nano-WASM-GUI 加载器：WASM 二进制下载进度 + 业务资源外置挂载
 //
 // 职责：
-//   1. 自带进度地下载 nano_gui.wasm（Module.instantiateWasm 覆盖在 index.html 中调用
+//   1. 自带进度地下载 llos_gui.wasm（Module.instantiateWasm 覆盖在 index.html 中调用
 //      nanoFetchWithProgress；emscripten 默认的流式实例化不暴露进度，故接管）；
 //   2. 运行时资源挂载：manifest.json → 建目录 → 按优先级分两类处理（见下）；
 //   3. 浏览器本地存储（store.js，IndexedDB）作为 p2 缓存与用户自建文件的落点。
