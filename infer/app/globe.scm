@@ -131,7 +131,11 @@
 ;; 贴在屏幕角上的控件（随屏宽/屏高定位）
 (define EXIT_X (- W 50))            ; 右上角「退出/返回」按钮（46x16，贴右边）
 (define EXIT_Y 3)
-(define CLK_W 122)                  ; 左上角时钟带宽（两行日期/时刻 + 余量）
+(define CLK_W 96)                   ; 左上角时钟带宽（两行日期/时刻 + 余量）
+;; 顶栏**正中**的视角读数（整数度）：“180S 180W R-180°” 最多 15 字 × 7 = 105px，
+;; 擦除带取 112px 居中 —— 与左侧时钟墨迹（4..76）、右侧退出按钮（W-50..）都不相碰。
+(define VIEW_W 112)
+(define VIEW_Y 3)
 
 ;; 渲染窗口：球体 + 球外 HALO_U（≈4px）的一层薄辉光
 (define HALO_U 0.045)               ; 球外辉光的径向厚度（归一化半径；≈4px）。
@@ -548,17 +552,17 @@
 (define BTN_X0 4)                   ; 两侧各留 4px
 (define BTN_Y (- H 21))             ; 控制条顶（下边留 3px）
 (define BTN_W (/ (- (- W 8) (* (- BTN_N 1) BTN_GAP)) BTN_N))  ; 五等分屏宽
-(define INFO_Y (- BTN_Y 16))        ; 底部信息行（视角读数 + 时间徽标）：14px 高
+(define INFO_Y (- BTN_Y 16))        ; 底部信息行（只剩时间徽标）：14px 高
 
 ;; 左下角空间站信息卡（三行）的位置：**挂在球心的左下**。原版面里球心在 (160,104)、
 ;; 卡片在 (6,160)，即球心左下 154/56 px 处 —— 正好落在视圆盘之外、轨道环内侧的空隙
 ;; 里。球心现在居中，卡片随之平移，与球/轨道环的相对关系逐像素不变。
-;; 例外：屏幕矮到球心左下会压到底部信息行（如 320x240：环卡下缘 220 > 信息行 203）时，
-;; 把卡片上提到信息行上方 —— 宁可行卡盖住视圆盘的一小角（那块本来就是不透明的
-;; 文字底），也不能两行字叠在一起。480x360 上两者不冲突，位置就是理想的球心左下。
+;; 矮屏（320x240）上理想位置（CY+56=176）会顶到控制条，**往下让一行**到 171（末行擦除
+;; 矩形底 215，距按钮条 219 还有 4px）—— 正好整张卡片下移一行，且仍在球之外
+;; （越往下离球心越远，卡片右上角到球心 ≥104px > 窗体半径 94px）。
 (define ST_CARD_X (- CX 154))       ; 左下角信息卡：左边界
-(define ST_CARD_Y (+ CY 56))        ; 首行墨迹顶（理想位置；必要时上提，见上）
-(if (> (+ ST_CARD_Y 44) (- INFO_Y 1)) (set! ST_CARD_Y (- INFO_Y 46)) #f)
+(define ST_CARD_Y (+ CY 56))        ; 首行墨迹顶（理想位置；必要时下移，见上）
+(if (> ST_CARD_Y (- BTN_Y 48)) (set! ST_CARD_Y (- BTN_Y 48)) #f)
 
 (define btn_x (lambda (i) (+ BTN_X0 (* i (+ BTN_W BTN_GAP)))))
 
@@ -627,8 +631,9 @@
     (if (== i 2) (cam_reset) #f)
     (if (== i 3) (clouds_toggle) #f)
     (if (== i 4) (st_toggle) #f)
-    ;; 高亮/读数可能变了：补画控制条与信息行（画面本身由下一拍处理）
+    ;; 高亮/读数可能变了：补画控制条与顶栏/信息行（画面本身由下一拍处理）
     (draw_btns)
+    (draw_view)
     (draw_info)
     (Gfx.refresh)))
 
@@ -962,15 +967,39 @@
   (lambda ()
     (st_bg_out st_bx0 st_by0 st_bx1 st_by1)))
 
-;; 信息卡的擦除矩形（三行，宽度比文字略宽）。理想位置下**卡片整体落在轨道环内侧的
-;; 空隙里**（三行右边界 78/82/96；而环在那三行上分别落在 x≈81/93/113 之外），所以擦除
-;; 蹭不到环，也就不必为它重跑着色内核。矮屏上卡片被上提到信息行上方（见 ST_CARD_Y），
-;; 那时它可能压住视圆盘的一小角 —— 那一片本来就由卡片自己（不透明文字底）接管。
+;; 背景重填的"只在渲染窗之外"版本（st_bg_out 的矩形封装，x1/y1 为并集边界）。
+;; 贴在屏幕四边的文字带（信息行、空间站信息卡）用了它：**绝不能拿不透明的背景色
+;; 去盖渲染窗**——球心居中后（矮屏 320x240：球的视圆盘底缘在 y=210）信息行
+;; (y=INFO_Y..+14) 一定压在球的底部，整条刷背景就会把地球"切"出一条黑条。
+;; 文字本身都落在窗体之外（见各自的宽度说明），所以只擦窗外就够了。
+(define bg_out_rect
+  (lambda (x0 y0 w h)
+    (st_bg_out x0 y0 (+ x0 w) (+ y0 h))))
+
+;; 矩形与渲染窗（球 + 球外辉光那个圆）是否相交：取矩形离圆心最近的点
+(define rect_in_win
+  (lambda (x0 y0 x1 y1)
+    (define px 0.0)
+    (define py 0.0)
+    (define dx 0.0)
+    (define dy 0.0)
+    (set! px (if (< CX x0) x0 (if (> CX x1) x1 CX)))
+    (set! py (if (< CY y0) y0 (if (> CY y1) y1 CY)))
+    (set! dx (- px CX))
+    (set! dy (- py CY))
+    (< (+ (* dx dx) (* dy dy)) XMAX2)))
+
 (define st_card_erase
   (lambda ()
-    (bg_fill ST_CARD_X (- ST_CARD_Y 2) 72 16)
-    (bg_fill ST_CARD_X (+ ST_CARD_Y 12) 76 16)
-    (bg_fill ST_CARD_X (+ ST_CARD_Y 26) 90 18)))
+    ;; 只擦渲染窗之外那部分背景：卡片文本本身完全在窗体之外（三行墨迹右边界
+    ;; 72/76/83 px，而球在那些行上的窗体左边缘至少在 x≈100），所以不会留残影；
+    ;; 而矩形比文字宽出几像素，那几列会碰到球外辉光 —— 不能连辉光一起抹平。
+    ;; 宽度 = 该行墨迹宽度 + 4px 余量（三行分别是 "距地 396km" / "v 7.68km/s" /
+    ;; "38.2N 17.8W"：66 / 70 / 77px）。**不要随手加宽**：这些列在矮屏上贴着轨道环，
+    ;; 多擦出去的几列会把环的球外段擦掉（环只在整帧重绘/图层刷新时才补得回来）。
+    (bg_out_rect ST_CARD_X (- ST_CARD_Y 2) 72 16)
+    (bg_out_rect ST_CARD_X (+ ST_CARD_Y 12) 76 16)
+    (bg_out_rect ST_CARD_X (+ ST_CARD_Y 26) 84 18)))
 
 ;; 左下角推算值：距地高度 / 轨道速度 / 星下点（大地纬经度）。数值**每秒**重算一次
 ;; （Orb.set_time 只有一次开普勒迭代 + 十几次三角函数，比画三行字便宜）。
@@ -1082,6 +1111,10 @@
         #f)
     (if (rect_hit x0 y0 x1 y1 4 (- INFO_Y 3) W (+ INFO_Y 15))
         (if (== hud_dim 0) (draw_info) #f)
+        #f)
+    (if (rect_hit x0 y0 x1 y1 (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y
+                 (+ (/ W 2.0) (/ VIEW_W 2.0)) (+ VIEW_Y 14))
+        (if (== hud_dim 0) (draw_view) #f)
         #f)
     (if (rect_hit x0 y0 x1 y1 4 0 CLK_W 34)
         (if (== hud_dim 0) (draw_clock) #f)
@@ -1201,6 +1234,7 @@
     (display " lat=") (display (num_fix view_lat 2))
     (display " lon=") (display (num_fix view_lon 2))
     (display " roll=") (display (num_fix view_roll 1))
+    (display " hud=") (display (view_str))
     (display " sun=(")
     (display (Math.to_fixed SE 4)) (display ",")
     (display (Math.to_fixed SN 4)) (display ",")
@@ -1781,6 +1815,47 @@
           (hud_text (bj_time_str) 6 18 8)      ; hh:mm:ss（8 字符）
         })))
 
+;; 视角读数（顶栏居中）：**整数度、不带小数点** ——
+;;   纬度 0..90°N/S、经度 0..180°E/W、滚转 R±0..180°（均四舍五入到个位）。
+;; 旧版是 “38.1N 17.7W R-15°”（0.1° 精度），但顶栏正中只有 ~112px 宽，小数位挤不下；
+;; 而且拖动时小数末位每帧都在跳，反而更难读。
+(define view_str
+  (lambda ()
+    (define s "")
+    (define ala 0.0)
+    (define alo 0.0)
+    (define rv 0.0)
+    (set! ala (Math.floor (+ (Math.abs view_lat) 0.5)))
+    (set! alo view_lon)
+    (if (> alo 180.0)
+        (set! alo (Math.floor (+ (- 360.0 alo) 0.5)))
+        (set! alo (Math.floor (+ alo 0.5))))
+    (set! rv view_roll)                              ; 0..360 → -180..180
+    (if (> rv 180.0) (set! rv (- rv 360.0)) #f)
+    (set! s (String.atom_to_string ala))
+    (set! s (String.concat s (if (>= view_lat 0.0) "N " "S ")))
+    (set! s (String.concat s (String.atom_to_string alo)))
+    (set! s (String.concat s (if (> view_lon 180.0) "W " "E ")))
+    (set! s (String.concat s "R"))
+    (set! s (String.concat s (if (>= rv 0.0) "+" "-")))
+    (set! s (String.concat s (String.atom_to_string
+                              (Math.floor (+ (Math.abs rv) 0.5)))))
+    (String.concat s "°")))
+
+;; 顶栏正中的视角读数（先擦后画，只擦渲染窗之外：这一带在球的正上方）。
+(define draw_view
+  (lambda ()
+    (define s "")
+    (define vx 0.0)
+    (if (== hud_dim 1)
+        #f
+        {
+          (bg_out_rect (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y VIEW_W 14)
+          (set! s (view_str))
+          (set! vx (- (/ W 2.0) (* (text_w s) 0.5)))
+          (Gfx.draw_text s vx (+ VIEW_Y 1) HUD_R HUD_G HUD_B)
+        })))
+
 ;; 时间状态徽标（底部信息行右端，琥珀色）：暂停 → "暂停"；有偏置 → ±h:mm；实时 → 空
 (define badge_str
   (lambda ()
@@ -1804,33 +1879,26 @@
             #f))
     s))
 
-;; 底部信息行（控制条正上方）：左侧视角读数（纬度/经度/滚转角，左对齐），
-;; 右端时间徽标。整行先擦后画，两者互不遮挡。
+;; 底部信息行的擦除（只擦渲染窗之外：球的视圆盘底缘就在这一带，整条刷背景会把它
+;; "切"成一条黑条）。矮屏上空间站信息卡的末行就落在这一带（卡片下移到 171..215），
+;; 而卡片自己负责擦自己的矩形 —— 这里从卡片右缘之后开始擦，于是"先画卡片还是先擦
+;; 信息行"都不影响结果。大屏（480x360）上卡片远离这一带，整行照常擦。
+(define info_erase
+  (lambda ()
+    (define x0 4)
+    (if (and (< ST_CARD_Y (+ INFO_Y 14)) (< INFO_Y (+ ST_CARD_Y 44)))
+        (set! x0 (+ ST_CARD_X 92))
+        #f)
+    (bg_out_rect x0 INFO_Y (- (- W x0) 4) 14)))
+
+;; 底部信息行（控制条正上方）：只放右端的时间徽标（视角读数已上提到顶栏，见 draw_view）。
 (define draw_info
   (lambda ()
-    (define ala 0.0)
-    (define alo 0.0)
-    (define rv 0.0)
-    (define s "")
     (define b "")
     (if (== hud_dim 1)
         #f
         {
-          (Gfx.fill_rect 4 INFO_Y (- W 8) 14 BG_R BG_G BG_B)
-          (set! ala (Math.abs view_lat))
-          (set! alo view_lon)
-          (if (> alo 180.0) (set! alo (- 360.0 alo)) #f)   ; 240°E → 120°W
-          (set! rv view_roll)                              ; 0..360 → -180..180
-          (if (> rv 180.0) (set! rv (- rv 360.0)) #f)
-          (set! s (num_fix ala 1))
-          (set! s (String.concat s (if (>= view_lat 0.0) "N " "S ")))
-          (set! s (String.concat s (num_fix alo 1)))
-          (set! s (String.concat s (if (> view_lon 180.0) "W " "E ")))
-          (set! s (String.concat s "R"))
-          (set! s (String.concat s (if (>= rv 0.0) "+" "-")))
-          (set! s (String.concat s (String.atom_to_string (Math.floor (Math.abs rv)))))
-          (set! s (String.concat s "°"))
-          (Gfx.draw_text s 6 (+ INFO_Y 1) HUD_R HUD_G HUD_B)
+          (info_erase)
           (set! b (badge_str))
           (if (> (String.length b) 0)
               (Gfx.draw_text b (- (- W 9) (text_w b)) (+ INFO_Y 1) 226 186 110)
@@ -1842,27 +1910,32 @@
   (lambda ()
     (Gfx.fill_rect 4 1 (- CLK_W 4) 16 BG_R BG_G BG_B)
     (Gfx.fill_rect 4 16 (- CLK_W 22) 16 BG_R BG_G BG_B)
-    (Gfx.fill_rect 4 INFO_Y (- W 8) 14 BG_R BG_G BG_B)
+    (bg_out_rect (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y VIEW_W 14)
+    (info_erase)
     (st_card_erase)))
 
-;; 分条/粗预览重绘擦到的 HUD 补画。普通屏（480x360）上地球与文字带不重叠，这里一次
-;; 都不会命中；只在屏幕矮到"居中的地球顶到文字带"时才真的重画那一块（否则分条推进
-;; 会把时钟/信息行/信息卡擦掉再也补不回来）。
+;; 分条/粗预览重绘擦到的 HUD 补画。文字带都贴在屏幕边上、横向落在球（含球外辉光）
+;; 之外 —— 480x360 与 320x240 上都一次不会命中；只有屏幕小到文字带真的被那个圆
+;; 碰到（rect_in_win 判定）时才重画那一块（否则分条推进会把它们擦掉再补不回来）。
 ;; 只用**幂等**的画法：reset 按钮/退出按钮的圆角与抗锯齿边缘重复画会变深，所以
 ;; 仅在真被碰到时补一次（与 st_patch 同一策略）。
 (define ui_repair
   (lambda (y0 y1)
-    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 4 0 CLK_W 34))
+    (if (and (== hud_dim 0) (rect_in_win 4 0 CLK_W 34))
         (draw_clock)
         #f)
-    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 (- EXIT_X 2) 0 (+ EXIT_X 48) 21))
+    (if (and (== hud_dim 0) (rect_in_win (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y
+                                      (+ (/ W 2.0) (/ VIEW_W 2.0)) (+ VIEW_Y 14)))
+        (draw_view)
+        #f)
+    (if (and (== hud_dim 0) (rect_in_win (- EXIT_X 2) 0 (+ EXIT_X 48) 21))
         (EX.draw_button_at EXIT_X EXIT_Y)
         #f)
-    (if (and (== hud_dim 0) (rect_hit 0 y0 W y1 4 (- INFO_Y 3) W (+ INFO_Y 15)))
+    (if (and (== hud_dim 0) (rect_in_win 4 (- INFO_Y 3) W (+ INFO_Y 15)))
         (draw_info)
         #f)
-    (if (rect_hit 0 y0 W y1 (- ST_CARD_X 2) (- ST_CARD_Y 4)
-                 (+ ST_CARD_X 94) (+ ST_CARD_Y 44))
+    (if (rect_in_win (- ST_CARD_X 2) (- ST_CARD_Y 4)
+                     (+ ST_CARD_X 94) (+ ST_CARD_Y 44))
         (st_card)
         #f)))
 
@@ -1877,6 +1950,7 @@
         {
           (draw_stars)
           (draw_clock)
+          (draw_view)
           (draw_info)
         })
     (st_card)
@@ -2079,6 +2153,7 @@
     (draw_btns)
     ;; 先补 HUD（球体由随后的分条绘制补），退出确认框关掉后立刻恢复原样
     (draw_clock)
+    (draw_view)
     (draw_info)
     (st_card)
     (set! clk_sec -1)
@@ -2108,6 +2183,7 @@
           (set! ui_dirty 0)
           (set! clk_sec -1)
           (draw_btns)
+          (draw_view)
           (draw_info)
           (time_log)
         }
@@ -2117,6 +2193,7 @@
         {
           (set! cam_dirty 0)
           (rnd_preview)
+          (draw_view)
           (draw_info)
         }
         #f)
@@ -2184,6 +2261,7 @@
 (draw_btns)
 (rnd_start)                 ; 第一帧场景（分条渐进，由定时器逐拍推进）
 (draw_clock)
+(draw_view)                 ; 顶栏正中的视角读数（整数度）
 (draw_info)
 (st_card)                   ; 左下角空间站推算值
 (st_log)                    ; 诊断行：星下点/高度/速度/屏幕坐标/TLE 年龄
