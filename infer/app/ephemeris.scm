@@ -1,6 +1,6 @@
 ;@id=ephemeris
 ;@title=玲珑星历
-;@version=2026-11-17
+;@version=2026-12-07
 ;; ============================================================================
 ;; 星历 · 农历（Ephemeris / Nongli）—— 灵机应用程序（单页布局）
 ;;
@@ -9,7 +9,13 @@
 ;;   · 农历：农历年月日（含闰月）· 干支纪年/月/日 · 生肖 · 本月中气 · 下一节气 · 下朔
 ;;
 ;; 本 App 是**薄壳**：全部天文计算来自共享模块 app/lib/ephem.scm（纯计算库），
-;; 这里只负责「读系统时间 → 驱动库 → 用 Gfx 绘制文字」。
+;; 这里只负责「读系统时间 → 驱动库 → 用 Gfx 绘制文字与天空页背景」。
+
+;; 天空页背景（2026-12-07）：来自 app/lib/atmos.scm 的大气散射算法库。
+;   · 默认 bg_model=0（瑞利-米氏解析，最快）；按 6px 粗采样 + 双线性放大，
+;;     只画在天空圆盘内，并压暗到 42% 以免盖住坐标网格/日月/轨迹；
+;;   · 天空页左上「模型n/5」按钮循环 5 种 Atmos 模型；两侧 −2/+2 分钟按钮
+;;     切换手动时刻，长按 0.7s 回到实时（交互同 sky.scm）。
 ;;
 ;; 输入：当前系统时间（本地库 Time：UTC 整数日 + 当日秒）+ 项目默认观测点
 ;;       南京 119.0°E / 32.0°N / UTC+8（取自 ui_app.c 中 global_state 的初值）。
@@ -72,6 +78,7 @@
 
 (import Ephem "app/lib/ephem.scm")
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
+(import Atmos "app/lib/atmos.scm") ; 天空页背景：大气散射算法库
 
 ;; ============================================================================
 ;; 排版常量
@@ -166,6 +173,22 @@
 (define v_vsop_r 0.0)               ; 日地距离（AU）
 (define v_ldays 0)                  ; 本地民用日编号（天空页按它缓存周日轨迹）
 
+;; 时刻偏移 / 手动模式（天空页 ±2 分钟按钮；长按回实时）
+(define t_shift_min 0)
+(define manual 0)
+(define manual_days 0)
+(define manual_sod 0.0)
+(define ep_cur_days 0)
+(define ep_cur_sod 0.0)
+(define time_dirty 0)
+
+(define now_shifted
+  (lambda () {
+    (if (== manual 0)
+        { (set! ep_cur_days (Time.utc_days)) (set! ep_cur_sod (Time.utc_sod)) }
+        #f)
+  }))
+
 (define phase_name
   (lambda (e) (cond ((< e 22.5) "新月（朔）")
                     ((< e 67.5) "娥眉月")
@@ -181,8 +204,9 @@
 ;; 农历推算可以随意改写时间基/黄经中间量而不影响本组数值）。
 (define astro_compute
   (lambda () {
-    (define udays (Time.utc_days))
-    (define usod (Time.utc_sod))
+    (now_shifted)
+    (define udays ep_cur_days)
+    (define usod ep_cur_sod)
     ;; 库的时间基（UT）
     (Ephem.set_time udays usod)
     (Ephem.set_gmst)
@@ -715,7 +739,7 @@
 
 ;; 读时 + 跑农历推演（可能重启年表推算）
 (define lunar_refresh
-  (lambda () (lunar_update (Time.utc_days) (Time.utc_sod))))
+  (lambda () (lunar_update ep_cur_days ep_cur_sod)))
 
 ;; ============================================================================
 ;; 绘制（单页）
@@ -952,6 +976,35 @@
 (define SKY_R60 29)               ; R/3（高度 60° 圈）
 (define SKY_R30 57)               ; 2R/3（高度 30° 圈）
 
+;; 天空页背景：Atmos 算法库的粗采样网格（双线性放大；圆外钳到地平线）
+(define bg_model 0)               ; 当前背景模型（0..4，按钮切换）
+(define BG_SS 6)                  ; 背景采样步长（px）
+(define BG_SUN_EPS 0.25)          ; 太阳移动超过该角度才重建背景
+(define PI 3.141592653589793)
+;; 坐标网格：celestial.c 赤道网格颜色 (8,16,32)，加色叠加
+(define GRID_R 8) (define GRID_G 16) (define GRID_B 32)
+(define bg_valid 0)
+(define bg_last_model -1)
+(define bg_last_alt 999.0)
+(define bg_last_az 0.0)
+(define BG_NX (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
+(define BG_NY (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
+(define BG_N (* BG_NX BG_NY))
+
+;; 天空页交互按钮：模型切换（左上）、±2 分钟（左右边缘）
+(define EP_BTN_W 24)
+(define EP_BTN_H 52)
+(define EP_BTN_Y 94)
+(define EP_BTN_LX 3)
+(define EP_BTN_RX 293)
+(define EP_MODEL_X 3)
+(define EP_MODEL_Y 62)
+(define EP_MODEL_W 82)
+(define EP_MODEL_H 16)
+(define EP_HOLD_MS 700)
+(define ep_btn_dn_at 0)
+(define ep_btn_dn_hold 0)
+
 (define sky_radius (lambda (alt) (/ (* SKY_R (- 90.0 alt)) 90.0)))
 (define sky_x (lambda (az alt) (- SKY_CX (* (sky_radius alt) (Math.sin (Ephem.to_rad az))))))
 (define sky_y (lambda (az alt) (- SKY_CY (* (sky_radius alt) (Math.cos (Ephem.to_rad az))))))
@@ -1044,6 +1097,125 @@
   }))
 
 ;; 开始（或重启）某一天的分拍推算
+;; 背景采样颜色（RGB 列表；建表后双线性放大）
+(define bg_r (zero_list BG_N))
+(define bg_g (zero_list BG_N))
+(define bg_b (zero_list BG_N))
+(define bg_sun_x 0.0)
+(define bg_sun_y 0.0)
+(define bg_sun_z 1.0)
+
+(define bg_sun_update
+  (lambda () {
+    (define ar (Ephem.to_rad v_sun_az))
+    (define er (Ephem.to_rad v_sun_alt))
+    (define ca (Math.cos er))
+    (set! bg_sun_x (* ca (Math.sin ar)))
+    (set! bg_sun_y (* ca (Math.cos ar)))
+    (set! bg_sun_z (Math.sin er))
+  }))
+
+;; 只有模型/太阳明显变化时才重建背景颜色网格；否则复用缓存，10Hz 的天
+;; 空页轨迹推算不会反复重建 LUT。
+(define bg_check
+  (lambda () {
+    (bg_sun_update)
+    (define need 0)
+    (if (== bg_valid 0) (set! need 1) #f)
+    (if (not (== bg_last_model bg_model)) (set! need 1) #f)
+    (if (> (Math.abs (- v_sun_alt bg_last_alt)) BG_SUN_EPS) (set! need 1) #f)
+    (define daz (- v_sun_az bg_last_az))
+    (if (> daz 180.0) (set! daz (- daz 360.0)) #f)
+    (if (< daz -180.0) (set! daz (+ daz 360.0)) #f)
+    (if (> (Math.abs daz) BG_SUN_EPS) (set! need 1) #f)
+    (if (== need 1)
+        { (Atmos.setup bg_model SKY_R bg_sun_x bg_sun_y bg_sun_z v_sun_alt)
+          (bg_fill)
+          (set! bg_last_model bg_model)
+          (set! bg_last_alt v_sun_alt)
+          (set! bg_last_az v_sun_az)
+          (set! bg_valid 1) }
+        #f)
+  }))
+
+(define bg_fill
+  (lambda () {
+    (define bg_iy 0)
+    (while (< bg_iy BG_NY) {
+      (define bg_dy0 (- (* bg_iy BG_SS) SKY_R))
+      (define bg_ix 0)
+      (while (< bg_ix BG_NX) {
+        (define bg_dx (- (* bg_ix BG_SS) SKY_R))
+        (define bg_rr (Math.sqrt (+ (* bg_dx bg_dx) (* bg_dy0 bg_dy0))))
+        (define bg_ux bg_dx)
+        (define bg_uy bg_dy0)
+        (if (> bg_rr SKY_R)
+            { (define bg_ss (/ SKY_R bg_rr))
+              (set! bg_ux (* bg_dx bg_ss))
+              (set! bg_uy (* bg_dy0 bg_ss)) }
+            #f)
+        (Atmos.shade bg_ux bg_uy)
+        (define bg_idx (+ (* bg_iy BG_NX) bg_ix))
+        (set_item! bg_r bg_idx (Atmos.get_r))
+        (set_item! bg_g bg_idx (Atmos.get_g))
+        (set_item! bg_b bg_idx (Atmos.get_b))
+        (set! bg_ix (+ bg_ix 1))
+      })
+      (set! bg_iy (+ bg_iy 1))
+    })
+  }))
+
+;; 在天空圆盘内双线性放大背景；圆外像素不画
+(define draw_sky_bg
+  (lambda () {
+    (bg_check)
+    (define bg_py (- SKY_CY SKY_R))
+    (while (< bg_py (+ SKY_CY SKY_R)) {
+      (define bg_dy2 (- (+ bg_py 0.5) SKY_CY))
+      (define bg_px (- SKY_CX SKY_R))
+      (while (< bg_px (+ SKY_CX SKY_R)) {
+        (define bg_dx2 (- (+ bg_px 0.5) SKY_CX))
+        (if (<= (+ (* bg_dx2 bg_dx2) (* bg_dy2 bg_dy2)) (* SKY_R SKY_R))
+            {
+              (define bg_u (/ (+ bg_dx2 SKY_R) BG_SS))
+              (define bg_v (/ (+ bg_dy2 SKY_R) BG_SS))
+              (define bg_i0 (Math.floor bg_u))
+              (define bg_j0 (Math.floor bg_v))
+              (define bg_tx (- bg_u bg_i0))
+              (define bg_ty (- bg_v bg_j0))
+              (if (< bg_i0 0.0) { (set! bg_i0 0.0) (set! bg_tx 0.0) })
+              (if (> bg_i0 (- BG_NX 2.0)) { (set! bg_i0 (- BG_NX 2.0)) (set! bg_tx 1.0) })
+              (if (< bg_j0 0.0) { (set! bg_j0 0.0) (set! bg_ty 0.0) })
+              (if (> bg_j0 (- BG_NY 2.0)) { (set! bg_j0 (- BG_NY 2.0)) (set! bg_ty 1.0) })
+              (define bg_id00 (+ (* bg_j0 BG_NX) bg_i0))
+              (define bg_id10 (+ bg_id00 1))
+              (define bg_id01 (+ bg_id00 BG_NX))
+              (define bg_id11 (+ bg_id01 1))
+              (define bg_w00 (* (- 1.0 bg_tx) (- 1.0 bg_ty)))
+              (define bg_w10 (* bg_tx (- 1.0 bg_ty)))
+              (define bg_w01 (* (- 1.0 bg_tx) bg_ty))
+              (define bg_w11 (* bg_tx bg_ty))
+              (define bg_cr (+ (* bg_w00 (get_item bg_r bg_id00))
+                               (+ (* bg_w10 (get_item bg_r bg_id10))
+                                  (+ (* bg_w01 (get_item bg_r bg_id01))
+                                     (* bg_w11 (get_item bg_r bg_id11))))))
+              (define bg_cg (+ (* bg_w00 (get_item bg_g bg_id00))
+                               (+ (* bg_w10 (get_item bg_g bg_id10))
+                                  (+ (* bg_w01 (get_item bg_g bg_id01))
+                                     (* bg_w11 (get_item bg_g bg_id11))))))
+              (define bg_cb (+ (* bg_w00 (get_item bg_b bg_id00))
+                               (+ (* bg_w10 (get_item bg_b bg_id10))
+                                  (+ (* bg_w01 (get_item bg_b bg_id01))
+                                     (* bg_w11 (get_item bg_b bg_id11))))))
+              (Gfx.set_pixel bg_px bg_py bg_cr bg_cg bg_cb)
+            }
+            #f)
+        (set! bg_px (+ bg_px 1))
+      })
+      (set! bg_py (+ bg_py 1))
+    })
+  }))
+
 (define trk_begin
   (lambda (ldays) {
     (set! trk_day ldays)
@@ -1132,21 +1304,40 @@
 ;; ---- 绘制：天空页 ---------------------------------------------------------
 
 ;; 等高圈 + 两条正交轴 + 方位/高度标注
+(define draw_add_circle
+  (lambda (cx cy r cr cg cb) {
+    (define n 120)
+    (define step (/ (* 2.0 PI) n))
+    (define i 0)
+    (while (< i n) {
+      (define a (* i step))
+      (define b (* (+ i 1) step))
+      (Gfx.draw_line_aa_mode
+        (+ cx (* r (Math.cos a))) (+ cy (* r (Math.sin a)))
+        (+ cx (* r (Math.cos b))) (+ cy (* r (Math.sin b)))
+        1.0 cr cg cb 3)
+      (set! i (+ i 1))
+    })
+  }))
+
+;; 等高圈 + 两条正交轴 + 方位/高度标注；网格用加色叠加到天空背景上
 (define sky_grid
   (lambda () {
-    (Gfx.draw_circle SKY_CX SKY_CY SKY_R60 56 62 76)
-    (Gfx.draw_circle SKY_CX SKY_CY SKY_R30 56 62 76)
-    (Gfx.draw_circle SKY_CX SKY_CY SKY_R 92 100 120)         ; 地平圈
-    (Gfx.draw_line SKY_CX (- SKY_CY SKY_R) SKY_CX (+ SKY_CY SKY_R) 48 54 66)
-    (Gfx.draw_line (- SKY_CX SKY_R) SKY_CY (+ SKY_CX SKY_R) SKY_CY 48 54 66)
+    (draw_add_circle SKY_CX SKY_CY SKY_R60 GRID_R GRID_G GRID_B)
+    (draw_add_circle SKY_CX SKY_CY SKY_R30 GRID_R GRID_G GRID_B)
+    (draw_add_circle SKY_CX SKY_CY SKY_R GRID_R GRID_G GRID_B)
+    (Gfx.draw_line_aa_mode SKY_CX (- SKY_CY SKY_R) SKY_CX (+ SKY_CY SKY_R)
+      1.0 GRID_R GRID_G GRID_B 3)
+    (Gfx.draw_line_aa_mode (- SKY_CX SKY_R) SKY_CY (+ SKY_CX SKY_R) SKY_CY
+      1.0 GRID_R GRID_G GRID_B 3)
     ;; 四正方向（圈外；算术恒二参数，故多层嵌套而不写三参）
-    (Gfx.draw_text "北" (- SKY_CX 6) (- (- SKY_CY SKY_R) 15) 150 158 172)
-    (Gfx.draw_text "南" (- SKY_CX 6) (+ (+ SKY_CY SKY_R) 3) 150 158 172)
-    (Gfx.draw_text "东" (- (- SKY_CX SKY_R) 18) (- SKY_CY 6) 150 158 172)
-    (Gfx.draw_text "西" (+ (+ SKY_CX SKY_R) 6) (- SKY_CY 6) 150 158 172)
+    (Gfx.draw_text "北" (- SKY_CX 6) (- (- SKY_CY SKY_R) 15) 200 205 255)
+    (Gfx.draw_text "南" (- SKY_CX 6) (+ (+ SKY_CY SKY_R) 3) 200 205 255)
+    (Gfx.draw_text "东" (- (- SKY_CX SKY_R) 18) (- SKY_CY 6) 200 205 255)
+    (Gfx.draw_text "西" (+ (+ SKY_CX SKY_R) 6) (- SKY_CY 6) 200 205 255)
     ;; 高度标注：放在**上半部分**（沿北向轴线、各圈内侧）
-    (Gfx.draw_text "60°" (+ SKY_CX 5) (- (- SKY_CY SKY_R60) 12) 112 120 136)
-    (Gfx.draw_text "30°" (+ SKY_CX 5) (- (- SKY_CY SKY_R30) 12) 112 120 136)
+    (Gfx.draw_text "60°" (+ SKY_CX 5) (- (- SKY_CY SKY_R60) 12) 185 190 245)
+    (Gfx.draw_text "30°" (+ SKY_CX 5) (- (- SKY_CY SKY_R30) 12) 185 190 245)
   }))
 
 ;; 太阳周日轨迹（地平以上部分，暖色细线）
@@ -1287,6 +1478,106 @@
         })
   }))
 
+;; ---- 天空页交互按钮 --------------------------------------------------------
+(define bg_model_label
+  (lambda ()
+    (if (== bg_model 0) "瑞利-米氏"
+        (if (== bg_model 1) "Nishita单次"
+            (if (== bg_model 2) "Nishita多次"
+                (if (== bg_model 3) "LUT大气" "Hillaire天空"))))))
+
+(define ep_in_rect
+  (lambda (px py bx by bw bh)
+    (and (>= px bx) (< px (+ bx bw)) (>= py by) (< py (+ by bh)))))
+
+(define ep_off_str
+  (lambda (v)
+    (if (>= v 0) (String.concat "+" (String.atom_to_string v)) (String.atom_to_string v))))
+
+(define ep_manual_txt
+  (lambda ()
+    (if (== t_shift_min 0)
+        "手动"
+        (String.concat "手动" (String.concat (ep_off_str t_shift_min) "分")))))
+
+;; 时刻前后移动 dm 分钟；第一次按下时从实时时刻取快照并进入手动模式
+(define ep_shift_time
+  (lambda (dm) {
+    (if (== manual 0)
+        { (set! manual_days (Time.utc_days))
+          (set! manual_sod (Time.utc_sod))
+          (set! manual 1)
+          (set! t_shift_min 0) }
+        #f)
+    (set! manual_sod (+ manual_sod (* dm 60)))
+    (while (>= manual_sod 86400.0)
+      { (set! manual_sod (- manual_sod 86400.0))
+        (set! manual_days (+ manual_days 1)) })
+    (while (< manual_sod 0.0)
+      { (set! manual_sod (+ manual_sod 86400.0))
+        (set! manual_days (- manual_days 1)) })
+    (set! ep_cur_days manual_days)
+    (set! ep_cur_sod manual_sod)
+    (set! t_shift_min (+ t_shift_min dm))
+    (set! time_dirty 1)
+    (set! trk_day -999999)
+    (set! trk_building 0)
+    (set! bg_valid 0)
+    (set! ep_btn_dn_at (System.timestamp))
+    (set! ep_btn_dn_hold 0)
+  }))
+
+;; 长按时刻按钮：回到实时跟随
+(define ep_reset_live
+  (lambda () {
+    (set! manual 0)
+    (set! t_shift_min 0)
+    (set! time_dirty 1)
+    (set! trk_day -999999)
+    (set! trk_building 0)
+    (set! bg_valid 0)
+    (set! ep_btn_dn_hold 1)
+  }))
+
+;; 天空页按下：模型切换 / 时刻按钮
+(define ep_sky_btn_press
+  (lambda (px py) {
+    (if (ep_in_rect px py EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H)
+        { (if (== bg_model 4) (set! bg_model 0) (set! bg_model (+ bg_model 1)))
+          (set! bg_valid 0)
+          (set! page_dirty 1)
+          (set! ep_btn_dn_at 0)
+          (set! ep_btn_dn_hold 0) }
+        { (if (ep_in_rect px py EP_BTN_LX EP_BTN_Y EP_BTN_W EP_BTN_H)
+              { (ep_shift_time -2) }
+              { (if (ep_in_rect px py EP_BTN_RX EP_BTN_Y EP_BTN_W EP_BTN_H)
+                    { (ep_shift_time 2) }
+                    #f) }) })
+  }))
+
+(define draw_ep_side_button
+  (lambda (bx label) {
+    (define br 52) (define bg2 78) (define bb 110)
+    (if (== manual 1) { (set! br 200) (set! bg2 156) (set! bb 64) } #f)
+    (Gfx.fill_rect bx EP_BTN_Y EP_BTN_W EP_BTN_H 20 26 38)
+    (Gfx.draw_rect bx EP_BTN_Y EP_BTN_W EP_BTN_H br bg2 bb)
+    (Gfx.draw_text label (+ bx 5) (+ EP_BTN_Y 30) 150 190 230)
+  }))
+
+(define draw_ep_buttons
+  (lambda () {
+    (Gfx.fill_rect EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H 20 26 38)
+    (Gfx.draw_rect EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H 110 140 180)
+    (Gfx.draw_text (String.concat "模型"
+                     (String.concat (String.atom_to_string (+ bg_model 1)) "/5"))
+                   (+ EP_MODEL_X 4) (+ EP_MODEL_Y 2) 190 210 235)
+    (draw_ep_side_button EP_BTN_LX "-2")
+    (draw_ep_side_button EP_BTN_RX "+2")
+    (if (== manual 1)
+        { (Gfx.draw_text (ep_manual_txt) 3 80 224 196 128) }
+        { (Gfx.draw_text (bg_model_label) 3 80 150 170 200) })
+  }))
+
 ;; 指标栏（要求：太阳高/方在左下、月亮高/方在右下、月亮相位在右上；至少含当前时间）
 (define draw_sky_info
   (lambda () {
@@ -1333,6 +1624,7 @@
   (lambda () {
     (if (not (== trk_day v_ldays)) { (trk_begin v_ldays) } #f)
     (Gfx.clear)
+    (draw_sky_bg)
     (draw_sky_info)
     (sky_grid)
     (draw_sun_track)
@@ -1340,6 +1632,7 @@
     (if (== trk_set_ok 1) { (draw_rise_set trk_set_az trk_set_str 232 156 96) } #f)
     (draw_sun)
     (draw_moon)
+    (draw_ep_buttons)
     (draw_tabs)
   }))
 
@@ -1382,13 +1675,27 @@
 ;; 每拍一次：只消费「按下」沿（EX.check 已先跑，落在退出按钮上的沿由它吞掉）。
 ;; tab_at 的越界返回值 -1 必须挡掉，否则会切到不存在的页。
 (define tab_poll
-  (lambda ()
+  (lambda () {
+    ;; 先消费按下沿：页签优先，其次天空页按钮（模型/时刻）
     (if (Touch.take_press)
         {
           (define t (tab_at (Touch.x) (Touch.y)))
-          (if (>= t 0) (select_page t) #f)
+          (if (>= t 0)
+              (select_page t)
+              { (if (== page 1) (ep_sky_btn_press (Touch.x) (Touch.y)) #f) })
         }
-        #f)))
+        #f)
+    ;; 时刻按钮长按 0.7s：回到实时
+    (define pressed (if (Touch.is_pressed) 1 0))
+    (if (and (== page 1) (== pressed 1) (== ep_btn_dn_hold 0) (> ep_btn_dn_at 0))
+        {
+          (if (> (- (System.timestamp) ep_btn_dn_at) EP_HOLD_MS)
+              { (ep_reset_live) }
+              #f)
+        }
+        #f)
+    (if (== pressed 0) (set! ep_btn_dn_at 0) #f)
+  }))
 
 ;; 页分发
 (define draw_page
@@ -1426,10 +1733,13 @@
     (define trk_moved (if (== page 1) (trk_step) 0))
     (define building (build_batch))
     (define s (Time.utc_sod))
+    (define sec_changed (if (== s last_sec) 0 1))
+    (set! last_sec s)
     (define need 0)
-    (if (not (== s last_sec))
+    ;; 实时模式按秒重算；手动模式只在按钮改时刻（time_dirty）时重算
+    (if (or (and (== manual 0) (== sec_changed 1)) (== time_dirty 1))
         {
-          (set! last_sec s)
+          (set! time_dirty 0)
           (astro_compute)
           (lunar_refresh)
           (set! need 1)
