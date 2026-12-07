@@ -54,7 +54,7 @@
 (define SH (Gfx.height))
 (define CX (/ SW 2.0))              ; 屏幕中心（天顶投影点）
 (define CY (/ SH 2.0))
-(define R_SCR (if (< CX CY) CX CY)) ; 天空圆半径（内切于屏幕）
+(define R_SCR 60.0)                  ; 天空圆半径（px）；原为 min(CX,CY)=120
 (define R_SCR2 (* R_SCR R_SCR))
 (define K_THETA (/ PI (* 2.0 R_SCR)))   ; 每像素天顶角（弧度）：θ = r·K_THETA
 (define K_DEG (/ 90.0 R_SCR))           ; 每像素天顶角（度）：大气质量/视线仰角用
