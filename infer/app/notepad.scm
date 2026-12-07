@@ -1,278 +1,490 @@
 ;@id=notepad
-;@title=便签
-;@version=2026-11-17
+;@title=记事本
+;@version=2026-12-07
 ;; ============================================================================
-;; 便签（Notepad）—— 灵机应用程序 · Key + Fs 两个本地库的用法示范兼验收程序
+;; 记事本（Notepad）——灵机应用程序 · 基于宿主 C 文本编辑控件的纯文本编辑工具
 ;;
-;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Key / Fs / Touch 本地库
+;; 定位：一个能真的打开、修改、保存任意文本文件的轻量便签/记事本。编辑动作不是
+;; 在 Scheme 里重画光标与输入法，而是调用宿主现成的 C 文本编辑控件：
 ;;
-;; 这个 App 同时是两件事：
-;;   1) 一个真能用的便签：打字 → 自动保存到 data/note.txt → 下次进来接着写；
-;;   2) 新增两个输入/存储本地库的端到端验收程序：
-;;      · (native Key) —— 键盘边沿事件。可打印字符就是 ASCII 码，直接喂给
-;;        String.fromCharCode 就能上屏；退格/回车同样按 ASCII 处理（8 / 13）。
-;;      · (native Fs)  —— 文本文件整读整写。(Fs.read)/(Fs.write) 走相对业务资源根
-;;        的路径 "data/note.txt"：桌面/WASM 落在 /home/bd4sur/linglong/data/ 下，
-;;        ESP32 落在 SD 卡根；浏览器里写入还会同步进 IndexedDB（刷新页面仍在）。
+;;     (Ui.edit 标题 初值)  : String | #null
+;;
+;; 它和鹦鹉笼/文件管理器用的 (Ui.input_with ...) 是同一套控件（全键盘拼音、
+;; 16 键九宫格、触屏软键盘、候选字、光标移动、滚动全部免费），区别只有两处：
+;;   · Enter 插入换行（input_with 的 Enter 是提交），Ctrl+Enter 才提交；
+;;   · 页眉右侧标签是「完成 」，点它就是提交（长按 A/Esc 仍是取消）。
+;; 控件以阻塞方式借给 Scheme：编辑期间 App 的定时器暂停，宿主事件循环照常，
+;; 提交/取消后 (Ui.edit) 返回，App 的下一拍重绘自己的阅读页。
+;;
+;; 文件链路全部走 (native Fs)：
+;;   · 「打开」= app/lib/filepicker.scm（不限扩展名；目录排前、点按进入/选取）；
+;;   · 打开前先 (Fs.size) 判断，超过 FILE_MAX（8 KB）拒绝并提示；
+;;   · 「保存」写回当前路径；没有路径时自动转「另存为」；
+;;   · 「另存为」用 (Ui.input_ascii ...) 输入路径（默认 data/note.txt），父目录由
+;;     Fs.write 自动创建；不强制扩展名，所以 .txt/.log/.md/.json 都能存。
+;;     （input_ascii 与 input_with 是同一个 C 控件，区别只是物理键盘的可打印 ASCII
+;;       直接上屏——浏览器里用 input_with 打不进字母，路径只能靠软键盘。）
 ;;
 ;; 交互：
-;;   · 实体键盘 / 浏览器物理键盘 —— 打字；Delete（127）删字；Enter 换行；
-;;     （浏览器里 Backspace 被宿主映射为"返回键"，故删字统一用 Delete；
-;;       终端/掌机键盘上 Backspace 的 ASCII 8 也照样能删）
-;;   · 触屏点一下 —— 立即保存（并显示当前字节数）；
-;;   · 停止输入约 0.5 秒 —— 自动保存；
-;;   · Esc（硬键）—— 由 app/lib/exit.scm 接管：弹全局「是否退出？」确认框；确认后
-;;     **先落盘再退出**（(EX.on_exit do_save)：收尾函数补上"自动保存还差半秒"这一手），
-;;     留下则继续写；触屏不再派生返回键。
+;;   · 底部五枚按钮：打开 / 编辑 / 新建 / 保存 / 另存；
+;;   · 点按正文 = 直接进入编辑器；上下拖动正文 = 逐像素滚动（鼠标滚轮也支持）；
+;;   · 右上角「退出」与硬 A/ESC 走 app/lib/exit.scm 的统一确认框；
+;;     退出前若当前有路径且有未保存修改，会静默落盘一次（没有路径则只能靠用户保存）。
+;;
+;; 限制：单文件 8 KB。C 控件文本缓冲区在 WASM/桌面为 16384 个 wchar_t，8 KB 的
+;; UTF-8 文本（含中文）离上限还有充足余量。二进制文件不拦——按文本读入，画不出来的
+;; 字符显示为缺字，但不会崩；保存时仍是同一份 UTF-8 字符串。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：
-;;   · 算术恒二参数；无一元取负；/ 与 mod 恒返回浮点（下标一律 Math.floor）；
-;;   · 无 list/let/cond 多表达式；define 无过程简写；块内不 define；
-;;   · '() 字面量是模块级静态槽——空表一律用 (cdr '(0)) 现场造新的（见 new_list）。
+;;   · 算术/比较恒二参数，没有一元取负（写 (- 0 x)）；
+;;   · / 与 mod 返回浮点，下标一律 Math.floor；
+;;   · 无 let/list/cond 多表达式；define 一律 (define f (lambda ...))；
+;;   · '() 是模块级静态槽，空表一律用 (cdr '(0)) 现造；
+;;   · 只有 #f 为假（0 是真值），布尔判断不要写 (== x 1) 去当条件。
 ;; ============================================================================
 
 (native Gfx)
-(native Key)
-(native Fs)
 (native Touch)
+(native Fs)
 (native String)
 (native Math)
 (native System)
-(import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
+(native Ui)
+(import EX "app/lib/exit.scm")
+(import FP "app/lib/filepicker.scm")
+(import FSX "app/lib/fsx.scm")
+(import BTN "app/lib/button.scm")
 
-;; ---- 常量 ----------------------------------------------------------------
-
-(define NOTE_PATH "data/note.txt")
-(define TOP_H 18)      ; 顶栏高度
-(define BOT_H 16)      ; 底栏高度
-(define BODY_Y 20)     ; 正文起始 y
-(define LINE_H 14)     ; 行高（12px 字模 + 2px 行距）
-(define PAD_X 4)       ; 左右留白
-(define CJK_W 12)      ; 全角字符步进
-(define ASCII_W 7)     ; 半角字符步进
-(define SAVE_IDLE 8)   ; 静止多少拍后自动保存（定时器约 60~80ms/拍）
-
-;; ---- 状态 ----------------------------------------------------------------
+;; ---- 版面（boot 里按实际帧缓冲重算）--------------------------------------
 
 (define SW 320)
 (define SH 240)
+(define HEAD_H 18)       ;; 页眉
+(define STATUS_Y 20)     ;; 文件名/状态行（12px）
+(define BODY_Y 34)       ;; 正文区顶
+(define PAD_X 4)
+(define LINE_H 15)       ;; 12px 抗锯齿字模行高
+(define BODY_BOT 214)    ;; 正文区底（按钮条顶上方 4px）
+(define BODY_H 180)
+(define BODY_W 308)      ;; 正文折行宽（右边留出滚动条 4px）
+(define BTN_Y 218)
+(define BTN_H 18)
+(define BTN_W 59)
+(define BTN_GAP 4)
+(define TICK_MS 60)
+(define FILE_MAX 8192)   ;; 打开上限（字节）：8 KB
 
-(define text "")           ; 便签全文（字符串不可变，编辑即重建）
-(define lines (cdr '(0)))  ; 折行后的各行（layout_dirty 时重建）
-(define dirty 0)           ; 有未保存的修改
-(define layout_dirty 1)    ; 需要重新折行
-(define idle_ticks 0)      ; 距上次编辑经过的拍数
-(define status "就绪")
-(define kb_ok 0)           ; 键盘事件源是否可用
-(define ts 0)              ; 定时器编号
-(define TEXT_MAX 2000)     ; 便签长度上限（折行是 O(n) 的，长文请用电子书 App）
+;; ---- 状态 ----------------------------------------------------------------
 
-;; ---- 热路径临时量（模块级：解释器对块内 define / 嵌套区域有布局敏感问题）----
+(define text "")             ;; 当前文档全文
+(define lines (cdr '(0)))    ;; 折行后的显示行（relayout 重建）
+(define layout_dirty 1)
+(define cur_path "")         ;; 当前文件（资源根相对路径；"" = 新建未命名）
+(define dirty 0)             ;; 有未保存修改
+(define status "新建文档 · 点「编辑」开始输入")
+(define ts 0)                ;; 定时器编号
 
-(define i 0)
-(define n 0)
-(define cp 0)
-(define cw 0)
-(define loaded "")
-(define tmp_s "")
-(define wrap_cur "")
-(define wrap_w 0)
+;; 视口滚动（像素级；0 = 文档顶部）
+(define scroll_px 0)
+(define wheel_dy 0)
+(define WHEEL_OK 0)
 
-;; 造一个全新的空表（'() 是模块级静态槽，反复 push 会跨调用累积）
+;; 触屏电平跟踪（正文拖动）
+(define touch_prev 0)
+(define drag_active 0)
+(define drag_anchor 0)
+(define press_y 0)
+(define drag_moved 0)
+
+;; 文件选择器结果
+(define picked "")
+(define pick_r 0)
+
+;; ---- 折行/滚动小工具 -----------------------------------------------------
+
 (define new_list (lambda () (cdr '(0))))
+(define max0 (lambda (v) (if (< v 0) 0 v)))
 
-;; 字符步进：CJK/全角 12px，ASCII 7px（与 gfx 12px 字模的实测步进一致）
-(define char_w
-  (lambda (code)
-    (if (< code 11904) ASCII_W CJK_W)))   ; 11904 = 0x2E80（CJK 部首补充的起点）
+(define max_scroll
+  (lambda ()
+    (max0 (- (* (length lines) LINE_H) BODY_H))))
 
-;; ---- 折行 ----------------------------------------------------------------
+(define clamp_scroll
+  (lambda ()
+    (if (< scroll_px 0) (set! scroll_px 0) #f)
+    (if (> scroll_px (max_scroll)) (set! scroll_px (max_scroll)) #f)
+    #t))
 
+;; 把整篇文本按 BODY_W 折成显示行；显式换行单独成行。
+;; 与旧便签同一算法，只把判宽换成 FSX.char_w（12px 半角 7 / 全角 12）。
 (define relayout
   (lambda ()
-    (begin
-      (set! lines (new_list))
-      (set! wrap_cur "")
-      (set! wrap_w 0)
-      (set! i 0)
-      (set! n (String.length text))
-      (while (< i n)
-        (begin
-          (set! cp (String.charCodeAt i text))
-          (if (== cp 10)
-              (begin  ; 换行符：本行结束
-                (push lines wrap_cur)
-                (set! wrap_cur "")
-                (set! wrap_w 0))
-              (begin
-                (set! cw (char_w cp))
-                (if (> (+ wrap_w cw) (- SW (* 2 PAD_X)))
-                    (begin  ; 本行放不下：先落行再起新行
-                      (push lines wrap_cur)
-                      (set! wrap_cur "")
-                      (set! wrap_w 0)))
-                (set! wrap_cur (String.concat wrap_cur (String.charAt text i)))
-                (set! wrap_w (+ wrap_w cw))))
-          (set! i (+ i 1))))
-      (push lines wrap_cur)
-      (set! layout_dirty 0))))
+    (define i 0)
+    (define n 0)
+    (define cp 0)
+    (define cw 0)
+    (define wrap_cur "")
+    (define wrap_w 0)
+    (set! lines (new_list))
+    (set! wrap_cur "")
+    (set! wrap_w 0)
+    (set! i 0)
+    (set! n (String.length text))
+    (while (< i n)
+      { (set! cp (String.charCodeAt i text))
+        (if (== cp 10)
+            { (push lines wrap_cur)
+              (set! wrap_cur "")
+              (set! wrap_w 0) }
+            { (set! cw (FSX.char_w cp))
+              (if (> (+ wrap_w cw) BODY_W)
+                  { (push lines wrap_cur)
+                    (set! wrap_cur "")
+                    (set! wrap_w 0) }
+                  #f)
+              (set! wrap_cur (String.concat wrap_cur (String.charAt text i)))
+              (set! wrap_w (+ wrap_w cw)) })
+        (set! i (+ i 1)) })
+    (push lines wrap_cur)
+    (set! layout_dirty 0)
+    (clamp_scroll)
+    #t))
 
-;; 某一行的像素宽度（画光标用）
-(define line_width
-  (lambda (s)
-    (begin
-      (set! i 0)
-      (set! n (String.length s))
-      (set! wrap_w 0)
-      (while (< i n)
-        (begin
-          (set! wrap_w (+ wrap_w (char_w (String.charCodeAt i s))))
-          (set! i (+ i 1))))
-      wrap_w)))
+;; ---- 文件动作 ------------------------------------------------------------
 
-;; ---- 编辑 ----------------------------------------------------------------
-
-(define touch_edit
+(define set_dirty_status
   (lambda ()
-    (begin
-      (set! dirty 1)
-      (set! layout_dirty 1)
-      (set! idle_ticks 0))))
+    (set! dirty 1)
+    (set! status "已修改 · 点「保存」或「另存」")))
 
-(define insert_ch
-  (lambda (code)
-    (if (< (String.length text) TEXT_MAX)
-        (begin
-          (set! text (String.concat text (String.fromCharCode code)))
-          (touch_edit)))))
+(define write_to
+  (lambda (p)
+    (if (Fs.write p text)
+        { (set! cur_path p)
+          (set! dirty 0)
+          (set! status (String.concat "已保存 " (FSX.leaf p)))
+          (display "[notepad] save path=") (display p)
+          (display " len=") (display (String.length text))
+          (display " ok=1") (newline)
+          #t }
+        { (set! status (String.concat "保存失败 " (FSX.leaf p)))
+          (display "[notepad] save path=") (display p)
+          (display " ok=0") (newline)
+          #f })))
 
-(define backspace
+(define do_save_as
   (lambda ()
-    (if (> (String.length text) 0)
-        (begin
-          (set! text (String.slice text 0 (- (String.length text) 1)))
-          (touch_edit)))))
-
-;; 一个按下沿 → 一次编辑（8/127=退格、13=回车、9=制表符当空格、其余可打印字符上屏）
-;; 注：浏览器页面的 Backspace 在宿主 KEY_MAP 里等于"返回键"（Esc，平台惯例），
-;;     会被宿主吃掉，所以浏览器里请用 Delete（127）删字；终端/掌机键盘上 8 直接生效。
-(define apply_key
-  (lambda (code)
-    (if (or (== code 8) (== code 127))
-        (backspace)
-        (if (== code 13)
-            (insert_ch 10)
-            (if (== code 9)
-                (insert_ch 32)
-                (if (and (>= code 32) (<= code 126))
-                    (insert_ch code)))))))
-
-;; 取空队列里的全部按下沿（一次 tick 内可能积压多个键）
-(define drain_keys
-  (lambda ()
-    (begin
-      (set! cp (Key.take_press))
-      (while (not (== cp 0))
-        (begin
-          (apply_key cp)
-          (set! cp (Key.take_press)))))))
-
-;; ---- 存取 ----------------------------------------------------------------
-
-;; 状态行文案："已保存 12 B" / "已载入 12 B"（拼装先落变量，避开深嵌套）
-(define status_note
-  (lambda (prefix)
-    (begin
-      (set! tmp_s (String.atom_to_string (Fs.size NOTE_PATH)))
-      (set! tmp_s (String.concat prefix tmp_s))
-      (set! status (String.concat tmp_s " B")))))
+    (define def (if (String.equals cur_path "") "data/note.txt" cur_path))
+    (define p (Ui.input_ascii "另存为（输入路径）" def))
+    (if (null? p)
+        { (set! status "已取消另存为") }
+        (if (== (String.length p) 0)
+            { (set! status "路径为空，未保存") }
+            (write_to p)))
+    (draw_all)))
 
 (define do_save
   (lambda ()
-    (begin
-      (if (Fs.write NOTE_PATH text)
-          (status_note "已保存 ")
-          (set! status "保存失败：data/ 不可写"))
-      (set! dirty 0)
-      (set! idle_ticks 0))))
+    (if (String.equals cur_path "")
+        (do_save_as)
+        { (write_to cur_path)
+          (draw_all) })))
 
-(define do_load
+(define do_new
   (lambda ()
-    (begin
-      (set! loaded (Fs.read NOTE_PATH))
-      (if (null? loaded)
-          (begin
-            (set! text "")
-            (set! status "新便签（打字即自动保存）"))
-          (begin
-            (set! text loaded)
-            (status_note "已载入 ")))
-      (set! layout_dirty 1))))
+    (if (and (== dirty 1)
+             (not (Ui.confirm "新建文档（放弃未保存的修改）" "")))
+        { (set! status "已取消新建")
+          (draw_all) }
+        { (set! text "")
+          (set! cur_path "")
+          (set! dirty 0)
+          (set! scroll_px 0)
+          (set! layout_dirty 1)
+          (relayout)
+          (set! status "新建文档 · 点「编辑」开始输入")
+          (draw_all) })))
+
+(define open_path
+  (lambda (p)
+    (define sz 0)
+    (define loaded "")
+    (if (and (== dirty 1)
+             (not (Ui.confirm "打开其它文件（放弃未保存的修改）" "")))
+        { (set! status "已取消打开")
+          (draw_all) }
+        { (set! sz (Fs.size p))
+          (if (null? sz)
+              { (set! status (String.concat "打不开 " (FSX.leaf p)))
+                (draw_all) }
+              (if (> sz FILE_MAX)
+                  { (set! status
+                           (String.concat "文件过大（"
+                             (String.concat (FSX.human_size sz)
+                               (String.concat "）：上限 " (FSX.human_size FILE_MAX)))))
+                    (display "[notepad] open path=") (display p)
+                    (display " size=") (display sz)
+                    (display " ok=0 reason=size") (newline)
+                    (draw_all) }
+                  { (set! loaded (Fs.read p))
+                    (if (null? loaded)
+                        { (set! status (String.concat "读取失败 " (FSX.leaf p)))
+                          (draw_all) }
+                        { (set! text loaded)
+                          (set! cur_path p)
+                          (set! dirty 0)
+                          (set! scroll_px 0)
+                          (set! layout_dirty 1)
+                          (relayout)
+                          (set! status
+                                 (String.concat "已打开 "
+                                   (String.concat (FSX.leaf p)
+                                     (String.concat "（"
+                                       (String.concat (FSX.human_size sz) "）")))))
+                          (display "[notepad] open path=") (display p)
+                          (display " size=") (display sz)
+                          (display " ok=1") (newline)
+                          (draw_all) }) })) })))
+
+;; 宿主 C 文本编辑控件：Enter 换行、页眉「完成」提交、长按 Esc 取消。
+(define do_edit
+  (lambda ()
+    (define title (if (String.equals cur_path "")
+                      "编辑新文本"
+                      (String.concat "编辑 " (FSX.leaf cur_path))))
+    (define r (Ui.edit title text))
+    (if (null? r)
+        { (set! status "已取消编辑")
+          (display "[notepad] edit cancel") (newline) }
+        (if (String.equals r text)
+            { (set! status "内容未改变")
+              (display "[notepad] edit same len=") (display (String.length r)) (newline) }
+            { (set! text r)
+              (set! layout_dirty 1)
+              (set_dirty_status)
+              (relayout)
+              (display "[notepad] edit submit len=") (display (String.length r)) (newline) }))
+    (draw_all)))
+
+(define save_on_exit
+  (lambda ()
+    (if (and (== dirty 1) (> (String.length cur_path) 0))
+        (Fs.write cur_path text)
+        #f)))
+
+;; ---- 文件选择器 ----------------------------------------------------------
+
+(define start_picker
+  (lambda ()
+    { (FP.start "打开文件" "")
+      (set_tick (FP.tick_ms))
+      (set! status "选择要打开的文件…") }))
+
+(define tick_picker
+  (lambda ()
+    (set! pick_r (FP.step))
+    (if (== pick_r 1)
+        { (set! picked (FP.result))
+          (FP.reset)
+          (set_tick TICK_MS)
+          (open_path picked) }
+        #f)
+    (if (== pick_r 2)
+        { (FP.reset)
+          (set_tick TICK_MS)
+          (set! status "已取消打开")
+          (draw_all) }
+        #f)
+    #t))
 
 ;; ---- 绘制 ----------------------------------------------------------------
 
+(define draw_status
+  (lambda ()
+    (define s (FSX.clip_text status (- SW 8)))
+    (if (== dirty 1)
+        (Gfx.draw_text s PAD_X STATUS_Y 232 196 126)
+        (Gfx.draw_text s PAD_X STATUS_Y 150 162 178))
+    #t))
+
+(define draw_body
+  (lambda ()
+    (define first 0)
+    (define y 0)
+    (define i 0)
+    (define track_h BODY_H)
+    (define thumb_h BODY_H)
+    (define thumb_y BODY_Y)
+    (Gfx.set_clip PAD_X BODY_Y BODY_W BODY_H)
+    (if (== (String.length text) 0)
+        { (Gfx.draw_text "点「编辑」输入文字" PAD_X (+ BODY_Y 8) 120 132 148)
+          (Gfx.draw_text "点「打开」选择文件（≤ 8 KB）" PAD_X (+ BODY_Y 28) 120 132 148) }
+        { (set! first (Math.floor (/ scroll_px LINE_H)))
+          (set! y (- BODY_Y (- scroll_px (* first LINE_H))))
+          (set! i first)
+          (while (and (< i (length lines)) (< y BODY_BOT))
+            { (Gfx.draw_text (get_item lines i) PAD_X y 210 218 232)
+              (set! y (+ y LINE_H))
+              (set! i (+ i 1)) }) })
+    (Gfx.reset_clip)
+    ;; 滚动条（内容超过一屏时）
+    (if (> (max_scroll) 0)
+        { (set! thumb_h (Math.floor (/ (* BODY_H BODY_H)
+                                      (* (length lines) LINE_H))))
+          (if (< thumb_h 8) (set! thumb_h 8) #f)
+          (set! thumb_y (+ BODY_Y
+                           (Math.floor (/ (* scroll_px (- track_h thumb_h))
+                                         (max_scroll)))))
+          (Gfx.fill_rect (- SW 6) BODY_Y 2 BODY_H 30 36 46)
+          (Gfx.fill_rect (- SW 6) thumb_y 2 thumb_h 96 120 154) }
+        #f)
+    #t))
+
+(define draw_buttons
+  (lambda ()
+    (BTN.draw_state b_open (BTN.armed b_open))
+    (BTN.draw_state b_edit (BTN.armed b_edit))
+    (BTN.draw_state b_new (BTN.armed b_new))
+    (BTN.draw_state b_save (BTN.armed b_save))
+    (BTN.draw_state b_saveas (BTN.armed b_saveas))
+    #t))
+
 (define draw_all
   (lambda ()
-    (begin
-      ;; 背景与顶栏
-      (Gfx.fill_rect 0 0 SW SH 14 17 22)
-      (Gfx.fill_rect 0 0 SW TOP_H 30 38 52)
-      (Gfx.draw_text "便签" PAD_X 3 235 240 245)
-      (Gfx.draw_text status 150 3 150 200 235)
-      ;; 正文（只显示最后若干行，写过一屏自动上滚）
-      (set! n (Math.floor (/ (- (- SH BOT_H) BODY_Y) LINE_H)))
-      (set! cp (- (length lines) n))
-      (if (< cp 0) (set! cp 0))
-      (set! i cp)
-      (while (< i (length lines))
-        (begin
-          (Gfx.draw_text (get_item lines i) PAD_X (+ BODY_Y (* (- i cp) LINE_H)) 210 218 232)
-          (set! i (+ i 1))))
-      ;; 光标：最后一行（cw）末尾的一根竖条。注意 y 要按"可见行序号"（cw-cp）算：
-      ;; 最后一行永远是最后一条可见行，无论是否发生过上滚。
-      (set! cw (- (length lines) 1))
-      (if (< cw 0) (set! cw 0))
-      (Gfx.fill_rect (+ PAD_X (line_width (get_item lines cw)))
-                     (+ (+ BODY_Y (* (- cw cp) LINE_H)) 2)
-                     2 10 120 200 240)
-      ;; 底栏
-      (Gfx.fill_rect 0 (- SH BOT_H) SW BOT_H 24 28 38)
-      (if (== kb_ok 1)
-          (Gfx.draw_text "键盘输入 · 触屏=保存 · 右上角／Esc 退出" PAD_X (- SH 14) 130 140 155)
-          (Gfx.draw_text "无键盘事件源（本平台仅触屏）" PAD_X (- SH 14) 200 150 120))
-      (EX.draw_button)
-      (Gfx.refresh))))
+    (if (== layout_dirty 1) (relayout) #f)
+    (Gfx.fill_rect 0 0 SW SH 14 17 22)
+    (Gfx.fill_rect 0 0 SW HEAD_H 30 38 52)
+    (Gfx.draw_text (if (== dirty 1) "记事本 *" "记事本") PAD_X 3 235 240 245)
+    (draw_status)
+    (draw_body)
+    (draw_buttons)
+    (EX.draw_button)
+    (Gfx.refresh)
+    #t))
+
+;; ---- 按钮与触屏 ----------------------------------------------------------
+
+(define b_open (BTN.make "打开" 4 218 59 18))
+(define b_edit (BTN.make "编辑" 67 218 59 18))
+(define b_new (BTN.make "新建" 130 218 59 18))
+(define b_save (BTN.make "保存" 193 218 59 18))
+(define b_saveas (BTN.make "另存" 256 218 59 18))
+
+(define style_btn
+  (lambda (b)
+    { (BTN.set_radius b 4)
+      (BTN.set_bg b 34 46 62)
+      (BTN.set_active_bg b 62 104 168)
+      (BTN.set_text_color b 226 232 242)
+      (BTN.set_border b 72 86 106)
+      #t }))
+
+(define layout
+  (lambda ()
+    (set! SW (Gfx.width))
+    (set! SH (Gfx.height))
+    (set! BODY_BOT (- (- SH 22) 4))
+    (set! BODY_H (- BODY_BOT BODY_Y))
+    (set! BODY_W (- SW 12))
+    (set! BTN_Y (- SH 22))
+    (set! BTN_W (Math.floor (/ (- (- SW 8) (* BTN_GAP 4)) 5)))
+    (BTN.set_rect b_open PAD_X BTN_Y BTN_W BTN_H)
+    (BTN.set_rect b_edit (+ PAD_X (+ BTN_W BTN_GAP)) BTN_Y BTN_W BTN_H)
+    (BTN.set_rect b_new (+ PAD_X (* 2 (+ BTN_W BTN_GAP))) BTN_Y BTN_W BTN_H)
+    (BTN.set_rect b_save (+ PAD_X (* 3 (+ BTN_W BTN_GAP))) BTN_Y BTN_W BTN_H)
+    (BTN.set_rect b_saveas (+ PAD_X (* 4 (+ BTN_W BTN_GAP))) BTN_Y BTN_W BTN_H)
+    (style_btn b_open)
+    (style_btn b_edit)
+    (style_btn b_new)
+    (style_btn b_save)
+    (style_btn b_saveas)
+    #t))
+
+(define handle_buttons
+  (lambda ()
+    (if (BTN.track b_open) (start_picker) #f)
+    (if (BTN.track b_edit) (do_edit) #f)
+    (if (BTN.track b_new) (do_new) #f)
+    (if (BTN.track b_save) (do_save) #f)
+    (if (BTN.track b_saveas) (do_save_as) #f)
+    #t))
+
+(define handle_touch
+  (lambda ()
+    (define down (if (Touch.is_pressed) 1 0))
+    (define ty (Touch.y))
+    (define d 0)
+    (if (and (== down 1) (== touch_prev 0))
+        { (set! press_y ty)
+          (set! drag_moved 0)
+          (if (and (>= ty BODY_Y) (< ty BODY_BOT))
+              { (set! drag_active 1)
+                (set! drag_anchor scroll_px) }
+              (set! drag_active 0)) }
+        #f)
+    (if (and (== down 1) (== drag_active 1))
+        { (set! d (Math.abs (- press_y ty)))
+          (if (> d drag_moved) (set! drag_moved d) #f)
+          (set! scroll_px (+ drag_anchor (- press_y ty)))
+          (clamp_scroll) }
+        #f)
+    (if (and (== down 0) (== touch_prev 1))
+        { (set! touch_prev 0)
+          (if (and (== drag_active 1) (< drag_moved 8))
+              (do_edit)
+              #f)
+          (set! drag_active 0) }
+        (set! touch_prev down))
+    #t))
+
+(define handle_wheel
+  (lambda ()
+    (if (== WHEEL_OK 1)
+        { (Touch.wheel_enable)
+          (set! wheel_dy (Touch.wheel))
+          (if (not (== wheel_dy 0))
+              { (set! scroll_px (+ scroll_px wheel_dy))
+                (clamp_scroll) }
+              #f) }
+        #f)
+    #t))
 
 ;; ---- 主循环 --------------------------------------------------------------
 
+(define set_tick
+  (lambda (ms)
+    (if (> ts 0) (System.clear_interval ts) #f)
+    (set! ts (System.set_interval ms on_tick))
+    #t))
+
 (define on_tick
   (lambda ()
-    (EX.check)
-    (begin
-      (set! idle_ticks (+ idle_ticks 1))
-      (drain_keys)
-      (if (Touch.take_press) (do_save))
-      (if (and (not (== dirty 0)) (>= idle_ticks SAVE_IDLE)) (do_save))
-      (if (== layout_dirty 1) (relayout))
-      (draw_all))))
+    (if (FP.active)
+        { (if (== WHEEL_OK 1) (FP.set_wheel (Touch.wheel)) #f)
+          (tick_picker) }
+        { (EX.check)
+          (handle_wheel)
+          (handle_buttons)
+          (handle_touch)
+          (if (== layout_dirty 1) (relayout) #f)
+          (draw_all) })
+    #t))
 
 ;; ---- 启动 ----------------------------------------------------------------
 
 (define boot
   (lambda ()
-    (begin
-      (set! SW (Gfx.width))
-      (set! SH (Gfx.height))
-      (set! kb_ok ((lambda (b) (if b 1 0)) (Key.is_available)))
-      (do_load)
+    { (Gfx.set_font 1)
+      (layout)
       (relayout)
+      (set! WHEEL_OK (if (Touch.wheel_available) 1 0))
+      (if (== WHEEL_OK 1) (Touch.wheel_enable) #f)
+      (display "[notepad] boot ") (display SW) (display "x") (display SH)
+      (display " file_max=") (display FILE_MAX)
+      (display " wheel=") (display WHEEL_OK) (newline)
+      (EX.on_exit save_on_exit)
+      (EX.install_with draw_all)
       (draw_all)
-      (set! ts (System.set_interval 60 on_tick)))))
+      (set! ts (System.set_interval TICK_MS on_tick)) }))
 
 (boot)
-
-;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
-;;  确认 → 先落盘（on_exit 登记的收尾函数）→ 再销毁实例；留下 → 继续写（并重绘擦残影）。
-;;  自动保存有 ~0.5s 的静止延迟，刚打完字立刻退出就可能还没落盘——收尾函数补上这一手。
-(EX.on_exit do_save)
-(EX.install_with draw_all)

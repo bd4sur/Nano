@@ -34,6 +34,7 @@ static am_pid_t s_pid = 0;                      // 被阻塞的进程
 static wchar_t s_title[AM_NATIVE_UI_TITLE_MAX];
 static wchar_t s_initial[AM_NATIVE_UI_BODY_MAX];
 static wchar_t s_body[AM_NATIVE_UI_BODY_MAX];
+static wchar_t s_edit_initial[AM_NATIVE_UI_EDIT_MAX];
 
 // ===============================================================================
 // 内部辅助
@@ -79,7 +80,9 @@ static int32_t ui_begin(am_runtime_t *rt, am_process_t *proc, int32_t kind) {
 
     if (s_kind != AM_NATIVE_UI_KIND_NONE) {
         // 同时只允许一个模态框（见头文件说明）：后到者按"取消"软失败
-        return ui_push(proc, (kind == AM_NATIVE_UI_KIND_INPUT) ? AM_VALUE_NULL : AM_VALUE_UNDEFINED);
+        return ui_push(proc, (kind == AM_NATIVE_UI_KIND_INPUT || kind == AM_NATIVE_UI_KIND_EDIT
+                              || kind == AM_NATIVE_UI_KIND_INPUT_ASCII)
+                              ? AM_VALUE_NULL : AM_VALUE_UNDEFINED);
     }
 
     s_kind = kind;
@@ -97,6 +100,7 @@ static int32_t ui_begin(am_runtime_t *rt, am_process_t *proc, int32_t kind) {
 int32_t am_native_Ui_input(am_runtime_t *rt, am_process_t *proc) {
     ui_pop_wstring_copy(proc, s_title, AM_NATIVE_UI_TITLE_MAX);
     s_initial[0] = L'\0';
+    s_edit_initial[0] = L'\0';
     s_body[0] = L'\0';
     return ui_begin(rt, proc, AM_NATIVE_UI_KIND_INPUT);
 }
@@ -105,13 +109,33 @@ int32_t am_native_Ui_input_with(am_runtime_t *rt, am_process_t *proc) {
     // 参数从右往左弹：先初值，再标题
     ui_pop_wstring_copy(proc, s_initial, AM_NATIVE_UI_BODY_MAX);
     ui_pop_wstring_copy(proc, s_title, AM_NATIVE_UI_TITLE_MAX);
+    s_edit_initial[0] = L'\0';
     s_body[0] = L'\0';
     return ui_begin(rt, proc, AM_NATIVE_UI_KIND_INPUT);
+}
+
+int32_t am_native_Ui_edit(am_runtime_t *rt, am_process_t *proc) {
+    // 参数从右往左弹：先初值，再标题
+    ui_pop_wstring_copy(proc, s_edit_initial, AM_NATIVE_UI_EDIT_MAX);
+    ui_pop_wstring_copy(proc, s_title, AM_NATIVE_UI_TITLE_MAX);
+    s_initial[0] = L'\0';
+    s_body[0] = L'\0';
+    return ui_begin(rt, proc, AM_NATIVE_UI_KIND_EDIT);
+}
+
+int32_t am_native_Ui_input_ascii(am_runtime_t *rt, am_process_t *proc) {
+    // 参数从右往左弹：先初值，再标题（复用 INPUT 的缓冲区，路径/文件名足够）
+    ui_pop_wstring_copy(proc, s_initial, AM_NATIVE_UI_BODY_MAX);
+    ui_pop_wstring_copy(proc, s_title, AM_NATIVE_UI_TITLE_MAX);
+    s_edit_initial[0] = L'\0';
+    s_body[0] = L'\0';
+    return ui_begin(rt, proc, AM_NATIVE_UI_KIND_INPUT_ASCII);
 }
 
 int32_t am_native_Ui_message(am_runtime_t *rt, am_process_t *proc) {
     s_title[0] = L'\0';
     s_initial[0] = L'\0';
+    s_edit_initial[0] = L'\0';
     ui_pop_wstring_copy(proc, s_body, AM_NATIVE_UI_BODY_MAX);
     return ui_begin(rt, proc, AM_NATIVE_UI_KIND_MESSAGE);
 }
@@ -120,6 +144,7 @@ int32_t am_native_Ui_message_titled(am_runtime_t *rt, am_process_t *proc) {
     ui_pop_wstring_copy(proc, s_body, AM_NATIVE_UI_BODY_MAX);
     ui_pop_wstring_copy(proc, s_title, AM_NATIVE_UI_TITLE_MAX);
     s_initial[0] = L'\0';
+    s_edit_initial[0] = L'\0';
     return ui_begin(rt, proc, AM_NATIVE_UI_KIND_MESSAGE);
 }
 
@@ -153,6 +178,10 @@ const wchar_t *am_native_ui_initial(void) {
     return s_initial;
 }
 
+const wchar_t *am_native_ui_edit_initial(void) {
+    return s_edit_initial;
+}
+
 const wchar_t *am_native_ui_body(void) {
     return s_body;
 }
@@ -167,7 +196,7 @@ void am_native_ui_resolve(am_runtime_t *rt, const wchar_t *result) {
     // 先清状态：唤醒路径可能触发宿主再次进入模态框（App 循环提问），不能残留
     s_kind = AM_NATIVE_UI_KIND_NONE;
     s_pid = 0;
-    s_title[0] = s_initial[0] = s_body[0] = L'\0';
+    s_title[0] = s_initial[0] = s_body[0] = s_edit_initial[0] = L'\0';
     s_confirm_is_exit = 0;
 
     if (!rt) return;
@@ -175,7 +204,8 @@ void am_native_ui_resolve(am_runtime_t *rt, const wchar_t *result) {
     if (!proc) return; // 进程已被销毁（App 退出等）：无需唤醒
 
     am_value_t v = AM_VALUE_UNDEFINED;
-    if (kind == AM_NATIVE_UI_KIND_INPUT) {
+    if (kind == AM_NATIVE_UI_KIND_INPUT || kind == AM_NATIVE_UI_KIND_EDIT
+        || kind == AM_NATIVE_UI_KIND_INPUT_ASCII) {
         if (!result) {
             v = AM_VALUE_NULL; // 取消
         }
@@ -212,7 +242,7 @@ void am_native_ui_abort(void) {
     s_kind = AM_NATIVE_UI_KIND_NONE;
     s_pid = 0;
     s_confirm_is_exit = 0;
-    s_title[0] = s_initial[0] = s_body[0] = L'\0';
+    s_title[0] = s_initial[0] = s_body[0] = s_edit_initial[0] = L'\0';
 }
 
 // ===============================================================================
@@ -244,6 +274,7 @@ int32_t am_native_ui_confirm_begin(am_runtime_t *rt, am_process_t *proc,
         s_body[0] = L'\0';
     }
     s_initial[0] = L'\0';
+    s_edit_initial[0] = L'\0';
 
     s_confirm_is_exit = is_exit ? 1 : 0;
     s_kind = AM_NATIVE_UI_KIND_CONFIRM;
@@ -272,7 +303,7 @@ void am_native_ui_resolve_confirm(am_runtime_t *rt, int32_t answer) {
     s_kind = AM_NATIVE_UI_KIND_NONE;
     s_pid = 0;
     s_confirm_is_exit = 0;
-    s_title[0] = s_initial[0] = s_body[0] = L'\0';
+    s_title[0] = s_initial[0] = s_body[0] = s_edit_initial[0] = L'\0';
 
     // 退出型确认框的「确认」：启动 App 的收尾窗口（两段式协议第一段）。
     // 真正销毁要等 App 调 (App.exit_now) 或收尾窗口超时（见 am_native_App.h）。
@@ -309,6 +340,8 @@ void am_native_ui_resolve_confirm(am_runtime_t *rt, int32_t answer) {
 static const am_native_func_entry_t am_native_Ui_funcs[] = {
     { L"input",          am_native_Ui_input },
     { L"input_with",     am_native_Ui_input_with },
+    { L"edit",           am_native_Ui_edit },
+    { L"input_ascii",    am_native_Ui_input_ascii },
     { L"message",        am_native_Ui_message },
     { L"message_titled", am_native_Ui_message_titled },
     { L"confirm",        am_native_Ui_confirm },

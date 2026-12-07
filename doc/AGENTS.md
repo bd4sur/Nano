@@ -23187,3 +23187,69 @@ App 内可在两套算法间切换：
     `am_native_Glass.c` 的编译与注册（该目录在 `.gitignore` 内，属本机测试设施）。
 - 逐像素一致性未受影响：`glass_identity` 状态扫描 **29 状态 29/29 逐字节一致 RESULT PASS**。
 - `check_scm_arity.py`：`app/glass.scm`、`app/lib/glass_ref.scm` 均 0 处问题。
+
+# 2026-12-07（九）灵机 App 记事本：C 文本编辑控件封装 + 文件选择/保存/另存为
+
+`infer/app/notepad.scm` 从旧的「便签」重写为「记事本」：`;@id=notepad` /
+`;@title=记事本` / `;@version=2026-12-07`。编辑动作不再由 Scheme 自己画光标与
+输入法，而是把宿主现成的 C 文本控件以阻塞模态框借出来（与鹦鹉笼/文件管理器同一套
+`ui_widget_input_*` 控件）；文件链路全部走 `(native Fs)` + `app/lib/filepicker.scm`。
+
+## C 侧封装（两个新过程 + 一个宿主字段）
+
+| 过程 | 语义 |
+|---|---|
+| `(Ui.edit 标题 初值)` | 全屏多行编辑器。Enter 换行、Ctrl+Enter 提交；页眉右侧标签换成「完成 」，点它提交；长按 A/Esc 取消返回 `#null`。提示词/九宫格/触屏软键盘/光标/滚动全部沿用 C 控件。 |
+| `(Ui.input_ascii 标题 初值)` | 单行输入，但物理键盘可打印 ASCII 经 `nano_key_events` 旁路边沿**直接上屏**（`Ui.input_with` 的 GUI 电平槽只映射数字/方向/Enter/Esc，浏览器里字母打不进去）；触屏软键盘/九宫格不变。记事本的「另存为」路径输入用它。 |
+
+- `am_native_Ui.*`：新增 `AM_NATIVE_UI_KIND_EDIT` / `KIND_INPUT_ASCII`、`AM_NATIVE_UI_EDIT_MAX=16384`、
+  `am_native_Ui_edit` / `am_native_Ui_input_ascii`；阻塞/唤醒仍复用 N7 的 BLOCKED +
+  `am_native_ui_resolve`，没有新增机制。
+- `Widget_Input_State` 新增**借用指针** `header_right_text`（NULL = 默认「返回 」）；
+  `ui_draw_input_buffer` 用它画页眉右标签。编辑器打开时置 `L"完成 "`，关闭时恢复 NULL，
+  `ui_widget_input_back_cleanup` 之前先清掉，避免污染下一个输入框。
+- `ui_scheme_app.c` 的 EDIT/INPUT_ASCII 模态框：每帧先从 `nano_key_events` 取物理键盘
+  按下沿——可打印 ASCII 插入、Backspace/Delete 退格、Enter（编辑器换行 / 单行提交）、
+  Tab 当空格、Esc 取消、方向键合成 `Key_Event` 交控件原生光标移动；物理键盘的 GUI
+  事件则忽略（否则数字会被当成九宫格键、Enter 会与旁路重复）。触屏软键盘/16 键
+  (`is_soft_key==1`) 完全走原控件，不经过这一层。
+- `MB_ILCACHE_ABI` 8 → 9（`(native Ui)` 注册表新增两个过程，旧缓存统一失效）。
+
+## App 侧
+
+- 「打开」→ filepicker（扩展名过滤传 `""` = 全部文件）；先 `(Fs.size)` 判断，
+  超过 `FILE_MAX=8192` 字节直接拒绝并提示，不读入、不截断；空文件/二进制也可按文本打开。
+- 「编辑」或点按正文 → `(Ui.edit ...)`；提交后标记 dirty，点「保存」写回当前路径；
+  没有路径时「保存」自动转「另存为」。
+- 「另存为」→ `(Ui.input_ascii "另存为（输入路径）" 当前路径/默认 data/note.txt)`，
+  Enter 提交，`(Fs.write)` 自动创建父目录；不强制扩展名。
+- 「新建」在 dirty 时先 `(Ui.confirm ...)` 放弃确认；退出经 `app/lib/exit.scm` 的统一
+  确认框，`(EX.on_exit save_on_exit)` 在当前有路径且 dirty 时静默落盘。
+- 正文按 12px 字模（半角 7 / 全角 12）折行，触屏拖动逐像素滚动（+ 松手不甩），
+  鼠标滚轮走 `(Touch.wheel_enable)` 原生通道；右侧滚动条。底栏五枚按钮
+  （打开/编辑/新建/保存/另存），右上角「退出」由 EX 绘制。
+- 主菜单图标：`tools/gen_app_glyph_icons.py` 已有 `notepad` 字形（纸页 + 横线 +
+  书签），本轮用 `python3 tools/gen_app_glyph_icons.py /home/bd4sur/linglong/icon notepad`
+  生成 `icon/notepad.png`（业务资源目录，不入 Git）。
+
+## 验证（WASM-GUI，真 wasm + 无头浏览器）
+
+- `bash build_wasm_gui.sh` 通过（仅既有 celestial.c 警告）；`check_scm_arity.py` 0 处问题。
+- 新增 `infer/tools/e2e/browser/regress_notepad.js` 并挂进 `run_browser_regress.sh`
+  （`E2E_NOTEPAD`，默认开），**Chromium / Firefox 各 13/13 PASS**：
+  启动诊断、filepicker 打开、物理键盘在 C 编辑器上屏 + Enter 换行 + 「完成」提交、
+  保存回原文件、另存为写新路径且原文件不动、9000 B 文件被拒绝、40 行长文触屏拖动
+  与鼠标滚轮都改变帧缓冲、无 pageerror。
+- 既有 `regress_filemgr.js`（含 markdown 选择器/链接/退出链）复跑 **63/63 PASS**，
+  确认 `Ui.input_with`、确认框与文件选择器未受新增 kind 影响。
+- 屏幕目检：`/tmp/np_*` 系列截图（编辑页页眉「完成 」、保存后状态行、过大提示、
+  滚动后的行号、另存为路径模态框）。
+
+## 已知取舍
+
+- `Ui.input_with` 的浏览器物理键盘行为**保持原样**（字母仍打不进去）：它同时服务
+  文件管理器等的 16 键拼音流程，改它会把物理数字键从「九宫格拼音」变成字面数字。
+  需要物理 ASCII 的新调用方用 `Ui.input_ascii`。
+- `AM_NATIVE_UI_EDIT_MAX=16384` 与 `s_modal_result` 均为静态缓冲（桌面/WASM 无压力；
+  更小的掌机平台由 `insert_char` 的 `UI_STR_BUF_MAX_LENGTH` 容量检查截断，本轮只验收
+  WASM 目标）。
