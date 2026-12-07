@@ -1,50 +1,39 @@
 ;@id=sky
-;@title=大气散射1
-;@version=2026-11-17
+;@title=大气散射
+;@version=2026-12-07
 ;; ============================================================================
-;; 大气散射天空（Atmospheric Sky）—— Nano「灵机应用程序」Scheme App
+;; 玲珑天象仪 —— 三种大气散射模型合一（Atmospheric Sky）—— 灵机应用程序
 ;;
-;; 运行环境：灵机（Animac）解释器 + Nano Gfx 本地库
-;; 参考实现：celestial.c 的 scatter_model_1（Rayleigh + Mie 双散射解析模型：
-;; Kasten_Young 大气质量、分波长瑞利系数、米氏前向散射、臭氧吸收、太阳高度
-;; 衰减尺度），在 Scheme 中逐采样点复现；只渲染天空本身，不绘制日月星地物。
+;; 本 App 把原先独立的 sky.scm / sky2.scm / sky3.scm 合并为一个：
+;;   模型 1「解析」  ← sky.scm   （celestial.c scatter_model_1：Rayleigh+Mie 解析式）
+;;   模型 2「单次」  ← sky2.scm  （scatter_model_2：Nishita 单次散射 4×4 积分）
+;;   模型 3「多次」  ← sky3.scm  （scatter_model_3：一阶 + 二阶多次散射）
 ;;
-;; 视角与投影：
-;;   - 视线固定朝天顶（俯仰 90°、横滚 0°、方位 0°）：天顶位于屏幕中央，
-;;     取「人在地面抬头看天」的视角：**屏幕上方为正北、左侧为正东**
-;;     （与俯视地图左右相反）；等距方位角（鱼眼）投影下天空是屏幕内切圆，
-;;     圆外一律为黑色（Gfx.clear 置黑后仅绘制圆内采样点）。
-;;   - 屏幕采样点 (px,py) → 天空方向：r=√(dx²+dy²)，天顶角 θ=(r/R)·90°，
-;;     视线单位向量 v=(−sinθ·dx/r, −sinθ·dy/r, cosθ)（x 东、y 北、z 上；
-;;     dx 向右、dy 向下）。由 −dx/r、−dy/r 直接充当 sin(az)/cos(az)——免去
-;;     atan2（vendored Math 库无 atan2/asin/acos），每采样点三角函数只需
-;;     sinθ 与 cosθ 两次。
+;; 三种模型共享同一套视角、太阳位置、HUD、时钟、退出/后台与触屏交互：
+;;   · 屏幕左上「模型1/3 解析」按钮：点按循环切换模型（1→2→3→1）；
+;;   · 左右边缘的 −10 / +10 按钮：把时刻前后移动 10 分钟，进入「手动」模式
+;;     （不再跟随实时太阳，右下时钟冻结在所选时刻）；
+;;   · 长按任一时刻按钮 0.7 s：偏移归零，回到实时跟随；
+;;   · 右上角「退出」按钮与硬 A/ESC：沿用 app/lib/exit.scm 的全局确认框。
 ;;
-;; 太阳位置：
-;;   取自共享星历模块（app/lib/ephem.scm，同一份库也被 ephemeris.scm（星历 ·
-;;   农历单页）/ sky2.scm / sky3.scm 复用）：按当前系统时间与项目默认观测点
-;;   南京 119.0°E / 32.0°N / UTC+8 求太阳地平坐标，再换成三分量单位向量送入
-;;   散射模型。渲染完成后显示太阳高度/方位与时刻；太阳移动超过
-;;   RE_RENDER_DEG 后自动按新位置重绘。
+;; 视角与投影（三模型一致）：
+;;   - 视线固定朝天顶：天顶居中，取「人在地面抬头看天」的视角——
+;;     **屏幕上方为正北、左侧为正东**（与俯视地图左右相反）；等距方位角投影，
+;;     天空为屏幕内切圆，圆外恒黑；视线单位向量 v=(−sinθ·dx/r, −sinθ·dy/r, cosθ)
+;;     （x 东、y 北、z 上；dx 向右、dy 向下）。
+;;   - 太阳位置取自共享星历模块（app/lib/ephem.scm）：按当前系统时间（叠加手动
+;;     偏移）与项目默认观测点南京 119.0°E / 32.0°N / UTC+8 求太阳地平坐标；
+;;     渲染完成后显示太阳高度/方位与时刻，太阳移动超过 RE_RENDER_DEG 后自动重绘。
 ;;
-;; 性能设计（宿主每帧只泵一个时间片，约 25 万条 VM 指令）：
-;;   - 2×2 降采样：每采样点计算一次散射并绘制 2×2 像素色块（天空平滑，
-;;     采样点中心取块中心 px=2sx+1）；
-;;   - 事件驱动状态机：System.set_interval 每 16ms 一步，渲染期每步画
-;;     BAND_ROWS 个采样行（约 15 万条指令，单步不跨时间片，避免 interval
-;;     回调重入）；画完一帧显示字幕，此后每 HOLD_CHECK_MS 检查一次太阳是否
-;;     已明显移动（> RE_RENDER_DEG），是则重绘，否则继续停留；
-;;   - 行级/帧级预计算：dy²、|dy|、太阳方向向量、太阳大气质量、臭氧透射、
-;;     高度衰减尺度均只算一次；
-;;   - 每采样点仅 8 次 Math native 调用（sqrt/sin/cos/pow×2/exp×3）：
-;;     三通道透射与密度因子合并为单次 exp —— e_c=exp(-(β_c+β_Mie)·q_v_z/8.5)。
+;; 渲染策略（保持三个原 App 各自的画质）：
+;;   - 模型 1/2 用 2×2 采样块，圆界骑跨块逐像素判定（原 sky/sky2 行为）；
+;;   - 模型 3 用 5×5 采样 + 双线性重建 + 圆界 1px 覆盖率抗锯齿（原 sky3 行为）；
+;;   - 模型 1/2 每步画 BAND_ROWS 行并推屏；模型 3 每步推进 SAMPLES_PER_STEP 个
+;;     采样点、每画完一行推屏一次，并在行边界顺带采一次触屏（长帧渲染途中也能
+;;     在约一行内响应模型/时刻按钮）。
 ;;
-;; 实现要点（同 gol/particlelife 惯例）：
-;;   - 算术一律二元嵌套（本解释器编译器对多元乘法只发射一次 mul）；
-;;   - 语句位置的 if 分支一律净零块（vendored 编译器不回收语句位置的残留
-;;     值），shade/edge_px/render_band/step 函数体最后表达式均不留值；
-;;   - 颜色以浮点直接传给 Gfx（native 端钳位 [0,255] 后截断取整）；
-;;   - 坐标以浮点参与运算、Gfx 端取整。
+;; 实现约束（灵机解释器手册）：算术恒二参数；块内 define 仅作局部临时量；语句
+;; 位置的 if 分支保持净零；颜色以浮点直接交给 Gfx（宿主钳位 [0,255]）。
 ;; ============================================================================
 
 (native Gfx)
@@ -52,6 +41,7 @@
 (native String)
 (native System)
 (native Time)
+(native Touch)
 
 (import Ephem "app/lib/ephem.scm")
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
@@ -64,56 +54,69 @@
 (define SH (Gfx.height))
 (define CX (/ SW 2.0))              ; 屏幕中心（天顶投影点）
 (define CY (/ SH 2.0))
-(define R (if (< CX CY) CX CY))     ; 天空圆半径（内切于屏幕）
-(define R2 (* R R))
-(define K_THETA (/ PI (* 2.0 R)))   ; 每像素天顶角（弧度）：θ = r·K_THETA
-(define K_DEG (/ 90.0 R))           ; 每像素天顶角（度）：大气质量公式用
-(define SS 2)                       ; 降采样步长（采样点绘制 SS×SS 像素块）
-(define COLS_S (Math.floor (/ SW SS)))   ; 采样列数
-(define ROWS_S (Math.floor (/ SH SS)))   ; 采样行数
+(define R_SCR (if (< CX CY) CX CY)) ; 天空圆半径（内切于屏幕）
+(define R_SCR2 (* R_SCR R_SCR))
+(define K_THETA (/ PI (* 2.0 R_SCR)))   ; 每像素天顶角（弧度）：θ = r·K_THETA
+(define K_DEG (/ 90.0 R_SCR))           ; 每像素天顶角（度）：大气质量/视线仰角用
 
-(define BAND_ROWS 6)                ; 每个 step 渲染的采样行数（控制单步工作量）
-(define HOLD_MS 700)                ; 每个太阳位置的停留时间（毫秒）
+;; 模型 1/2：2×2 采样块
+(define SS2 2)
+(define COLS_S2 (Math.floor (/ SW SS2)))
+(define ROWS_S2 (Math.floor (/ SH SS2)))
+(define BAND_ROWS1 6)               ; 模型 1 每步渲染的采样行数
+(define BAND_ROWS2 3)               ; 模型 2 每步渲染的采样行数（单点更贵）
 
-;; ---- 太阳序列与帧级预计算 --------------------------------------------------
-;; 散射常数（与 celestial.c scatter_model_1 一致，Rayleigh 参考波长 550nm）：
-;;   β_R = 0.3×(550/680)⁴ ≈ 0.128392    β_G = 0.3    β_B = 0.3×(550/450)⁴ ≈ 0.669455
-;;   Mie 相函数 g=0.9 → (1+g²-2g·cosθ)^-1.5；密度因子 exp(-v_z/8.5)；
-;;   Kasten_Young 大气质量 AM=1/(cos z+0.50572·(96.07995-z_°)^-1.6364)；
-;;   臭氧吸收 {0.005,0.040,0.025}×0.8；高度衰减 exp(-(alt/20)⁴)+0.01；增益 2。
+;; 模型 3：5×5 采样 + 双线性重建
+(define SS3 5)
+(define HALF_S3 (/ SS3 2.0))        ; 采样块中心到块边界的偏移
+(define COLS_S3 (Math.floor (/ SW SS3)))
+(define ROWS_S3 (Math.floor (/ SH SS3)))
+(define SAMPLES_PER_STEP 4096)      ; 模型 3 每步推进的采样点数（吃满解释器时间片）
 
-;; ---- 太阳位置（取自星历模块的实时值）--------------------------------------
+(define HOLD_MS 700)                ; 渲染完成后的初始停留（毫秒）
+(define HOLD_CHECK_MS 700)          ; 停留期间检查太阳位置的间隔
+
+;; ---- 当前模型 --------------------------------------------------------------
+;; 0 = 解析（scatter_model_1），1 = 单次（scatter_model_2），2 = 多次（scatter_model_3）。
+(define model 0)
+(define MODEL_BTN_X 4)
+(define MODEL_BTN_Y 2)
+(define MODEL_BTN_W 84)
+(define MODEL_BTN_H 16)
+
+;; ---- 太阳位置与时刻偏移 ----------------------------------------------------
 ;; 观测点：项目默认南京 119.0°E / 32.0°N / UTC+8（见 app/lib/ephem.scm）。
-;; s_sx/s_sy/s_sz 为太阳单位向量（x 东、y 北、z 天顶）；sun_alt_deg 为太阳高度角。
-;; 屏幕方位取「抬头看天」视角：上方=北、左侧=东（与俯视地图左右相反）。
-
+;; sun_x/sun_y/sun_z 为太阳单位向量（x 东、y 北、z 天顶）；sun_az/sun_alt_deg 供显示。
 (define sun_az 0.0)                 ; 太阳方位角（北=0°，东=90°），显示用
 (define sun_alt_deg 90.0)           ; 太阳高度角（度）
-(define s_sx 0.0)
-(define s_sy 0.0)
-(define s_sz 1.0)
+(define sun_x 0.0)
+(define sun_y 0.0)
+(define sun_z 1.0)
 
-;; 行级预计算（render_band 每行更新，shade 读取）
-(define row_dy 0.0)                 ; py - CY
-(define row_ady1 0.0)               ; (|dy|+1)²：采样块最远角距离平方的行常量部分
+;; 时刻偏移（手动查看其他时刻）。实时跟随模式下偏移为 0；点按左右按钮 ±10 分钟后
+;; 进入「手动」，画面不再随实时时间自动重绘（冻结在被选中的时刻），长按任一按钮
+;; 回到实时跟随。偏移只作用在「取时」这一处：sun_from_ephem 与 now_string 共用。
+(define t_shift_min 0)              ; 相对实时的分钟偏移（10 的整数倍）
+(define manual 0)                   ; 0=实时跟随，1=手动（画面冻结在该时刻）
+(define cur_days 0.0)               ; 最近一次取时的 UTC 天数（已含偏移）
+(define cur_sod 0.0)                ; 最近一次取时的 UTC 秒数（已含偏移）
 
-;; 帧级预计算（最终与 celestial.c scatter_model_1 一致）：
-;;   sun_am    : 太阳方向大气质量（Kasten-Young；太阳在地平线下时取 40）
-;;   attn_sc   : 太阳高度衰减尺度 exp(-(alt/20)⁴)+0.01（alt<0 时取 1）
-;;   oz_r/g/b  : 臭氧透射（吸收系数 ×0.8 已并入指数）
-;;   night_attr: 太阳低于地平线时的额外衰减 max(0, exp(0.016·alt))
-(define sun_am 1.0)
-(define attn_sc 1.0)
-(define oz_r 1.0)
-(define oz_g 1.0)
-(define oz_b 1.0)
-(define night_attr 1.0)
+;; 取当前时刻并叠加偏移，写入 cur_days/cur_sod（日/秒进位在这做掉）
+(define now_shifted
+  (lambda () {
+    (define ld (Time.utc_days))
+    (define ls (+ (Time.utc_sod) (* 60 t_shift_min)))
+    (while (>= ls 86400) { (set! ls (- ls 86400)) (set! ld (+ ld 1)) })
+    (while (< ls 0) { (set! ls (+ ls 86400)) (set! ld (- ld 1)) })
+    (set! cur_days ld)
+    (set! cur_sod ls)
+  }))
 
+;; 取太阳位置（公共部分；各模型的帧级常量由 model_setup 另行计算）
 (define sun_from_ephem
   (lambda () {
-    (define ud (Time.utc_days))
-    (define us (Time.utc_sod))
-    (Ephem.set_time ud us)
+    (now_shifted)
+    (Ephem.set_time cur_days cur_sod)
     (Ephem.set_gmst)
     (Ephem.sun_equatorial)
     (Ephem.sun_altaz)
@@ -122,12 +125,30 @@
     (define azr (Ephem.to_rad sun_az))
     (define elr (Ephem.to_rad sun_alt_deg))
     (define ca (Math.cos elr))
-    (set! s_sx (* ca (Math.sin azr)))
-    (set! s_sy (* ca (Math.cos azr)))
-    (set! s_sz (Math.sin elr))
+    (set! sun_x (* ca (Math.sin azr)))
+    (set! sun_y (* ca (Math.cos azr)))
+    (set! sun_z (Math.sin elr))
+  }))
+
+;; ---- 模型 1（解析模型，scatter_model_1）------------------------------------
+;; 常数与 celestial.c scatter_model_1 一致，Rayleigh 参考波长 550nm：
+;;   β_R = 0.3×(550/680)⁴ ≈ 0.128392    β_G = 0.3    β_B = 0.3×(550/450)⁴ ≈ 0.669455
+;;   Mie 相函数 g=0.9 → (1+g²-2g·cosθ)^-1.5；密度因子 exp(-v_z/8.5)；
+;;   Kasten_Young 大气质量 AM=1/(cos z+0.50572·(96.07995-z_°)^-1.6364)；
+;;   臭氧吸收 {0.005,0.040,0.025}×0.8；高度衰减 exp(-(alt/20)⁴)+0.01；增益 2。
+
+(define sun_am 1.0)                 ; 太阳方向大气质量
+(define attn_sc 1.0)                ; 太阳高度衰减尺度
+(define oz_r 1.0)                   ; 臭氧透射（模型 1/2 共用这三个槽，按当前模型重算）
+(define oz_g 1.0)
+(define oz_b 1.0)
+(define night_attr 1.0)             ; 太阳低于地平线时的额外衰减
+
+(define model1_setup
+  (lambda () {
     (if (>= sun_alt_deg 0.0)
         { ;; Kasten-Young：z_° = 90-alt → 96.07995 - z_° = 6.07995 + alt
-          (set! sun_am (/ 1.0 (+ s_sz (* 0.50572 (Math.pow (+ 6.07995 sun_alt_deg) -1.6364)))))
+          (set! sun_am (/ 1.0 (+ sun_z (* 0.50572 (Math.pow (+ 6.07995 sun_alt_deg) -1.6364)))))
           (set! attn_sc (+ (Math.exp (- 0.0 (Math.pow (/ sun_alt_deg 20.0) 4.0))) 0.01))
           (set! night_attr 1.0) }
         { (set! sun_am 40.0)
@@ -140,27 +161,425 @@
     (set! oz_b (Math.exp (* -0.020 sun_am)))
   }))
 
-;; ---- 圆界边缘带的逐像素落点 ------------------------------------------------
-;; 采样块骑跨天空圆界时，4 个像素各自按精确半径判定（保证圆外像素恒为黑）。
+;; ---- 模型 2（Nishita 单次散射，scatter_model_2）----------------------------
+;; 瑞利系数 β_c = 0.04·(550/λ_c)⁴，λ = {680,550,450}nm：
+;;   β_R ≈ 0.0171189   β_G = 0.04   β_B ≈ 0.0892608
+;; 米氏系数 β_Mie = 0.05，相函数 g = 0.76：3(1-g²)/(8π(2+g²)) ≈ 0.0195609
+;; 臭氧吸收 {0.005,0.040,0.025} × 0.16；大气标高 H = 8；分层数 S = 4；
+;; 全局增益 2.0（×255 → 510）。
+;; 积分核常量表 PC_i / PS_i（i = 0..3；i=0 的 PC 为 0，故只存 1..3）：
+;;   PC = {0, 0.0486750489, 0.1244913814, 0.2130601100}
+;;   PS = {0.7144244989, 0.4506483840, 0.2538775826, 0.1077863443}
+(define BETA_R 0.0171189)
+(define BETA_G 0.04)
+(define BETA_B 0.0892608)
+(define TAU_R 0.0721189)            ; β_R + 1.1·β_Mie
+(define TAU_G 0.095)                ; β_G + 1.1·β_Mie
+(define TAU_B 0.1442608)            ; β_B + 1.1·β_Mie
 
+(define PC1 0.0486750489)
+(define PC2 0.1244913814)
+(define PC3 0.2130601100)
+(define PS1 0.4506483840)
+(define PS2 0.2538775826)
+(define PS3 0.1077863443)
+
+;; 帧级预计算（与 celestial.c scatter_model_2 一致）：
+;;   R = (3000-300)·e^{-0.1·alt} + 300（alt≥0）；(3000-60)·e^{0.2·alt} + 60（alt<0）
+;;   L_sun = √(R² - (R-H)²cos²alt) - (R-H)sin(alt)；臭氧透射 exp(-吸收×L_sun×0.16)
+(define r_atm 300.0)
+(define r_atm2 90000.0)
+(define r_rm 292.0)
+(define r_rm2 85264.0)
+(define l_sun 0.0)
+
+(define model2_setup
+  (lambda () {
+    (if (>= sun_alt_deg 0.0)
+        { (set! r_atm (+ (* 2700.0 (Math.exp (* -0.1 sun_alt_deg))) 300.0)) }
+        { (set! r_atm (+ (* 2940.0 (Math.exp (* 0.2 sun_alt_deg))) 60.0)) })
+    (set! r_atm2 (* r_atm r_atm))
+    (set! r_rm (- r_atm 8.0))
+    (set! r_rm2 (* r_rm r_rm))
+    ;; cos²(alt) = sun_x² + sun_y²（一般方位）
+    (set! l_sun (- (Math.sqrt (- r_atm2 (* r_rm2 (+ (* sun_x sun_x) (* sun_y sun_y)))))
+                   (* r_rm sun_z)))
+    (set! oz_r (Math.exp (* -0.0008 l_sun)))
+    (set! oz_g (Math.exp (* -0.0064 l_sun)))
+    (set! oz_b (Math.exp (* -0.004 l_sun)))
+  }))
+
+;; ---- 模型 3（Nishita 一阶 + 二阶多次散射，scatter_model_3）------------------
+;; 全部物理常数与积分分辨率均与原实现一致：
+;;   Re=6360km  Ra=6420km  Hr=7994m  Hm=1200m
+;;   βR={5.8,13.5,33.1}e_6   β_Mie=16e-6   β_Mie消光=1.6e-6   g=0.76   SUN=20
+;;   一阶步进 NV=36/NL=1；二阶视线采样 V2=2；二阶步进 NV2=2/NL2=2；9 个环境方向
+;;   臭氧 {0.020,0.040,0.000}×90；夜天光 {0.05,0.06,0.12}；HDR ε=0.2
+(define Re 6360000.0)               ; 地球半径 (m)
+(define Ra 6420000.0)               ; 大气层外边界半径 (m)
+(define Hr 7994.0)                  ; Rayleigh 标高 (m)
+(define Hm 1200.0)                  ; Mie 标高 (m)
+(define bR0 0.0000058)              ; Rayleigh 散射系数（R）
+(define bR1 0.0000135)              ; Rayleigh 散射系数（G）
+(define bR2 0.0000331)              ; Rayleigh 散射系数（B）
+(define bM 0.000016)                ; Mie 散射系数
+(define bMe 0.0000016)              ; Mie 消光系数（= 0.1·bM）
+(define Re1 6360001.0)              ; 观测点半径（海平面 + 1m）
+(define SUNF 20.0)                  ; 太阳强度归一化系数
+(define V2 2)                       ; 二阶多次散射的视线采样数（B2 优化，原为 3）
+
+;; 相位函数参考实现（热路径已手工内联，见 scatter_v）：
+;; phaseR(μ) = 3/(16π)·(1+μ²)
+;; phaseM(μ) = 3/(8π)·(1-g²)(1+μ²) / ((2+g²)·(1+g²-2gμ)^1.5)，g=0.76
+(define phase_r (lambda (mu) (* 0.05968310365946075 (+ 1.0 (* mu mu)))))
+(define phase_m
+  (lambda (mu) {
+    (define base (- 1.5776 (* 1.52 mu)))
+    (if (< base 0.0000000001) { (set! base 0.0000000001) })
+    (* 0.1193662073189215
+       (/ (* 0.4224 (+ 1.0 (* mu mu))) (* 2.5776 (Math.pow base 1.5))))
+  }))
+
+;; HDR 色调映射：((√(1+ε))/2)·(√((1+x)²+ε) - √((1-x)²+ε))，ε=0.2
+(define hdr_map
+  (lambda (x) {
+    (define v (* 0.5477225575051661
+                 (- (Math.sqrt (+ (* (+ 1.0 x) (+ 1.0 x)) 0.2))
+                    (Math.sqrt (+ (* (- 1.0 x) (- 1.0 x)) 0.2)))))
+    (if (> v 1.0) { (set! v 1.0) })
+    (if (< v 0.0) { (set! v 0.0) })
+    v
+  }))
+
+;; ---- 射线-球面求交参考实现 ------------------------------------------------
+;; 热路径均已内联；本函数与 rt0/rt1 仅作为参考/文档保留。
+(define rt0 0.0)
+(define rt1 0.0)
+(define rsi
+  (lambda (ox oy oz dx dy dz rad) {
+    (define p (+ (* ox dx) (+ (* oy dy) (* oz dz))))
+    (define c (- (+ (* ox ox) (+ (* oy oy) (* oz oz))) (* rad rad)))
+    (define disc (- (* p p) c))
+    (if (< disc 0.0)
+        { (set! rt0 0.0) (set! rt1 0.0) 0 }
+        { (define sq (Math.sqrt disc))
+          (set! rt0 (- (- 0.0 p) sq))
+          (set! rt1 (- sq p))
+          1 })
+  }))
+
+;; ---- 路径积分（Nishita 公式 4/5）：沿 o+t·d 求 Rayleigh/Mie 加权光学深度 --
+;; nV 个主采样点，每点向太阳方向再取 nL 个采样点做地球遮蔽检测与透射率累积。
+;; 结果写入 m_r0..m_r2（Rayleigh 三通道）与 m_m0..m_m2（Mie 三通道）。
+(define m_r0 0.0)
+(define m_r1 0.0)
+(define m_r2 0.0)
+(define m_m0 0.0)
+(define m_m1 0.0)
+(define m_m2 0.0)
+
+(define march
+  (lambda (ox oy oz dx dy dz t0 t1 nV nL) {
+    (define seg (/ (- t1 t0) nV))
+    (define i 0)
+    (define j 0)
+    (define t 0.0)
+    (define wx 0.0) (define wy 0.0) (define wz 0.0) (define h 0.0)
+    (define dR 0.0) (define dM 0.0) (define odR 0.0) (define odM 0.0)
+    (define lSeg 0.0) (define lR 0.0) (define lM 0.0) (define blocked 0)
+    (define lt 0.0) (define lx 0.0) (define ly 0.0) (define lz 0.0) (define lh 0.0)
+    (define r2 0.0) (define sp 0.0) (define sdisc 0.0) (define st1 0.0)
+    (define oR 0.0) (define oM 0.0)
+    (define sr0 0.0) (define sr1 0.0) (define sr2 0.0)
+    (define sm0 0.0) (define sm1 0.0) (define sm2 0.0)
+    (set! odR 0.0) (set! odM 0.0)
+    (set! sr0 0.0) (set! sr1 0.0) (set! sr2 0.0)
+    (set! sm0 0.0) (set! sm1 0.0) (set! sm2 0.0)
+    (while (< i nV) {
+      (set! t (+ t0 (* (+ i 0.5) seg)))
+      (set! wx (+ ox (* dx t)))
+      (set! wy (+ oy (* dy t)))
+      (set! wz (+ oz (* dz t)))
+      (set! r2 (+ (* wx wx) (+ (* wy wy) (* wz wz))))
+      (set! h (- (Math.sqrt r2) Re))
+      (set! dR (* (Math.exp (- 0.0 (/ h Hr))) seg))
+      (set! dM (* (Math.exp (- 0.0 (/ h Hm))) seg))
+      (set! odR (+ odR dR))
+      (set! odM (+ odM dM))
+      (set! sp (+ (* wx sun_x) (+ (* wy sun_y) (* wz sun_z))))
+      (set! sdisc (- (* sp sp) (- r2 (* Ra Ra))))
+      (if (>= sdisc 0.0)
+          { (set! st1 (- (Math.sqrt sdisc) sp))
+            (if (> st1 0.0)
+                {
+                  (set! lSeg (/ st1 nL))
+                  (set! lR 0.0) (set! lM 0.0) (set! blocked 0) (set! j 0)
+                  (while (< j nL) {
+                    (set! lt (* (+ j 0.5) lSeg))
+                    (set! lx (+ wx (* sun_x lt)))
+                    (set! ly (+ wy (* sun_y lt)))
+                    (set! lz (+ wz (* sun_z lt)))
+                    (set! lh (- (Math.sqrt (+ (* lx lx) (+ (* ly ly) (* lz lz)))) Re))
+                    (if (< lh 0.0)
+                        { (set! blocked 1) (set! j nL) }
+                        { (set! lR (+ lR (* (Math.exp (- 0.0 (/ lh Hr))) lSeg)))
+                          (set! lM (+ lM (* (Math.exp (- 0.0 (/ lh Hm))) lSeg)))
+                          (set! j (+ j 1)) })
+                  })
+                  (if (== blocked 0)
+                      {
+                        (set! oR (+ odR lR))
+                        (set! oM (+ odM lM))
+                        (define e0 (Math.exp (- 0.0 (+ (* bR0 oR) (* bMe oM)))))
+                        (define e1 (Math.exp (- 0.0 (+ (* bR1 oR) (* bMe oM)))))
+                        (define e2 (Math.exp (- 0.0 (+ (* bR2 oR) (* bMe oM)))))
+                        (set! sr0 (+ sr0 (* e0 dR)))
+                        (set! sr1 (+ sr1 (* e1 dR)))
+                        (set! sr2 (+ sr2 (* e2 dR)))
+                        (set! sm0 (+ sm0 (* e0 dM)))
+                        (set! sm1 (+ sm1 (* e1 dM)))
+                        (set! sm2 (+ sm2 (* e2 dM)))
+                      })
+                })
+          })
+      (set! i (+ i 1))
+    })
+    (set! m_r0 sr0) (set! m_r1 sr1) (set! m_r2 sr2)
+    (set! m_m0 sm0) (set! m_m1 sm1) (set! m_m2 sm2)
+  }))
+
+;; ---- 上半球 9 个固定采样方向（归一化；天顶、偏东/西/北/南上、四个斜向）----
+(define amb_x '(0.0 0.8944272 -0.8944272 0.0 0.0 0.6666667 -0.6666667 0.6666667 -0.6666667))
+(define amb_y '(0.0 0.0 0.0 0.8944272 -0.8944272 0.6666667 0.6666667 -0.6666667 -0.6666667))
+(define amb_z '(1.0 0.4472136 0.4472136 0.4472136 0.4472136 0.3333333 0.3333333 0.3333333 0.3333333))
+
+;; 每帧常量：太阳位置一变就要重算，但与视线/采样点无关的东西全部预先算好。
+;;   dom_g                    二阶多次散射的全球照射度（只依赖太阳高度）
+;;   akr0/akr1/akr2/akm[k]   第 k 个环境方向的 "SUNF·β·相位·dom_g" 系数
+(define dom_g 0.0)
+(define akr0 '())
+(define akr1 '())
+(define akr2 '())
+(define akm '())
+
+(define frame_setup
+  (lambda () {
+    (define sal (* (/ sun_alt_deg 10.0) (/ sun_alt_deg 10.0)))
+    (set! dom_g (* (* 2.0 (/ PI 9.0)) (+ (* 14.0 (Math.exp (- 0.0 sal))) 2.0)))
+    ;; 新建列表：模块级 '() 字面量是静态槽，反复 push 会跨帧累积
+    (define l0 (cdr (cons 0.0 '())))
+    (define l1 (cdr (cons 0.0 '())))
+    (define l2 (cdr (cons 0.0 '())))
+    (define lm (cdr (cons 0.0 '())))
+    (define k 0)
+    (while (< k 9) {
+      (define adx (get_item amb_x k))
+      (define ady (get_item amb_y k))
+      (define adz (get_item amb_z k))
+      (define mu (+ (* adx sun_x) (+ (* ady sun_y) (* adz sun_z))))
+      (define m1 (+ 1.0 (* mu mu)))
+      (define p_r (* 0.05968310365946075 m1))
+      (define base (- 1.5776 (* 1.52 mu)))
+      (if (< base 0.0000000001) { (set! base 0.0000000001) })
+      (define p_m (* 0.1193662073189215
+                    (/ (* 0.4224 m1) (* 2.5776 (* base (Math.sqrt base))))))
+      (push l0 (* (* SUNF bR0) (* p_r dom_g)))
+      (push l1 (* (* SUNF bR1) (* p_r dom_g)))
+      (push l2 (* (* SUNF bR2) (* p_r dom_g)))
+      (push lm (* (* SUNF bM) (* p_m dom_g)))
+      (set! k (+ k 1))
+    })
+    (set! akr0 l0)
+    (set! akr1 l1)
+    (set! akr2 l2)
+    (set! akm lm)
+  }))
+
+;; ---- 单视线方向的散射颜色（模型 3，对应 scatter_model_3 主体）-------------
+;; 输入视线单位向量 (vx,vy,vz) 与视线仰角 elev_deg；结果写入 out_r/out_g/out_b。
+(define out_r 0.0)
+(define out_g 0.0)
+(define out_b 0.0)
+
+(define scatter_v
+  (lambda (vx vy vz elev_deg) {
+    (define tmin 0.0)
+    (define tmax 0.0)
+    (define c0 0.0) (define c1 0.0) (define c2 0.0)
+    (define seg_v 0.0)
+    (define od_r 0.0) (define od_m 0.0)
+    (define dR2 0.0) (define dM2 0.0)
+    (define i 0) (define k 0)
+    (define t 0.0) (define wx 0.0) (define wy 0.0) (define wz 0.0) (define h 0.0)
+    (define tv0 0.0) (define tv1 0.0) (define tv2 0.0)
+    (define adx 0.0) (define ady 0.0) (define adz 0.0)
+    (define mu_s 0.0)
+    (define r2 0.0) (define ap 0.0) (define sdisc 0.0) (define st1 0.0)
+    (define p_rs 0.0) (define p_ms 0.0)
+    (define sg0 0.0) (define sg1 0.0) (define sg2 0.0)
+    (define mu1 0.0)
+    ;; B1 内联临时量：phase_m 的 (1+g²−2gμ) 底数、HDR 映射中间值
+    (define pmb 0.0) (define hq 0.0)
+    ;; 观测点在大气内部：入射根 t0<0，故积分起点 tMin=0；终点为大气出射根
+    ;; 内联 rsi（o=(0,0,Re1)）：p=Re1·vz、c=Re1²-R² ⇒ t=p∓√(p²+c的相反数)
+    (define cz (* Re1 vz))
+    (define cz2 (* cz cz))
+    (set! tmin 0.0)
+    (set! tmax (- (Math.sqrt (+ cz2 (- (* Ra Ra) (* Re1 Re1)))) cz))
+    ;; 地球遮挡（朝天顶的视线不会命中，保留与原实现一致的判据）
+    (define dE (+ cz2 (- (* Re Re) (* Re1 Re1))))
+    (if (>= dE 0.0)
+        { (define rt0v (- (- 0.0 cz) (Math.sqrt dE)))
+          (if (> rt0v 1.0) { (if (< rt0v tmax) { (set! tmax rt0v) }) }) })
+    (if (<= tmax tmin)
+        { (set! out_r 0.0) (set! out_g 0.0) (set! out_b 0.0) }
+        {
+          ;; ---- 一阶单次散射 ----
+          (set! mu1 (+ (* vx sun_x) (+ (* vy sun_y) (* vz sun_z))))
+          ;; B1：phase_r / phase_m 内联（表达式与函数体逐字一致）
+          (define m1_1 (+ 1.0 (* mu1 mu1)))
+          (define p_r1 (* 0.05968310365946075 m1_1))
+          (set! pmb (- 1.5776 (* 1.52 mu1)))
+          (if (< pmb 0.0000000001) { (set! pmb 0.0000000001) })
+          (define p_m1 (* 0.1193662073189215
+                         (/ (* 0.4224 m1_1)
+                            (* 2.5776 (* pmb (Math.sqrt pmb))))))
+          (march 0.0 0.0 Re1 vx vy vz tmin tmax 36 1)
+          (set! c0 (* SUNF (+ (* (* m_r0 bR0) p_r1) (* (* m_m0 bM) p_m1))))
+          (set! c1 (* SUNF (+ (* (* m_r1 bR1) p_r1) (* (* m_m1 bM) p_m1))))
+          (set! c2 (* SUNF (+ (* (* m_r2 bR2) p_r1) (* (* m_m2 bM) p_m1))))
+          ;; ---- 二阶多次散射：视线路径 V2 个采样点 × 上半球 9 个方向 ----
+          (set! seg_v (/ (- tmax tmin) V2))
+          (set! od_r 0.0) (set! od_m 0.0) (set! i 0)
+          (while (< i V2) {
+            (set! t (+ tmin (* (+ i 0.5) seg_v)))
+            (set! wx (* vx t))
+            (set! wy (* vy t))
+            (set! wz (+ Re1 (* vz t)))
+            (set! r2 (+ (* wx wx) (+ (* wy wy) (* wz wz))))
+            (set! h (- (Math.sqrt r2) Re))
+            (if (>= h 0.0)
+                {
+                  (set! dR2 (* (Math.exp (- 0.0 (/ h Hr))) seg_v))
+                  (set! dM2 (* (Math.exp (- 0.0 (/ h Hm))) seg_v))
+                  (set! od_r (+ od_r dR2))
+                  (set! od_m (+ od_m dM2))
+                  (set! tv0 (Math.exp (- 0.0 (+ (* bR0 od_r) (* bMe od_m)))))
+                  (set! tv1 (Math.exp (- 0.0 (+ (* bR1 od_r) (* bMe od_m)))))
+                  (set! tv2 (Math.exp (- 0.0 (+ (* bR2 od_r) (* bMe od_m)))))
+                  (set! k 0)
+                  (while (< k 9) {
+                    (set! adx (get_item amb_x k))
+                    (set! ady (get_item amb_y k))
+                    (set! adz (get_item amb_z k))
+                    (set! ap (+ (* wx adx) (+ (* wy ady) (* wz adz))))
+                    (set! sdisc (- (* ap ap) (- r2 (* Ra Ra))))
+                    (if (>= sdisc 0.0)
+                        { (set! st1 (- (Math.sqrt sdisc) ap))
+                          (if (> st1 0.0)
+                              {
+                                (march wx wy wz adx ady adz 0.0 st1 2 2)
+                                ;; 方向相位项与其 SUNF·β 系数已由 frame_setup 预算好
+                                (define la0 (+ (* m_r0 (get_item akr0 k)) (* m_m0 (get_item akm k))))
+                                (define la1 (+ (* m_r1 (get_item akr1 k)) (* m_m1 (get_item akm k))))
+                                (define la2 (+ (* m_r2 (get_item akr2 k)) (* m_m2 (get_item akm k))))
+                                ;; 相位函数方向约定：入射光子 −ω、出射光子 −d ⇒ μ=dot(ω,d)
+                                (set! mu_s (+ (* adx vx) (+ (* ady vy) (* adz vz))))
+                                (define ms1 (+ 1.0 (* mu_s mu_s)))
+                                (set! p_rs (* 0.05968310365946075 ms1))
+                                (set! pmb (- 1.5776 (* 1.52 mu_s)))
+                                (if (< pmb 0.0000000001) { (set! pmb 0.0000000001) })
+                                (set! p_ms (* 0.1193662073189215
+                                             (/ (* 0.4224 ms1)
+                                                (* 2.5776 (* pmb (Math.sqrt pmb))))))
+                                (define sgm (* (* bM p_ms) dM2))
+                                (set! sg0 (+ (* (* bR0 p_rs) dR2) sgm))
+                                (set! sg1 (+ (* (* bR1 p_rs) dR2) sgm))
+                                (set! sg2 (+ (* (* bR2 p_rs) dR2) sgm))
+                                (set! c0 (+ c0 (* (* la0 sg0) tv0)))
+                                (set! c1 (+ c1 (* (* la1 sg1) tv1)))
+                                (set! c2 (+ c2 (* (* la2 sg2) tv2)))
+                              })
+                        })
+                    (set! k (+ k 1))
+                  })
+                })
+            (set! i (+ i 1))
+          })
+          ;; ---- 臭氧吸收 ----
+          (define oz (* 90.0 (/ (- tmax tmin) Ra)))
+          (set! c0 (* c0 (Math.exp (- 0.0 (* 0.020 oz)))))
+          (set! c1 (* c1 (Math.exp (- 0.0 (* 0.040 oz)))))
+          ;; ---- 夜天光 ----
+          (define nl (- 1.0 (/ elev_deg 120.0)))
+          (set! c0 (+ c0 (* 0.05 nl)))
+          (set! c1 (+ c1 (* 0.06 nl)))
+          (set! c2 (+ c2 (* 0.12 nl)))
+          ;; ---- HDR 映射 + 钳位（min(1, ·) × 255）----
+          ;; B1：hdr_map 内联
+          (set! hq (* 0.5477225575051661
+                      (- (Math.sqrt (+ (* (+ 1.0 c0) (+ 1.0 c0)) 0.2))
+                         (Math.sqrt (+ (* (- 1.0 c0) (- 1.0 c0)) 0.2)))))
+          (if (> hq 1.0) { (set! hq 1.0) })
+          (if (< hq 0.0) { (set! hq 0.0) })
+          (set! out_r (* 255.0 hq))
+          (set! hq (* 0.5477225575051661
+                      (- (Math.sqrt (+ (* (+ 1.0 c1) (+ 1.0 c1)) 0.2))
+                         (Math.sqrt (+ (* (- 1.0 c1) (- 1.0 c1)) 0.2)))))
+          (if (> hq 1.0) { (set! hq 1.0) })
+          (if (< hq 0.0) { (set! hq 0.0) })
+          (set! out_g (* 255.0 hq))
+          (set! hq (* 0.5477225575051661
+                      (- (Math.sqrt (+ (* (+ 1.0 c2) (+ 1.0 c2)) 0.2))
+                         (Math.sqrt (+ (* (- 1.0 c2) (- 1.0 c2)) 0.2)))))
+          (if (> hq 1.0) { (set! hq 1.0) })
+          (if (< hq 0.0) { (set! hq 0.0) })
+          (set! out_b (* 255.0 hq))
+        })
+  }))
+
+;; ---- 模型 3 单采样点：视线方向 → 散射颜色（写入 out_r/out_g/out_b）-------
+(define shade3
+  (lambda (dx dy) {
+    (define r (Math.sqrt (+ (* dx dx) (* dy dy))))
+    (define sin_t 0.0)
+    (define vz 1.0)
+    (define vx 0.0)
+    (define vy 0.0)
+    (define elev 90.0)
+    (if (> r 0.001)
+        { (set! sin_t (Math.sin (* r K_THETA)))
+          (set! vz (Math.cos (* r K_THETA)))
+          (define inv_r (/ 1.0 r))
+          ;; 屏幕上方=北（dy 向下，故取负得 +y）、屏幕左侧=东（dx 向右，故取负得 +x）
+          (set! vx (* (- 0.0 sin_t) (* dx inv_r)))
+          (set! vy (* (- 0.0 sin_t) (* dy inv_r)))
+          (set! elev (- 90.0 (* r K_DEG))) })
+    (scatter_v vx vy vz elev)
+  }))
+
+;; ---- 模型 1/2 的行级预计算 -------------------------------------------------
+(define row_dy 0.0)                 ; py - CY
+(define row_ady1 0.0)               ; (|dy|+1)²：采样块最远角距离平方的行常量部分
+
+;; ---- 圆界边缘带的逐像素落点（模型 1/2）------------------------------------
+;; 采样块骑跨天空圆界时，4 个像素各自按精确半径判定（保证圆外像素恒为黑）。
 (define edge_px
   (lambda (px py dx fr fg fb) {
     (define ddx (- dx 0.5))
     (define ddy (- row_dy 0.5))
-    (if (<= (+ (* ddx ddx) (* ddy ddy)) R2) { (Gfx.set_pixel px py fr fg fb) })
+    (if (<= (+ (* ddx ddx) (* ddy ddy)) R_SCR2) { (Gfx.set_pixel px py fr fg fb) })
     (set! ddx (+ dx 0.5))
-    (if (<= (+ (* ddx ddx) (* ddy ddy)) R2) { (Gfx.set_pixel (+ px 1) py fr fg fb) })
+    (if (<= (+ (* ddx ddx) (* ddy ddy)) R_SCR2) { (Gfx.set_pixel (+ px 1) py fr fg fb) })
     (set! ddx (- dx 0.5))
     (set! ddy (+ row_dy 0.5))
-    (if (<= (+ (* ddx ddx) (* ddy ddy)) R2) { (Gfx.set_pixel px (+ py 1) fr fg fb) })
+    (if (<= (+ (* ddx ddx) (* ddy ddy)) R_SCR2) { (Gfx.set_pixel px (+ py 1) fr fg fb) })
     (set! ddx (+ dx 0.5))
-    (if (<= (+ (* ddx ddx) (* ddy ddy)) R2) { (Gfx.set_pixel (+ px 1) (+ py 1) fr fg fb) })
+    (if (<= (+ (* ddx ddx) (* ddy ddy)) R_SCR2) { (Gfx.set_pixel (+ px 1) (+ py 1) fr fg fb) })
   }))
 
-;; ---- 单采样点：视线方向散射 → 颜色 → 绘制 SS×SS 块 -------------------------
-;; 参数：px/py 采样块左上角像素坐标、dx = px_CX、r2 = dx²+dy²（调用方保证圆内）。
-
-(define shade
+;; ---- 模型 1 单采样点：视线方向散射 → 颜色 → 绘制 2×2 块 -------------------
+(define shade1
   (lambda (px py dx r2) {
     (define r (Math.sqrt r2))
     (define sin_t 0.0)                ; sinθ
@@ -178,7 +597,7 @@
     ;; 视线大气质量：alt_view = 90° - r·K_DEG → 指数底 96.07995 - r·K_DEG
     (define vam (/ 1.0 (+ vz (* 0.50572 (Math.pow (- 96.07995 (* r K_DEG)) -1.6364)))))
     ;; 视线与太阳方向夹角余弦 + 相函数
-    (define cos_t (+ (* vx s_sx) (+ (* vy s_sy) (* vz s_sz))))
+    (define cos_t (+ (* vx sun_x) (+ (* vy sun_y) (* vz sun_z))))
     (define mie_b (* 0.001 vam))      ; Mie 系数随地平线气溶胶增长，上限 0.1
     (if (> mie_b 0.1) { (set! mie_b 0.1) })
     (define mie_p (Math.pow (- 1.81 (* 1.8 cos_t)) -1.5))
@@ -194,40 +613,174 @@
     (define fr (* g (* (+ (* 0.128392 ray_p) (* mie_b mie_p)) (* e_r oz_r))))
     (define fg (* g (* (+ (* 0.3 ray_p) (* mie_b mie_p)) (* e_g oz_g))))
     (define fb (* g (* (+ (* 0.669455 ray_p) (* mie_b mie_p)) (* e_b oz_b))))
-    ;; 绘制：整块最远角仍在圆内 → SS×SS 块；骑跨圆界 → 逐像素判定
+    ;; 绘制：整块最远角仍在圆内 → SS2×SS2 块；骑跨圆界 → 逐像素判定
     (define adx (if (< dx 0.0) (- 0.0 dx) dx))
-    (if (<= (+ (* (+ adx 1.0) (+ adx 1.0)) row_ady1) R2)
-        { (Gfx.fill_rect px py SS SS fr fg fb) }
+    (if (<= (+ (* (+ adx 1.0) (+ adx 1.0)) row_ady1) R_SCR2)
+        { (Gfx.fill_rect px py SS2 SS2 fr fg fb) }
         { (edge_px px py dx fr fg fb) })
   }))
 
-;; ---- 渲染状态与分带推进 ----------------------------------------------------
+;; ---- 模型 2 单采样点：Nishita 单次散射 → 颜色 → 绘制 2×2 块 ---------------
+(define shade2
+  (lambda (px py dx r2) {
+    (define r (Math.sqrt r2))
+    (define sin_t 0.0)                ; sinθ（= cos(视线仰角)）
+    (define vz 1.0)                   ; 视线 z 分量（r≈0 即天顶）
+    (define vx 0.0)
+    (define vy 0.0)
+    (if (> r 0.001)
+        { (set! sin_t (Math.sin (* r K_THETA)))
+          (set! vz (Math.cos (* r K_THETA)))
+          (define inv_r (/ 1.0 r))
+          ;; 屏幕上方=北（dy 向下，取负得 +y）、屏幕左侧=东（dx 向右，取负得 +x）
+          (set! vx (* (- 0.0 sin_t) (* dx inv_r)))
+          (set! vy (* (- 0.0 sin_t) (* row_dy inv_r)))
+        })
+    ;; 视线路径长：L_ray = √(R² - (R_H)²sin²θ) - (R_H)cosθ
+    (define l_ray (- (Math.sqrt (- r_atm2 (* r_rm2 (* sin_t sin_t)))) (* r_rm vz)))
+    ;; 视线与太阳夹角余弦、相函数
+    (define cos_t (+ (* vx sun_x) (+ (* vy sun_y) (* vz sun_z))))
+    (define one_c2 (+ 1.0 (* cos_t cos_t)))
+    (define ray_p (* 0.75 one_c2))
+    (define mie_p (* 0.0195609 (* one_c2 (Math.pow (- 1.5776 (* 1.52 cos_t)) -1.5))))
+    ;; 三层积分的合并光学深度（i=1..3；i=0 项 depth_R≡0 不计）
+    (define a1 (+ (* l_ray PC1) (* l_sun PS1)))
+    (define a2 (+ (* l_ray PC2) (* l_sun PS2)))
+    (define a3 (+ (* l_ray PC3) (* l_sun PS3)))
+    ;; 三通道累加：acc_c = Σ_i e^{-(β_c+1.1β_Mie)·A_i}·PC_i，sum_c = L_ray·acc_c
+    (define acc_r (+ (* (Math.exp (- 0.0 (* TAU_R a1))) PC1)
+                     (+ (* (Math.exp (- 0.0 (* TAU_R a2))) PC2)
+                        (* (Math.exp (- 0.0 (* TAU_R a3))) PC3))))
+    (define acc_g (+ (* (Math.exp (- 0.0 (* TAU_G a1))) PC1)
+                     (+ (* (Math.exp (- 0.0 (* TAU_G a2))) PC2)
+                        (* (Math.exp (- 0.0 (* TAU_G a3))) PC3))))
+    (define acc_b (+ (* (Math.exp (- 0.0 (* TAU_B a1))) PC1)
+                     (+ (* (Math.exp (- 0.0 (* TAU_B a2))) PC2)
+                        (* (Math.exp (- 0.0 (* TAU_B a3))) PC3))))
+    ;; out_c = min(1, 2·L_ray·acc_c·(β_c·P_Ray + β_Mie·P_Mie)·oz_c) × 255
+    (define fr (* 510.0 (* l_ray (* (* acc_r (+ (* BETA_R ray_p) (* 0.05 mie_p))) oz_r))))
+    (define fg (* 510.0 (* l_ray (* (* acc_g (+ (* BETA_G ray_p) (* 0.05 mie_p))) oz_g))))
+    (define fb (* 510.0 (* l_ray (* (* acc_b (+ (* BETA_B ray_p) (* 0.05 mie_p))) oz_b))))
+    ;; 绘制：整块最远角仍在圆内 → SS2×SS2 块；骑跨圆界 → 逐像素判定
+    (define adx (if (< dx 0.0) (- 0.0 dx) dx))
+    (if (<= (+ (* (+ adx 1.0) (+ adx 1.0)) row_ady1) R_SCR2)
+        { (Gfx.fill_rect px py SS2 SS2 fr fg fb) }
+        { (edge_px px py dx fr fg fb) })
+  }))
 
-(define render_y 0)                 ; 下一个待渲染的采样行
+;; ---- 模型 3 采样网格 + 双线性重建 -----------------------------------------
+;; 采样阶段只把每个采样点的三通道颜色推进三张列表（行主序，索引 = 采样行*COLS_S3+采样列）；
+;; 绘制阶段对每个像素取相邻 4 个采样点做双线性插值后逐像素写点（圆外像素不画，保持
+;; Gfx.clear 的黑）。天空辐照度是平滑的低频场，双线性重建在视觉上等同于提高采样密度，
+;; 而模型求值次数（几乎全部成本）不变。
+;; 采样点坐标约定：采样行 sy / 采样列 sx 对应像素 (sx*SS3, sy*SS3)。
+(define GRID_N (* ROWS_S3 COLS_S3))
+(define pad_grid
+  (lambda (acc n) {
+    (define i 0)
+    (while (< i n) { (push acc 0.0) (set! i (+ i 1)) })
+    acc
+  }))
+;; 每个 '() 字面量只 push 一次（模块级字面量是静态槽，反复 push 会累积）
+(define grid_r (pad_grid '() GRID_N))
+(define grid_g (pad_grid '() GRID_N))
+(define grid_b (pad_grid '() GRID_N))
+(define INV_SS3 (/ 1.0 SS3))
+(define INV_2R (/ 1.0 (* 2.0 R_SCR)))
+(define GRID_ROW_LAST (- ROWS_S3 1))
+(define GRID_COL_LAST (- COLS_S3 1))
+
+;; 画一条采样带：输出行 [b*SS3, (b+1)*SS3)，使用采样行 b 与 b+1（越界时钳位到末行）。
+;; 每条采样带在对应采样行算完后调用一次 → 保持逐带渐进上屏。
+(define blit_band
+  (lambda (b) {
+    (define jA 0) (define jB 0)
+    (define baseA 0) (define baseB 0)
+    (define cur_r 0.0) (define cur_g 0.0) (define cur_b 0.0)
+    (define nxt_r 0.0) (define nxt_g 0.0) (define nxt_b 0.0)
+    (define k 0) (define y 0) (define ty 0.0) (define w0 0.0)
+    (define dyc 0.0) (define dyc2 0.0)
+    (define sx 0) (define sc 0)
+    (define dr 0.0) (define dg 0.0) (define db 0.0)
+    (define kx 0) (define x 0)
+    (define ddx 0.0) (define r2p 0.0) (define cov 0.0)
+    (set! jA b)
+    (set! jB (+ b 1))
+    (if (> jB GRID_ROW_LAST) { (set! jB GRID_ROW_LAST) })
+    (set! baseA (* jA COLS_S3))
+    (set! baseB (* jB COLS_S3))
+    (set! k 0)
+    (while (< k SS3) {
+      (set! y (+ (* b SS3) k))
+      (set! ty (* k INV_SS3))
+      (set! w0 (- 1.0 ty))
+      (set! dyc (- (+ y 0.5) CY))
+      (set! dyc2 (* dyc dyc))
+      (set! cur_r (+ (* w0 (get_item grid_r baseA)) (* ty (get_item grid_r baseB))))
+      (set! cur_g (+ (* w0 (get_item grid_g baseA)) (* ty (get_item grid_g baseB))))
+      (set! cur_b (+ (* w0 (get_item grid_b baseA)) (* ty (get_item grid_b baseB))))
+      (set! sx 0)
+      (while (< sx COLS_S3) {
+        (set! sc (+ sx 1))
+        (if (> sc GRID_COL_LAST) { (set! sc GRID_COL_LAST) })
+        (set! nxt_r (+ (* w0 (get_item grid_r (+ baseA sc))) (* ty (get_item grid_r (+ baseB sc)))))
+        (set! nxt_g (+ (* w0 (get_item grid_g (+ baseA sc))) (* ty (get_item grid_g (+ baseB sc)))))
+        (set! nxt_b (+ (* w0 (get_item grid_b (+ baseA sc))) (* ty (get_item grid_b (+ baseB sc)))))
+        (set! dr (* (- nxt_r cur_r) INV_SS3))
+        (set! dg (* (- nxt_g cur_g) INV_SS3))
+        (set! db (* (- nxt_b cur_b) INV_SS3))
+        (set! kx 0)
+        (while (< kx SS3) {
+          (set! x (+ (* sx SS3) kx))
+          (set! ddx (- (+ x 0.5) CX))
+          (set! r2p (+ (* ddx ddx) dyc2))
+          (if (<= r2p R_SCR2)
+              {
+                (set! cov (* (- R_SCR2 r2p) INV_2R))
+                (if (> cov 1.0) { (set! cov 1.0) })
+                (Gfx.set_pixel x y
+                  (* cov (+ cur_r (* kx dr)))
+                  (* cov (+ cur_g (* kx dg)))
+                  (* cov (+ cur_b (* kx db))))
+              })
+          (set! kx (+ kx 1))
+        })
+        (set! cur_r nxt_r) (set! cur_g nxt_g) (set! cur_b nxt_b)
+        (set! sx (+ sx 1))
+      })
+      (set! k (+ k 1))
+    })
+  }))
+
+;; ---- 渲染状态 --------------------------------------------------------------
+(define render_y 0)                 ; 模型 1/2：下一个待渲染的采样行
+(define cur_x 0)                    ; 模型 3：当前采样列
+(define cur_y 0)                    ; 模型 3：当前采样行
 (define hold_until 0)               ; 当前天空渲染完成后停留的截止时刻（毫秒）
 
-(define render_band
+;; ---- 模型 1 分带推进 -------------------------------------------------------
+(define render_band1
   (lambda () {
-    (define end_y (+ render_y BAND_ROWS))
-    (if (> end_y ROWS_S) { (set! end_y ROWS_S) })
+    (define end_y (+ render_y BAND_ROWS1))
+    (if (> end_y ROWS_S2) { (set! end_y ROWS_S2) })
     (define sy render_y)
     (while (< sy end_y) {
-      (define py (+ (* sy SS) 1))
+      (define py (+ (* sy SS2) 1))
       (set! row_dy (- py CY))
       (define ady (if (< row_dy 0.0) (- 0.0 row_dy) row_dy))
       (set! row_ady1 (* (+ ady 1.0) (+ ady 1.0)))
       (define sx 0)
-      (while (< sx COLS_S) {
-        (define px (+ (* sx SS) 1))
+      (while (< sx COLS_S2) {
+        (define px (+ (* sx SS2) 1))
         (define dx (- px CX))
         (define r2 (+ (* dx dx) (* row_dy row_dy)))
-        (if (<= r2 R2) { (shade px py dx r2) })
+        (if (<= r2 R_SCR2) { (shade1 px py dx r2) })
         (set! sx (+ sx 1))
       })
       (set! sy (+ sy 1))
     })
     (set! render_y end_y)
-    (if (>= render_y ROWS_S)
+    (if (>= render_y ROWS_S2)
         {
           (set! hold_until (+ (System.timestamp) HOLD_MS))
           (draw_caption)
@@ -236,20 +789,88 @@
       (Gfx.refresh)
   }))
 
-;; ---- 渲染控制：实时太阳 + 移动判据 + 屏幕字幕 -----------------------------
+;; ---- 模型 2 分带推进 -------------------------------------------------------
+(define render_band2
+  (lambda () {
+    (define end_y (+ render_y BAND_ROWS2))
+    (if (> end_y ROWS_S2) { (set! end_y ROWS_S2) })
+    (define sy render_y)
+    (while (< sy end_y) {
+      (define py (+ (* sy SS2) 1))
+      (set! row_dy (- py CY))
+      (define ady (if (< row_dy 0.0) (- 0.0 row_dy) row_dy))
+      (set! row_ady1 (* (+ ady 1.0) (+ ady 1.0)))
+      (define sx 0)
+      (while (< sx COLS_S2) {
+        (define px (+ (* sx SS2) 1))
+        (define dx (- px CX))
+        (define r2 (+ (* dx dx) (* row_dy row_dy)))
+        (if (<= r2 R_SCR2) { (shade2 px py dx r2) })
+        (set! sx (+ sx 1))
+      })
+      (set! sy (+ sy 1))
+    })
+    (set! render_y end_y)
+    (if (>= render_y ROWS_S2)
+        {
+          (set! hold_until (+ (System.timestamp) HOLD_MS))
+          (draw_caption)
+        })
+      (EX.draw_button)
+      (Gfx.refresh)
+  }))
 
+;; ---- 模型 3 逐采样点推进（每画完一个采样行推屏一次）------------------------
+(define render_chunk
+  (lambda () {
+    (define painted 0)
+    (define aborted 0)
+    (while (and (< painted SAMPLES_PER_STEP) (< cur_y ROWS_S3) (== aborted 0)) {
+      (define dx (- (+ (* cur_x SS3) HALF_S3) CX))
+      (define dy (- (+ (* cur_y SS3) HALF_S3) CY))
+      (if (<= (+ (* dx dx) (* dy dy)) R_SCR2)
+          { (shade3 dx dy) (set! painted (+ painted 1)) }
+          { ;; 圆外采样点也占网格一格（黑色），保证索引对齐；不入绘制
+            (set! out_r 0.0) (set! out_g 0.0) (set! out_b 0.0) })
+      (set_item! grid_r (+ (* cur_y COLS_S3) cur_x) out_r)
+      (set_item! grid_g (+ (* cur_y COLS_S3) cur_x) out_g)
+      (set_item! grid_b (+ (* cur_y COLS_S3) cur_x) out_b)
+      (set! cur_x (+ cur_x 1))
+      (if (>= cur_x COLS_S3)
+          { (set! cur_x 0)
+            (set! cur_y (+ cur_y 1))
+            ;; 采样行 s 算完后，采样带 s-1（需采样行 s-1 与 s）才可重建并上屏
+            (if (>= cur_y 2) { (blit_band (- cur_y 2)) })
+            (EX.draw_button)
+            (Gfx.refresh)
+            ;; 行边界顺带采一次触屏：长帧渲染途中点按钮也能在一行内响应。
+            ;; 若这一下把模型从 3 切走，advance 已清屏并复位渲染状态，本拍的
+            ;; render_chunk 必须立即收手，否则会把旧模型的采样继续画到新画面上。
+            (touch_poll)
+            (if (not (== model 2)) { (set! aborted 1) }) })
+    })
+    (if (and (== aborted 0) (>= cur_y ROWS_S3))
+        {
+          ;; 末尾一条带（最后采样行以下）用末行钳位补画
+          (blit_band GRID_ROW_LAST)
+          ;; 本帧天空完成：记下太阳、画字幕、推屏，并进入停留/重绘判断
+          (set! hold_until (+ (System.timestamp) HOLD_MS))
+          (draw_caption)
+          (EX.draw_button)
+          (Gfx.refresh)
+        })
+  }))
+
+;; ---- 渲染控制：实时太阳 + 移动判据 ----------------------------------------
 (define RE_RENDER_DEG 0.4)          ; 太阳移动超过该角度（度）后重绘
-(define HOLD_CHECK_MS 700)          ; 停留期间检查太阳位置的间隔
-
 (define rendered_az 0.0)            ; 本帧天空对应的太阳方位/高度
 (define rendered_el 0.0)
 
-;; 读一次实时太阳位置（不改变本帧渲染所用的太阳向量），判断是否已明显移动
+;; 读一次实时太阳位置（不改变本帧渲染所用的 sun_*），判断是否已明显移动
 (define sun_moved_enough
   (lambda () {
-    (define ud (Time.utc_days))
-    (define us (Time.utc_sod))
-    (Ephem.set_time ud us)
+    (now_shifted)
+    (Ephem.set_time cur_days cur_sod)
     (Ephem.set_gmst)
     (Ephem.sun_equatorial)
     (Ephem.sun_altaz)
@@ -264,10 +885,8 @@
     (if (> (+ da de) RE_RENDER_DEG) 1 0)
   }))
 
-;; ---- HUD：左上太阳高度/方位 · 左下标题 · 右下当前时间 ---------------------
-;; 字体为 12px 等宽（ASCII 步进 7px、CJK 步进 12px、行高 15）：
-;;   "太阳高度+17.4°  方位114.6°" 约 170px；"YYYY-MM-DD hh:mm:ss" 133px。
-
+;; ---- HUD：左上模型/太阳高度/方位 · 左下标题 · 右下当前时间 -----------------
+;; 字体为 12px 等宽（ASCII 步进 7px、CJK 步进 12px、行高 15）。
 (define absv (lambda (v) (if (< v 0.0) (- 0.0 v) v)))
 
 (define pad2
@@ -300,13 +919,12 @@
 (define hud_clock_h 15)
 (define last_sec -1)
 
-;; 当前本地时间 "YYYY-MM-DD hh:mm:ss"（北京时间 = UTC+8）
+;; 当前本地时间 "YYYY-MM-DD hh:mm:ss"（北京时间 = UTC+8；含手动偏移）
 (define now_string
   (lambda () {
-    (define ud (Time.utc_days))
-    (define us (Time.utc_sod))
-    (define ld ud)
-    (define ls (+ us Ephem.TZ_SEC))
+    (now_shifted)
+    (define ld cur_days)
+    (define ls (+ cur_sod Ephem.TZ_SEC))
     (if (>= ls 86400) { (set! ls (- ls 86400)) (set! ld (+ ld 1)) })
     (Ephem.civil ld)
     (define hh (Math.floor (/ ls 3600.0)))
@@ -320,98 +938,302 @@
               (String.concat ":" (pad2 ss)))))))))))
   }))
 
-;; ---- 右下角时间：透明底 ----------------------------------------------------
-;; 时钟块横跨天空圆界（左半落在圆内的天空上、右半落在圆外的黑底上），因此每次
-;; 重画前先把这块区域的“真实背景”恢复出来，而不是整块填黑：
-;;   · 与时钟块相交的采样块重新着色：块在圆内 → 用当前帧参数重新 shade（含圆界
-;;     采样块由 shade 自带的判定逐像素处理）；块在圆外 → 置黑，与逐行渲染时
-;;     “圆外一律为黑”一致；
-;;   · 随后把时间文字直接画在天空上（alpha 字模按覆盖率与背景混合，边缘自然）。
-;; 采样块左上角为 (2sx+1, 2sy+1)、覆盖 px..px+1 / py..py+1，故列/行的相交范围
-;; 由 hud_clock_* 折算（两端各容 1 个采样块：落在块外的少量像素本已是黑底或
-;; 天空，重绘结果与原画面一致）。
+;; 模型名（用于左上按钮）
+(define model_name
+  (lambda ()
+    (if (== model 0) "解析"
+        (if (== model 1) "单次" "多次"))))
 
-(define clock_bg_sx0 (Math.floor (/ (- hud_clock_x 2) SS)))
-(define clock_bg_sx1 (Math.floor (/ (- (+ hud_clock_x hud_clock_w) 2) SS)))
-(define clock_bg_sy0 (Math.floor (/ (- hud_clock_y 2) SS)))
-(define clock_bg_sy1 (Math.floor (/ (- (+ hud_clock_y hud_clock_h) 2) SS)))
+(define model_label
+  (lambda ()
+    (String.concat "模型"
+      (String.concat (String.atom_to_string (+ model 1))
+        (String.concat "/3 " (model_name))))))
 
-(define repaint_clock_bg
+;; 左上模型按钮：点按循环切换。按钮 x≤88、y≤18，整块落在天空圆外的黑区。
+(define draw_model_button
   (lambda () {
-    (define sy clock_bg_sy0)
-    (while (<= sy clock_bg_sy1) {
-      (define py (+ (* sy SS) 1))
+    (Gfx.fill_rect MODEL_BTN_X MODEL_BTN_Y MODEL_BTN_W MODEL_BTN_H 20 26 38)
+    (Gfx.draw_rect MODEL_BTN_X MODEL_BTN_Y MODEL_BTN_W MODEL_BTN_H 110 140 180)
+    (Gfx.draw_text (model_label) (+ MODEL_BTN_X 4) (+ MODEL_BTN_Y 2) 190 210 235)
+  }))
+
+;; 手动模式提示：画在左下圆外黑区（y=194/209，x≤64），逐行渲染不会覆盖。
+(define off_str
+  (lambda (v)
+    (if (>= v 0) (String.concat "+" (String.atom_to_string v)) (String.atom_to_string v))))
+
+(define manual_txt
+  (lambda ()
+    (if (== t_shift_min 0)
+        "手动"
+        (String.concat "手动" (String.concat (off_str t_shift_min) "分")))))
+
+(define draw_manual_hint
+  (lambda () {
+    (if (== manual 1)
+        { (Gfx.draw_text (manual_txt) 4 194 224 196 128)
+          (Gfx.draw_text "长按回实时" 4 209 150 142 112) })
+  }))
+
+;; ---- 右下角时间：透明底 ----------------------------------------------------
+;; 时钟块横跨天空圆界，因此每次重画前先把这块区域的“真实背景”恢复出来：
+;; 模型 1/2 重新着色相交的采样块（圆外用黑块补），模型 3 直接对采样网格做双线性重建。
+;; 采样块左上角为 (2sx+1, 2sy+1)（模型 1/2）或 (5sx, 5sy)（模型 3）。
+
+;; 模型 1/2 的时钟背景：相交采样块重着色
+(define clock_bg_sx0_2 (Math.floor (/ (- hud_clock_x 2) SS2)))
+(define clock_bg_sx1_2 (Math.floor (/ (- (+ hud_clock_x hud_clock_w) 2) SS2)))
+(define clock_bg_sy0_2 (Math.floor (/ (- hud_clock_y 2) SS2)))
+(define clock_bg_sy1_2 (Math.floor (/ (- (+ hud_clock_y hud_clock_h) 2) SS2)))
+
+(define repaint_clock_bg12
+  (lambda () {
+    (define sy clock_bg_sy0_2)
+    (while (<= sy clock_bg_sy1_2) {
+      (define py (+ (* sy SS2) 1))
       (set! row_dy (- py CY))
       (define ady (if (< row_dy 0.0) (- 0.0 row_dy) row_dy))
       (set! row_ady1 (* (+ ady 1.0) (+ ady 1.0)))
-      (define sx clock_bg_sx0)
-      (while (<= sx clock_bg_sx1) {
-        (define px (+ (* sx SS) 1))
+      (define sx clock_bg_sx0_2)
+      (while (<= sx clock_bg_sx1_2) {
+        (define px (+ (* sx SS2) 1))
         (define dx (- px CX))
         (define r2 (+ (* dx dx) (* row_dy row_dy)))
-        (if (<= r2 R2)
-            { (shade px py dx r2) }
-            { (Gfx.fill_rect px py SS SS 0 0 0) })
+        (if (<= r2 R_SCR2)
+            { (if (== model 0) { (shade1 px py dx r2) } { (shade2 px py dx r2) }) }
+            { (Gfx.fill_rect px py SS2 SS2 0 0 0) })
         (set! sx (+ sx 1))
       })
       (set! sy (+ sy 1))
     })
   }))
 
+;; 模型 3 的时钟背景：对采样网格双线性重建（与 blit_band 同一套插值与圆界判定）
+(define repaint_clock_bg3
+  (lambda () {
+    (define y hud_clock_y)
+    (while (< y (+ hud_clock_y hud_clock_h)) {
+      (define uy (* y INV_SS3))
+      (define j0 (Math.floor uy))
+      (define ty (- uy j0))
+      (if (> j0 GRID_ROW_LAST) { (set! j0 GRID_ROW_LAST) (set! ty 0.0) })
+      (define j1 (+ j0 1))
+      (if (> j1 GRID_ROW_LAST) { (set! j1 GRID_ROW_LAST) })
+      (define base0 (* j0 COLS_S3))
+      (define base1 (* j1 COLS_S3))
+      (define w0 (- 1.0 ty))
+      (define ddy (- (+ y 0.5) CY))
+      (define x hud_clock_x)
+      (while (< x (+ hud_clock_x hud_clock_w)) {
+        (define ddx (- (+ x 0.5) CX))
+        (if (<= (+ (* ddx ddx) (* ddy ddy)) R_SCR2)
+            {
+              (define ux (* x INV_SS3))
+              (define i0 (Math.floor ux))
+              (define tx (- ux i0))
+              (if (> i0 GRID_COL_LAST) { (set! i0 GRID_COL_LAST) (set! tx 0.0) })
+              (define i1 (+ i0 1))
+              (if (> i1 GRID_COL_LAST) { (set! i1 GRID_COL_LAST) })
+              (define t0 (- 1.0 tx))
+              ;; 与 blit_band 用同一个圆界覆盖率，避免每秒重绘在圆周上留下接缝
+              (define cov (* (- R_SCR2 (+ (* ddx ddx) (* ddy ddy))) INV_2R))
+              (if (> cov 1.0) { (set! cov 1.0) })
+              (Gfx.set_pixel x y
+                (* cov (+ (* t0 (+ (* w0 (get_item grid_r (+ base0 i0))) (* ty (get_item grid_r (+ base1 i0)))))
+                          (* tx (+ (* w0 (get_item grid_r (+ base0 i1))) (* ty (get_item grid_r (+ base1 i1)))))))
+                (* cov (+ (* t0 (+ (* w0 (get_item grid_g (+ base0 i0))) (* ty (get_item grid_g (+ base1 i0)))))
+                          (* tx (+ (* w0 (get_item grid_g (+ base0 i1))) (* ty (get_item grid_g (+ base1 i1)))))))
+                (* cov (+ (* t0 (+ (* w0 (get_item grid_b (+ base0 i0))) (* ty (get_item grid_b (+ base1 i0)))))
+                          (* tx (+ (* w0 (get_item grid_b (+ base0 i1))) (* ty (get_item grid_b (+ base1 i1))))))))
+            }
+            { (Gfx.set_pixel x y 0 0 0) })
+        (set! x (+ x 1))
+      })
+      (set! y (+ y 1))
+    })
+  }))
+
+(define repaint_clock_bg
+  (lambda ()
+    (if (< model 2) (repaint_clock_bg12) (repaint_clock_bg3))))
+
 ;; 右下角时间：先恢复该块的真实背景（透明底），再画时间
 (define draw_clock
   (lambda () {
     (repaint_clock_bg)
     (Gfx.draw_text (now_string) hud_clock_x (+ hud_clock_y 2) 190 202 214)
-      (EX.draw_button)
-      (Gfx.refresh)
+    (EX.draw_button)
+    (Gfx.refresh)
   }))
 
 ;; 每秒刷新一次时间（仅在天空渲染完成后调用，避免被逐行绘制覆盖）
+;; 手动模式下冻结：画面停在被选中的时刻，时钟不再走。
 (define clock_tick
   (lambda () {
-    (define us (Time.utc_sod))
-    (if (not (== us last_sec)) { (set! last_sec us) (draw_clock) })
+    (if (== manual 0) {
+      (define us (Time.utc_sod))
+      (if (not (== us last_sec)) { (set! last_sec us) (draw_clock) })
+    })
   }))
 
-;; 每帧天空完成时：左上一行（太阳高度/方位）、左下标题、右下时间
+;; 每帧天空完成时：左上模型按钮 + 太阳高度/方位、左下标题、右下时间
 (define draw_caption
   (lambda () {
+    (draw_model_button)
     (Gfx.draw_text (String.concat "太阳高度" (String.concat (deg_signed1 sun_alt_deg)
                      (String.concat "  方位" (String.concat (fixed1 sun_az) "°"))))
-                   4 3 214 224 238)
+                   4 21 214 224 238)
     (Gfx.draw_text "玲珑天象仪(基于灵机解释器)" 4 225 170 185 205)
+    (draw_manual_hint)
     (set! last_sec -1)
     (draw_clock)
   }))
 
+;; ---- 触屏按钮：左上模型切换 · 左右时刻 −10/+10 分钟 ------------------------
+;; 侧边按钮位置：天空圆是 240×320 屏的内切圆（半径 120、圆心居中），屏幕两侧约 40px
+;; 恒为黑、且逐行重建只画圆内像素，所以按钮画一次不会被覆盖；纵向放在中部（y=94~146）
+;; 也避开了左上模型/太阳信息区。
+(define BTN_W 24)
+(define BTN_H 52)
+(define BTN_M 3)
+(define BTN_LX BTN_M)
+(define BTN_RX (- SW (+ BTN_M BTN_W)))
+(define BTN_Y (Math.floor (- (/ SH 2.0) (/ BTN_H 2.0))))
+(define BTN_HOLD_MS 700)            ; 按住超过该时长 = 回到实时跟随
+
+(define has_touch 0)                ; 宿主是否提供触屏（无触屏时不画按钮/不响应）
+(define btn_dn_at 0)                ; 时刻按钮本次按下的时刻（长按判定用）
+(define btn_dn_hold 0)              ; 本次按下是否已触发过长按
+
+;; 单个侧边按钮：方向 dir=1 向右（快进）、-1 向左（快退）；label 为 "+10" / "-10"
+(define draw_side_button
+  (lambda (bx dir label) {
+    (define cr 52) (define cg 78) (define cb 110)
+    ;; 手动模式下边框转金：一眼能看出「已不跟随实时」
+    (if (== manual 1) { (set! cr 200) (set! cg 156) (set! cb 64) })
+    (Gfx.fill_rect bx BTN_Y BTN_W BTN_H 20 26 38)
+    (Gfx.draw_rect bx BTN_Y BTN_W BTN_H cr cg cb)
+    ;; 三角箭头（宽 8、半高 8）
+    (define cx (+ bx 12))
+    (define cy (+ BTN_Y 15))
+    (define i 0)
+    (while (< i 8) {
+      (define half (- 8 i))
+      (define xx (if (== dir 1) (+ (- cx 4) i) (- (+ cx 4) i)))
+      (Gfx.fill_rect xx (- cy half) 1 (* 2 half) 150 190 230)
+      (set! i (+ i 1))
+    })
+    (Gfx.draw_text label (+ bx 2) (+ BTN_Y 30) 150 190 230)
+  }))
+
+(define draw_buttons
+  (lambda () {
+    (if (== has_touch 1)
+        { (draw_side_button BTN_LX -1 "-10")
+          (draw_side_button BTN_RX 1 "+10") })
+  }))
+
+;; 点按命中判定（返回 #t/#f；本语言只有 #f 为假，不能返回 0/1）
+(define in_rect
+  (lambda (px py bx by bw bh)
+    (and (>= px bx) (< px (+ bx bw)) (>= py by) (< py (+ by bh)))))
+
+;; 采一次触屏并处理按钮：
+;;   点按左上模型按钮 → 循环切换模型并重新起帧；
+;;   点按左/右时刻按钮 → t_shift_min 干 10 分钟，进入手动模式，重新起帧；
+;;   按住任一时刻按钮 ≥BTN_HOLD_MS → 偏移归零，回到实时跟随。
+;; 返回值：1 表示本拍已换模型/时刻并重新起帧（调用方据此跳过本拍的停留逻辑）。
+(define touch_poll
+  (lambda () {
+    (define acted 0)
+    (if (== has_touch 1)
+        {
+          (define pressed (Touch.is_pressed))
+          (define px (Touch.x))
+          (define py (Touch.y))
+          (if (Touch.take_press)
+              {
+                (if (in_rect px py MODEL_BTN_X MODEL_BTN_Y MODEL_BTN_W MODEL_BTN_H)
+                    { ;; 循环切模型；model 保持整数（不用 mod，避免浮点）
+                      (if (== model 2) { (set! model 0) } { (set! model (+ model 1)) })
+                      (set! btn_dn_at 0) (set! btn_dn_hold 0) (set! acted 1) }
+                    { (if (in_rect px py BTN_LX BTN_Y BTN_W BTN_H)
+                          { (set! btn_dn_at (System.timestamp)) (set! btn_dn_hold 0)
+                            (set! t_shift_min (- t_shift_min 10)) (set! manual 1) (set! acted 1) }
+                          { (if (in_rect px py BTN_RX BTN_Y BTN_W BTN_H)
+                                { (set! btn_dn_at (System.timestamp)) (set! btn_dn_hold 0)
+                                  (set! t_shift_min (+ t_shift_min 10)) (set! manual 1) (set! acted 1) }) }) })
+              })
+          (if (and pressed (== btn_dn_hold 0) (> btn_dn_at 0))
+              { (if (> (- (System.timestamp) btn_dn_at) BTN_HOLD_MS)
+                    { (set! btn_dn_hold 1) (set! t_shift_min 0) (set! manual 0) (set! acted 1) }) })
+          (if (not pressed) { (set! btn_dn_at 0) })
+        })
+    (if (== acted 1) { (advance) })
+    acted
+  }))
+
+;; ---- 重新起帧：取时 → 模型帧常量 → 复位渲染状态 → 清屏并画按钮 -------------
 (define advance
   (lambda () {
     (sun_from_ephem)
+    (model_setup)
     (set! rendered_az sun_az)
     (set! rendered_el sun_alt_deg)
     (set! render_y 0)
+    (set! cur_x 0)
+    (set! cur_y 0)
+    (set! last_sec -1)                ; 时刻变了 → 右下时钟重画
     (Gfx.clear)
+    (draw_model_button)
+    (draw_buttons)
+    (draw_manual_hint)
   }))
 
-(define step
-  (lambda () {
-    (EX.check)
-    (if (< render_y ROWS_S)
-        { (render_band) }
-        { (clock_tick)                       ; 右下角时间每秒走一次
+;; 模型切换/启动时重算当前模型需要的帧级常量
+(define model_setup
+  (lambda ()
+    (if (== model 0)
+        { (model1_setup) }
+        { (if (== model 1)
+              { (model2_setup) }
+              { (frame_setup) }) })))
+
+;; ---- 停留/重绘判断 ---------------------------------------------------------
+(define hold_step
+  (lambda (acted) {
+    (if (== acted 1)
+        { #undefined }                  ; 刚换了模型/时刻并已重新起帧，本拍不再做停留逻辑
+        { (clock_tick)                  ; 右下角时间每秒走一次（手动模式冻结）
           (if (> (System.timestamp) hold_until)
-              { (if (== (sun_moved_enough) 1)
-                    { (advance) }
+              { (if (== manual 0)
+                    { (if (== (sun_moved_enough) 1)
+                          { (advance) }
+                          { (set! hold_until (+ (System.timestamp) HOLD_CHECK_MS)) }) }
                     { (set! hold_until (+ (System.timestamp) HOLD_CHECK_MS)) }) }) })
   }))
 
-;; ---- 启动：取实时太阳 → 清屏 → 步进循环 ------------------------------------
+;; ---- 步进循环 --------------------------------------------------------------
+(define step
+  (lambda () {
+    (EX.check)
+    (define acted (touch_poll))       ; 触屏按钮在任何阶段都响应
+    (if (== model 2)
+        { (if (< cur_y ROWS_S3)
+              { (render_chunk) }
+              { (hold_step acted) }) }
+        { (if (< render_y ROWS_S2)
+              { (if (== model 0) { (render_band1) } { (render_band2) }) }
+              { (hold_step acted) }) })
+  }))
 
-(sun_from_ephem)
-(set! rendered_az sun_az)
-(set! rendered_el sun_alt_deg)
-(Gfx.clear)
+;; ---- 启动：实时太阳 → 清屏（含按钮）→ 步进循环 ------------------------------
+(set! has_touch (if (Touch.is_available) 1 0))
+(set! model 0)
+(set! t_shift_min 0)
+(set! manual 0)
+(advance)
 (set! update_timer (System.set_interval 16 step))
 
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
