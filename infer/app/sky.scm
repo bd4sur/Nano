@@ -71,6 +71,13 @@
 (define HALF_S3 (/ SS3 2.0))        ; 采样块中心到块边界的偏移
 (define COLS_S3 (Math.floor (/ SW SS3)))
 (define ROWS_S3 (Math.floor (/ SH SS3)))
+
+;; 模型 3 的圆界保护带：采样域向圆外多取 1.5 个采样格，保护带取地平线颜色。
+;; 让圆内边缘的双线性插值不再混入“圆外=黑”的零值；最终仍由 blit_band
+;; 按 r<=R_SCR 逐像素裁切并做 1px 覆盖率抗锯齿。
+(define EDGE_GUARD (* 1.5 SS3))
+(define R_GUARD (+ R_SCR EDGE_GUARD))
+(define R_GUARD2 (* R_GUARD R_GUARD))
 (define SAMPLES_PER_STEP 4096)      ; 模型 3 每步推进的采样点数（吃满解释器时间片）
 
 (define HOLD_MS 700)                ; 渲染完成后的初始停留（毫秒）
@@ -558,6 +565,18 @@
     (scatter_v vx vy vz elev)
   }))
 
+;; 保护带采样：圆外把方向钳到地平线（r=R），只用于圆内边缘的双线性插值。
+;; 直接算负高度角时，视线很快打到地面，颜色会变暗，仍会留下暗边；地平线钳位
+;; 相当于“edge extend”，保证插值颜色连续，最终由 blit_band 裁切。
+(define shade3_guard
+  (lambda (dx dy) {
+    (define r (Math.sqrt (+ (* dx dx) (* dy dy))))
+    (if (> r R_SCR)
+        { (define s (/ R_SCR r))
+          (shade3 (* dx s) (* dy s)) }
+        { (shade3 dx dy) })
+  }))
+
 ;; ---- 模型 1/2 的行级预计算 -------------------------------------------------
 (define row_dy 0.0)                 ; py - CY
 (define row_ady1 0.0)               ; (|dy|+1)²：采样块最远角距离平方的行常量部分
@@ -828,9 +847,12 @@
     (while (and (< painted SAMPLES_PER_STEP) (< cur_y ROWS_S3) (== aborted 0)) {
       (define dx (- (+ (* cur_x SS3) HALF_S3) CX))
       (define dy (- (+ (* cur_y SS3) HALF_S3) CY))
-      (if (<= (+ (* dx dx) (* dy dy)) R_SCR2)
-          { (shade3 dx dy) (set! painted (+ painted 1)) }
-          { ;; 圆外采样点也占网格一格（黑色），保证索引对齐；不入绘制
+      (define r2 (+ (* dx dx) (* dy dy)))
+      ;; 圆内 + 保护带都真实求值；保护带取地平线颜色（见 shade3_guard），
+      ;; 只用于圆内边缘的双线性插值，最终由 blit_band 裁到圆周。
+      (if (<= r2 R_GUARD2)
+          { (shade3_guard dx dy) (set! painted (+ painted 1)) }
+          { ;; 保护带之外才填黑（保证网格索引对齐）
             (set! out_r 0.0) (set! out_g 0.0) (set! out_b 0.0) })
       (set_item! grid_r (+ (* cur_y COLS_S3) cur_x) out_r)
       (set_item! grid_g (+ (* cur_y COLS_S3) cur_x) out_g)
