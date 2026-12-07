@@ -1,4 +1,4 @@
-;@id=glass_fast
+;@id=glass
 ;@title=液态玻璃
 ;@version=2026-12-07
 ;; ============================================================================
@@ -8,8 +8,8 @@
 ;; 玻璃区域：圆形圆盘，触屏可拖动；底图同 app/ripple.scm（wallpaper/wp.png）。
 ;; 可调参数（面板七个滑块）：尺寸 / 斜面 / 弯曲 / 色散 / 放大 / 磨砂 / 受光。
 ;;
-;; 本 App 是**唯一入口**（原 app/glass.scm 已并入，只此一个菜单项），底部「算法」按钮
-;; 在两套等价实现间切换：
+;; 本 App 是**唯一入口**（原 app/glass.scm 的逐像素实现与 app/glass_fast.scm 的加速实现
+;; 已合并为这一个文件），底部「算法」按钮在两套等价实现间切换：
 ;;   · 加速（默认）：逐像素内层循环在 C 侧，(native Glass) 的 (Glass.lens …)；
 ;;   · 参考：逐像素内层循环在 Scheme 侧，库 app/lib/glass_ref.scm 的 (draw_lens) ——
 ;;     即原 app/glass.scm 的整份实现（2026-12-07 原样搬迁；着色器、参数、UI、交互、
@@ -398,15 +398,64 @@
 (define TX0 84.0)
 (define TX1 236.0)
 
-;; 底部左下角的三枚按钮（同一排：参数 / 底图 / 算法）
+;; ---- 底部按钮条（左下角：参数 / 底图 / 算法）--------------------------------
+;; **位置与尺寸全由屏幕与字模算出来，不写死像素**：任意分辨率下都贴在左下角，
+;; 三枚按钮永不出屏。
+;;   · 高度 = 字模行高 + 4（12px 抗锯齿字模 ⇒ 19，与原固定值一致）；
+;;   · 宽度 = 两个全角字 + 左右各 11px 留白（⇒ 46 @320x240）；窄屏时按可用宽度压缩；
+;;   · 底边距 / 左边距 / 按钮间距 = 5 / 4 / 4 px（同为原值）；
+;;   · 文字一律用 (Gfx.draw_text_centered) 在按钮中心绘制（不再手算偏移）。
+(define BTN_N 3)                 ; 按钮数（参数 / 底图 / 算法）
+(define BTN_GAP 4)               ; 按钮间距（px）
+(define BTN_MX 4)                ; 左边距（px）
+(define BTN_MY 5)                ; 底边距（px）
+(define BTN_FONT 1)              ; 按钮文字用的字模（与 App 其余文字一致）
+(define FI (Gfx.font_info BTN_FONT))          ; (半角步进 全角步进 行高 基线)
+(define BTN_LH (if (null? FI) 15.0 (get_item FI 2)))
+(define BTN_FA (if (null? FI) 12.0 (get_item FI 1)))
+(define BTN_H (+ BTN_LH 4.0))                 ; 行高 + 上下各 2px
+(define BTN_Y (- SH (+ BTN_H BTN_MY)))
+(define BTN_W
+  (mn (+ (* 2.0 BTN_FA) 22.0)                 ; 两个全角字 + 左右各 11px
+      (Math.floor (/ (- SW (+ (* 2.0 BTN_MX) (* BTN_GAP (- BTN_N 1)))) BTN_N))))
+(define BTN_CY (+ BTN_Y (* BTN_H 0.5)))       ; 按钮行框中心（垂直居中基准）
+(define BTN_TY -1.0)                          ; 光学微调：12px 抗锯齿字模的墨迹在行框内
+                                             ; 偏下，上移 1px 后上下留白才均等
+(define MSG_Y (- BTN_Y 26.0))                 ; 提示条：贴在按钮条上方 26px
+
+;; 第 i 枚按钮的左边界
+(define btn_x (lambda (i) (+ BTN_MX (* i (+ BTN_W BTN_GAP)))))
+
+;; 第 i 枚按钮的文字（第 3 枚显示**当前**算法）
+(define btn_label
+  (lambda (i)
+    (if (== i 0) "参数" (if (== i 1) "底图" (if (== ALGO 0) "加速" "参考")))))
+
+;; 触点命中的按钮下标（-1 = 没命中）
+(define hit_button
+  (lambda (tx ty)
+    (if (or (< ty BTN_Y) (>= ty (+ BTN_Y BTN_H)))
+        -1
+        {
+          (define i 0)
+          (define hit -1)
+          (while (< i BTN_N) {
+            (if (and (>= tx (btn_x i)) (< tx (+ (btn_x i) BTN_W))) (set! hit i) #f)
+            (set! i (+ i 1))
+          })
+          hit
+        })))
+
 (define draw_buttons
   (lambda () {
-    (Gfx.rounded_rect 4 216 46 19 6 6 6 6 0 0 0 120)
-    (Gfx.draw_text "参数" 12 220 235 240 248)
-    (Gfx.rounded_rect 54 216 46 19 6 6 6 6 0 0 0 120)
-    (Gfx.draw_text "底图" 62 220 235 240 248)
-    (Gfx.rounded_rect 104 216 46 19 6 6 6 6 0 0 0 120)
-    (Gfx.draw_text (if (== ALGO 0) "加速" "参考") 115 220 235 240 248)
+    (define i 0)
+    (while (< i BTN_N) {
+      (Gfx.rounded_rect (btn_x i) BTN_Y BTN_W BTN_H 6 6 6 6 0 0 0 120)
+      (Gfx.draw_text_centered BTN_FONT (btn_label i)
+                              (Math.round (+ (btn_x i) (* BTN_W 0.5))) (Math.round (+ BTN_CY BTN_TY))
+                              235 240 248 1)
+      (set! i (+ i 1))
+    })
   }))
 
 ;; 算法切换（底部「算法」按钮）：0 = 加速（native Glass）/ 1 = 参考（lib/glass_ref.scm）。
@@ -437,7 +486,8 @@
       w
     }))
 
-;; 底部提示行（换底图的结果，约 2s 后自动消失；未激活时不画）
+;; 底部提示行（换底图/切算法的结果，约 2s 后自动消失；未激活时不画）
+;; y 由按钮条推算（MSG_Y = 按钮顶 − 26），换分辨率时不会飘到屏幕中间。
 (define draw_msg
   (lambda ()
     (if (and (> MSGT 0.0) (< (Diag.ms) MSGT))
@@ -445,8 +495,8 @@
           (define w (+ 8 (txt_w MSG)))
           (define bw (if (> w SW) (- SW 4) w))
           (define bx (/ (- SW bw) 2))
-          (Gfx.rounded_rect bx 190 bw 17 5 5 5 5 0 0 0 200)
-          (Gfx.draw_text MSG (+ bx 5) 193 235 240 250)
+          (Gfx.rounded_rect bx MSG_Y bw 17 5 5 5 5 0 0 0 200)
+          (Gfx.draw_text MSG (+ bx 5) (+ MSG_Y 3) 235 240 250)
         }
         #f)))
 
@@ -542,36 +592,44 @@
                       (if (>= SEL 0) (slider_set SEL tx) #f)
                     })
                 { (set! PANEL 0) (set! SEL -1) })
-            (if (and (>= tx 4) (< tx 50) (>= ty 216) (< ty 235))
-                {
-                  (set! PANEL 1)
-                  (set! SEL -1)
-                  (set! GRAB 0)
-                  (if (> (+ GY RAD) (- PANEL_Y 4.0))
-                      { (set! TGX GX) (set! TGY (- PANEL_Y (+ RAD 6.0))) (set! GLD 1) }
-                      #f)
-                }
-                (if (and (>= tx 54) (< tx 100) (>= ty 216) (< ty 235))
-                    { (set! PANEL 0) (set! SEL -1) (set! GRAB 0) (start_picker) }
-                    (if (and (>= tx 104) (< tx 154) (>= ty 216) (< ty 235))
-                    (toggle_algo)
-                    (if (< (dist2 tx ty) (* (+ RAD 10.0) (+ RAD 10.0)))
-                    {
-                      (set! GRAB 1)
-                      (set! OFFX (- GX tx))
-                      (set! OFFY (- GY ty))
-                      (set! GLD 0)
-                      (set! VX 0.0)
-                      (set! VY 0.0)
-                      (set! GX tx)
-                      (set! GY ty)
-                    }
-                    {
-                      (set! GRAB 0)
-                      (set! TGX tx)
-                      (set! TGY ty)
-                      (set! GLD 1)
-                    })))))
+            { (define bi (hit_button tx ty))     ;; 点底部的哪枚按钮（-1 = 不是按钮）
+              ;; ① 参数：开面板（玻璃太靠下时先把它顶上去）
+              (if (== bi 0)
+                  {
+                    (set! PANEL 1)
+                    (set! SEL -1)
+                    (set! GRAB 0)
+                    (if (> (+ GY RAD) (- PANEL_Y 4.0))
+                        { (set! TGX GX) (set! TGY (- PANEL_Y (+ RAD 6.0))) (set! GLD 1) }
+                        #f)
+                  }
+                  #f)
+              ;; ② 底图：选图（选择器活动期间本 App 让出节拍）
+              (if (== bi 1)
+                  { (set! PANEL 0) (set! SEL -1) (set! GRAB 0) (start_picker) }
+                  #f)
+              ;; ③ 算法：加速 / 参考两套实现切换
+              (if (== bi 2) (toggle_algo) #f)
+              ;; ④ 不是按钮：盘内 → 拖动，盘外 → 滑过去
+              (if (== bi -1)
+                  (if (< (dist2 tx ty) (* (+ RAD 10.0) (+ RAD 10.0)))
+                      {
+                        (set! GRAB 1)
+                        (set! OFFX (- GX tx))
+                        (set! OFFY (- GY ty))
+                        (set! GLD 0)
+                        (set! VX 0.0)
+                        (set! VY 0.0)
+                        (set! GX tx)
+                        (set! GY ty)
+                      }
+                      {
+                        (set! GRAB 0)
+                        (set! TGX tx)
+                        (set! TGY ty)
+                        (set! GLD 1)
+                      })
+                  #f) })
         #f)
 
     ;; ---- 按住：跟手 / 拖滑块 ----

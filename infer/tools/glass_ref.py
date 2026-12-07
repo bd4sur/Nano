@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""液态玻璃着色器的 CPU 参考实现（用于与 app/glass_fast.scm 的镜片渲染逐像素比对）。
+"""液态玻璃着色器的 CPU 参考实现（用于与 app/glass.scm 的镜片渲染逐像素比对）。
 
 着色器的权威 Scheme 实现在 app/lib/glass_ref.scm（原 app/glass.scm，2026-12-07 整文件搬迁为库），
 本文件与它逐条对应。
