@@ -1,6 +1,10 @@
 #include "graphics.h"
 
+#include <stdbool.h>
+
 #include "hal_display.h"
+#include "hal_fs.h"
+#include "hal_os.h"
 
 #include "glyph.h"
 
@@ -8,40 +12,19 @@
 // 不直接包含于此；对它们的访问经由 gfx_font_12.c / gfx_font_16.c 提供的
 // gfx_font_12_get_glyph / gfx_font_16_get_glyph 包装函数。
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-//////////////////////////////////////////////////////
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <esp_attr.h>
-static SemaphoreHandle_t gfx_refresh_mutex = NULL;
+// 刷新互斥由 HAL 提供；桌面/WASM 为线程安全或无操作实现。
+static platform_mutex_handle_t gfx_refresh_mutex = NULL;
 
 #define GFX_SEM_INIT do { \
     if (gfx_refresh_mutex == NULL) { \
-        gfx_refresh_mutex = xSemaphoreCreateMutex(); \
+        (void)platform_mutex_create(&gfx_refresh_mutex); \
     } \
-} while(0);
+} while (0);
 
-#define GFX_SEM_TAKE do { \
-    if (gfx_refresh_mutex != NULL) { \
-        xSemaphoreTake(gfx_refresh_mutex, portMAX_DELAY); \
-    } \
-} while(0);
+#define GFX_SEM_TAKE   platform_mutex_lock(gfx_refresh_mutex);
+#define GFX_SEM_GIVE   platform_mutex_unlock(gfx_refresh_mutex);
 
-#define GFX_SEM_GIVE do { \
-    if (gfx_refresh_mutex != NULL) { \
-        xSemaphoreGive(gfx_refresh_mutex); \
-    } \
-} while(0);
-//////////////////////////////////////////////////////
-#endif
-
-// B3：热路径函数放内部 RAM（IRAM），避免 SPI DMA 推帧期间 flash 取指 cache miss 停顿；
-// 非 ESP32 宿主（宿主机自测等）为空宏
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-#define GFX_IRAM IRAM_ATTR
-#else
-#define GFX_IRAM
-#endif
+// B3：热路径函数由 HAL 放入平台的高速执行内存（ESP32 为 IRAM）。
 
 
 // 图像缓存项结构
@@ -318,9 +301,7 @@ void gfx_init(Nano_GFX *gfx, uint32_t width, uint32_t height, uint32_t color_mod
     // 脏区初始为全屏（首次 gfx_refresh 整屏推帧；Nano_GFX 字段变更须同步此处）
     gfx_mark_dirty_full(gfx);
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     GFX_SEM_INIT
-#endif
 
 }
 
@@ -363,9 +344,7 @@ void gfx_set_refresh_hook(GFX_Refresh_Hook pre_hook, GFX_Refresh_Hook post_hook)
 
 void gfx_refresh(Nano_GFX *gfx) {
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     GFX_SEM_TAKE
-#endif
 
     if (gfx_pre_refresh_hook != NULL) {
         gfx_pre_refresh_hook(gfx);
@@ -397,9 +376,7 @@ void gfx_refresh(Nano_GFX *gfx) {
         gfx_post_refresh_hook(gfx);
     }
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     GFX_SEM_GIVE
-#endif
 
 }
 
@@ -770,7 +747,7 @@ inline void gfx_reverse_pixel(Nano_GFX *gfx, uint32_t x, uint32_t y) {
 
 // 画点
 // mode: 0-置黑  1-置色  2-异或  3-加色 >=4-Alpha混合
-void GFX_IRAM gfx_draw_point(Nano_GFX *gfx, uint32_t x, uint32_t y, uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
+void PLATFORM_IRAM gfx_draw_point(Nano_GFX *gfx, uint32_t x, uint32_t y, uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
     if (x < 0 || y < 0 || x >= gfx->width || y >= gfx->height) {
         return;
     }
@@ -1301,7 +1278,7 @@ void gfx_fill_glow_anti_aliasing(Nano_GFX *gfx, float cx, float cy, float radius
 
 // 以RGB565颜色快速填充矩形（供粒子喷溅等高频小矩形绘制：行指针每行只计算一次、
 // 像素直接写入，跳过逐点mode分支与RGB888→RGB565转换；非RGB565色彩模式回退到gfx_draw_rectangle）
-void GFX_IRAM gfx_fill_rect_rgb565(Nano_GFX *gfx, int32_t x0, int32_t y0, int32_t width, int32_t height, uint16_t rgb565) {
+void PLATFORM_IRAM gfx_fill_rect_rgb565(Nano_GFX *gfx, int32_t x0, int32_t y0, int32_t width, int32_t height, uint16_t rgb565) {
     if (width <= 0 || height <= 0) return;
     if (gfx->color_mode != GFX_COLOR_MODE_RGB565) {
         gfx_draw_rectangle(gfx, (uint32_t)x0, (uint32_t)y0, (uint32_t)width, (uint32_t)height,
@@ -1880,7 +1857,7 @@ int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint) {
 // B2 优化：字模经 gfx_glyph_cache_get 取解码缓存（消除每字符两次 get_glyph 与
 // 栈上解码）；RGB565 路径按行直写帧缓冲——行/列范围按屏幕与裁剪矩形预夹，
 // mode 分支外提，混合公式与原逐像素路径逐位一致（a8 = q*17，四舍五入 (…+127)/255）。
-static GFX_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_Get_Glyph_Fn get_glyph,
+static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_Get_Glyph_Fn get_glyph,
                                          uint32_t codepoint, int32_t pen_x, int32_t baseline_y,
                                          uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
     uint8_t w = 0, h = 0, x_advance = 0;
@@ -2423,7 +2400,7 @@ void gfx_draw_busy(Nano_GFX *gfx) {
 
 // 高性能水平线填充辅助函数
 // 直接操作帧缓冲区，绕过 gfx_draw_point 的逐像素函数调用开销
-static GFX_IRAM inline void gfx_fill_hline_fast(Nano_GFX *gfx, int32_t x_start, int32_t x_end, int32_t y,
+static PLATFORM_IRAM inline void gfx_fill_hline_fast(Nano_GFX *gfx, int32_t x_start, int32_t x_end, int32_t y,
     uint8_t r, uint8_t g, uint8_t b, uint8_t mode) {
     if (x_start > x_end) {
         int32_t t = x_start; x_start = x_end; x_end = t;
@@ -3018,35 +2995,27 @@ void gfx_dithering(Nano_GFX *gfx) {
 
 #include <string.h>
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/semphr.h"
-#endif
 
-
-
-
-
-// 非 ESP32 直接由 stbi_info 只解析文件头；ESP32 为绕开 stdio/VFS，经 HAL 读入压缩字节后
-// 用 stbi_info_from_memory 获取尺寸。两条路径都不解码像素、不分配 RGB/RGBA 位图。
+// 经 HAL 读入压缩字节，再用内存版 stb 解析/解码；所有平台走同一条路径，
+// 避免 stdio/VFS 与 SD HAL 的差异渗入图形层。
 int32_t gfx_image_info(const char *img_path, uint32_t *out_width, uint32_t *out_height) {
     if (img_path == NULL || out_width == NULL || out_height == NULL) return -1;
     int w = 0, h = 0, channels = 0;
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-    // Arduino SD 未注册进 stdio/VFS；必须经 HAL 读字节，不能调用 stbi_info(filename)。
     uint8_t *file_buffer = NULL;
     size_t file_size = 0;
-    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) != 0) return -1;
+    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) != 0) {
+        printf("[gfx] image_size read failed: %s\n", img_path);
+        return -1;
+    }
     int ok = 0;
     if (file_size > 0 && file_size <= INT32_MAX) {
         ok = stbi_info_from_memory(file_buffer, (int)file_size, &w, &h, &channels);
     }
     free(file_buffer);
-    if (!ok) return -1;
-#else
-    if (!stbi_info(img_path, &w, &h, &channels)) return -1;
-#endif
+    if (!ok) {
+        printf("[gfx] image_size decode failed: %s (%u bytes)\n", img_path, (unsigned)file_size);
+        return -1;
+    }
     if (w <= 0 || h <= 0) return -1;
     *out_width = (uint32_t)w;
     *out_height = (uint32_t)h;
@@ -3078,7 +3047,6 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
         }
     }
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     uint8_t *file_buffer = NULL;
     size_t file_size = 0;
     if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) != 0) return NULL;
@@ -3086,30 +3054,15 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
         free(file_buffer);
         return NULL;
     }
-#else
-    int img_w, img_h, channels;
-
-    // 加载图像文件，获取 RGB 数据（3通道）
-    unsigned char *img_data = stbi_load(img_path, &img_w, &img_h, &channels, 3);
-    if (img_data == NULL) {
-        // 加载失败（文件不存在/格式不支持）：交给调用方兜底
-        return NULL;
-    }
-#endif
 
     // 分配缩放后图像的内存（RGB888 格式，3字节/像素）
     uint8_t *draw_data = (uint8_t *)platform_malloc((size_t)width * (size_t)height * 3);
     if (draw_data == NULL) {
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
         free(file_buffer);
-#else
-        stbi_image_free(img_data);
-#endif
         return NULL;
     }
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-    // 复用带 32KB 栈任务的解码＋缩放助手，保持既有 RGB/LRU 语义。
+    // 复用带 32KB 栈的大栈执行环境，保持既有 RGB/LRU 语义。
     uint32_t decoded_w = 0, decoded_h = 0;
     int32_t decode_rc = gfx_decode_image_buffer(file_buffer, (uint32_t)file_size,
                                                 width, height, draw_data, &decoded_w, &decoded_h);
@@ -3118,17 +3071,6 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
         free(draw_data);
         return NULL;
     }
-#else
-    // 缩放图像到目标尺寸
-    stbir_resize_uint8_linear(
-        img_data, img_w, img_h, 0,           // 输入图像数据、宽、高、行跨度（0表示连续）
-        draw_data, (int)width, (int)height, 0,  // 输出图像数据、宽、高、行跨度
-        STBIR_RGB                               // 像素布局：RGB
-    );
-
-    // 释放原始图像数据
-    stbi_image_free(img_data);
-#endif
 
     // 存入缓存（缓存接管内存所有权）
     add_to_cache(img_path, draw_data, width, height);
@@ -3143,7 +3085,10 @@ static const uint8_t *gfx_image_texture_get(const char *img_path, uint32_t width
 // 返回: 0 成功，-1 失败（读文件/解码/分配失败）
 int32_t gfx_draw_image(Nano_GFX *gfx, char *img_path, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, uint8_t is_force_fetch) {
     const uint8_t *draw_data = gfx_image_texture_get(img_path, width, height, is_force_fetch);
-    if (draw_data == NULL) return -1;
+    if (draw_data == NULL) {
+        printf("[gfx] draw_image load failed: %s\n", img_path ? img_path : "(null)");
+        return -1;
+    }
     
     // 将图像绘制到 frame_buffer
     // 裁剪到 gfx 边界
@@ -3352,7 +3297,6 @@ int32_t gfx_draw_image_refract(Nano_GFX *gfx, char *img_path, uint32_t x0, uint3
 // width, height: 目标区域宽高（图像将被缩放到此大小）
 // 图像格式由 stb_image 自动识别
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
 typedef struct {
     Nano_GFX *gfx;
     uint8_t *img_buffer;
@@ -3361,7 +3305,6 @@ typedef struct {
     uint32_t y0;
     uint32_t width;
     uint32_t height;
-    SemaphoreHandle_t sem;
 } gfx_draw_image_buffer_params_t;
 
 static void gfx_draw_image_buffer_task(void *param) {
@@ -3388,8 +3331,6 @@ static void gfx_draw_image_buffer_task(void *param) {
                 draw_h = p->height;
             } else {
                 stbi_image_free(img_data);
-                xSemaphoreGive(p->sem);
-                vTaskDelete(NULL);
                 return;
             }
         }
@@ -3412,20 +3353,10 @@ static void gfx_draw_image_buffer_task(void *param) {
             free(draw_data);
         }
     }
-
-    xSemaphoreGive(p->sem);
-    vTaskDelete(NULL);
 }
-#endif
 
 void gfx_draw_image_buffer(Nano_GFX *gfx, uint8_t *img_buffer, uint32_t buffer_size, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height) {
     if (img_buffer == NULL || buffer_size == 0) {
-        return;
-    }
-
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
-    if (sem == NULL) {
         return;
     }
 
@@ -3436,89 +3367,18 @@ void gfx_draw_image_buffer(Nano_GFX *gfx, uint8_t *img_buffer, uint32_t buffer_s
         .x0 = x0,
         .y0 = y0,
         .width = width,
-        .height = height,
-        .sem = sem
+        .height = height
     };
 
-    TaskHandle_t taskHandle = NULL;
-    BaseType_t result = xTaskCreate(
-        gfx_draw_image_buffer_task,
-        "gfx_draw_img",
-        32768,  // 32KB stack to avoid stack overflow in stb_image/stbir
-        &params,
-        1,
-        &taskHandle
-    );
-
-    if (result == pdPASS) {
-        xSemaphoreTake(sem, portMAX_DELAY);
-    } else {
-        printf("gfx_draw_image_buffer: failed to create task\n");
+    if (platform_run_with_stack(gfx_draw_image_buffer_task, &params, 32768) != 0) {
+        printf("gfx_draw_image_buffer: stack runner unavailable\n");
     }
-
-    vSemaphoreDelete(sem);
-#else
-    int img_w, img_h, channels;
-
-    // 从内存缓冲区加载图像，stb_image 自动识别格式（PNG/JPG/BMP/GIF 等）
-    // 请求 RGBA 四通道，保留 alpha，绘制时用 gfx_blend_pixel 与背景做 alpha 混合
-    unsigned char *img_data = stbi_load_from_memory(img_buffer, (int)buffer_size, &img_w, &img_h, &channels, 4);
-    if (img_data == NULL) {
-        return;
-    }
-
-    uint8_t *draw_data = img_data;
-    uint32_t draw_w = img_w;
-    uint32_t draw_h = img_h;
-
-    if (!(width == 0 && height == 0)) {
-        // 分配缩放后图像的内存（RGBA8888 格式，4字节/像素）
-        draw_data = (uint8_t *)platform_malloc(width * height * 4);
-        if (draw_data == NULL) {
-            stbi_image_free(img_data);
-            return;
-        }
-
-        // 缩放图像到目标尺寸
-        stbir_resize_uint8_linear(
-            img_data, img_w, img_h, 0,           // 输入图像数据、宽、高、行跨度
-            draw_data, (int)width, (int)height, 0,  // 输出图像数据、宽、高、行跨度
-            STBIR_RGBA                              // 像素布局：RGBA
-        );
-
-        // 释放原始图像数据
-        stbi_image_free(img_data);
-        draw_w = width;
-        draw_h = height;
-    }
-
-    // 将图像绘制到 frame_buffer
-    uint32_t x_end = (x0 + draw_w > gfx->width) ? gfx->width : x0 + draw_w;
-    uint32_t y_end = (y0 + draw_h > gfx->height) ? gfx->height : y0 + draw_h;
-
-    for (uint32_t y = y0; y < y_end; y++) {
-        for (uint32_t x = x0; x < x_end; x++) {
-            uint32_t src_x = x - x0;
-            uint32_t src_y = y - y0;
-            uint32_t src_idx = (src_y * draw_w + src_x) * 4;
-            gfx_blend_pixel(gfx, x, y, draw_data[src_idx], draw_data[src_idx + 1], draw_data[src_idx + 2], draw_data[src_idx + 3]);
-        }
-    }
-
-    // 释放图像数据
-    if (width == 0 && height == 0) {
-        stbi_image_free(img_data);
-    } else {
-        free(draw_data);
-    }
-#endif
 }
 
 // ============================================================================
 // 新增：图像解码与绘制拆分函数
 // ============================================================================
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
 typedef struct {
     uint8_t *img_buffer;
     uint32_t buffer_size;
@@ -3528,7 +3388,6 @@ typedef struct {
     uint32_t *out_width;
     uint32_t *out_height;
     int32_t result;
-    SemaphoreHandle_t sem;
 } gfx_decode_image_buffer_params_t;
 
 static void gfx_decode_image_buffer_task(void *param) {
@@ -3538,8 +3397,6 @@ static void gfx_decode_image_buffer_task(void *param) {
     unsigned char *img_data = stbi_load_from_memory(p->img_buffer, (int)p->buffer_size, &img_w, &img_h, &channels, 3);
     if (img_data == NULL) {
         p->result = -1;
-        xSemaphoreGive(p->sem);
-        vTaskDelete(NULL);
         return;
     }
 
@@ -3559,10 +3416,7 @@ static void gfx_decode_image_buffer_task(void *param) {
 
     stbi_image_free(img_data);
     p->result = 0;
-    xSemaphoreGive(p->sem);
-    vTaskDelete(NULL);
 }
-#endif
 
 // 从内存缓冲区解码图像到调用者预先分配的 RGB888 缓冲区
 // img_buffer: 图像文件数据（PNG/JPG/BMP等）
@@ -3579,12 +3433,6 @@ int32_t gfx_decode_image_buffer(uint8_t *img_buffer, uint32_t buffer_size,
         return -1;
     }
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
-    if (sem == NULL) {
-        return -1;
-    }
-
     gfx_decode_image_buffer_params_t params = {
         .img_buffer = img_buffer,
         .buffer_size = buffer_size,
@@ -3593,52 +3441,13 @@ int32_t gfx_decode_image_buffer(uint8_t *img_buffer, uint32_t buffer_size,
         .out_rgb888 = out_rgb888,
         .out_width = out_width,
         .out_height = out_height,
-        .result = -1,
-        .sem = sem
+        .result = -1
     };
 
-    TaskHandle_t taskHandle = NULL;
-    BaseType_t result = xTaskCreate(
-        gfx_decode_image_buffer_task,
-        "gfx_dec_img",
-        32768,  // 32KB stack to avoid stack overflow in stb_image/stbir
-        &params,
-        1,
-        &taskHandle
-    );
-
-    if (result == pdPASS) {
-        xSemaphoreTake(sem, portMAX_DELAY);
-    } else {
-        printf("gfx_decode_image_buffer: failed to create task\n");
+    if (platform_run_with_stack(gfx_decode_image_buffer_task, &params, 32768) != 0) {
+        printf("gfx_decode_image_buffer: stack runner unavailable\n");
     }
-
-    vSemaphoreDelete(sem);
     return params.result;
-#else
-    int img_w, img_h, channels;
-    unsigned char *img_data = stbi_load_from_memory(img_buffer, (int)buffer_size, &img_w, &img_h, &channels, 3);
-    if (img_data == NULL) {
-        return -1;
-    }
-
-    if (req_width == 0 && req_height == 0) {
-        memcpy(out_rgb888, img_data, img_w * img_h * 3);
-        *out_width = (uint32_t)img_w;
-        *out_height = (uint32_t)img_h;
-    } else {
-        stbir_resize_uint8_linear(
-            img_data, img_w, img_h, 0,
-            out_rgb888, (int)req_width, (int)req_height, 0,
-            STBIR_RGB
-        );
-        *out_width = req_width;
-        *out_height = req_height;
-    }
-
-    stbi_image_free(img_data);
-    return 0;
-#endif
 }
 
 // 从内存缓冲区解码图像为 RGBA 四通道像素（不缩放、不绘制）
@@ -3646,14 +3455,12 @@ int32_t gfx_decode_image_buffer(uint8_t *img_buffer, uint32_t buffer_size,
 // buffer_size: 缓冲区字节长度
 // out_width, out_height: 返回解码后的图像宽高
 // 返回: 解码后的 RGBA 像素缓冲区（stb_image 经 platform_malloc 分配于PSRAM，调用者负责 free）；失败返回 NULL
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
 typedef struct {
     uint8_t *img_buffer;
     uint32_t buffer_size;
     uint8_t *out_rgba;
     int32_t *out_width;
     int32_t *out_height;
-    SemaphoreHandle_t sem;
 } gfx_decode_image_rgba_params_t;
 
 static void gfx_decode_image_rgba_task(void *param) {
@@ -3665,10 +3472,7 @@ static void gfx_decode_image_rgba_task(void *param) {
         *p->out_width = img_w;
         *p->out_height = img_h;
     }
-    xSemaphoreGive(p->sem);
-    vTaskDelete(NULL);
 }
-#endif
 
 uint8_t *gfx_decode_image_rgba(uint8_t *img_buffer, uint32_t buffer_size, int32_t *out_width, int32_t *out_height) {
     if (img_buffer == NULL || buffer_size == 0 || out_width == NULL || out_height == NULL) {
@@ -3677,49 +3481,18 @@ uint8_t *gfx_decode_image_rgba(uint8_t *img_buffer, uint32_t buffer_size, int32_
     *out_width = 0;
     *out_height = 0;
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
-    if (sem == NULL) {
-        return NULL;
-    }
-
     gfx_decode_image_rgba_params_t params = {
         .img_buffer = img_buffer,
         .buffer_size = buffer_size,
         .out_rgba = NULL,
         .out_width = out_width,
-        .out_height = out_height,
-        .sem = sem
+        .out_height = out_height
     };
 
-    TaskHandle_t taskHandle = NULL;
-    BaseType_t result = xTaskCreate(
-        gfx_decode_image_rgba_task,
-        "gfx_dec_rgba",
-        32768,  // 32KB stack to avoid stack overflow in stb_image/stbir
-        &params,
-        1,
-        &taskHandle
-    );
-
-    if (result == pdPASS) {
-        xSemaphoreTake(sem, portMAX_DELAY);
-    } else {
-        printf("gfx_decode_image_rgba: failed to create task\n");
+    if (platform_run_with_stack(gfx_decode_image_rgba_task, &params, 32768) != 0) {
+        printf("gfx_decode_image_rgba: stack runner unavailable\n");
     }
-
-    vSemaphoreDelete(sem);
     return params.out_rgba;
-#else
-    int img_w, img_h, channels;
-    unsigned char *img_data = stbi_load_from_memory(img_buffer, (int)buffer_size, &img_w, &img_h, &channels, 4);
-    if (img_data == NULL) {
-        return NULL;
-    }
-    *out_width = img_w;
-    *out_height = img_h;
-    return img_data;
-#endif
 }
 
 // 将 RGB888 图像缓冲区绘制到 NanoGFX
@@ -3822,21 +3595,16 @@ static SpriteCacheEntry *sprite_cache_get(const char *img_path) {
     slot->stamp = ++s_sprite_stamp;
     slot->valid = 1;
 
-#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     int32_t img_w = 0, img_h = 0;
     unsigned char *img_data = NULL;
     uint8_t *file_buffer = NULL;
     size_t file_size = 0;
     if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) == 0 &&
         file_size > 0 && file_size <= UINT32_MAX) {
-        // 与 C 图标共用 32KB 栈的 RGBA 内存解码路径，避免 stbi_load(filename) 走 stdio。
+        // 与 C 图标共用大栈内存解码路径，避免平台相关的 stdio 文件加载。
         img_data = gfx_decode_image_rgba(file_buffer, (uint32_t)file_size, &img_w, &img_h);
     }
     if (file_buffer != NULL) free(file_buffer);
-#else
-    int img_w = 0, img_h = 0, channels = 0;
-    unsigned char *img_data = stbi_load(img_path, &img_w, &img_h, &channels, 4);
-#endif
     if (img_data != NULL && img_w > 0 && img_h > 0) {
         slot->rgba = img_data;
         slot->width = img_w;

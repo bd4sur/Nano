@@ -74,8 +74,9 @@ extern "C" {
     #define SD_SPI_SCK_PIN   (10)
     #define SD_SPI_MISO_PIN  (8)
     #define SD_SPI_MOSI_PIN  (7)
-    // 官方 CoreP4X microSD 示例使用 4MHz；其他 M5 平台沿用 25MHz 默认值。
-    #define SD_SPI_CLOCK_HZ (4000000)
+    // 官方 CoreP4X microSD 示例保守使用 4MHz；这里取 ESP-IDF SDSPI 默认速率上限 20MHz。
+    // 实测本机 16GB 卡：20MHz 连续读取校验通过；25MHz 挂载失败且需 VBUS 断电恢复。
+    #define SD_SPI_CLOCK_HZ (20000000)
 
     // MIPI-DSI 由 M5GFX 管理，无 SPI 时钟可覆盖。
     #define DISPLAY_SPI_CLOCK_HZ  (0)

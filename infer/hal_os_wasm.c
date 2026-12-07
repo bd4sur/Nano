@@ -88,3 +88,34 @@ void platform_task_delete(platform_task_handle_t handle) {
 void platform_task_delay_ms(uint32_t ms) {
     usleep(ms * 1000);
 }
+
+// ---------------- 大栈同步执行（单线程：当前栈内联） ----------------
+
+int32_t platform_run_with_stack(platform_stack_func_t fn, void *arg, uint32_t stack_bytes) {
+    (void)stack_bytes;
+    if (fn == NULL) return -1;
+    fn(arg);
+    return 0;
+}
+
+// ---------------- 互斥量（单线程：无操作） ----------------
+
+static int s_wasm_mutex_dummy;
+
+int32_t platform_mutex_create(platform_mutex_handle_t *out_handle) {
+    if (out_handle == NULL) return -1;
+    *out_handle = (platform_mutex_handle_t)&s_wasm_mutex_dummy;
+    return 0;
+}
+
+void platform_mutex_lock(platform_mutex_handle_t handle) {
+    (void)handle;
+}
+
+void platform_mutex_unlock(platform_mutex_handle_t handle) {
+    (void)handle;
+}
+
+void platform_mutex_destroy(platform_mutex_handle_t handle) {
+    (void)handle;
+}

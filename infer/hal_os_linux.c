@@ -152,3 +152,40 @@ void platform_task_delete(platform_task_handle_t handle) {
 void platform_task_delay_ms(uint32_t ms) {
     usleep(ms * 1000);
 }
+
+// ---------------- 大栈同步执行 ----------------
+
+int32_t platform_run_with_stack(platform_stack_func_t fn, void *arg, uint32_t stack_bytes) {
+    (void)stack_bytes;
+    if (fn == NULL) return -1;
+    fn(arg);
+    return 0;
+}
+
+// ---------------- 互斥量 ----------------
+
+int32_t platform_mutex_create(platform_mutex_handle_t *out_handle) {
+    if (out_handle == NULL) return -1;
+    pthread_mutex_t *handle = (pthread_mutex_t *)calloc(1, sizeof(*handle));
+    if (handle == NULL) return -1;
+    if (pthread_mutex_init(handle, NULL) != 0) {
+        free(handle);
+        return -1;
+    }
+    *out_handle = (platform_mutex_handle_t)handle;
+    return 0;
+}
+
+void platform_mutex_lock(platform_mutex_handle_t handle) {
+    if (handle) pthread_mutex_lock((pthread_mutex_t *)handle);
+}
+
+void platform_mutex_unlock(platform_mutex_handle_t handle) {
+    if (handle) pthread_mutex_unlock((pthread_mutex_t *)handle);
+}
+
+void platform_mutex_destroy(platform_mutex_handle_t handle) {
+    if (!handle) return;
+    pthread_mutex_destroy((pthread_mutex_t *)handle);
+    free(handle);
+}

@@ -3,6 +3,13 @@
 
 #include <stdint.h>
 
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_attr.h>
+#define PLATFORM_IRAM IRAM_ATTR
+#else
+#define PLATFORM_IRAM
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,6 +50,21 @@ void platform_task_delete_self(void);
 void platform_task_delete(platform_task_handle_t handle);
 // 任务内延时（毫秒）
 void platform_task_delay_ms(uint32_t ms);
+
+// ---------------- 大栈同步执行 ----------------
+// 在栈容量至少 stack_bytes 的执行环境中同步运行 fn(arg)，直到 fn 返回。
+// P4 使用 PSRAM 栈的常驻 worker；无动态任务栈需求的平台可直接内联调用。
+// 返回 0 成功，负数失败。fn 不得递归调用本函数。
+typedef void (*platform_stack_func_t)(void *arg);
+int32_t platform_run_with_stack(platform_stack_func_t fn, void *arg, uint32_t stack_bytes);
+
+// ---------------- 互斥量 ----------------
+// 句柄为不透明指针。create 成功返回 0；lock/unlock 对 NULL 句柄安全（无操作）。
+typedef void *platform_mutex_handle_t;
+int32_t platform_mutex_create(platform_mutex_handle_t *out_handle);
+void platform_mutex_lock(platform_mutex_handle_t handle);
+void platform_mutex_unlock(platform_mutex_handle_t handle);
+void platform_mutex_destroy(platform_mutex_handle_t handle);
 
 // 全内存屏障（跨核 SPSC 无锁同步用：保证屏障前的写先于屏障后的写对外可见）
 #if defined(__GNUC__)

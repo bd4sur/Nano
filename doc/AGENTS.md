@@ -23472,3 +23472,130 @@ App 内可在两套算法间切换：
 - 农历数据只在数据页可见时刷新：从天空页切回数据页，最多 1 秒后补齐。
 - 模态框的暗遮罩只在打开时画一次；步进期间面板外是“上一次打开时的遮罩画面”
   （静态、无变化）。
+
+# 2026-12-07（十）CoreP4X microSD 时钟：4MHz → 20MHz
+
+`infer/platform.h` 的 CoreP4X `SD_SPI_CLOCK_HZ` 由 4MHz 提高到 20MHz。官方 Arduino
+microSD 示例的 4MHz 只是保守初值；当前 `SD` 驱动初始化阶段固定 400kHz，挂载成功后
+才使用该频率，并把任何高于 25MHz 的请求钳回 25MHz（`sd_diskio.cpp`），因此 20MHz
+是这条软件路径上符合 ESP-IDF SDSPI 默认速率、无需改框架的稳定取值。
+
+## 真机扫频（COM48，ESP32-P4 rev3.2，16GB microSD）
+
+临时只读探针遍历 `/app` 下全部 **74** 个 `.scm`，每次每文件读头 512B（共 37,888B，
+复刻主菜单标题扫描），并顺序读取最大文件 `chemdraw.scm`（154,770B）；每档 20/5 轮。
+
+| 请求时钟 | 实际时钟 | 元数据扫描/轮 | 顺序读取 |
+|---:|---:|---:|---:|
+| 4MHz | 4MHz | 1,140,633 µs | 434 KiB/s |
+| 10MHz | 10MHz | 529,293 µs | 980 KiB/s |
+| 20MHz | 20MHz | **325,986 µs** | **1,687 KiB/s** |
+| 25MHz | — | 挂载失败 | — |
+| 40MHz | — | 未独立验证 | — |
+
+40MHz 一项是在 25MHz 已把卡锁死之后执行的，不能作为独立结论；4/10/20MHz 三档所有轮次
+哈希一致、读错误 0。主菜单元数据扫描约 **3.5×** 加速，顺序读取约 **3.9×**；未达到
+5× 是每次 `open/close` 的固定开销占比所致。
+
+## 25MHz 边界与恢复
+
+25MHz 能完成卡初始化，但 FAT 首次读扇区失败；此后卡不响应 CMD0。L3B 软断电（四线
+拉低、500ms）和 MCU 重刷均无法恢复，必须拔插 USB-C 做整机 VBUS 断电。原理图上 microSD
+的 SCK/MOSI/MISO/CS 直连卡座并有 4.7kΩ 上拉、无电平转换/串联电阻，且三根 SPI 信号与
+M5-Bus 共用；若 M5-Bus 挂载额外外设，20MHz 仍需重新做完整性测试。
+
+## 验证
+
+- `pio run -e m5corep4x` 全量构建通过；20MHz 固件烧录后启动日志
+  `SD Card Size: 14910MB`，壁纸 `/wallpaper/wp.png` 正常读取，`Setup done`。
+- **后续（十一）修正**：真机图片/图标曾因 32KB 解码任务创建失败而全部空白，
+  与 SD 时钟无关；修复见下一条。
+
+# 2026-12-07（十一）CoreP4X 图片/图标空白：解码任务耗尽内部 RAM
+
+## 现象与排除
+
+20MHz 固件上 App 列表与标题正常，但主菜单图标、相册图片全部不显示。先验证 SD 时钟
+不是原因：临时只读探针读取 `/icon`、`/image`、`/wallpaper` 共 **56** 张 PNG/JPG，
+每张整文件读取并在 20/10/4MHz 各跑 20 轮，短读 0、错误 0、三轮哈希一致；20MHz 下
+另用 32KB 栈任务把 56 张全部解码成功（36×36 图标到 320×240 照片）。
+
+真机菜单日志给出实际失败点：
+
+```
+gfx_decode_image_rgba: failed to create task
+[icon] decode failed: /icon/fanqie.png (1865 bytes)
+gfx_decode_image_buffer: failed to create task
+[gfx] draw_image load failed: /image/00.png
+```
+
+即文件读取、PNG 数据和 stb 解码都正常，失败的是每张图调用
+`xTaskCreate(..., 32768, ...)`：UI 与 74 个 App 的目录扫描已使内部 RAM 碎片化，
+32KB 连续块申请不到。纯文本 App 列表不创建解码任务，所以不受影响。
+
+## 修复
+
+- ESP32-P4（CoreP4X/Tab5）：在 `main_init` 的 `fs_init()` 之后建立**常驻解码 worker**。
+  栈经 `xTaskCreateWithCaps(..., MALLOC_CAP_SPIRAM)` 放 PSRAM；静态队列 + 二值信号量
+  握手，互斥量串行化所有图片解码请求，不再逐图申请 32KB 内部 RAM。
+- 其他 ESP32：保留原来的逐次 32KB 任务（Core2 没有外部任务栈配置），避免改变其内存模型。
+- `graphics.c` 的 RGB 缩放、RGBA 解码、直接绘制三条路径统一走 worker；`ui_icon.c` 与
+  `graphics.c` 增加读失败/解码失败/worker 不可用日志，不再静默吞错。
+
+## 踩坑
+
+- 第一版把 worker 栈做成 **静态 32KB BSS**，直接挤掉 Core0 渲染任务的 32KB 栈：
+  splash 后触屏事件持续 `event_queue ... timeout`，表现为卡死。必须使用 PSRAM 栈。
+- 第二版用 `xTaskNotifyGive` 在双核启动路径上仍会卡；最终采用静态队列 + 二值信号量，
+  启动与菜单均正常。
+- 日志应保留：创建任务失败此前被 `ui_icon` 的无日志失败缓存吞掉，只看到“图标空白”。
+
+## 验证
+
+- 真机：主菜单图标恢复；「时光集」连续打开 `image/00.png` 到 `99.png` 共 9 张全部
+  成功，日志无 `[icon]`/`[gfx]` 失败、无 `failed to create task`、无事件队列超时。
+- 最终 20MHz 固件启动：`SD Card Size: 14910MB`、`gfx_decode_worker: ready
+  stack=32768 psram`、`Setup done`。
+- 构建：`m5corep4x`、`m5cores3` 通过。`m5core2` 当前工作树有既有 DRAM 链接溢出
+  （`dram0_0_seg` 超出 130,208B），本补丁在非 P4 分支没有 32KB 静态栈，不是该溢出来源。
+- 临时扫频/图片探针与串口脚本均已删除。
+
+# 2026-12-07（十二）架构收口：graphics.c 清除 ESP32/FreeRTOS 泄漏
+
+上一轮虽然修好了图片，但把 PSRAM worker、FreeRTOS 队列/信号量和 `CONFIG_IDF_TARGET_ESP32P4`
+直接写进了平台无关的 `graphics.c`，属于错误的层次归属。本轮把平台细节全部收回 HAL：
+
+## HAL 接口（hal_os.h）
+
+| 接口 | 语义 |
+|---|---|
+| `platform_run_with_stack(fn, arg, stack_bytes)` | 在栈容量足够的执行环境中**同步**运行回调；调用方阻塞到完成 |
+| `platform_mutex_create/lock/unlock/destroy` | 平台互斥量，句柄不透明 |
+| `PLATFORM_IRAM` | 热路径代码放置属性（ESP32=IRAM，其它平台为空） |
+
+实现分布：
+
+- **ESP32-P4**：`platform_run_with_stack` 使用 PSRAM 栈的常驻 worker + 静态队列/二值信号量，
+  首次调用时惰性创建；不再逐图申请内部 32KB，也不需要启动期显式 init。
+- **其他 ESP32**：逐次任务（这些目标无外部任务栈配置），保持原内存模型。
+- **Linux**：回调内联执行；互斥量为 `pthread_mutex_t`。
+- **WASM**：回调内联执行；单线程互斥量为空操作。
+
+## graphics.c 变化
+
+- 删除全部 `#if defined(ESP32)`、FreeRTOS 头文件、任务/队列/信号量/PSRAM 分配代码；
+  图形层只包含 `hal_os.h`、`hal_fs.h` 与平台无关的渲染代码。
+- 图片头解析、RGB 缩放纹理、RGBA 精灵三条路径统一为：
+  `platform_read_file_to_buffer` → 内存版 stb → `platform_run_with_stack`；
+  不再保留 `stbi_info(filename)` / `stbi_load(filename)` 的平台分支。
+- 刷新互斥改用 `platform_mutex_*`；`GFX_IRAM` 改用 `PLATFORM_IRAM`。
+- `ui_app.c` 删除启动期 worker 初始化调用（改为 HAL 惰性初始化）。
+
+## 验证
+
+- `m5corep4x`、`m5cores3` 构建通过；Linux 宿主 `make -j16 pod` 通过。
+- CoreP4X 真机：启动日志 `platform_stack: ready stack=32768 psram`、`Setup done`，
+  无事件队列超时；主菜单图标与「时光集」照片经用户目视确认正常。
+- WASM 目标本轮**未构建**：环境 `emcc not found (EMSDK_PATH= EMSDK_DEB=...)`，
+  属工具链缺失而非编译失败，后续需在具备 Emscripten 的环境补验。
+- `m5core2` 仍有当前工作树既有的 `dram0_0_seg` 链接溢出（130,208B），与本轮改动无关。

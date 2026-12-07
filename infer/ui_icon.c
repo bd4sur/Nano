@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,12 +55,17 @@ static UI_Icon_Cache_Entry *ui_icon_cache_load(const char *path) {
         uint8_t *file_buffer = NULL;
         size_t file_size = 0;
         entry->rgba = NULL;
-        if (platform_read_file_to_buffer(path, &file_buffer, &file_size) == 0
-            && file_buffer != NULL && file_size > 0) {
+        const bool read_ok = (platform_read_file_to_buffer(path, &file_buffer, &file_size) == 0);
+        if (read_ok && file_buffer != NULL && file_size > 0) {
             entry->rgba = gfx_decode_image_rgba(file_buffer, (uint32_t)file_size, &entry->width, &entry->height);
         }
         if (file_buffer != NULL) {
             free(file_buffer);
+        }
+        if (!read_ok) {
+            printf("[icon] read failed: %s\n", path);
+        } else if (entry->rgba == NULL) {
+            printf("[icon] decode failed: %s (%u bytes)\n", path, (unsigned)file_size);
         }
         strncpy(entry->path, path, UI_ICON_PATH_MAX_LEN - 1);
         entry->path[UI_ICON_PATH_MAX_LEN - 1] = '\0';
