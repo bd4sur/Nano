@@ -2,21 +2,24 @@
 ;@title=大气散射
 ;@version=2026-12-07
 ;; ============================================================================
-;; 玲珑天象仪 —— 三种大气散射模型合一（Atmospheric Sky）—— 灵机应用程序
+;; 玲珑天象仪 —— 五种大气散射模型合一（Atmospheric Sky）—— 灵机应用程序
 ;;
-;; 本 App 把原先独立的 sky.scm / sky2.scm / sky3.scm 合并为一个：
+;; 本 App 把原先独立的 sky.scm / sky2.scm / sky3.scm 合并，并补上 C 版另外两种
+;; 大气散射算法：
 ;;   模型 1「解析」  ← sky.scm   （celestial.c scatter_model_1：Rayleigh+Mie 解析式）
 ;;   模型 2「单次」  ← sky2.scm  （scatter_model_2：Nishita 单次散射 4×4 积分）
 ;;   模型 3「多次」  ← sky3.scm  （scatter_model_3：一阶 + 二阶多次散射）
+;;   模型 4「LUT」   ← cloud.c   （Bruneton/Hillaire LUT 大气 + ACES；不含体积云）
+;;   模型 5「海洋」  ← celestial_ocean.c（Hillaire LUT 天空 + AgX；不含海面）
 ;;
-;; 三种模型共享同一套视角、太阳位置、HUD、时钟、退出/后台与触屏交互：
-;;   · 屏幕左上「模型1/3 解析」按钮：点按循环切换模型（1→2→3→1）；
+;; 五种模型共享同一套视角、太阳位置、HUD、时钟、退出/后台与触屏交互：
+;;   · 屏幕左上「模型1/5 解析」按钮：点按循环切换模型（1→2→3→4→5→1）；
 ;;   · 左右边缘的 −10 / +10 按钮：把时刻前后移动 10 分钟，进入「手动」模式
 ;;     （不再跟随实时太阳，右下时钟冻结在所选时刻）；
 ;;   · 长按任一时刻按钮 0.7 s：偏移归零，回到实时跟随；
 ;;   · 右上角「退出」按钮与硬 A/ESC：沿用 app/lib/exit.scm 的全局确认框。
 ;;
-;; 视角与投影（三模型一致）：
+;; 视角与投影（五模型一致）：
 ;;   - 视线固定朝天顶：天顶居中，取「人在地面抬头看天」的视角——
 ;;     **屏幕上方为正北、左侧为正东**（与俯视地图左右相反）；等距方位角投影，
 ;;     天空为屏幕内切圆，圆外恒黑；视线单位向量 v=(−sinθ·dx/r, −sinθ·dy/r, cosθ)
@@ -25,10 +28,11 @@
 ;;     偏移）与项目默认观测点南京 119.0°E / 32.0°N / UTC+8 求太阳地平坐标；
 ;;     渲染完成后显示太阳高度/方位与时刻，太阳移动超过 RE_RENDER_DEG 后自动重绘。
 ;;
-;; 渲染策略（保持三个原 App 各自的画质）：
+;; 渲染策略：
 ;;   - 模型 1/2 用 2×2 采样块，圆界骑跨块逐像素判定（原 sky/sky2 行为）；
-;;   - 模型 3 用 5×5 采样 + 双线性重建 + 圆界 1px 覆盖率抗锯齿（原 sky3 行为）；
-;;   - 模型 1/2 每步画 BAND_ROWS 行并推屏；模型 3 每步推进 SAMPLES_PER_STEP 个
+;;   - 模型 3/4/5 用 4×4 采样 + 双线性重建 + 圆界 1px 覆盖率抗锯齿；
+;;     模型 4/5 的 shader 走 app/lib/lutsky.scm；
+;;   - 模型 1/2 每步画 BAND_ROWS 行并推屏；模型 3/4/5 每步推进 SAMPLES_PER_STEP 个
 ;;     采样点、每画完一行推屏一次，并在行边界顺带采一次触屏（长帧渲染途中也能
 ;;     在约一行内响应模型/时刻按钮）。
 ;;
@@ -45,6 +49,7 @@
 
 (import Ephem "app/lib/ephem.scm")
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
+(import LUT "app/lib/lutsky.scm") ; 模型 4/5：LUT 大气散射
 
 ;; ---- 画布与投影几何 --------------------------------------------------------
 
@@ -66,8 +71,8 @@
 (define BAND_ROWS1 6)               ; 模型 1 每步渲染的采样行数
 (define BAND_ROWS2 3)               ; 模型 2 每步渲染的采样行数（单点更贵）
 
-;; 模型 3：5×5 采样 + 双线性重建
-(define SS3 5)
+;; 模型 3/4/5：4×4 采样 + 双线性重建（更细的采样块）
+(define SS3 4)
 (define HALF_S3 (/ SS3 2.0))        ; 采样块中心到块边界的偏移
 (define COLS_S3 (Math.floor (/ SW SS3)))
 (define ROWS_S3 (Math.floor (/ SH SS3)))
@@ -577,6 +582,25 @@
         { (shade3 dx dy) })
   }))
 
+;; 模型 4/5：调用 LUT 模块的逐采样点入口（模块内写自己的 out_r/g/b）
+(define shade_lut
+  (lambda (dx dy) {
+    (LUT.shade dx dy)
+    (set! out_r (LUT.get_r))
+    (set! out_g (LUT.get_g))
+    (set! out_b (LUT.get_b))
+  }))
+
+;; 模型 4/5 的保护带：圆外钳到地平线，避免插值混入负高度角的地面颜色。
+(define shade_lut_guard
+  (lambda (dx dy) {
+    (define r (Math.sqrt (+ (* dx dx) (* dy dy))))
+    (if (> r R_SCR)
+        { (define s (/ R_SCR r))
+          (shade_lut (* dx s) (* dy s)) }
+        { (shade_lut dx dy) })
+  }))
+
 ;; ---- 模型 1/2 的行级预计算 -------------------------------------------------
 (define row_dy 0.0)                 ; py - CY
 (define row_ady1 0.0)               ; (|dy|+1)²：采样块最远角距离平方的行常量部分
@@ -839,6 +863,14 @@
       (Gfx.refresh)
   }))
 
+;; ---- 模型 4/5：LUT 大气散射（cloud.c / celestial_ocean.c 的 Scheme 移植）----
+;; 模型 4「LUT」参照 cloud.c 的 Bruneton/Hillaire 大气：球面大气、臭氧层、
+;;   Rayleigh/Mie 密度剖面、地面反照率、透射率 LUT + 多重散射 LUT、ACES 色调映射。
+;; 模型 5「海洋」参照 celestial_ocean.c 的 Hillaire 天空视图 LUT：相同的
+;;   Rayleigh/臭氧介质（默认清透空气、Mie=0）、多重散射 LUT、AgX 色调映射。
+;; 两者共用本节的 LUT/球面求交/介质/相位/色调映射代码；逐模型只切换参数。
+;; 为控制 Scheme 侧成本，LUT 分辨率取 32×8（透射率）与 8×8（多重散射），
+;; 逐采样点做 20 步积分；圆半径 60 时一帧约 450 个采样点，开销可控。
 ;; ---- 模型 3 逐采样点推进（每画完一个采样行推屏一次）------------------------
 (define render_chunk
   (lambda () {
@@ -851,7 +883,8 @@
       ;; 圆内 + 保护带都真实求值；保护带取地平线颜色（见 shade3_guard），
       ;; 只用于圆内边缘的双线性插值，最终由 blit_band 裁到圆周。
       (if (<= r2 R_GUARD2)
-          { (shade3_guard dx dy) (set! painted (+ painted 1)) }
+          { (if (== model 2) { (shade3_guard dx dy) } { (shade_lut_guard dx dy) })
+            (set! painted (+ painted 1)) }
           { ;; 保护带之外才填黑（保证网格索引对齐）
             (set! out_r 0.0) (set! out_g 0.0) (set! out_b 0.0) })
       (set_item! grid_r (+ (* cur_y COLS_S3) cur_x) out_r)
@@ -869,7 +902,7 @@
             ;; 若这一下把模型从 3 切走，advance 已清屏并复位渲染状态，本拍的
             ;; render_chunk 必须立即收手，否则会把旧模型的采样继续画到新画面上。
             (touch_poll)
-            (if (not (== model 2)) { (set! aborted 1) }) })
+            (if (< model 2) { (set! aborted 1) }) })
     })
     (if (and (== aborted 0) (>= cur_y ROWS_S3))
         {
@@ -964,13 +997,15 @@
 (define model_name
   (lambda ()
     (if (== model 0) "解析"
-        (if (== model 1) "单次" "多次"))))
+        (if (== model 1) "单次"
+            (if (== model 2) "多次"
+                (if (== model 3) "LUT" "海洋"))))))
 
 (define model_label
   (lambda ()
     (String.concat "模型"
       (String.concat (String.atom_to_string (+ model 1))
-        (String.concat "/3 " (model_name))))))
+        (String.concat "/5 " (model_name))))))
 
 ;; 左上模型按钮：点按循环切换。按钮 x≤88、y≤18，整块落在天空圆外的黑区。
 (define draw_model_button
@@ -1178,7 +1213,7 @@
               {
                 (if (in_rect px py MODEL_BTN_X MODEL_BTN_Y MODEL_BTN_W MODEL_BTN_H)
                     { ;; 循环切模型；model 保持整数（不用 mod，避免浮点）
-                      (if (== model 2) { (set! model 0) } { (set! model (+ model 1)) })
+                      (if (== model 4) { (set! model 0) } { (set! model (+ model 1)) })
                       (set! btn_dn_at 0) (set! btn_dn_hold 0) (set! acted 1) }
                     { (if (in_rect px py BTN_LX BTN_Y BTN_W BTN_H)
                           { (set! btn_dn_at (System.timestamp)) (set! btn_dn_hold 0)
@@ -1220,7 +1255,11 @@
         { (model1_setup) }
         { (if (== model 1)
               { (model2_setup) }
-              { (frame_setup) }) })))
+              { (if (== model 2)
+                    { (frame_setup) }
+                    { (if (== model 3)
+                          { (LUT.setup4 K_THETA sun_x sun_y sun_z sun_alt_deg) }
+                          { (LUT.setup5 K_THETA sun_x sun_y sun_z sun_alt_deg) }) }) }) })))
 
 ;; ---- 停留/重绘判断 ---------------------------------------------------------
 (define hold_step
@@ -1241,7 +1280,7 @@
   (lambda () {
     (EX.check)
     (define acted (touch_poll))       ; 触屏按钮在任何阶段都响应
-    (if (== model 2)
+    (if (>= model 2)
         { (if (< cur_y ROWS_S3)
               { (render_chunk) }
               { (hold_step acted) }) }
