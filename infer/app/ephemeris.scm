@@ -12,10 +12,12 @@
 ;; 这里只负责「读系统时间 → 驱动库 → 用 Gfx 绘制文字与天空页背景」。
 
 ;; 天空页背景（2026-12-07）：来自 app/lib/atmos.scm 的大气散射算法库。
-;   · 默认 bg_model=0（瑞利-米氏解析，最快）；按 6px 粗采样 + 双线性放大，
-;;     只画在天空圆盘内，并压暗到 42% 以免盖住坐标网格/日月/轨迹；
-;;   · 天空页左上「模型n/5」按钮循环 5 种 Atmos 模型；两侧 −2/+2 分钟按钮
-;;     切换手动时刻，长按 0.7s 回到实时（交互同 sky.scm）。
+;;   · 默认 bg_model=0（瑞利-米氏解析，最快）；按 6px 粗采样 + 双线性放大，
+;;     只画在天空圆盘内，保持全亮度（不加暗遮罩）；
+;;   · 坐标网格用加色方式叠加，颜色 (8,16,32)，参照 celestial.c 赤道网格；
+;;   · 左上「模型n/5」按钮循环 5 种 Atmos 模型；左侧「设定时间」按钮打开
+;;     YYYY-MM-DD hh:mm 模态输入框（0-9 / 左移 / 右移 / 确认 / 取消）；
+;;   · 天空页所有按钮（含页签、模态键）复用 app/lib/button.scm。
 ;;
 ;; 输入：当前系统时间（本地库 Time：UTC 整数日 + 当日秒）+ 项目默认观测点
 ;;       南京 119.0°E / 32.0°N / UTC+8（取自 ui_app.c 中 global_state 的初值）。
@@ -79,6 +81,7 @@
 (import Ephem "app/lib/ephem.scm")
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
 (import Atmos "app/lib/atmos.scm") ; 天空页背景：大气散射算法库
+(import BTN "app/lib/button.scm") ; 天空页/模态框按钮控件
 
 ;; ============================================================================
 ;; 排版常量
@@ -173,8 +176,7 @@
 (define v_vsop_r 0.0)               ; 日地距离（AU）
 (define v_ldays 0)                  ; 本地民用日编号（天空页按它缓存周日轨迹）
 
-;; 时刻偏移 / 手动模式（天空页 ±2 分钟按钮；长按回实时）
-(define t_shift_min 0)
+;; 时刻偏移 / 手动模式（天空页「设定时间」模态框）
 (define manual 0)
 (define manual_days 0)
 (define manual_sod 0.0)
@@ -991,19 +993,75 @@
 (define BG_NY (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
 (define BG_N (* BG_NX BG_NY))
 
-;; 天空页交互按钮：模型切换（左上）、±2 分钟（左右边缘）
-(define EP_BTN_W 24)
-(define EP_BTN_H 52)
-(define EP_BTN_Y 94)
-(define EP_BTN_LX 3)
-(define EP_BTN_RX 293)
-(define EP_MODEL_X 3)
-(define EP_MODEL_Y 62)
-(define EP_MODEL_W 82)
-(define EP_MODEL_H 16)
-(define EP_HOLD_MS 700)
-(define ep_btn_dn_at 0)
-(define ep_btn_dn_hold 0)
+;; 天空页按钮：模型切换 / 设定时间；模态框数字键与动作键全部复用 BTN 控件
+(define modal_open 0)
+(define modal_text "")
+(define modal_cursor 0)
+(define modal_err "")
+(define modal_edit_positions '(0 1 2 3 5 6 8 9 11 12 14 15))
+
+(define model_btn (BTN.make "模型1/5" 3 62 82 16))
+(define time_btn (BTN.make "设定时间" 3 94 68 24))
+(define tab_data_btn (BTN.make "数据" TAB_X0 TAB_Y TAB_W TAB_H))
+(define tab_sky_btn (BTN.make "天空" TAB_X1 TAB_Y TAB_W TAB_H))
+
+;; 主页面按钮样式
+(BTN.set_bg model_btn 20 26 38)
+(BTN.set_active_bg model_btn 116 172 226)
+(BTN.set_text_color model_btn 190 210 235)
+(BTN.set_border model_btn 110 140 180)
+(BTN.set_radius model_btn 4)
+(BTN.set_bg time_btn 20 26 38)
+(BTN.set_active_bg time_btn 116 172 226)
+(BTN.set_text_color time_btn 190 210 235)
+(BTN.set_border time_btn 110 140 180)
+(BTN.set_radius time_btn 4)
+(BTN.set_bg tab_data_btn 40 42 52)
+(BTN.set_active_bg tab_data_btn 46 92 140)
+(BTN.set_text_color tab_data_btn 245 250 255)
+(BTN.set_border tab_data_btn 96 100 116)
+(BTN.set_radius tab_data_btn 3)
+(BTN.set_bg tab_sky_btn 40 42 52)
+(BTN.set_active_bg tab_sky_btn 46 92 140)
+(BTN.set_text_color tab_sky_btn 245 250 255)
+(BTN.set_border tab_sky_btn 96 100 116)
+(BTN.set_radius tab_sky_btn 3)
+
+(define modal_style
+  (lambda (b) {
+    (BTN.set_bg b 30 36 52)
+    (BTN.set_active_bg b 116 172 226)
+    (BTN.set_text_color b 235 240 255)
+    (BTN.set_border b 100 120 160)
+    (BTN.set_radius b 4)
+    (BTN.set_font b 1)
+  }))
+
+(define make_modal_buttons
+  (lambda () {
+    (define out (cdr (cons 0 '())))
+    (define i 0)
+    (while (< i 10) {
+      (define b (BTN.make (String.atom_to_string i)
+                   (+ 28 (* (mod i 5) 50))
+                   (+ 82 (* (Math.floor (/ i 5)) 30)) 44 24))
+      (modal_style b)
+      (push out b)
+      (set! i (+ i 1))
+    })
+    (define acts '("左移" "右移" "取消" "确认"))
+    (define j 0)
+    (while (< j 4) {
+      (define b2 (BTN.make (get_item acts j)
+                   (+ 28 (* j 64)) 152 58 24))
+      (modal_style b2)
+      (push out b2)
+      (set! j (+ j 1))
+    })
+    out
+  }))
+
+(define modal_btns (make_modal_buttons))
 
 (define sky_radius (lambda (alt) (/ (* SKY_R (- 90.0 alt)) 90.0)))
 (define sky_x (lambda (az alt) (- SKY_CX (* (sky_radius alt) (Math.sin (Ephem.to_rad az))))))
@@ -1486,93 +1544,22 @@
             (if (== bg_model 2) "Nishita多次"
                 (if (== bg_model 3) "LUT大气" "Hillaire天空"))))))
 
-(define ep_in_rect
-  (lambda (px py bx by bw bh)
-    (and (>= px bx) (< px (+ bx bw)) (>= py by) (< py (+ by bh)))))
+(define ep_manual_txt (lambda () "手动"))
 
-(define ep_off_str
-  (lambda (v)
-    (if (>= v 0) (String.concat "+" (String.atom_to_string v)) (String.atom_to_string v))))
-
-(define ep_manual_txt
-  (lambda ()
-    (if (== t_shift_min 0)
-        "手动"
-        (String.concat "手动" (String.concat (ep_off_str t_shift_min) "分")))))
-
-;; 时刻前后移动 dm 分钟；第一次按下时从实时时刻取快照并进入手动模式
-(define ep_shift_time
-  (lambda (dm) {
-    (if (== manual 0)
-        { (set! manual_days (Time.utc_days))
-          (set! manual_sod (Time.utc_sod))
-          (set! manual 1)
-          (set! t_shift_min 0) }
-        #f)
-    (set! manual_sod (+ manual_sod (* dm 60)))
-    (while (>= manual_sod 86400.0)
-      { (set! manual_sod (- manual_sod 86400.0))
-        (set! manual_days (+ manual_days 1)) })
-    (while (< manual_sod 0.0)
-      { (set! manual_sod (+ manual_sod 86400.0))
-        (set! manual_days (- manual_days 1)) })
-    (set! ep_cur_days manual_days)
-    (set! ep_cur_sod manual_sod)
-    (set! t_shift_min (+ t_shift_min dm))
-    (set! time_dirty 1)
-    (set! trk_day -999999)
-    (set! trk_building 0)
-    (set! bg_valid 0)
-    (set! ep_btn_dn_at (System.timestamp))
-    (set! ep_btn_dn_hold 0)
-  }))
-
-;; 长按时刻按钮：回到实时跟随
-(define ep_reset_live
+;; 模型按钮：循环 5 种 Atmos 背景
+(define model_btn_click
   (lambda () {
-    (set! manual 0)
-    (set! t_shift_min 0)
-    (set! time_dirty 1)
-    (set! trk_day -999999)
-    (set! trk_building 0)
+    (if (== bg_model 4) (set! bg_model 0) (set! bg_model (+ bg_model 1)))
     (set! bg_valid 0)
-    (set! ep_btn_dn_hold 1)
-  }))
-
-;; 天空页按下：模型切换 / 时刻按钮
-(define ep_sky_btn_press
-  (lambda (px py) {
-    (if (ep_in_rect px py EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H)
-        { (if (== bg_model 4) (set! bg_model 0) (set! bg_model (+ bg_model 1)))
-          (set! bg_valid 0)
-          (set! page_dirty 1)
-          (set! ep_btn_dn_at 0)
-          (set! ep_btn_dn_hold 0) }
-        { (if (ep_in_rect px py EP_BTN_LX EP_BTN_Y EP_BTN_W EP_BTN_H)
-              { (ep_shift_time -2) }
-              { (if (ep_in_rect px py EP_BTN_RX EP_BTN_Y EP_BTN_W EP_BTN_H)
-                    { (ep_shift_time 2) }
-                    #f) }) })
-  }))
-
-(define draw_ep_side_button
-  (lambda (bx label) {
-    (define br 52) (define bg2 78) (define bb 110)
-    (if (== manual 1) { (set! br 200) (set! bg2 156) (set! bb 64) } #f)
-    (Gfx.fill_rect bx EP_BTN_Y EP_BTN_W EP_BTN_H 20 26 38)
-    (Gfx.draw_rect bx EP_BTN_Y EP_BTN_W EP_BTN_H br bg2 bb)
-    (Gfx.draw_text label (+ bx 5) (+ EP_BTN_Y 30) 150 190 230)
+    (set! page_dirty 1)
   }))
 
 (define draw_ep_buttons
   (lambda () {
-    (Gfx.fill_rect EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H 20 26 38)
-    (Gfx.draw_rect EP_MODEL_X EP_MODEL_Y EP_MODEL_W EP_MODEL_H 110 140 180)
-    (Gfx.draw_text (String.concat "模型"
-                     (String.concat (String.atom_to_string (+ bg_model 1)) "/5"))
-                   (+ EP_MODEL_X 4) (+ EP_MODEL_Y 2) 190 210 235)
-    (draw_ep_side_button EP_BTN_LX "-2")
-    (draw_ep_side_button EP_BTN_RX "+2")
+    (BTN.set_label model_btn (String.concat "模型"
+                     (String.concat (String.atom_to_string (+ bg_model 1)) "/5")))
+    (BTN.draw_state model_btn (BTN.armed model_btn))
+    (BTN.draw_state time_btn (BTN.armed time_btn))
     (if (== manual 1)
         { (Gfx.draw_text (ep_manual_txt) 3 80 224 196 128) }
         { (Gfx.draw_text (bg_model_label) 3 80 150 170 200) })
@@ -1634,67 +1621,198 @@
     (draw_moon)
     (draw_ep_buttons)
     (draw_tabs)
+    (if (== modal_open 1) { (draw_modal) } #f)
   }))
 
 ;; ============================================================================
 ;; 页签（两页共用，右下角 [数据][天空]；点按切换）
 ;; ============================================================================
 
-(define draw_tab
-  (lambda (x label on) {
-    (if (== on 1)
-        { (Gfx.fill_rect x TAB_Y TAB_W TAB_H 46 92 140)
-          (Gfx.draw_rect x TAB_Y TAB_W TAB_H 130 180 230)
-          (Gfx.draw_text label (+ x 6) (+ TAB_Y 2) 245 250 255) }
-        { (Gfx.fill_rect x TAB_Y TAB_W TAB_H 40 42 52)
-          (Gfx.draw_rect x TAB_Y TAB_W TAB_H 96 100 116)
-          (Gfx.draw_text label (+ x 6) (+ TAB_Y 2) 150 156 172) })
-  }))
-
 (define draw_tabs
   (lambda () {
-    (if (== page 0)
-        { (draw_tab TAB_X0 "数据" 1) (draw_tab TAB_X1 "天空" 0) }
-        { (draw_tab TAB_X0 "数据" 0) (draw_tab TAB_X1 "天空" 1) })
+    (BTN.draw_state tab_data_btn (== page 0))
+    (BTN.draw_state tab_sky_btn (== page 1))
   }))
 
-;; 点按落在哪枚页签上：0 / 1，都不在返回 -1
-(define tab_at
-  (lambda (px py)
-    (if (and (>= py TAB_Y) (< py (+ TAB_Y TAB_H)))
-        (if (and (>= px TAB_X0) (< px (+ TAB_X0 TAB_W))) 0
-            (if (and (>= px TAB_X1) (< px (+ TAB_X1 TAB_W))) 1 -1))
-        -1)))
+(define reset_page_btns
+  (lambda () {
+    (BTN.reset model_btn)
+    (BTN.reset time_btn)
+    (BTN.reset tab_data_btn)
+    (BTN.reset tab_sky_btn)
+  }))
 
 (define select_page
   (lambda (p)
     (if (not (== p page))
-        { (set! page p) (set! page_dirty 1) }
+        { (set! page p)
+          (set! page_dirty 1)
+          (reset_page_btns) }
         #f)))
 
-;; 每拍一次：只消费「按下」沿（EX.check 已先跑，落在退出按钮上的沿由它吞掉）。
-;; tab_at 的越界返回值 -1 必须挡掉，否则会切到不存在的页。
-(define tab_poll
+(define reset_modal_btns
   (lambda () {
-    ;; 先消费按下沿：页签优先，其次天空页按钮（模型/时刻）
-    (if (Touch.take_press)
+    (define i 0)
+    (while (< i 14) {
+      (BTN.reset (get_item modal_btns i))
+      (set! i (+ i 1))
+    })
+  }))
+
+(define modal_time_text
+  (lambda () {
+    (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (String.concat (padz (String.atom_to_string (Math.floor v_y)) 4) "-") (padz (String.atom_to_string (Math.floor v_m)) 2)) "-") (padz (String.atom_to_string (Math.floor v_d)) 2)) " ") (padz (String.atom_to_string (Math.floor v_h)) 2)) ":") (padz (String.atom_to_string (Math.floor v_mi)) 2))
+  }))
+
+(define modal_open_dialog
+  (lambda () {
+    (set! modal_text (modal_time_text))
+    (set! modal_cursor 0)
+    (set! modal_err "")
+    (set! modal_open 1)
+    (reset_modal_btns)
+    (reset_page_btns)
+    (set! page_dirty 1)
+  }))
+
+(define modal_edit_pos
+  (lambda () (get_item modal_edit_positions modal_cursor)))
+
+(define modal_set_digit
+  (lambda (d) {
+    (define pos (modal_edit_pos))
+    (set! modal_text (String.concat (String.slice modal_text 0 pos)
+                       (String.concat (String.atom_to_string d)
+                         (String.slice modal_text (+ pos 1) 16))))
+    (if (< modal_cursor 11) (set! modal_cursor (+ modal_cursor 1)) #f)
+    (set! modal_err "")
+    (set! page_dirty 1)
+  }))
+
+(define modal_move
+  (lambda (dir) {
+    (if (< dir 0)
+        { (if (> modal_cursor 0) (set! modal_cursor (- modal_cursor 1)) #f) }
+        { (if (< modal_cursor 11) (set! modal_cursor (+ modal_cursor 1)) #f) })
+    (set! page_dirty 1)
+  }))
+
+(define modal_confirm
+  (lambda () {
+    (define y (String.parseNumber (String.slice modal_text 0 4)))
+    (define m (String.parseNumber (String.slice modal_text 5 7)))
+    (define d (String.parseNumber (String.slice modal_text 8 10)))
+    (define hh (String.parseNumber (String.slice modal_text 11 13)))
+    (define mi (String.parseNumber (String.slice modal_text 14 16)))
+    (define ok 1)
+    (if (undefined? y) (set! ok 0) #f)
+    (if (undefined? m) (set! ok 0) #f)
+    (if (undefined? d) (set! ok 0) #f)
+    (if (undefined? hh) (set! ok 0) #f)
+    (if (undefined? mi) (set! ok 0) #f)
+    (if (== ok 1)
         {
-          (define t (tab_at (Touch.x) (Touch.y)))
-          (if (>= t 0)
-              (select_page t)
-              { (if (== page 1) (ep_sky_btn_press (Touch.x) (Touch.y)) #f) })
-        }
-        #f)
-    ;; 时刻按钮长按 0.7s：回到实时
-    (define pressed (if (Touch.is_pressed) 1 0))
-    (if (and (== page 1) (== pressed 1) (== ep_btn_dn_hold 0) (> ep_btn_dn_at 0))
-        {
-          (if (> (- (System.timestamp) ep_btn_dn_at) EP_HOLD_MS)
-              { (ep_reset_live) }
+          (if (< y 1.0) (set! ok 0) #f)
+          (if (> y 9999.0) (set! ok 0) #f)
+          (if (< m 1.0) (set! ok 0) #f)
+          (if (> m 12.0) (set! ok 0) #f)
+          (if (< hh 0.0) (set! ok 0) #f)
+          (if (> hh 23.0) (set! ok 0) #f)
+          (if (< mi 0.0) (set! ok 0) #f)
+          (if (> mi 59.0) (set! ok 0) #f)
+          (if (== ok 1)
+              {
+                (if (< d 1.0) (set! ok 0) #f)
+                (if (> d (Ephem.month_days (Math.floor y) (Math.floor m))) (set! ok 0) #f)
+              }
               #f)
         }
         #f)
-    (if (== pressed 0) (set! ep_btn_dn_at 0) #f)
+    (if (== ok 1)
+        {
+          (normalize_time (Ephem.days_from_civil (Math.floor y) (Math.floor m) (Math.floor d))
+            (- (+ (* hh 3600.0) (* mi 60.0)) Ephem.TZ_SEC))
+          (set! manual_days nrm_dn)
+          (set! manual_sod nrm_sod)
+          (set! manual 1)
+          (set! ep_cur_days nrm_dn)
+          (set! ep_cur_sod nrm_sod)
+          (set! time_dirty 1)
+          (set! trk_day -999999)
+          (set! trk_building 0)
+          (set! bg_valid 0)
+          (set! modal_open 0)
+          (reset_modal_btns)
+          (set! page_dirty 1)
+        }
+        {
+          (set! modal_err "时间格式/范围无效")
+          (set! page_dirty 1)
+        })
+  }))
+
+(define modal_action
+  (lambda (i) {
+    (if (< i 10)
+        { (modal_set_digit i) }
+        { (if (== i 10)
+              { (modal_move -1) }
+              { (if (== i 11)
+                    { (modal_move 1) }
+                    { (if (== i 12)
+                          { (set! modal_open 0) (reset_modal_btns) (set! page_dirty 1) }
+                          { (modal_confirm) }) }) }) })
+  }))
+
+(define modal_poll
+  (lambda () {
+    (define hit -1)
+    (define i 0)
+    (while (< i 14) {
+      (define b (get_item modal_btns i))
+      (if (BTN.track b) (set! hit i) #f)
+      (set! i (+ i 1))
+    })
+    (if (>= hit 0) (modal_action hit) #f)
+    ;; 模态框期间吞掉落在按钮外的按下/松开沿，避免关闭后漏给底层
+    (Touch.take_press)
+    (Touch.take_release)
+  }))
+
+(define draw_modal
+  (lambda () {
+    (Gfx.rounded_rect 0 0 320 240 0 0 0 0 4 6 10 210)
+    (Gfx.rounded_rect 16 12 288 216 10 10 10 10 36 44 62 1)
+    (Gfx.rounded_rect 17 13 286 214 9 9 9 9 22 28 40 1)
+    (Gfx.draw_text "设定时间" 28 20 235 240 255)
+    (Gfx.fill_rect 28 40 264 22 12 16 26)
+    (Gfx.draw_text modal_text 34 44 235 240 255)
+    (define pos (get_item modal_edit_positions modal_cursor))
+    (Gfx.fill_rect (+ 34 (* pos 7)) 43 2 16 130 180 255)
+    (if (String.equals modal_err "")
+        { (Gfx.draw_text "0-9 输入  ·  左移/右移  ·  确认" 28 68 130 150 180) }
+        { (Gfx.draw_text modal_err 28 68 255 120 120) })
+    (define i 0)
+    (while (< i 14) {
+      (define b (get_item modal_btns i))
+      (BTN.draw_state b (BTN.armed b))
+      (set! i (+ i 1))
+    })
+    (Gfx.draw_text "YYYY-MM-DD hh:mm" 28 188 110 120 145)
+  }))
+
+(define ui_poll
+  (lambda () {
+    (if (== modal_open 1)
+        { (modal_poll) }
+        {
+          (if (== page 1)
+              { (if (BTN.track model_btn) (model_btn_click) #f)
+                (if (BTN.track time_btn) (modal_open_dialog) #f) }
+              #f)
+          (if (BTN.track tab_data_btn) (select_page 0) #f)
+          (if (BTN.track tab_sky_btn) (select_page 1) #f)
+        })
   }))
 
 ;; 页分发
@@ -1729,7 +1847,7 @@
 (define tick
   (lambda () {
     (EX.check)
-    (tab_poll)
+    (ui_poll)
     (define trk_moved (if (== page 1) (trk_step) 0))
     (define building (build_batch))
     (define s (Time.utc_sod))
