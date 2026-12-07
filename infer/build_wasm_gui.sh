@@ -50,9 +50,12 @@ OUT_DIR=webgui
 #          挑肥拣瘦）：**不自动拉**——页面状态栏有个「下载资源 <体积>」按钮，用户点了才拉，
 #          写入 MEMFS + IndexedDB；两边已有同名文件则静默跳过（不重下、不覆盖）。
 #
-# 【写入边界】$LINGLONG 里**只有 app/ 是构建产出的**（下面整树镜像）；其余子目录
-#   （icon/ wallpaper/ ebook/ dict/ music/ llm/ doc/ data/ …）一律由人工维护，
-#   本脚本不去建、不去改、不去删。清单是从磁盘读来的（只读），不改动文件。
+# 【写入边界】$LINGLONG 里有**两处构建产出**：
+#   ① app/（下面整树镜像）；
+#   ② icon/<id>.png（由人工维护的 icon/origin/ 高清素材规范化生成，
+#      见 tools/normalize_app_icons.py）。
+#   其余子目录（wallpaper/ ebook/ dict/ music/ llm/ doc/ data/ …）仍由人工维护；
+#   清单是从磁盘读来的（只读），不改动文件。
 mkdir -p "$OUT_DIR"
 ln -sfn "$LINGLONG" "$OUT_DIR/files"
 
@@ -81,8 +84,16 @@ rsync -a --delete \
     app/ "$LINGLONG/app/" \
     || { echo "未装 rsync，退化为整树拷贝（不会清理已删除文件）"; cp -rf app/. "$LINGLONG/app/"; }
 
-# 资源目录的边界：`$LINGLONG` 里**只有 app/ 是构建产出的**，其余子目录
-# （icon/ wallpaper/ ebook/ dict/ music/ llm/ doc/ data/ …）一律由人工维护，
+# 高清图标规范化：icon/origin/ 是人工维护的高清素材（源），icon/<id>.png 是
+# 构建产物（36x36、透明底、统一圆角）。origin 不存在或为空时跳过。
+ICON_ORIGIN="$LINGLONG/icon/origin"
+if [ -d "$ICON_ORIGIN" ] && [ -n "$(find "$ICON_ORIGIN" -maxdepth 1 -name '*.png' -print -quit)" ]; then
+    echo "[icons] 规范化 $ICON_ORIGIN -> $LINGLONG/icon"
+    python3 tools/normalize_app_icons.py --src "$ICON_ORIGIN" --dst "$LINGLONG/icon"
+fi
+
+# 资源目录的边界：`$LINGLONG` 里构建产出 = app/ + icon/<id>.png（来自 icon/origin/）；
+# 其余子目录（wallpaper/ ebook/ dict/ music/ llm/ doc/ data/ …）一律由人工维护，
 # 构建脚本不得去建、去改、去删（见 doc/AGENTS.md 2026-11-18（五））。
 python3 - "$LINGLONG" "$OUT_DIR/manifest.json" <<'EOF'
 import json, os, sys
@@ -93,6 +104,9 @@ root, out = sys.argv[1], sys.argv[2]
 #      IndexedDB 里属于这三处的条目）。页面靠 p1_dirs 判定“哪些路径归服务器管”。
 P1_DIRS = {"app", "icon", "wallpaper"}
 SKIP_DIRS = {"data"}   # data 是 App 运行时数据（不入产物）
+# 高清图标源图（icon/origin/）只用于生成 36x36 图标，不下发到浏览器：
+# 它虽在 icon/ 下，但属于素材而不是运行时图标，且体积远大于成品。
+SKIP_REL_DIRS = {"icon/origin"}
 # 例外白名单：灵机 App 的**部署配置**（LLM 的 URL/模型/Key 三行）必须让浏览器读到，
 # 否则 App 里就得写死默认值（那正是 app/remotechat.scm 要摆脱的东西）。只放这一个
 # 文件，data/ 下其它东西（存档 / ilcache …）照旧不进产物。密钥随页面下发属**有意为之**
@@ -105,6 +119,9 @@ files = []
 for dirpath, dirnames, filenames in os.walk(root):
     rel_dir = os.path.relpath(dirpath, root)
     top = rel_dir.split(os.sep)[0]
+    if rel_dir in SKIP_REL_DIRS:
+        dirnames[:] = []
+        continue
     if top in SKIP_DIRS:
         dirnames[:] = []
         # 白名单文件仍要收集（否则 data/ 整棵被跳过）
