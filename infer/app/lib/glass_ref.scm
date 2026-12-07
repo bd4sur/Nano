@@ -1,9 +1,26 @@
-;@id=glass
-;@title=液态玻璃
-;@version=2026-12-02
 ;; ============================================================================
-;; 液态玻璃（Liquid Glass）—— 灵机应用程序
+;; 液态玻璃 · 参考实现（Liquid Glass, reference）—— 灵机 App 库（app/lib/glass_ref.scm）
 ;;
+;; 来源：原 App `infer/app/glass.scm`（2026-12-02 版）**整文件原样搬迁**，着色器、参数、
+;; 交互与 UI 逻辑一字未改。它现在是 `infer/app/glass_fast.scm`（唯一入口）的**参考实现**，
+;; 由该 App 底部的「算法」按钮切换：
+;;   · 加速版（默认）：逐像素内层循环在 C 侧，即 (native Glass) 的 (Glass.lens …)；
+;;   · 参考实现（本库）：逐像素内层循环在 Scheme 侧，即下文"一、着色器"的逐条复刻。
+;; 两者输出**逐像素相同**（同状态帧缓冲逐字节一致，见 app/glass_fast.scm 头部"二"）。
+;;
+;; 与原 app/glass.scm 的全部差别（都只为"成为库"所必需，不涉及任何算术/取整/UI 语义）：
+;;   1. 元数据三行（;@id= / ;@title= / ;@version=）去掉——本库不是 App，不进主菜单；
+;;   2. 原文件的启动段（(EX.install_with …) + 底图检查 + 定时器）包进 (ref_boot)，
+;;      **不再自动执行**：App 的节拍、状态机、参数面板、触屏、物理与选图全部由
+;;      app/glass_fast.scm 承担（那边的同名定义与本文件逐字相同），本库只提供
+;;      "把一拍画出来"的逐像素路径 (draw_lens)；
+;;   3. 文件末尾新增 (scene …)，见"十一、库接口"——这是本文件**唯一新增的代码**。
+;;
+;; 换言之：本文件里的模块级状态/参数面板/触屏/物理/tick/错误页等定义**不参与运行**，
+;; 随原文件一并保留，作为参考实现的完整上下文（对照阅读用），可随时整体替换。
+;;
+;; —— 以下为原 app/glass.scm 的文档块，原样保留 ——
+
 ;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Math / String / Touch / Fs / System 本地库
 ;; 玻璃区域：圆形圆盘，触屏可拖动；底图同 app/ripple.scm（wallpaper/wp.png）。
 ;; 可调参数（面板七个滑块）：尺寸 / 斜面 / 弯曲 / 色散 / 放大 / 磨砂 / 受光。
@@ -1034,6 +1051,14 @@
     (set! SMIN lo) (set! SMAX hi) (set! SSTEP st) (set! SNAME nm) (set! SPREC pr) (set! PV vv)
   }))
 
+;; ============================================================================
+;; 十、启动（原样保留；作为库**不再自动执行**——见头部第 2 条；
+;;      入口 app/glass_fast.scm 自己完成这段启动，本库只被它的「算法」按钮调用）
+;; ============================================================================
+
+(define ref_boot
+  (lambda () {
+
 (EX.install_with force_redraw)
 
 (if (null? (Gfx.image_size IMG))
@@ -1053,3 +1078,33 @@
       (set! tick_now TICK_MS)
       (set! _timer (System.set_interval TICK_MS on_tick))
     })
+
+  }))
+
+;; ============================================================================
+;; 十一、库接口（本文件唯一新增的代码）
+;;
+;; 入口 app/glass_fast.scm 的「算法」按钮切到参考实现时，**每拍**先调用
+;;     (GR.scene 底图 mip 链… 场景实参…)
+;; 把同一拍的场景量注入本模块的同名模块级变量，再调用 (GR.draw_lens) 逐像素计算并写
+;; 帧缓冲（底图由入口先画好，与加速版路径完全一致）。
+;;
+;; 实参顺序与 (native Glass) 后端的 (Glass.lens …) 一致，便于并排核对：
+;;   lvw lvh lvsc lvr lvg lvb gx gy rad depth reach zoom split soft shine lx lz tint sw sh
+;;
+;; 5 级 mip 链（LVW/LVH/LVSC/LVR/LVG/LVB）传**引用**：灵机的列表是堆对象，赋值即共享
+;; 同一份表，因此参考实现与加速版共用同一条 mip 链，不复制那 102300 个像素。
+;; ============================================================================
+
+(define scene
+  (lambda (lvw lvh lvsc lvr lvg lvb
+           gx gy rad depth reach zoom split soft shine lx lz tint sw sh)
+    {
+      (set! LVW lvw) (set! LVH lvh) (set! LVSC lvsc)
+      (set! LVR lvr) (set! LVG lvg) (set! LVB lvb)
+      (set! GX gx) (set! GY gy) (set! RAD rad)
+      (set! DEPTH depth) (set! REACH reach) (set! ZOOM zoom) (set! SPLIT split)
+      (set! SOFT soft) (set! SHINE shine)
+      (set! LX lx) (set! LZ lz) (set! TINT tint)
+      (set! SW sw) (set! SH sh)
+    }))

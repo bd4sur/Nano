@@ -4,7 +4,7 @@
 //  为什么有这个库（实测数据，WASM-GUI 目标 = headless Chromium + nano_gui.wasm，
 //  320×240，默认参数）：
 //
-//    app/glass.scm（逐像素照抄着色器）      1 拍 1086 ms ≈ 0.9 fps
+//    app/lib/glass_ref.scm（逐像素照抄着色器，即原 app/glass.scm） 1 拍 1086 ms ≈ 0.9 fps
 //    app/glass_fast.scm 的纯 Scheme 版      1 拍  730 ms ≈ 1.4 fps   ← 已把全局读、
 //      lambda 调用、通道浪费全部消掉之后的极限（每像素 ~1000 条 IL）
 //    同一份 .scm 改由本库做逐像素内层循环   1 拍  ~20 ms ≈ 30+ fps
@@ -20,7 +20,7 @@
 //  因此本库只做一件事——把**逐像素内层循环**放到 C 侧（与 (native Raster) 同一取舍：
 //  "薄 C / 重 Scheme"，C 只扮演固定功能 GPU 的内层循环）。App 侧仍然是 Scheme：
 //  底图与 5 级 mip 链的构建、七个参数、几何、UI/面板/文件选择器、物理与交互、诊断行
-//  全部留在 app/glass_fast.scm（与 app/glass.scm 同构）。
+//  全部留在 app/glass_fast.scm（与 app/lib/glass_ref.scm 同构）。
 //
 //  ---------------------------------------------------------------------------
 //  **逐像素一致**是怎么保证的（本库最重要的约束，改代码前务必读完）
@@ -45,7 +45,7 @@
 //                gx gy rad depth reach zoom split soft shine lx lz tint sw sh)
 //
 //    lvw/lvh/lvsc/lvr/lvg/lvb —— 5 级 mip 的元数据与三张通道表（列表套列表，第 0 项
-//      为 L0）。与 app/glass.scm 的 LVW/LVH/LVSC/LVR/LVG/LVB 完全同构；
+//      为 L0）。与 app/lib/glass_ref.scm 的 LVW/LVH/LVSC/LVR/LVG/LVB 完全同构；
 //    gx gy rad … —— apply_params 之后的派生量（与原版同名）；sw/sh —— 屏幕宽高。
 //
 //  表是**按引用**读的（am_list_t 的 children 数组），不拷贝、不分配；帧内不触发 GC。

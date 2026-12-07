@@ -5,7 +5,9 @@
   python3 glass_ref.py /tmp/ref.png 0.8                       # 1) 生成参考渲染
   node ../tools/e2e/browser/grab_glass.js /tmp/app.rgba       # 2) 抓 App 帧缓冲
   python3 glass_diff.py /tmp/app.rgba /tmp/ref.png            # 3) 求差
-验收标准：镜片区域（r ≤ R+1）残差恒为 0。
+验收标准：镜片区域（r ≤ R+1）残差恒为 0（App 侧两套算法的对比另见
+tools/e2e/browser/regress_glass_algo.js：底部「算法」按钮切到 Scheme 参考实现后
+同状态帧缓冲逐字节比对）。
 镜片以外的差异是 App 自己的 UI（右上「退出」、左下「参数」按钮），不计入。
 """
 import math

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""液态玻璃着色器的 CPU 参考实现（用于与 app/glass.scm 逐像素比对）。
+"""液态玻璃着色器的 CPU 参考实现（用于与 app/glass_fast.scm 的镜片渲染逐像素比对）。
+
+着色器的权威 Scheme 实现在 app/lib/glass_ref.scm（原 app/glass.scm，2026-12-07 整文件搬迁为库），
+本文件与它逐条对应。
 
 本文件是**同一套算法的独立实现**（numpy），逐条对应：
 
@@ -100,7 +103,7 @@ def bilinear(level, px, py, sc):
     v11 = level[y1, x1]
     omx = q(F(1.0) - fx)
     omy = q(F(1.0) - fy)
-    # 与 app/glass.scm 的 lvl_sample 逐字对齐：先算 4 个权重，再按
+    # 与 app/lib/glass_ref.scm 的 lvl_sample 逐字对齐：先算 4 个权重，再按
     # v00·w00 + (v10·w10 + (v01·w01 + v11·w11)) 的组合顺序累加
     w00 = q(omx * omy)
     w10 = q(fx * omy)
@@ -186,7 +189,7 @@ def render(shine=0.0, cx=120.0, cy=128.0, size=104.0, depth_share=0.55, bend_sha
                 e = seen(levels, q(bx - q(sx * L03333)), q(by - q(sy * L03333)), wide)
                 f = seen(levels, q(bx - q(sx * L06667)), q(by - q(sy * L06667)), wide)
                 g = seen(levels, q(bx - sx), q(by - sy), wide)
-                # 与 app/glass.scm 的通道加权逐字对齐（含括号结合顺序）
+                # 与 app/lib/glass_ref.scm 的通道加权逐字对齐（含括号结合顺序）
                 r_sum = q(a[0] + q(q(b[0] * L06667) + q(c[0] * L03333)))
                 g_sum = q(q(b[1] * L03333) + q(q(c[1] * L06667) + q(d[1] + q(q(e[1] * L06667) + q(f[1] * L03333)))))
                 b_sum = q(q(e[2] * L03333) + q(q(f[2] * L06667) + g[2]))

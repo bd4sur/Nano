@@ -23081,3 +23081,68 @@ App 内可在两套算法间切换：
   ESP32 的 6MB 池本来也放不下该 App。
 - `app/lib/hwr2/` 目录名与 `tools/train_hwr_online.py` 保持原样（模型数据的来源与路径
   不变，仅 App 入口合并）。
+
+# 2026-12-07（七）液态玻璃：glass 合并进 glass_fast，参考实现移入库 app/lib/glass_ref.scm
+
+## 需求与实现
+
+`infer/app/glass.scm`（逐像素着色器在 Scheme 侧，一拍 ~1.09s）整文件并入
+`infer/app/glass_fast.scm`（内层循环在 C 侧，(native Glass)，5~6ms/拍）。主菜单只保留
+`glass_fast` 一个「液态玻璃」App，App 底部新增第 3 枚按钮「算法」在两套等价实现间切换。
+
+- **元数据**：`;@id=glass_fast` / `;@title=液态玻璃` / `;@version=2026-12-07`
+  （原 title「液态玻璃加速版」→ 合并后它是唯一入口，故去掉"加速版"字样）。
+- **参考实现整文件搬迁**：`app/glass.scm → app/lib/glass_ref.scm`，模块别名 `GR`。正文
+  （文档块 7..83 行、主体 85..1035 行、启动段 1037..1055 行）与原文件**逐行比对完全一致**；
+  只做三处"成为库"所必需的改动（不涉及任何算术/取整/UI 语义）：
+  1. 元数据三行去掉——库不是 App，不进主菜单（`app/` 扫描只认 `app/*.scm` 顶层文件）；
+  2. 原启动段（`(EX.install_with …)` + 底图检查 + 定时器）包进 `(ref_boot)`，**不再自动
+     执行**——否则 import 的瞬间就会起来第二个 App 的节拍与 EX 回调；
+  3. 文件末尾新增 `(scene …)`（**唯一新增代码**）：把同一拍的 20 个场景实参
+     （mip 链 6 项 + `GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH`）
+     注入本模块的同名模块级变量，随后入口调用 `(GR.draw_lens)`。实参顺序与
+     `(Glass.lens …)` **完全一致**，两个后端便于并排核对。
+- **mip 链不复制**：灵机的列表是堆对象，`scene` 赋值即共享入口建好的那条 5 级链
+  （102300 像素）；参考实现与加速版共用同一份表。
+- **入口侧只加 4 处**：`draw` 里的一处分支、一个按钮（`draw_buttons` 第 3 枚）、
+  `toggle_algo`（含 `ALGO` 状态）、诊断行末位的 `a=`。着色器、几何、参数、物理、输入、
+  选图、mip 构建**一行未动**。
+- 切换**只换执行者**：状态/参数/mip 链一概不动，所以切过去仍是同一幅画面；提示用既有
+  提示条机制（`MSG`/`MSGT`）：`算法：加速版（C 内层循环）` / `算法：参考实现（逐像素
+  Scheme，较慢）`。按钮文字显示**当前**算法（加速/参考）。
+- 诊断行扩展为 `[glass] … p=… a=0|1`（只在末尾追加一个字段，既有正则不受影响）。
+
+## 验证（WASM-GUI，本机无头浏览器）
+
+`bash build_wasm_gui.sh` 构建通过（仅既有 celestial.c 警告）；`tools/check_scm_arity.py`
+对 `glass_fast.scm`、`lib/glass_ref.scm` 均 **0 处问题**；本 App 模块数 6（上限 32）。
+
+- **新增 `tools/e2e/browser/regress_glass_algo.js`**（真 WASM + 真触屏）：Chromium /
+  chromium-headless-shell / Firefox 三引擎各 **16/16 PASS**。判据：默认 `a=0` 且静置
+  `ms ≤ 5`；点「算法」→ `a=1` 且 `ms ≈ 1086`（确实在 Scheme 侧逐像素算）+ 底部提示条
+  出现（提示带亮度 201.5 → 127.8）；**圆盘区域（r ≤ R+1）两套算法逐字节相同**
+  （8809/8809 像素、maxd=0；默认圆心与拖到 (200,80) 后各验一次，三引擎均 100.00%）；
+  参考版下拖动仍跟手（圆心 =(201,79)）；切回加速版 `a=0`、`ms ≤ 5`；参数面板开合正常；
+  Esc+确认回主菜单；无 pageerror。
+- **既有 `regress_glass.js` / `regress_glass2.js`**：`APP` 默认改为 `glass_fast`
+  （`app/glass.scm` 已不存在），`regress_glass.js` 复跑 **17/17 PASS**（加速版路径未受影响）。
+- **逐像素（权威，状态扫描）**：`glass_identity/gen_states.py` 改为从**同一个**
+  `glass_fast.scm` 生成两个副本（`zzgt_ref` = `ALGO 1`、`zzgt_new` = `ALGO 0`），
+  `run_identity.js`：**定向 29 状态 → 29/29 逐字节一致，RESULT PASS**；随机 40 状态同样
+  29/29 一致（其余 11 个是参考实现"同进程连跑 ~29 状态后报 `[Runtime] 指令执行异常`"的
+  **既有**已知边界，见该目录 README 与上文 2026-12-02 条目，与本次合并无关）。
+  校验和区域改为 `y ≤ 215`：底部按钮条（y ≥ 216）里「算法」按钮的文字两个副本故意不同。
+- **`glass_identity/gen_app.py` 废弃**：原"从 glass.scm 生成 glass_fast.scm"的生成器在
+  合并后会导致覆盖手写入口，改为运行即打印说明并退出。
+- `tools/glass_ref.py` / `glass_diff.py` 的注释同步指向 `app/lib/glass_ref.scm`。
+
+## 已知取舍 / 遗留
+
+- 参考实现一拍 ~1s（WASM），只作对照与验收；慢帧期间落在渲染阻塞窗口里的指针事件会被
+  浏览器延后甚至丢弃（老 `app/glass.scm` 时期就有的固有现象，非本 App 引入），故回归脚本
+  的点按/拖动一律写成"操作 → 轮询断言 → 重试"。日常使用请留在加速版（默认）。
+- `app/lib/glass_ref.scm` 里除 `(draw_lens)` 路径外的同名定义（参数面板、触屏、物理、
+  `tick`、错误页、`ref_boot`）**不参与运行**，随原文件保留，作为参考实现的完整上下文。
+- 本次在 WASM 上实测两套实现**逐字节相同**（8809/8809）；历史上 `tools/glass_ref.py`
+  记录过 2 个"恰好落在 +0.5 取整边界"的边缘像素，属另一条比对链路（numpy vs 帧缓冲），
+  不影响 App 内两算法的等价性。

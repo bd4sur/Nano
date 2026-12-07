@@ -95,7 +95,7 @@ static GLF glass_list_num(const am_list_t *l, size_t i) {
 }
 
 // ===============================================================================
-// 采样：一个"点"的双线性（与 app/glass.scm 的 lvl_sample 逐条对应）
+// 采样：一个"点"的双线性（与 app/lib/glass_ref.scm 的 lvl_sample 逐条对应）
 // ===============================================================================
 
 typedef struct {
@@ -281,7 +281,7 @@ int32_t am_native_Glass_lens(am_runtime_t *rt, am_process_t *proc) {
     if (xlo < zero) xlo = zero;
     if (xhi > swm1) xhi = swm1;
 
-    // 常量字面量（同 app/glass.scm 的书写，先量化）
+    // 常量字面量（同 app/lib/glass_ref.scm 的书写，先量化）
     {
         const GLF K1      = gl_q((GLF)1.0);
         const GLF K05     = gl_q((GLF)0.5);

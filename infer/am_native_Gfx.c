@@ -783,7 +783,7 @@ int32_t am_native_Gfx_get_pixel(am_runtime_t *rt, am_process_t *proc) {
 // (Gfx.read_row y:Number) : List | #null —— 读帧缓冲一整行
 //   返回长度 width*3 的扁平列表 (r g b r g b …)，颜色 0..255；越界返回 #null。
 //   一次调用取一行（而不是逐像素取），是为了让"把整屏读回 Scheme"这类用法只花
-//   一次 native 调用/行 —— 本工程 app/glass.scm 启动时用它自建底图 mip 链。
+//   一次 native 调用/行 —— 本工程 app/glass_fast.scm 启动时用它自建底图 mip 链。
 int32_t am_native_Gfx_read_row(am_runtime_t *rt, am_process_t *proc) {
     Nano_GFX *g = native_gfx(rt);
     int32_t y = 0;

@@ -1,23 +1,34 @@
 ;@id=glass_fast
-;@title=液态玻璃加速版
-;@version=2026-12-02
+;@title=液态玻璃
+;@version=2026-12-07
 ;; ============================================================================
-;; 液态玻璃·加速版（Liquid Glass, fast）—— 灵机应用程序
+;; 液态玻璃（Liquid Glass）—— 灵机应用程序（唯一入口，双算法）
 ;;
-;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Math / String / Touch / Fs / System / Glass
+;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Math / String / Touch / Fs / System 本地库
 ;; 玻璃区域：圆形圆盘，触屏可拖动；底图同 app/ripple.scm（wallpaper/wp.png）。
 ;; 可调参数（面板七个滑块）：尺寸 / 斜面 / 弯曲 / 色散 / 放大 / 磨砂 / 受光。
 ;;
-;; 本 App 是 app/glass.scm 的**性能副本**：着色器、参数、UI、交互、诊断行全部同构，
-;; 输出与 app/glass.scm **逐像素相同**（同状态帧缓冲逐字节一致，见"五、验收"）。
+;; 本 App 是**唯一入口**（原 app/glass.scm 已并入，只此一个菜单项），底部「算法」按钮
+;; 在两套等价实现间切换：
+;;   · 加速（默认）：逐像素内层循环在 C 侧，(native Glass) 的 (Glass.lens …)；
+;;   · 参考：逐像素内层循环在 Scheme 侧，库 app/lib/glass_ref.scm 的 (draw_lens) ——
+;;     即原 app/glass.scm 的整份实现（2026-12-07 原样搬迁；着色器、参数、UI、交互、
+;;     诊断行一字未改）。
+;; 两者输出**逐像素相同**（同状态帧缓冲逐字节一致，见"二"）。参考实现一拍 ~1s
+;;（WASM），只作对照/验收，不适合日常拖动；切换时界面给一条提示。
+;;
+;; 分工：本文件负责底图与 5 级 mip 链、七个参数与派生量、几何、UI/参数面板/选图、
+;; 物理与交互、诊断行、加速版渲染，以及把同一拍的场景量交给参考实现（见"五"）；
+;; app/lib/glass_ref.scm 只提供参考实现的着色器原语与 (draw_lens)（其余同名定义
+;; 随原文件一并保存在那里，不参与运行）。
 ;;
 ;; ----------------------------------------------------------------------------
 ;; 一、为什么要把逐像素内层循环搬到 C 侧（实测数据）
 ;;
-;;   WASM-GUI 目标（headless Chromium + nano_gui.wasm，320×240，默认参数）：
+;;   WASM-GUI 目标（headless Chromium + llos_gui.wasm，320×240，默认参数）：
 ;;
-;;     app/glass.scm（逐像素照抄着色器）                  1086 ms/拍 ≈ 0.8 fps
-;;     app/glass_fast.scm 的**纯 Scheme 版**（已把模块级全局读、22 次/像素
+;;     参考实现（原 app/glass.scm，逐像素照抄着色器）        1086 ms/拍 ≈ 0.8 fps
+;;     本 App 的**纯 Scheme 版**（已把模块级全局读、22 次/像素
 ;;       lambda 调用、取来即丢的通道全部消掉之后的极限）      730 ms/拍 ≈ 1.4 fps
 ;;     本版（内层循环在 (native Glass)）                   5~6 ms/拍 → 拖动实测 29 fps
 ;;                                                        （上屏节奏受 33ms 定时器限制）
@@ -35,7 +46,8 @@
 ;;     · C 侧（infer/am_native_Glass.c，一个函数 (Glass.lens …)）：逐像素的三线性
 ;;       采样、色散三角窗加权、受光/薄雾/边缘 alpha、与底图合成、写像素；
 ;;     · Scheme 侧（本文件）：底图与 5 级 mip 链的构建、七个参数与派生量、几何、
-;;       UI/参数面板/选图、物理与交互、诊断行——与 app/glass.scm 一行不差。
+;;       UI/参数面板/选图、物理与交互、诊断行——与参考实现（app/lib/glass_ref.scm）
+;;       一行不差。
 ;;
 ;; ----------------------------------------------------------------------------
 ;; 二、逐像素一致的保证（改这里之前务必读）
@@ -66,8 +78,18 @@
 ;;   · 顶层 '() 是模块级静态槽：建表一律 (cons 0 '()) 后 pop 掉哑元素；
 ;;   · 一维扁平下标取整的陷阱：底图表是行优先一维表，下标 = 列 + 行·w。
 ;;
-;; 诊断行（每 400ms 一条，格式与原版一致，供端到端脚本断言）：
-;;   [glass] x=.. y=.. r=.. pr=.. k=.. ms=.. p=尺寸/斜面/弯曲/色散/放大/磨砂/受光
+;; ----------------------------------------------------------------------------
+;; 五、算法切换（两套等价实现，底部「算法」按钮）
+;;
+;;   ALGO = 0（默认，加速）：(Glass.lens …) —— 逐像素着色器在 C 侧；
+;;   ALGO = 1（参考）      ：(GR.scene …) 把**同一拍**的场景实参与 mip 链注入
+;;                           app/lib/glass_ref.scm，再 (GR.draw_lens) 逐像素在 Scheme 侧。
+;;   实参顺序与 (Glass.lens …) 完全一致（同一个 GX/GY/RAD/DEPTH/…），因此两条路径的
+;;   输出逐像素相同：切换只换执行者，不换算式、不换参数、也不换 UI/交互。
+;;   参考实现一拍 ~1s（WASM），只作对照/验收；切回加速版即恢复正常帧率。
+;;
+;; 诊断行（每 400ms 一条，供端到端脚本断言；末位 a= 为当前算法 0=加速 / 1=参考）：
+;;   [glass] x=.. y=.. r=.. pr=.. k=.. ms=.. p=尺寸/斜面/弯曲/色散/放大/磨砂/受光 a=..
 ;; ============================================================================
 
 ;; ============================================================================
@@ -82,6 +104,7 @@
 
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC / 右上角按钮 → 全局退出确认
 (import FP "app/lib/filepicker.scm")   ; 可复用文件选择器（左下「底图」按钮 → 选底图）
+(import GR "app/lib/glass_ref.scm")    ; 参考实现（原 app/glass.scm 原样搬迁；「算法」按钮切到它）
 
 ;; ---- 画布 / 路径 ------------------------------------------------------------
 
@@ -192,6 +215,7 @@
 (define TY 0.0)
 (define PANEL 0)                 ; 1 = 参数面板打开
 (define FORCE 1)                 ; 1 = 下一拍强制整幅重画
+(define ALGO 0)                  ; 0 = 加速（native Glass）/ 1 = 参考（lib/glass_ref.scm 逐像素）
 (define bgok 0)                  ; 1 = mip 链可用
 (define FRAMES 0)
 (define MS0 0)
@@ -223,21 +247,27 @@
   }))
 
 ;; ============================================================================
-;; 二、渲染：整幅一次性交给 (native Glass) 的逐像素后端
+;; 二、渲染：整幅一次性交给逐像素后端（加速版 = native Glass / 参考版 = lib/glass_ref.scm）
 ;;
 ;; 后端签名（见 infer/am_native_Glass.h）：
 ;;   (Glass.lens lvw lvh lvsc lvr lvg lvb gx gy rad depth reach zoom split soft shine
 ;;               lx lz tint sw sh)
-;; 全部实参就是 app/glass.scm 里同名的那些量与表——逐像素的算式、取整口径、clamp
-;; 语义一字未改，只是执行者从解释器换成了 C。
+;; 全部实参就是 app/glass.scm（现 app/lib/glass_ref.scm）里同名的那些量与表——逐像素
+;; 的算式、取整口径、clamp 语义一字未改，只是执行者从解释器换成了 C。
+;; 参考实现走同一个实参列表（先是 (GR.scene …) 注入，再 (GR.draw_lens)），因此两套
+;; 算法的输入逐值相同（见头部“五”）。
 ;; ============================================================================
 
 (define draw
   (lambda () {
     (Gfx.draw_image IMG 0 0 SW SH)     ; 底图（玻璃外的区域 + 边缘 1px 由它托底）
     (if (== bgok 1)
-        (Glass.lens LVW LVH LVSC LVR LVG LVB
-                    GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH)
+        (if (== ALGO 0)
+            (Glass.lens LVW LVH LVSC LVR LVG LVB
+                        GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH)
+            { (GR.scene LVW LVH LVSC LVR LVG LVB
+                        GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH)
+              (GR.draw_lens) })
         #f)
     (if (== PANEL 1) (draw_panel) (draw_buttons))
     (draw_msg)
@@ -368,13 +398,28 @@
 (define TX0 84.0)
 (define TX1 236.0)
 
-;; 底部左下角的两枚按钮（同一排：参数 / 底图）
+;; 底部左下角的三枚按钮（同一排：参数 / 底图 / 算法）
 (define draw_buttons
   (lambda () {
     (Gfx.rounded_rect 4 216 46 19 6 6 6 6 0 0 0 120)
     (Gfx.draw_text "参数" 12 220 235 240 248)
     (Gfx.rounded_rect 54 216 46 19 6 6 6 6 0 0 0 120)
     (Gfx.draw_text "底图" 62 220 235 240 248)
+    (Gfx.rounded_rect 104 216 46 19 6 6 6 6 0 0 0 120)
+    (Gfx.draw_text (if (== ALGO 0) "加速" "参考") 115 220 235 240 248)
+  }))
+
+;; 算法切换（底部「算法」按钮）：0 = 加速（native Glass）/ 1 = 参考（lib/glass_ref.scm）。
+;; **只换执行者**：状态、参数、几何、mip 链一概不动，所以切过去仍是同一幅画面。
+(define toggle_algo
+  (lambda () {
+    (set! ALGO (if (== ALGO 0) 1 0))
+    (set! PANEL 0)
+    (set! SEL -1)
+    (set! GRAB 0)
+    (set! MSG (if (== ALGO 0) "算法：加速版（C 内层循环）" "算法：参考实现（逐像素 Scheme，较慢）"))
+    (set! MSGT (+ (Diag.ms) 2000))
+    (set! FORCE 1)
   }))
 
 ;; 文本宽度估算（12px 字模：半角 7px / 全角 12px；只用于提示条，精度要求低）
@@ -508,6 +553,8 @@
                 }
                 (if (and (>= tx 54) (< tx 100) (>= ty 216) (< ty 235))
                     { (set! PANEL 0) (set! SEL -1) (set! GRAB 0) (start_picker) }
+                    (if (and (>= tx 104) (< tx 154) (>= ty 216) (< ty 235))
+                    (toggle_algo)
                     (if (< (dist2 tx ty) (* (+ RAD 10.0) (+ RAD 10.0)))
                     {
                       (set! GRAB 1)
@@ -524,7 +571,7 @@
                       (set! TGX tx)
                       (set! TGY ty)
                       (set! GLD 1)
-                    }))))
+                    })))))
         #f)
 
     ;; ---- 按住：跟手 / 拖滑块 ----
@@ -776,6 +823,7 @@
           (display "/") (display (fmt_num (pv 4) 2))
           (display "/") (display (fmt_num (pv 5) 1))
           (display "/") (display (fmt_num (pv 6) 2))
+          (display " a=") (display ALGO)
           (newline)
         }
         #f)
