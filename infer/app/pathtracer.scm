@@ -18,6 +18,14 @@
 ;; (Gfx.width)/(Gfx.height) 现算，换屏幕不用改常量）。HUD 条与右上角退出
 ;; 按钮画在留白上，不压住画面。
 ;;
+;; 交互：**拖动画面 = 环绕观察**（轨道相机）。相机在"目标点为中心的球面"上跑：
+;; 拖动既移动了机位、也改变了相机在空间中的三维指向（始终看向目标），于是可以
+;; 从任意方位看这个场景——上方/侧面/背面看进去是"剖切"效果（平面求交按射线方向
+;; 符号判定：向下才求地板、向上才求天花板、朝 +z 才求后墙，所以外部的墙不会挡住
+;; 视线，直接看进盒内）。水平无限制（绕一圈都行），俯仰限 ±1.35 rad。
+;; 视角一变就**累积缓冲清零重新显影**（不同视角的采样不能混在一张图上）；
+;; 首次拖动前，底部留白显示一行操作提示。
+;;
 ;; 场景（Cornell box 简版）：单位盒子 [0,1]^3（前口 z=0 敞开，相机在盒外
 ;; 向内看），左墙黄、右墙蓝、地板/天花板/后墙白，天花板上有一块 0.24×0.24
 ;; 的矩形面光源（暖色）；盒内三个落在地板上的球（两个中性色 + 一个淡钢蓝）。
@@ -86,6 +94,7 @@
 (native String)
 (native System)
 (native Diag)
+(native Touch)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC / 右上角按钮 → 全局退出确认
 
 ;; ---- 渲染/调度常量 ---------------------------------------------------------
@@ -144,10 +153,26 @@
 (define LR_R 0.62) (define LR_G 0.50) (define LR_B 0.12)
 (define RR_R 0.10) (define RR_G 0.20) (define RR_B 0.58)
 
-;; ---- 相机（固定机位，从盒外前口向内看）--------------------------------------
+;; ---- 相机（轨道相机：机位在目标点的球面上跑，朝向恒指目标）--------------------
+;;   eye = T + R·(cos p·sin y, sin p, −cos p·cos y)
+;;   fwd = −(cos p·sin y, sin p, −cos p·cos y)      （已单位化，指回 T）
+;; 初始 (yaw, pitch) 由下面的 EYE0_* 反解得到，球面式即旧版固定机位：
+;; eye=(0.5,0.58,−1.05)，看向 (0.5,0.42,0.55)，所以开场画面不变。
 
-(define eye_x 0.5) (define eye_y 0.58) (define eye_z -1.05)
-(define look_x 0.5) (define look_y 0.42) (define look_z 0.55)
+(define tx 0.5) (define ty 0.42) (define tz 0.55)   ; 环绕中心 = 旧版的注视点
+(define EYE0_X 0.5) (define EYE0_Y 0.58) (define EYE0_Z -1.05)   ; 初始机位（旧版）
+;; 半径与初始俯仰由“目标点 + 初始机位”反解，开场画面因此与旧版固定机位一致。
+;; Math 库没有 asin，用 atan2 算：pitch = atan2(高差, 水平距离)，yaw = atan2(横差, 水平距离)。
+(define edy (- EYE0_Y ty))                     ; 0.16（机位比目标高）
+(define edz (- tz EYE0_Z))                     ; 1.60（机位在目标前方 -z 的距离）
+(define edx (- EYE0_X tx))                     ; 0.0
+(define orbit_r (Math.sqrt (+ (* edy edy) (* edz edz))))
+(define cam_pitch (Math.atan2 edy edz))        ; ≈0.0997（机位在目标上方）
+(define cam_yaw (Math.atan2 edx edz))          ; = 0（正对盒前口）
+(define PITCH_LIM 1.35)           ; 俯仰限位（±，弧度）：再往上就跨极点，右手基退化
+(define TURN_K 0.006)             ; 拖动灵敏度（弧度/像素）
+
+(define eye_x EYE0_X) (define eye_y EYE0_Y) (define eye_z EYE0_Z)
 (define fwd_x 0.0) (define fwd_y 0.0) (define fwd_z 0.0)
 (define rgt_x 1.0) (define rgt_y 0.0) (define rgt_z 0.0)
 (define up_x 0.0) (define up_y 1.0) (define up_z 0.0)
@@ -157,18 +182,24 @@
 (define setup_camera
   (lambda ()
     (define cl 0.0)
-    (set! fwd_x (- look_x eye_x))
-    (set! fwd_y (- look_y eye_y))
-    (set! fwd_z (- look_z eye_z))
-    (set! cl (Math.sqrt (+ (* fwd_x fwd_x) (+ (* fwd_y fwd_y) (* fwd_z fwd_z)))))
-    (set! fwd_x (/ fwd_x cl))
-    (set! fwd_y (/ fwd_y cl))
-    (set! fwd_z (/ fwd_z cl))
+    (define sx 0.0) (define cz 0.0)
+    ;; 机位：目标 + R·(cos p·sin y, sin p, −cos p·cos y)
+    (set! sx (* (Math.cos cam_pitch) (Math.sin cam_yaw)))
+    (set! cz (* (Math.cos cam_pitch) (Math.cos cam_yaw)))
+    (set! eye_x (+ tx (* orbit_r sx)))
+    (set! eye_y (+ ty (* orbit_r (Math.sin cam_pitch))))
+    (set! eye_z (- tz (* orbit_r cz)))
+    ;; 朝向：恒看向目标（上面那个球面方向已单位化，取反即可）
+    (set! fwd_x (- 0.0 sx))
+    (set! fwd_y (- 0.0 (Math.sin cam_pitch)))
+    (set! fwd_z cz)
     ;; right = normalize(cross((0,1,0), fwd)) = normalize((fwd_z, 0, -fwd_x))
     (set! rgt_x fwd_z)
     (set! rgt_y 0.0)
     (set! rgt_z (- 0.0 fwd_x))
     (set! cl (Math.sqrt (+ (* rgt_x rgt_x) (* rgt_z rgt_z))))
+    ;; 极点（pitch=±90°）时 right 退化——限位到不了，仍兜一下
+    (if (< cl 0.000001) { (set! rgt_x 1.0) (set! rgt_z 0.0) (set! cl 1.0) })
     (set! rgt_x (/ rgt_x cl))
     (set! rgt_z (/ rgt_z cl))
     ;; up = cross(fwd, right)
@@ -231,6 +262,75 @@
 (define acc (cdr '(0.0)))          ; 3600 项累积缓冲（扁平 rgb 交错）
 (define spp 0)                     ; 已累积的每像素采样数
 (define last_ms 0)
+(define hint_on 1)                 ; 1 = 底部留白显示操作提示（首次拖动后关掉）
+(define HINT_Y (- CH 44))          ; 提示文字的行框中心 y（落在下方留白里）
+
+;; 视角变了就把累积清零重新显影：不同视角的采样混在一张图上会出"鬼影"。
+;; 一次拖动拍只需 3600 次 set_item!（≈0.1ms），比一拍采样便宜得多。
+(define restart_view
+  (lambda ()
+    (define k 0)
+    (while (< k 3600) { (set_item! acc k 0.0) (set! k (+ k 1)) })
+    (set! spp 0)))
+
+;; ---- 输入：拖动画面 = 环绕观察 -------------------------------------------
+;; 跟手：手指往右拖 → 场景跟着向右转（机位绕到左侧，yaw 减小）；往下拖 → 场景
+;; 往下倒 → 机位升到上方俯视（pitch 增大）。两者都只改**球的方位**，机位与朝向
+;; 同时在三维中变化。只看位移不看点按，所以不需要"点按/拖动"阈值。
+;; 落在右上角「退出」按钮上的按下沿已被 (EX.check)/BTN.track 吞掉，这里收不到。
+
+(define drag 0)                    ; 1 = 手指正按着
+(define lx 0) (define ly 0)        ; 上一拍的触点（像素）
+
+(define turn_view
+  (lambda (dx dy)
+    (define ny 0.0) (define np 0.0)
+    ;; 水平不设限：绕场景一整圈都行（平面的求交按射线方向符号判定，任何方位
+    ;; 都能"望进去"看到盒内，外部的墙不会遮挡）。
+    (set! ny (- cam_yaw (* TURN_K dx)))
+    (set! np (+ cam_pitch (* TURN_K dy)))
+    (if (> np PITCH_LIM) { (set! np PITCH_LIM) })
+    (if (< np (- 0.0 PITCH_LIM)) { (set! np (- 0.0 PITCH_LIM)) })
+    ;; 只有真的转过才重建基向量并清零累积（手指不动时不要白花这一拍的清表）
+    (if (or (not (== ny cam_yaw)) (not (== np cam_pitch)))
+        {
+          (set! cam_yaw ny)
+          (set! cam_pitch np)
+          (set! hint_on 0)
+          (setup_camera)
+          (restart_view)
+        }
+        #f)))
+
+(define handle_touch
+  (lambda ()
+    (define dx 0) (define dy 0)
+    (if (Touch.take_press)
+        {
+          (set! drag 1)
+          (set! lx (Touch.x))
+          (set! ly (Touch.y))
+        }
+        #f)
+    (if (== drag 1)
+        (if (Touch.is_pressed)
+            {
+              (set! dx (- (Touch.x) lx))
+              (set! dy (- (Touch.y) ly))
+              (if (or (not (== dx 0)) (not (== dy 0)))
+                  {
+                    (set! lx (Touch.x))
+                    (set! ly (Touch.y))
+                    (turn_view dx dy)
+                  }
+                  #f)
+            }
+            {
+              ;; 松手：只消费松开沿（无惯性、无点按语义）
+              (Touch.take_release)
+              (set! drag 0)
+            })
+        #f)))
 
 (define redraw_all
   (lambda ()
@@ -273,6 +373,10 @@
             (set! py (+ py 1))
           })
         })
+    ;; 首次拖动前在下方留白给一行操作提示（拖动后 hint_on 清零，不再画）
+    (if (== hint_on 1)
+        (Gfx.draw_text_centered 1 "拖动画面 · 环绕观察" (/ CW 2.0) HINT_Y 96 104 122 1)
+        #f)
     (draw_hud)))
 
 ;; ---- HUD -------------------------------------------------------------------
@@ -300,14 +404,22 @@
 
 ;; ---- 主流程：一个 tick = 全画面各加 1 个采样 ---------------------------------
 ;;
-;; 路径追踪整体内联在这里（原 trace_sample 闭包已去掉）：每个采样一次闭包调用要
-;; 分配一整帧槽（~50 项），而且槽外的东西都退化成自由变量访问；内联后一个 tick
-;; 只分配一次帧，常量全部通过局部槽访问。k 前缀 = 常量快照（场景/光照/相机/ε），
-;; 其余为工作寄存器；所有名字在本 lambda 内唯一（同一区域不得重名）。
+;; 路径追踪整体内联在 tick_render 里（原 trace_sample 闭包已去掉）：每个采样一次
+;; 闭包调用要分配一整帧槽（~50 项），而且槽外的东西都退化成自由变量访问；内联后
+;; 一个 tick 只分配一次帧，常量全部通过局部槽访问。k 前缀 = 常量快照（场景/光照/
+;; 相机/ε），其余为工作寄存器；所有名字在本 lambda 内唯一（同一区域不得重名）。
+;;
+;; tick_fn 只做两件事：取输入（退出按钮/拖动改变视角）、再交给 tick_render。
+;; 相机基向量在 tick_render 开头快照，所以拖动必须发生在那之前（否则本拍仍用旧朝向）。
 
 (define tick_fn
   (lambda ()
     (EX.check)
+    (handle_touch)
+    (tick_render)))
+
+(define tick_render
+  (lambda ()
     (define t0 0.0)
     ;; ---- 常量快照 ----
     (define kS0X S0X) (define kS0Y S0Y) (define kS0Z S0Z)
@@ -661,6 +773,13 @@
 (set! _timer (System.set_interval TICK_MS tick_fn))
 
 ;; ---- 退出：硬 A/ESC / 右上角「退出」按钮 → 宿主全局确认框 ------------------
-;;  确认 → 宿主本帧末销毁本 App；留下 → 调 redraw_all 擦掉对话框残影（累积
-;;  缓冲仍在，重绘的是同一显影进度）。
-(EX.install_with redraw_all)
+;;  确认 → 宿主本帧末销毁本 App；留下 → 重绘当前显影进度（累积缓冲仍在）。
+;;  同时丢掉在途手势：确认框打开期间手指已抬起，若还留着 drag=1，下一拍会把那次
+;;  迟到的松开当成拖动起点（触点跳变 → 视角凭空转一下）。
+
+(define stay_redraw
+  (lambda ()
+    (set! drag 0)
+    (redraw_all)))
+
+(EX.install_with stay_redraw)
