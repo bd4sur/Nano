@@ -2,8 +2,9 @@
 ;; button.scm —— 通用**按钮**控件（Button）：圆角矩形底板 + 居中标签 + 命中/点按
 ;;
 ;; 为什么要有：本仓 App 里"圆角底板 + 居中文字"的按钮已经被手写过至少三遍——
-;;   · app/waterpool.scm 的控件栏（(Gfx.rounded_rect) + (Gfx.draw_text_centered)，
-;;     常态/激活/按下三套底色，圆角 7px，半透明混合）；
+;;   · app/waterpool_raster.scm 的控件栏（(Gfx.rounded_rect) + (Gfx.draw_text_centered)，
+;;     常态/激活/按下三套底色，圆角 7px，半透明混合；原在 app/waterpool.scm，现为
+;;     app/lib/waterpool_ref.scm）；
 ;;   · app/dict.scm 的键帽与页脚键（外圈 1px 描边 + 内凹圆角矩形，圆角 2px）；
 ;;   · app/lib/exit.scm 的右上角「退出」按钮（方角底板 + 1px 描边 + 左对齐文字）。
 ;; 各自的尺寸、配色、字模、命中判定散落在 App 里，改一处样式要翻三处代码。
@@ -339,7 +340,7 @@
 
 ;; 每拍调用一次；返回 #t 表示"按下落在按钮内、并在按钮内松开"——完成一次点按。
 ;; 按下/松开的**边沿**由本控件吞掉，调用方不必再处理这一下手势。
-;; "在按钮内松开"与 app/waterpool.scm 的控件栏、各 App 的触屏按钮同一口径：按住后
+;; "在按钮内松开"与 app/waterpool_raster.scm 的控件栏、各 App 的触屏按钮同一口径：按住后
 ;; 滑出按钮即取消（armed 立即清 0，按钮也立刻不再显示按下高亮）。
 (define track
   (lambda (b)

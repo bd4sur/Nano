@@ -1,6 +1,27 @@
-;@id=waterpool
-;@title=水池1
-;@version=2026-11-17
+;; ============================================================================
+;; 水池 · 参考实现（Water Pool, reference）—— 灵机 App 库（app/lib/waterpool_ref.scm）
+;;
+;; 来源：原 App `infer/app/waterpool.scm`（2026-11-17 版）**整文件原样搬迁**，着色、
+;; 光栅化、焦散、仿真、物理与交互逻辑一字未改。它现在是 `infer/app/waterpool_raster.scm`
+;; （唯一入口，薄 C 后端 + 重 Scheme 前端）的**参考实现**，由该 App 底部第 5 枚按钮
+;; 「加速 / 参考」切换：
+;;   · 加速版（默认）：光栅化/着色/仿真/焦散的内层循环在 C 侧（(native Raster)，
+;;     `infer/am_native_Raster.c`），全分辨率 320×240；
+;;   · 参考实现（本库）：全部在解释器里跑（逐函数直译 ui_water.c），内部渲染分辨率
+;;     44×33 再按块放大上屏（见下文「画质档位」），WASM 实测 10~12fps（本 App 内 9~11fps）。
+;;
+;; 与原 app/waterpool.scm 的全部差别（都只为"成为库"所必需，不涉及任何算术/物理/UI 语义）：
+;;   1. 元数据三行（;@id= / ;@title= / ;@version=）去掉——本库不是 App，不进主菜单；
+;;   2. 原文件的启动段（(EX.install) + (wt_alloc) + 首帧 + 定时器）包进 (ref_boot)，
+;;      **不再自动执行**：App 的节拍、状态机、触屏、控件栏与物理全部由
+;;      app/waterpool_raster.scm 承担（相机/圆球/光源由入口注入，见"库接口"）；
+;;   3. 文件末尾新增一小组库接口（init/sync/scene/step/draw），见文件末尾"库接口"一节——
+;;      这是本文件**唯一新增的代码**。
+;;
+;; 换言之：本文件里的模块级默认状态、自己的 tick/触屏/控件栏/标题等定义**不参与
+;; 运行**，随原文件一并保留，作为参考实现的完整上下文（对照阅读用），可随时整体替换。
+;;
+;; —— 以下为原 app/waterpool.scm 的文档块，原样保留 ——
 ;; ============================================================================
 ;; 水池（Water Pool）—— 灵机应用程序（`infer/ui_water.c` 的逐函数直译，**降规模版**）
 ;;
@@ -2281,7 +2302,12 @@
       (Gfx.refresh)
     }))
 
-;; ---- 启动 ------------------------------------------------------------------
+;; ---- 启动（成为库后不再自动执行，见文件末尾"库接口"）---------------------------
+;; 原 app/waterpool.scm 的启动段原样保留在这里，只包了一层 lambda：本文件被 import 时
+;; **不**碰宿主的 EX 回调、不注册定时器、不推屏（否则入口 App 会多出一套节拍与退出框钩子）。
+(define ref_boot
+  (lambda () {
+
 (EX.install)
 (wt_alloc)
 ;; 设备侧首帧是"先 wt_update(dt) 再渲染"；这里同样先推一拍（dt 取 1ms），
@@ -2296,3 +2322,108 @@
 (Gfx.draw_text "拖动旋转视角·拖动圆球" 56 2 190 205 225)
 (Gfx.refresh)
 (set! tick_timer (System.set_interval TICK_MS tick))
+
+  }))
+
+;; ============================================================================
+;; 库接口（本文件唯一新增的代码）
+;;
+;; 入口 app/waterpool_raster.scm 底部第 5 枚按钮在「加速」（(native Raster)）与
+;; 「参考」（本库）之间切换。切到参考实现后，入口 App **每拍**做三件事：
+;;
+;;   (WR.scene 相机x 相机y 球.x 球.y 球.z 球半径 光.x 光.y 光.z)  ; 注入同一拍的状态
+;;   (WR.step)                                                     ; 推进一步仿真（可选）
+;;   (WR.draw)                                                     ; 相机+三 pass+上屏
+;;
+;; 分工的边界与入口 App 的加速版**逐项对齐**：
+;;   · 相机角、圆球位置/半径、平行光方向：入口 App 拥有（拖动/控件都在那边），
+;;     每拍注入——参考实现不自己解触屏，也不自己跑圆球物理（那份代码在入口 App 里
+;;     与原先相同，两个算法因此共享同一条物理轨迹，切换前后球不会跳）；
+;;   · 波场两页 / 法线 / 焦散纹理 / 内部帧缓冲：本库拥有（加速版在 C 后端里），
+;;     (step) 按固定步长推进，(draw) 只读——所以切回加速版后它们各自从自己停下的
+;;     状态继续（两套引擎的波场本就不共享，见入口 App 头部说明）；
+;;   · 控件栏 / 标题 / 退出框：入口 App 拥有（本文件的 wt_draw_ui/tick/EX.install 不参与
+;;     运行），因此参考实现下按钮点按语义与加速版完全一致。
+;;
+;; (init) 幂等：分配内部缓冲（frame/zbuf/波场/焦散/矩阵/上屏块表）+ 建网格；
+;; (sync) 把"圆球上一次位置"对齐到给定点（避免切进参考实现的第一拍凭空排开一柱水）；
+;; (set_quality) 切画质档位（0..4 → 内部 36/44/52/60/68 宽，即原 App 的「画质1..5」）：
+;;   入口 App 的第 6 枚按钮「画质」转过来；未 init 时只记下档位，init 时按当时的档位建表。
+;; ============================================================================
+
+(define init
+  (lambda ()
+    (if (== ready 1)
+        1
+        {
+          (wt_alloc)
+          ;; 首帧就把焦散建出来：原 App 的焦散是每 CAUSTIC_EVERY 拍建一次，第一拍的
+          ;; 纹理还是零；作为参考实现与加速版并排对照时，零焦散的首帧会被误读成差异。
+          (wt_update_caustics)
+          1
+        })))
+
+(define sync
+  (lambda (bx by bz)
+    {
+      (set! ball_cx bx) (set! ball_cy by) (set! ball_cz bz)
+      (set! ball_ox bx) (set! ball_oy by) (set! ball_oz bz)
+    }))
+
+(define set_quality
+  (lambda (lvl)
+    {
+      ;; 只改内部渲染分辨率（网格/波场/焦散规模不变）：frame/zbuf 按最大档预分配过，
+      ;; 这里只改索引步长 RW/RH/RSTOP 与上屏块边界表。wt_build_blit 自包（不依赖帧缓冲），
+      ;; 所以"先设档、后 init"也成立。下一帧入口 App 会置脏重画。
+      (wt_set_quality lvl)
+      1
+    }))
+
+(define scene
+  (lambda (cax cay bx by bz br lx ly lz)
+    {
+      (set! angleX cax) (set! angleY cay)
+      (set! ball_cx bx) (set! ball_cy by) (set! ball_cz bz)
+      (set! ball_radius br)
+      ;; 平行光方向在全文件里都按**单位向量**使用（wt_refract 与 sun 的点积都要求单位化）。
+      ;; 原 App 在 wt_alloc 里 v_norm 过一次；入口 App 的初值 (2,2,-1) 是未归一化的，
+      ;; 所以这里补上归一化（零向量退化时取正上方，避开除零）。
+      (v_set_a lx ly lz)
+      (v_len)
+      (if (> rlen 0.000000001) (v_norm) (v_set_a 0.0 1.0 0.0))
+      (set! light_dir_x rx) (set! light_dir_y ry) (set! light_dir_z rz)
+      ;; 折射平行光只依赖 light_dir：每拍重算一次（原代码在"光源"按钮与初始化处各一次）
+      (wt_prep_light)
+    }))
+
+;; 推进一步仿真（原 wt_update 去掉圆球物理与首行 fmin2 钳位之后的部分）：
+;;   moveSphere（排开/回填水体积）→ 两次波场推进 → 法线 → 焦散（按 CAUSTIC_EVERY 降频）
+;; 圆球物理归入口 App（见上），故这里不再重复算。"对水的排开"仍以本库自己的
+;; ball_o*（上一次位置）为基准，由 (sync) 在切入时对齐。
+(define step
+  (lambda ()
+    {
+      (wt_move_sphere ball_ox ball_oy ball_oz ball_cx ball_cy ball_cz)
+      (set! ball_ox ball_cx) (set! ball_oy ball_cy) (set! ball_oz ball_cz)
+      (wt_step_sim)
+      (wt_step_sim)
+      (wt_update_normals)
+      (set! caustic_phase (+ caustic_phase 1))
+      (if (>= caustic_phase CAUSTIC_EVERY) (set! caustic_phase 0) #f)
+      (if (== PASS_CAUSTICS 1)
+          (if (== caustic_phase 0) (wt_update_caustics) #f)
+          #f)
+    }))
+
+;; 一帧：相机（由注入的 angleX/angleY）→ 清帧缓冲 → 三个 pass → 按块放大上屏。
+;; 语义与加速版的 (Raster.begin)/(Raster.draw)×4/(Raster.blit) 一一对应：
+;; 池壁（剔除近壁）→ 水面水上（只留面积≥0）→ 水面水下（只留<0）→ 圆球（不剔除）。
+;; 只写屏幕上方 SH−BAR_H 行（RSTOP），底部控件栏与标题由入口 App 画。
+(define draw
+  (lambda ()
+    {
+      (wt_compose_camera)
+      (wt_scene_render)
+      (wt_blit)
+    }))

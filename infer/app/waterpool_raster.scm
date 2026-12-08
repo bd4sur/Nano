@@ -1,14 +1,23 @@
 ;@id=waterpool_raster
-;@title=水池2
-;@version=2026-11-17
+;@title=水池
+;@version=2026-12-08
 ;; ============================================================================
-;; 水池（Raster 后端版）—— 灵机应用程序：**薄 C 后端 + 重 Scheme 前端**
+;; 水池（Raster 后端版）—— 灵机应用程序：**薄 C 后端 + 重 Scheme 前端**（唯一入口，双算法）
 ;;
-;; 与同目录另一个水池实现的关系（两者画面一致，分工不同）：
-;;   · app/waterpool.scm        —— ui_water.c 的逐函数直译，全部在解释器里跑（~12s/帧，保真基准）
-;;   · app/waterpool_raster.scm —— **本文件**：(native Raster) 只提供逐像素/逐格点/逐三角形
-;;                                 的内层循环（"固定功能 GPU"），渲染器前端全在 Scheme。
-;;   （另有一版"整机封装"的 waterpool_native.scm + (native Water) 曾存在，已按要求移除。）
+;; 本 App 是水池的**唯一入口**：原 `app/waterpool.scm`（ui_water.c 的逐函数直译，全部
+;; 在解释器里跑）已整文件搬迁为库 `app/lib/waterpool_ref.scm`，底部第 5 枚按钮
+;; 「加速 / 参考」在两套等价实现间切换：
+;;   · 加速（默认）：(native Raster) 只提供逐像素/逐格点/逐三角形的内层循环（"固定功能
+;;     GPU"），渲染器前端全在 Scheme，内部缓冲 = 屏幕分辨率 320×240，实测 30~60fps；
+;;   · 参考：库 `app/lib/waterpool_ref.scm` 的 (WR.draw)——即原 waterpool.scm 的整份实现
+;;     （2026-12-08 原样搬迁；着色/光栅化/焦散/仿真/物理/交互逻辑一字未改），内部渲染
+;;     分辨率 44×33 再按块放大上屏，WASM 实测 10~12fps。
+;;
+;; 两套实现的**波场/焦散各自演化**（加速版在 C 后端里，参考版在 Scheme 侧），但相机角、
+;; 圆球位置/半径、平行光方向与圆球物理**共享本文件这一份**：切过去仍是同一幅画面、
+;; 同一个球、同一条轨迹（见下文"算法切换"）。
+;;
+;; （另有一版"整机封装"的 waterpool_native.scm + (native Water) 曾存在，已按要求移除。）
 ;;
 ;; 边界为什么画在这里（实测归因；A/B/C 三个变体把"着色/光栅化/逐顶点 setup"拆开）：
 ;;
@@ -41,6 +50,33 @@
 ;;
 ;; 解释器约束（manual.md）：算术/比较恒二参数；无一元取负；同一 lambda 内不重复 define；
 ;;   块内 define 提升到 lambda 体首部；没有 let/list/map/apply/min/max。
+;;
+;; ----------------------------------------------------------------------------
+;; 算法切换（两套等价实现，底部第 5 枚按钮「加速 / 参考」；第 6 枚「画质」只影响参考版）
+;;
+;;   ALGO = 0（默认）      ：(Raster.begin) + 四次 (Raster.draw) + (Raster.blit)，内层循环在 C 侧，
+;;                           内部缓冲 = SW×SH。
+;;   ALGO = 1（参考）      ：(WR.scene …) 把**同一拍**的相机/圆球/光源注入库
+;;                           app/lib/waterpool_ref.scm，再 (WR.step)（仿真）与 (WR.draw)
+;;                           （相机+三 pass+按块放大上屏）。内部缓冲 44×33，WASM 10~12fps。
+;;
+;; 分工（与库头"库接口"一节对称）：
+;;   · 本文件拥有：相机角、圆球位置/半径/速度与**圆球物理**、光源开关、触屏与控件栏、
+;;     标题与退出框——两个算法共享这一份，所以切过去是同一个球、同一条轨迹；
+;;   · 库拥有：波场两页/法线/焦散纹理/内部帧缓冲（加速版在 C 后端里）——两套引擎的
+;;     波场本就不共享，切换后各自从自己停下的状态继续（见库头说明）；
+;;   · 仿真步长：加速版每拍（TICK_MS = 8ms）都推；参考版按**固定 33ms/步**推进
+;;     （与它单独运行时的 TICK_MS 一致），否则在本 App 的 8ms 节拍下波场会快四倍；
+;;   · 参考版的画质档位（内部渲染分辨率）也只属于库：由第 6 枚按钮「画质」给它。
+;;
+;; 控件栏 6 枚：返回 / 暂停 / 重力 / 光源 / 算法（加速·参考）/ 画质（画质1..画质5）。
+;;   「画质」就是**参考实现原有那几档内部渲染分辨率**（36/44/52/60/68 宽，见库头「画质
+;;   档位」表）：经 (WR.set_quality) 改参考版的 RW/RH 与上屏块表，立即重画。加速版本身按
+;;   屏幕分辨率渲染、没有降规模档位，所以按了它只改按钮文字与诊断行 q=，档位记下来待
+;;   切到参考时效（默认档 1 = 44×33，与原 App 一致）。
+;;
+;; 参考版只写屏幕上方 SH−BAR_H 行，底部控件栏那一带由本文件先用黑底抹平再画控件栏
+;; （加速版的 (Raster.blit) 写满整屏，不清会被上一模式的陈像素透出来）。
 ;; ============================================================================
 
 (native Gfx)
@@ -49,6 +85,7 @@
 (native Touch)
 (native Raster)                   ; 3D 软光栅后端（见 am_native_Raster.h）
 (import EX "app/lib/exit.scm")    ; 硬 A/ESC / 控件「返回」→ 宿主全局退出确认框
+(import WR "app/lib/waterpool_ref.scm")   ; 参考实现（原 app/waterpool.scm 原样搬迁；「参考」按钮切到它）
 
 ;; ============================================================================
 ;; 常量（数值与 ui_water.c 一致）
@@ -90,13 +127,15 @@
 ;;   矩形的唯一实现是下面的 wt_button_rect —— 这里不再另算一份 BTN_W/BTN_H/BTN_Y：
 ;;   两份公式并存时改一处忘一处，栏和按钮会错位。
 (define BAR_H 34)
-(define BTN_N 4)
+(define BTN_N 6)
 (define BTN_GAP 4)
 
 (define BTN_BACK 0)
 (define BTN_PAUSE 1)
 (define BTN_GRAVITY 2)
 (define BTN_LIGHT 3)
+(define BTN_ALGO 4)               ; 加速 / 参考（两套等价实现，见头部"算法切换"）
+(define BTN_QUALITY 5)            ; 参考版的画质档位（内部渲染分辨率，原 App 的同名按钮）
 
 (define MODE_NONE 0)
 (define MODE_ROTATE 1)
@@ -131,6 +170,20 @@
 (define pressed_btn -1)
 (define view_dirty 0)
 (define ready 0)
+
+;; 算法切换（0 = 加速 / (native Raster)；1 = 参考 / app/lib/waterpool_ref.scm）
+(define ALGO 0)
+(define REF_READY 0)              ; 参考库是否已初始化（首次切过去才分配缓冲）
+(define REF_ACC 0.0)              ; 参考版仿真步长累加器（ms）
+;; 参考版画质档位（0..4，与原 App 的「画质1..5」一一对应：内部 36/44/52/60/68 宽）：
+;;   只影响参考实现（加速版本来就会分辨率渲染，无降规模档位），但档位一直记着，
+;;   切到参考时立即生效（默认档 1 = 44×33，与原 App 默认一致）。
+(define QLEVEL 1)
+(define QLEVEL_N 5)
+;; 诊断行（[wp] a=… ms=… x=… y=… q=…，每 400ms 一条；与 app/glass.scm 同口径：只用于端到端脚本断言）
+(define tk0 0)                    ; 本拍开始时刻
+(define dms 0)                    ; 本拍耗时（ms）
+(define dms0 0)                   ; 上一条诊断行的时刻（节流）
 
 (define tick_timer 0)
 (define last_t 0)
@@ -316,8 +369,9 @@
 ;; MVP·(x,y,z,1) → 结果放 mx/my/mz/mw（对应 wt_mvp4）
 
 ;; 伴随式求逆（与 ui_water.c 的 m4inv 逐项一致，左结合二元链展开）
-;;   ⚠ 这一版是**重新推导的正确公式**。app/waterpool.scm 里的同名函数把 r1/r2/r3/r5… 的
-;;   交替符号整体写反了，逆矩阵是错的；它只被"四角射线"用到，所以画面一切正常，但
+;;   ⚠ 这一版是**重新推导的正确公式**。早期 app/waterpool.scm（现
+;;   app/lib/waterpool_ref.scm）里的同名函数把 r1/r2/r3/r5… 的交替符号整体写反了
+;;   （两边均已修好），逆矩阵是错的；它只被"四角射线"用到，所以画面一切正常，但
 ;;   圆球拾取（wt_hit_test_sphere → wt_get_ray_for_pixel）永远失败 —— 表现为
 ;;   **拖圆球变成拖视角**。修好后四角射线与 C 参照台逐位一致：
 ;;   r00=(0.214963,-0.656717,0.722851)、r11=(-0.737358,-0.038853,0.674384)。
@@ -615,9 +669,13 @@
     }))
 
 ;; ============================================================================
-;; 圆球物理 + 后端内核（wt_update）
+;; 圆球物理（wt_physics）+ 后端内核（wt_backend_sim）
+;;
+;; 原来是一个 wt_update，算法切换后必须拆开：物理**两个算法共用**（参考实现不再自己算
+;; 一遍——库里的 wt_update 不参与运行），而逐格点/逐三角形的仿真与焦散只有加速版走 C。
+;; 两段合起来与原来的 wt_update 逐句等价。
 ;; ============================================================================
-(define wt_update
+(define wt_physics
   (lambda (seconds0)
     {
       (define seconds (fmin2 seconds0 1.0))
@@ -653,21 +711,23 @@
                     #f)
               }
               #f))
-      ;; 后端内核：圆球排开/回填水体 → 波场两次推进 → 法线 → 焦散
-      ;; （顺序同 main.js update；逐格点/逐像素的部分在本地库里跑）
-      (Raster.sim_move ball_ox ball_oy ball_oz ball_cx ball_cy ball_cz ball_radius)
-      (set! ball_ox ball_cx) (set! ball_oy ball_cy) (set! ball_oz ball_cz)
-      (Raster.sim_step)
-      (Raster.sim_step)
-      (Raster.sim_normals)
-      (Raster.caustics MESH_WATER light_dir_x light_dir_y light_dir_z
-                       ball_cx ball_cy ball_cz ball_radius)
+      (if (== ALGO 0)
+          {
+            ;; 后端内核：圆球排开/回填水体 → 波场两次推进 → 法线 → 焦散
+            ;; （顺序同 main.js update；逐格点/逐像素的部分在本地库里跑）
+            (Raster.sim_move ball_ox ball_oy ball_oz ball_cx ball_cy ball_cz ball_radius)
+            (set! ball_ox ball_cx) (set! ball_oy ball_cy) (set! ball_oz ball_cz)
+            (Raster.sim_step)
+            (Raster.sim_step)
+            (Raster.sim_normals)
+            (Raster.caustics MESH_WATER light_dir_x light_dir_y light_dir_z
+                             ball_cx ball_cy ball_cz ball_radius)
+          }
+          #f)
     }))
 
-;; ============================================================================
 ;; 场景绘制：三次 draw（池壁 / 水面×2 / 圆球）+ 上屏
 ;;   —— 绘制顺序、剔除策略、深度共用都在 Scheme 里决定；后端只按调用光栅化
-;; ============================================================================
 (define wt_scene_render
   (lambda ()
     {
@@ -680,6 +740,79 @@
       (Raster.draw MESH_WATER KIND_WATER_BELOW matMVP p_cull_neg)  ; 水面 pass1：只画正面
       (Raster.draw MESH_SPHERE KIND_SPHERE matMVP p_cull_none)     ; 圆球
       (Raster.blit)
+    }))
+
+;; ============================================================================
+;; 算法切换（ALGO = 0 加速 / 1 参考；见头部"算法切换"）
+;; ============================================================================
+
+;; 参考版：注入同一拍的状态 →（可选）推进仿真 → 重画。
+;;   · (wt_compose_camera) 也在这里调：那两个入口自己的量（eye_*/ray*，圆球拾取与
+;;     拖拽求交要用）两个算法都得新——参考版在库内还会再算一份自己的相机
+;;     （~1ms，换库自包容），两份输入同为 (angleX, angleY)；
+;;   · (WR.scene) 在一个调用里把相机角、圆球、半径、平行光交下去（库内的 wt_prep_light
+;;     随之一并重算）；
+;;   · 仿真只在**未暂停**时推，且按固定 33ms/步（与参考实现单独运行时的 TICK_MS 一致；
+;;     本 App 的节拍是 8ms，不钳就会快四倍），单拍最多补 2 步，避免长时间阻塞后追赶；
+;;   · 上屏前先把底部控件栏那一带抹黑：库的 wt_blit 只写上方 SH−BAR_H 行，不清就会把
+;;     上一模式的陈像素透出来（控件栏是 110 alpha 的半透明底）。
+(define wt_ref_frame
+  (lambda (step_on dm)
+    {
+      (wt_compose_camera)
+      (WR.scene angleX angleY ball_cx ball_cy ball_cz ball_radius
+                light_dir_x light_dir_y light_dir_z)
+      (if (== step_on 1)
+          {
+            (set! REF_ACC (+ REF_ACC (* 1.0 dm)))
+            (if (> REF_ACC 66.0) (set! REF_ACC 66.0) #f)
+            (while (>= REF_ACC 33.0)
+              { (WR.step) (set! REF_ACC (- REF_ACC 33.0)) })
+          }
+          #f)
+      (Gfx.fill_rect 0 (- SH BAR_H) SW BAR_H 0 0 0)
+      (WR.draw)
+    }))
+
+;; 重画场景（两个算法共用）：调用者负责决定"要不要重画"（暂停/脏区）。
+(define wt_draw_scene
+  (lambda ()
+    {
+      (if (== ALGO 0)
+          {
+            (wt_compose_camera)
+            (wt_scene_render)
+          }
+          (wt_ref_frame 0 0))
+      (set! view_dirty 0)
+    }))
+
+(define toggle_algo
+  (lambda ()
+    {
+      (set! ALGO (if (== ALGO 0) 1 0))
+      (if (== ALGO 1)
+          {
+            ;; 首次切到参考版才分配缓冲（波场/焦散/内部帧缓冲/网格）
+            (if (== REF_READY 0)
+                { (WR.init) (set! REF_READY 1) }
+                #f)
+            ;; 把"上一次圆球位置"对齐到当前球心：否则切进去的第一拍会凭空排开一柱水
+            (WR.sync ball_cx ball_cy ball_cz)
+            (set! REF_ACC 0.0)
+          }
+          #f)
+      (set! view_dirty 1)
+    }))
+
+;; 「画质」按钮：循环 5 档，转给参考版的 (WR.set_quality)（即原 App 的 wt_set_quality）。
+;;   加速版下按了也有反馈：按钮文字与诊断行 q= 立即变，档位记下来待切到参考时效。
+(define cycle_quality
+  (lambda ()
+    {
+      (set! QLEVEL (mod (+ QLEVEL 1) QLEVEL_N))
+      (WR.set_quality QLEVEL)
+      (set! view_dirty 1)
     }))
 
 ;; ============================================================================
@@ -743,6 +876,8 @@
       (if (== idx BTN_PAUSE) (set! wt_paused (- 1 wt_paused)) #f)
       (if (== idx BTN_GRAVITY) (set! use_sphere_physics (- 1 use_sphere_physics)) #f)
       (if (== idx BTN_LIGHT) (wt_light_follow_view) #f)
+      (if (== idx BTN_ALGO) (toggle_algo) #f)
+      (if (== idx BTN_QUALITY) (cycle_quality) #f)
     }))
 
 ;; 绘制控件栏（先于推屏，直接叠在渲染结果之上）——与 C 的 wt_draw_ui 逐句一致
@@ -771,6 +906,23 @@
               }
               #f)
           (if (== i BTN_LIGHT) (set! label "光源") #f)
+          ;; 第 5 枚：「加速 / 参考」——文字显示**当前**算法
+          (if (== i BTN_ALGO)
+              {
+                (if (== ALGO 0) (set! label "加速") (set! label "参考"))
+                (set! active ALGO)
+              }
+              #f)
+          ;; 第 6 枚：「画质N」（N = 档位+1，与原 App 的 wt_draw_ui 逐字一致）
+          (if (== i BTN_QUALITY)
+              {
+                (if (== QLEVEL 0) (set! label "画质1") #f)
+                (if (== QLEVEL 1) (set! label "画质2") #f)
+                (if (== QLEVEL 2) (set! label "画质3") #f)
+                (if (== QLEVEL 3) (set! label "画质4") #f)
+                (if (== QLEVEL 4) (set! label "画质5") #f)
+              }
+              #f)
           (define pressed (if (== pressed_btn i) 1 0))
           (define cr 34) (define cg 46) (define cb 62)
           (if (== active 1) { (set! cr 28) (set! cg 104) (set! cb 92) } #f)
@@ -795,14 +947,17 @@
       (wt_draw_ui)
       (Gfx.set_font 1)
       (Gfx.draw_text "水池" 4 2 208 232 255)
-      (Gfx.draw_text "拖动旋转视角·拖动圆球" 56 2 190 205 225)
+      ;; 顶部提示兼作算法指示：参考实现下多一句口径（与第 5 枚按钮一致）
+      (if (== ALGO 0)
+          (Gfx.draw_text "拖动旋转视角·拖动圆球" 56 2 190 205 225)
+          (Gfx.draw_text "参考实现·逐像素 Scheme（较慢）" 56 2 236 214 160))
       (EX.draw_button)
     }))
 
 ;; 后端分配失败（内存不足）的降级画面（对应 ui_water.c 的 s_wt.ready==0 分支）。
 ;;   只画文字与「退出」：**绝不**调用任何 Raster 过程 —— 失败时 s_wt 已被 rs_free 清空，
 ;;   WW/HH 为 0、帧缓冲为空，光栅化只会算出无意义的屏幕坐标。也不画底部控件栏：
-;;   那 4 个按钮都会打到后端内核（暂停/重力/光源）或波场/焦散。
+;;   那 6 个按钮都会打到后端内核（暂停/重力/光源）或波场/焦散（参考版也要帧缓冲）。
 (define wt_draw_fail
   (lambda ()
     {
@@ -966,6 +1121,7 @@
 (define tick_body
   (lambda ()
     {
+      (set! tk0 (System.timestamp))
       ;; ② 触屏：按下沿定去向，移动沿执行，松手沿结算控件
       (define pressed (if (Touch.is_pressed) 1 0))
       (define tx (Touch.x))
@@ -1013,25 +1169,36 @@
       (if (> dt_ms 1000) (set! dt_ms 1000) #f)
       (set! dt_s (/ (* 1.0 dt_ms) 1000.0))
 
-      ;; ④ 物理 + 仿真（后端内核）+ 相机 + 绘制（暂停时冻结，但拖动仍重画）
+      ;; ④ 物理 + 仿真 + 相机 + 绘制（暂停时冻结，但拖动仍重画）
       (if (== wt_paused 0)
           {
-            (wt_update dt_s)
-            (wt_compose_camera)
-            (wt_scene_render)
+            (wt_physics dt_s)
+            (if (== ALGO 0)
+                (wt_draw_scene)
+                (wt_ref_frame 1 dt_ms))
             (set! view_dirty 0)
           }
           (if (== view_dirty 1)
-              {
-                (wt_compose_camera)
-                (wt_scene_render)
-                (set! view_dirty 0)
-              }
+              (wt_draw_scene)
               #f))
 
       ;; ⑤ 控件栏 + 标题 + 右上「退出」 + 推屏
       (wt_draw_hud)
       (Gfx.refresh)
+
+      ;; ⑥ 诊断行（每 400ms 一条，供端到端脚本断言算法/耗时/视角；不做任何绘制）
+      (if (> (- (System.timestamp) dms0) 400)
+          {
+            (set! dms0 (System.timestamp))
+            (set! dms (- (System.timestamp) tk0))
+            (display "[wp] a=") (display ALGO)
+            (display " ms=") (display dms)
+            (display " x=") (display (Math.round angleX))
+            (display " y=") (display (Math.round angleY))
+            (display " q=") (display QLEVEL)
+            (display "\n")
+          }
+          #f)
     }))
 
 (define tick
@@ -1050,19 +1217,17 @@
 
 ;; 强制整帧重绘：登记给 (EX.install_with)，在「退出确认框→留下」与「后台恢复」之后调用。
 ;;   ① 重置 last_t（A3）：挂起/对话框存续期间 last_t 不前进，恢复后墙钟差会顶到
-;;      1000ms 的钳位，一次 wt_update(1.0) 会让圆球瞬移、波场按一秒位移排水；
+;;      1000ms 的钳位，一次 wt_physics(1.0) 会让圆球瞬移、波场按一秒位移排水；
 ;;   ② 重画场景（A2）：暂停态不再逐帧重绘场景，不补这一下，对话框/应用列表的像素
 ;;      会一直留在帧缓冲里，直到用户旋一次视角；后端不可用时则画降级画面。
+;;   参考版另外把仿真步长累加器清零（挂起期间不应补步）。
 (define force_redraw
   (lambda ()
     {
       (set! last_t (System.timestamp))
+      (set! REF_ACC 0.0)
       (if (== ready 1)
-          {
-            (wt_compose_camera)
-            (wt_scene_render)
-            (set! view_dirty 0)
-          }
+          (wt_draw_scene)
           (wt_draw_fail))
     }))
 
@@ -1075,7 +1240,7 @@
 (if (== ready 1)
     {
       ;; 首帧：dt=0（只建焦散与画面、不推进物理）
-      (wt_update 0.0)
+      (wt_physics 0.0)
       (wt_compose_camera)
       (wt_scene_render)
       (wt_draw_hud)
@@ -1083,4 +1248,5 @@
     (wt_draw_fail))
 (Gfx.refresh)
 (set! last_t (System.timestamp))
+(set! dms0 last_t)
 (set! tick_timer (System.set_interval TICK_MS tick))
