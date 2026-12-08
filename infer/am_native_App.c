@@ -266,6 +266,14 @@ int32_t am_native_App_platform(am_runtime_t *rt, am_process_t *proc) {
     return app_push_wstring(proc, APP_PLATFORM_NAME);
 }
 
+// (App.version) —— 宿主系统的版本号（platform.h 的 NANO_VERSION，形如 "2611"）。
+// 窄字面量 NANO_VERSION 与空宽字面量相邻拼接，结果带 L 前缀（C11 6.4.5p5；
+// ui_app.c 的自述页也是同一写法），不额外分配缓冲区。
+int32_t am_native_App_version(am_runtime_t *rt, am_process_t *proc) {
+    (void)rt;
+    return app_push_wstring(proc, L"" NANO_VERSION);
+}
+
 // ---------------------------------------------------------------------------
 // 拉起（三段式的第一段：只校验 + 置位）
 // ---------------------------------------------------------------------------
@@ -518,6 +526,7 @@ static const am_native_func_entry_t am_native_App_funcs[] = {
     { L"set_timeslice",   am_native_App_set_timeslice },
     { L"name",            am_native_App_name },
     { L"platform",        am_native_App_platform },
+    { L"version",         am_native_App_version },
     { L"launch",          am_native_App_launch },
     { L"launch_with",     am_native_App_launch_with },
     { L"launch_arg",      am_native_App_launch_arg },

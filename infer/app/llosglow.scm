@@ -49,6 +49,14 @@
 ;;     816 → 1610 点）；笔画上平均每 ~2 个像素一颗星。
 ;;   · 背景整屏纯黑（每拍 Gfx.clear 必需：置色绘制不累积，但上一帧的星必须擦掉）。
 ;;
+;; 两行白字标签：**50% 的粒子落到字形上那一刻**起按同一规律渐显（1.2 秒淡入、之后常亮）——
+;;   ① 版本号 "V2611"：在 LLOS 下方约 16px 处。版本串不写死：取自宿主新加的
+;;      `(native App)` 接口 `(App.version)`，它返回 platform.h 的 `NANO_VERSION`
+;;      （"2611"），"V" 前缀由 App 自己拼 —— 显示习惯不写进宿主。
+;;   ② 页脚 "Powered by Animac"：贴屏幕底边、与底边留 3px。
+;;   计时用**不环绕**的 ET（T 每 1000s 回绕一次，拿 T 记时刻会在回绕时让标签消失）。
+;;   **轻触重放会把标签一起重放**：VON/VSTART/VA 清零 ⇒ 随粒子重新凝聚再渐显一次。
+;;
 ;; 交互：
 ;;   · **轻触画面**（非右上角按钮）→ 全体星**重新从四面八方飞入、重放一次凝聚**
 ;;     （同时让右上角「退出」按钮出现 6 秒，超时自动隐藏，平时画面只有星）。
@@ -64,7 +72,8 @@
 ;; 溢出会回绕成怪色）—— 本 App 的峰值星亮度会冲过 1.0，故颜色逐通道夹到 255。
 ;;
 ;; 诊断行（每 30 拍一条，供端到端脚本断言/测速）：
-;;   [ll] n=1610 fly=<在飞粒子数> ms=<每拍实际干活时长> t=<秒>
+;;   [ll] n=1610 fly=<在飞粒子数> ms=<每拍实际干活时长> t=<秒> von=<1=版本号已启动>
+;;        vst=<版本号渐显起点的 ET 秒>（= "50% 粒子落位"的那一刻）
 ;; ============================================================================
 
 (native Gfx)
@@ -72,6 +81,8 @@
 (native Diag)
 (native System)
 (native Touch)
+(native String)
+(native App)                       ; (App.version)：版本号取自宿主 platform.h 的 NANO_VERSION
 
 (import EX "app/lib/exit.scm")
 
@@ -282,6 +293,32 @@
 
 (define INFLT 0)                   ; 当前在飞粒子数
 (define STAG 1.6)                  ; 本次"出发"的错峰量（秒）：首聚 1.6 / 轻触重放 0.6
+;; ---- 两行白字标签（**50% 粒子落位的那一刻**起按同一规律渐显）------------------
+;;   ① 版本号（LLOS 下方 VGAP=16px）：版本串由宿主给，(App.version) 返回 platform.h 的
+;;      NANO_VERSION（形如 "2611"），App 自己加 "V" 前缀 —— 显示习惯不写进宿主接口。
+;;   ② 页脚 "Powered by Animac"（贴屏幕底边、上下留 3px）。
+;; 渐显的**起点不是固定秒数，而是"50% 的粒子已经落到字形上"的那一刻**：
+;; 落位数 = NP − 在飞数(INFLT)。每拍检查一次，第一次越过阈值时把时刻记进 VSTART；
+;; 两行共用同一个 VA（同一规律、同时出现）。**轻触重放会把 VON/VSTART/VA 一起清零**，
+;; 于是标签随粒子重新凝聚而重新渐显（"所有动作一起重放"）。
+(define VSTR "V2611")              ; 启动时用 (App.version) 覆盖
+(define PSTR "Powered by Animac")  ; 页脚署名
+(define VFRAC 0.50)                ; 触发阈值（落位粒子占比）
+(define VON 0)                     ; 0 = 还没到阈值，1 = 已记录起点
+(define VSTART 0.0)                ; 触发时刻（秒，ET 时间轴）
+(define VDUR 1.2)                  ; 渐显时长（秒）
+(define VGAP 16.0)                 ; 与 LLOS 字块底边的间距（px）
+(define PADB 2.0)                  ; 页脚行框与屏幕底边的间距（px）：12px 字模下深 2px，
+;;                                   ⇒ 墨迹底边距屏幕底边恰好 3px
+(define VCX 160.0)                 ; 版本号中心 x（启动时按画布算）
+(define VCY 200.0)                 ; 版本号中心 y（启动时按字块底边算）
+(define PCX 160.0)                 ; 页脚中心 x
+(define PCY 220.0)                 ; 页脚中心 y（启动时按屏幕底边算）
+(define VA 0.0)                    ; 当前渐显系数 0~1（两行共用）
+;; 版本号用**另一条不环绕的时间轴** ET：T 为了 sine 相位精度每 1000s 回绕一次，
+;; 若拿 T 记时刻，回绕那一刻标签会消失、再等一轮才重新渐显。
+(define ET 0.0)                    ; 启动至今的秒数（不环绕）
+
 (define BTMR 0.0)                  ; 「退出」按钮可见倒计时（触摸后出现）
 (define VIS 0)                     ; 上一拍的可见状态（只在翻转时通知 exit.scm）
 
@@ -312,6 +349,21 @@
     (set! SC (/ 160.0 BW))
     (set! X0 (/ (- SW (* SC BW)) 2.0))                 ; = (SW − 160)/2
     (set! Y0 (/ (- SH (* SC LG_H)) 2.0))))
+
+;; ---- 两行标签的位置与文本：字体 1（12px 抗锯齿），都水平居中 -------------------
+;;   版本号：**顶边**在字块底边 + VGAP 处（行高的一半上推成中心 y）；
+;;   页脚：行框底边距屏幕底边 PADB=2px（12px 字模下深 2px ⇒ 墨迹底边留 3px 空白）。
+(define build_version
+  (lambda ()
+    (define fi '())
+    (define lh 0.0)
+    (set! VSTR (String.concat "V" (App.version)))
+    (set! fi (Gfx.font_info 1))
+    (set! lh (get_item fi 2))
+    (set! VCX (/ SW 2.0))
+    (set! PCX (/ SW 2.0))
+    (set! VCY (+ (+ (+ Y0 (* SC LG_H)) VGAP) (/ lh 2.0)))
+    (set! PCY (- (- SH PADB) (/ lh 2.0)))))
 
 ;; ---- 目标点：四个字母依次排开（设计坐标 × SC + 块原点）------------------------
 (define build_targets
@@ -529,10 +581,15 @@
       (set! P (+ P 1))
     })))
 
-;; ---- 全体重组（首聚 / 轻触）：每颗星重新从边缘出发，错峰 0.6s -----------------
+;; ---- 全体重组（轻触）：每颗星重新从边缘出发，错峰 0.6s -----------------------
+;;   **所有动作一起重放**：清 INFLT 的代价是标签的渐显也要重来 —— 把 VON/VSTART/VA
+;;   清零后，"50% 落位"的阈值会在这一轮重新被触发，于是两行白字随粒子重新渐显。
 (define regather
   (lambda ()
     (define p 0)
+    (set! VON 0)
+    (set! VSTART 0.0)
+    (set! VA 0.0)
     (set! STAG 0.60)
     (set! p 0)
     (while (< p NP) {
@@ -555,6 +612,25 @@
     (if (and (> BTMR 0.0) (== VIS 0)) { (set! VIS 1) (EX.set_shown 1) } #f)
     (if (and (== BTMR 0.0) (== VIS 1)) { (set! VIS 0) (EX.set_shown 0) } #f)))
 
+;; ---- 标签：从"50% 粒子落位"的那一刻起，用 VDUR 秒从 0 渐显到白色，之后常亮 ----
+;;   两行（版本号 + 页脚署名）用同一个 VA ⇒ 同一规律、同时出现。
+(define draw_labels
+  (lambda ()
+    ;; 阈值判定：落位数 = NP − INFLT（INFLT 是"在飞"的粒子数，含尚未出发的错峰粒子）
+    (if (== VON 0)
+        (if (>= (- NP INFLT) (* VFRAC NP))
+            { (set! VSTART ET) (set! VON 1) }
+            #f)
+        #f)
+    (if (== VON 1)
+        {
+          (set! VA (/ (- ET VSTART) VDUR))
+          (if (> VA 1.0) (set! VA 1.0) #f)
+          (Gfx.draw_text_centered 1 VSTR VCX VCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+          (Gfx.draw_text_centered 1 PSTR PCX PCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+        }
+        #f)))
+
 ;; ---- 每拍 ------------------------------------------------------------------
 (define tick
   (lambda ()
@@ -565,6 +641,7 @@
     (if (> DTS 0.2) (set! DTS 0.033) #f)
     (if (< DTS 0.0) (set! DTS 0.0) #f)
     (set! T (+ T DTS))
+    (set! ET (+ ET DTS))
     ;; 时间基环绕：T 无限增长后 sine 相位在 float32 上退化（光粒时钟条目踩过）；
     ;; 1000s 环绕一次，视觉上只是相位随机跳一下。
     (if (> T 1000.0) (set! T (- T 1000.0)) #f)
@@ -572,6 +649,7 @@
     (EX.check)
     (handle_touch)
     (draw_all)
+    (draw_labels)
     (EX.draw_button)
     (Gfx.refresh)
     (set! ACC (+ ACC (- (Diag.ms) W0)))
@@ -582,6 +660,8 @@
           (display " fly=") (display INFLT)
           (display " ms=") (display (/ ACC 30.0))
           (display " t=") (display (/ T 1.0))
+          (display " von=") (display VON)
+          (display " vst=") (display (/ VSTART 1.0))
           (newline)
           (set! FRAMES 0)
           (set! ACC 0.0)
@@ -597,6 +677,7 @@
 (build_targets)
 (build_sintab)
 (build_particles)
+(build_version)
 ;; 首聚：全体从边缘出发，错峰 1.6s（第 1 秒起就有粒子进入画面）
 (set! STAG 1.6)
 (set! P 0)
@@ -607,5 +688,6 @@
 (set! INFLT NP)
 (set! LASTMS (Diag.ms))
 (draw_all)
+(draw_labels)
 (Gfx.refresh)
 (set! _timer (System.set_interval TICK_MS tick))
