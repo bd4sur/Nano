@@ -41,10 +41,10 @@
 ;; （该连接已由上一次命中点的 NEE 采样过）；射线从前口逸出记 0 贡献。
 ;;
 ;; ---------------------------------------------------------------------------
-;; 性能（热循环的五条硬约束，改代码前请先读这一段）
+;; 性能（热循环的七条硬约束，改代码前请先读这一段）
 ;;
 ;; 解释器里每条 IL 指令都要按"值栈 + 帧槽"搬运，一次本地库调用还要按名字查表，
-;; 所以**每 tick 的耗时几乎全等于热循环执行了多少条指令**。本版据此做了五件事：
+;; 所以**每 tick 的耗时几乎全等于热循环执行了多少条指令**。本版据此做了七件事：
 ;;
 ;;   ① **热循环只用局部槽**：trace_sample 内联进 tick_fn，场景/相机/光照常量在
 ;;      进入循环前全部快照成 lambda 局部变量（k 前缀），累积结果也用局部量
@@ -66,19 +66,30 @@
 ;;      打散相关性。六维基底两两不同，否则两处采样会同值相关（画面上表现为结块
 ;;      的假纹理）。表长 1024：前 1024 个采样严格分层（噪点随 spp 单调下降）。
 ;;
-;; 成本实测（每 tick 4332 采样，采样循环自身的墙钟耗时）：
-;;   · host x86-64：47ms → **11ms**（≈4×）。宿主上省掉的主要是**昂贵指令**——每次
-;;     本地库调用要按名字查表、被 set! 过的模块变量要走通用路径（扫闭包链 + 复制
-;;     闭包）；这类指令计数上只算 1 条，实际耗时相当于几十条普通 IL。
-;;   · 浏览器 wasm32：103ms → **84ms/tick**，显影速率 ≈9.9 → **11.5 层/秒**。
-;;     wasm 上每帧只给解释器一个时间片（312500 条 IL），一个 tick 要切成整数个
-;;     时间片执行，所以墙钟耗时按 16.7ms 一档跳：本版指令数约少 25%（实测
-;;     ~1.9M → ~1.5M 条 IL/tick），正好从 6 片降到 5 片。要再上一档（≤3 片、
-;;     逼近 40ms 的节拍上限 25 层/秒），得把每采样的 IL 再砍一半——那属于
-;;     算法层面的取舍（见 doc/AGENTS.md 的性能清单），不是这五条能给的。
-;;   · 剩余可优化的大头：逐像素色调映射与上屏（4332 次 fill_rect + 12996 次
-;;     Math.pow，以及 4332 个 3×3 色块），已不在上面的耗时里（last_ms 只括住
-;;     采样循环），现在约占 tick 的 1/4~1/3。
+;; ⑥ **隔拍交错采样**：相位 A = 偶数行、相位 B = 奇数行，每拍只采**一半行**、
+;;    也只重绘本拍那一半（另一半数据没变）。一整层（两拍）的总开销与"每拍整帧"
+;;    相同，但**单拍墙钟减半** —— 拖动/退出按钮的响应延迟减半、画面刷新频率翻倍。
+;;    视角一变（restart_view）或首帧时 full=1：那一拍整帧采样 + 整帧重绘，
+;;    不会出现"只画了一半行"的斑马纹。每行的均值分母取它所在相位的采样数
+;;    （nsA/nsB 最多差 1），所以两半的亮度严格一致。
+;;  ⑦ **上屏省钱**：把 inv×EXPOS 合成一个每行常数（逐像素少一次乘法）；夹取
+;;    （<0 / >255）经证明不需要（acc≥0 且 t∈［0,1］ ⇒ floor 必落 0..254）；整块
+;;    擦黑只在整帧拍做；HUD 文案只在 spp 变化时重建（隔拍交错时有一半的拍省掉
+;;    4 次 String.concat + 2 次 atom_to_string）。
+;;
+;; 【查表为什么没上】试过把 gamma 的 Math.pow+Math.floor 换成查表：实测本解释器
+;; get_item ≈230ns，而 Math.pow 67ns + Math.floor 67ns 只要 134ns —— 查表反而更慢，
+;; 故放弃。同理不要指望用表替换小的本地库调用。
+;;
+;; 成本实测（整层 4332 采样；"拍" = 隔拍交错后的单拍）：
+;;   · host x86-64：采样 21ms + 上屏 16ms = 37ms/拍（改造前）
+;;     → **采样 10~11ms + 上屏 6~7ms = 17ms/拍**；整帧拍（视角刚变）≈ 34ms。
+;;     一整层的总墙钟 10.0s → 8.7s（同样跑到 spp 272）。
+;;   · 浏览器 wasm32：采样 150ms → **68ms**、单拍 ~175ms → **~96ms**，
+;;     刷屏（=采样拍）频率 5.7 → **10.4 次/秒**；显影层速 5.2~5.7 层/秒（基本不变，
+;;     交错本来就是为了换延迟，不是换吞吐）。
+;;   · 仍占大头的还是采样本身（≈60%）：想再快只能动算法（少一次弹射 / 末弹不做
+;;     NEE / 降分辨率），或提升解释器吞吐。
 ;;
 ;; 书写约定（本解释器的坑，详见手册与 app/sdfprog.scm 头部；写前已对照）：
 ;;   算术一律二元嵌套（三操作数会被错误编译且静默算错，可用
@@ -279,11 +290,26 @@
 ;; ---- 上屏（色调映射 + 3×3 方块、画面居中）-----------------------------------
 
 (define NC (* RW (* RH 3)))        ; 累积缓冲项数（RW×RH 个 rgb，320×240 上 12996）
+(define NCROW (* RW 3))            ; 一行（RW 个 rgb）在累积缓冲里的项数
 (define acc (cdr '(0.0)))          ; 扁平 rgb 交错的累积缓冲
-(define spp 0)                     ; 已累积的每像素采样数
 (define last_ms 0)
 (define hint_on 1)                 ; 1 = 底部留白显示操作提示（首次拖动后关掉）
 (define HINT_Y (- CH 18))          ; 提示文字的行框中心 y（落在下方留白里）
+(define HINT_Y0 (- CH 34))         ; 提示带的顶边（整条下留白，擦除用）
+
+;; ---- 隔拍交错采样（相位 A = 偶数行，相位 B = 奇数行）------------------------
+;; 每拍只采一半的行、并且**只重绘这一半**（另一半的数据没变，没必要重画）：
+;; 一整层（两拍）的总开销与"每拍整帧"完全相同，但单拍耗时减半 —— 于是交互
+;; （退出按钮、拖动的响应）延迟减半、画面刷新频率翻倍，吞吐不变。
+;; 视角一变（restart_view）或首帧时 full=1：那一拍整帧采样 + 整帧重绘，避免
+;; 出现"只画了一半行"的斑马纹。
+(define nsA 0)                     ; 相位 A（偶数行）已采样次数
+(define nsB 0)                     ; 相位 B（奇数行）已采样次数
+(define spp 0)                     ; 完整层数 = min(nsA, nsB)（HUD/进度条的 spp）
+(define phase 0)                   ; 下一拍采哪个相位（0=A 偶数行，1=B 奇数行）
+(define full 1)                    ; 1 = 本拍整帧（采样 + 重绘）
+(define sqA 0.0)                   ; 相位 A 的序列相位（各相位独立推进）
+(define sqB 0.0)                   ; 相位 B 的序列相位
 
 ;; 视角变了就把累积清零重新显影：不同视角的采样混在一张图上会出"鬼影"。
 ;; 一次拖动拍只需 NC 次 set_item!（≈0.4ms），比一拍采样便宜得多。
@@ -291,7 +317,7 @@
   (lambda ()
     (define k 0)
     (while (< k NC) { (set_item! acc k 0.0) (set! k (+ k 1)) })
-    (set! spp 0)))
+    (set! nsA 0) (set! nsB 0) (set! spp 0) (set! phase 0) (set! full 1)))
 
 ;; ---- 输入：拖动画面 = 环绕观察 -------------------------------------------
 ;; 跟手：手指往右拖 → 场景跟着向右转（机位绕到左侧，yaw 减小）；往下拖 → 场景
@@ -352,52 +378,68 @@
             })
         #f)))
 
-(define redraw_all
-  (lambda ()
+;; 画画面区的一批行：py 从 ry0 起、步进 ryst。每行的分母取它所在相位的采样数
+;; （nsA/nsB 最多差 1），乘上曝光后合成一个常数 kk，逐像素只剩一次乘法。
+;; 夹取已可证明不需要：acc≥0、kk>0 ⇒ t=lr/（1+lr）∈［0,1］ ⇒
+;; 255·t^γ ∈［0,255］ ⇒ floor 必然落在 0..254。
+(define draw_picture
+  (lambda (ry0 ryst)
     (define i 0) (define px 0) (define py 0)
     (define lr 0.0) (define lg 0.0) (define lb 0.0)
     (define cr 0) (define cg 0) (define cb 0)
-    (define inv 1.0)
+    (define kA 0.0) (define kB 0.0) (define kk 0.0)
     (define sx 0.0) (define sy 0.0)
-    ;; 画面只占画布中央的 120×90：先整块擦黑（留白 + 抹掉退出确认框的残影）
-    (Gfx.fill_rect 0 0 CW CH 0 0 0)
-    (if (> spp 0)
-        {
-          (set! inv (/ 1.0 spp))
-          (set! py 0)
-          (while (< py RH) {
+    (if (> nsA 0) { (set! kA (/ EXPOS nsA)) })
+    (if (> nsB 0) { (set! kB (/ EXPOS nsB)) })
+    (set! py ry0)
+    (while (< py RH) {
+      ;; 本行的分母：偶数行属相位 A、奇数行属相位 B
+      (set! kk (if (== (mod py 2.0) 0.0) kA kB))
+      (if (> kk 0.0)
+          {
+            (set! i (* py NCROW))
             (set! px 0)
             (set! sy (+ OY (* py PXW)))
             (while (< px RW) {
-              ;; 均值 → 曝光 → Reinhard → gamma → 0..255
-              (set! lr (* (* (get_item acc i) inv) EXPOS))
-              (set! lg (* (* (get_item acc (+ i 1)) inv) EXPOS))
-              (set! lb (* (* (get_item acc (+ i 2)) inv) EXPOS))
+              ;; 均值（inv×曝光已合进 kk）→ Reinhard → gamma 2.2 → 0..254
+              (set! lr (* (get_item acc i) kk))
+              (set! lg (* (get_item acc (+ i 1)) kk))
+              (set! lb (* (get_item acc (+ i 2)) kk))
               (set! lr (/ lr (+ 1.0 lr)))
               (set! lg (/ lg (+ 1.0 lg)))
               (set! lb (/ lb (+ 1.0 lb)))
               (set! cr (Math.floor (* 255.0 (Math.pow lr GAMMA))))
               (set! cg (Math.floor (* 255.0 (Math.pow lg GAMMA))))
               (set! cb (Math.floor (* 255.0 (Math.pow lb GAMMA))))
-              (if (< cr 0) { (set! cr 0) })
-              (if (> cr 255) { (set! cr 255) })
-              (if (< cg 0) { (set! cg 0) })
-              (if (> cg 255) { (set! cg 255) })
-              (if (< cb 0) { (set! cb 0) })
-              (if (> cb 255) { (set! cb 255) })
               (set! sx (+ OX (* px PXW)))
               (Gfx.fill_rect sx sy PXW PXW cr cg cb)
               (set! i (+ i 3))
               (set! px (+ px 1))
             })
-            (set! py (+ py 1))
-          })
-        })
-    ;; 首次拖动前在下方留白给一行操作提示（拖动后 hint_on 清零，不再画）
+          }
+          #f)
+      (set! py (+ py ryst))
+    })))
+
+;; 画面区之外的叠加层：首次拖动前的操作提示 + HUD（每拍都要重画）
+(define draw_overlay
+  (lambda ()
     (if (== hint_on 1)
-        (Gfx.draw_text_centered 1 "拖动画面 · 环绕观察" (/ CW 2.0) HINT_Y 96 104 122 1)
+        {
+          ;; 抗锯齿字模的"覆盖率"是当 alpha 用的：同一位置反复叠画会越画越糊
+          ;; （实测几拍后笔画发胖、相邻笔画黏连）。所以每拍先把提示带擦黑再画。
+          (Gfx.fill_rect 0 HINT_Y0 CW (- CH HINT_Y0) 0 0 0)
+          (Gfx.draw_text_centered 1 "拖动画面 · 环绕观察" (/ CW 2.0) HINT_Y 96 104 122 1)
+        }
         #f)
     (draw_hud)))
+
+;; 整帧重绘（启动首帧、退出确认框关掉之后）：擦黑 + 全部行 + 叠加层
+(define redraw_all
+  (lambda ()
+    (Gfx.fill_rect 0 0 CW CH 0 0 0)
+    (draw_picture 0 1)
+    (draw_overlay)))
 
 ;; ---- HUD -------------------------------------------------------------------
 
@@ -405,16 +447,24 @@
 (define cat5 (lambda (a b c d e) (String.concat a (String.concat b (cat3 c d e)))))
 
 (define hud_s "")
-(define done_note 0)
+(define hud_at -1)                 ; 上次重建 HUD 文案时的 spp（文案节流用）
 
 (define draw_hud
   (lambda ()
     (define pw 0)
     (Gfx.fill_rect 0 0 200 14 8 10 14)
-    (if (< spp SPP_MAX)
-        (set! hud_s (cat5 "路径追踪 · spp " (String.atom_to_string spp) " · "
-                          (String.atom_to_string last_ms) "ms"))
-        (set! hud_s (cat3 "路径追踪 · spp " (String.atom_to_string spp) " · 显影完成")))
+    ;; 文案节流：只在 spp 变化时重建。隔拍交错时 spp 两拍才 +1，于是有一半的拍
+    ;; 完全省掉 4 次 String.concat 与 2 次 atom_to_string（它们都是要分配字符串的
+    ;; 本地库调用）；ms 读数最多滞后一层，肉眼无差别。
+    (if (not (== spp hud_at))
+        {
+          (set! hud_at spp)
+          (if (< spp SPP_MAX)
+              (set! hud_s (cat5 "路径追踪 · spp " (String.atom_to_string spp) " · "
+                                (String.atom_to_string last_ms) "ms"))
+              (set! hud_s (cat3 "路径追踪 · spp " (String.atom_to_string spp) " · 显影完成")))
+        }
+        #f)
     (Gfx.draw_text hud_s 4 1 228 224 208)
     ;; 显影进度条
     (set! pw (Math.floor (/ (* 200.0 spp) 4096.0)))
@@ -468,7 +518,7 @@
     (define ac acc)
     (define nrw RW) (define nrh RH)
     ;; ---- 循环状态 ----
-    (define i 0) (define px 0) (define py 0)
+    (define i 0) (define px 0) (define py 0) (define ry0 0) (define ryst 1) (define dofull 0)
     (define sq 0.0) (define poff 0) (define qi 0.0) (define q2 0.0) (define q3 0.0)
     (define j1 0.0) (define j2 0.0) (define u 0.0) (define v 0.0)
     (define dx 0.0) (define dy 0.0) (define dz 0.0) (define dl 0.0)
@@ -490,12 +540,18 @@
     (if (< spp SPP_MAX)
         {
           (set! t0 (Diag.ms))
-          (set! spp (+ spp 1))
-          (set! sq (mod spp QN))          ; 序列相位：本拍的 spp mod QN
+          ;; ---- 本拍采哪些行：平时隔拍交错（只采一半行），整帧拍（full）全采 ----
+          (set! dofull full)
+          (set! ry0 phase)
+          (set! ryst 2)
+          (if (== dofull 1) { (set! ry0 0) (set! ryst 1) })
+          ;; 序列相位：两个相位各用各的计数器，保证每个像素每采一次下标 +1
+          (set! sq (if (== phase 0) sqA sqB))
+          (if (== dofull 1) { (set! sq sqA) })
           (set! poff 0)
-          (set! i 0)
-          (set! py 0)
+          (set! py ry0)
           (while (< py nrh) {
+            (set! i (* py NCROW))
             (set! px 0)
             (while (< px nrw) {
               ;; ===== 序列相位（每像素步进 37，与表长 1024 互质，打散相邻像素相关性）=====
@@ -768,10 +824,36 @@
               (set! i (+ i 3))
               (set! px (+ px 1))
             })
-            (set! py (+ py 1))
+            (set! py (+ py ryst))
           })
           (set! last_ms (Math.floor (- (Diag.ms) t0)))
-          (redraw_all)
+          ;; ---- 计数 / 相位推进 / 完整层数 ----
+          (if (== dofull 1)
+              {
+                (set! nsA (+ nsA 1))
+                (set! nsB (+ nsB 1))
+                (set! sqA (+ sqA 1)) (if (>= sqA QN) { (set! sqA 0) })
+                (set! sqB (+ sqB 1)) (if (>= sqB QN) { (set! sqB 0) })
+                (set! full 0)
+                (set! phase 0)
+              }
+              {
+                (if (== phase 0)
+                    {
+                      (set! nsA (+ nsA 1))
+                      (set! sqA (+ sqA 1)) (if (>= sqA QN) { (set! sqA 0) })
+                    }
+                    {
+                      (set! nsB (+ nsB 1))
+                      (set! sqB (+ sqB 1)) (if (>= sqB QN) { (set! sqB 0) })
+                    })
+                (set! phase (- 1 phase))
+              })
+          (set! spp (if (< nsA nsB) nsA nsB))
+          ;; ---- 上屏：整帧拍要擦黑后整帧重画，交错拍只重画本拍那半行 ----
+          (if (== dofull 1) { (Gfx.fill_rect 0 0 CW CH 0 0 0) })
+          (draw_picture ry0 ryst)
+          (draw_overlay)
           (EX.draw_button)
           (Gfx.refresh)
         }
