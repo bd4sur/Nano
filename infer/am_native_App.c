@@ -266,12 +266,12 @@ int32_t am_native_App_platform(am_runtime_t *rt, am_process_t *proc) {
     return app_push_wstring(proc, APP_PLATFORM_NAME);
 }
 
-// (App.version) —— 宿主系统的版本号（platform.h 的 NANO_VERSION，形如 "2611"）。
-// 窄字面量 NANO_VERSION 与空宽字面量相邻拼接，结果带 L 前缀（C11 6.4.5p5；
+// (App.version) —— 宿主系统的版本号（platform.h 的 LLOS_VERSION，形如 "2611"）。
+// 窄字面量 LLOS_VERSION 与空宽字面量相邻拼接，结果带 L 前缀（C11 6.4.5p5；
 // ui_app.c 的自述页也是同一写法），不额外分配缓冲区。
 int32_t am_native_App_version(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
-    return app_push_wstring(proc, L"" NANO_VERSION);
+    return app_push_wstring(proc, L"" LLOS_VERSION);
 }
 
 // ---------------------------------------------------------------------------

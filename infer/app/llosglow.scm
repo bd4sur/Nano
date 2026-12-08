@@ -50,8 +50,8 @@
 ;;   · 背景整屏纯黑（每拍 Gfx.clear 必需：置色绘制不累积，但上一帧的星必须擦掉）。
 ;;
 ;; 两行白字标签：**36% 的粒子落到字形上那一刻**起按同一规律渐显（1.2 秒淡入、之后常亮）——
-;;   ① 版本号 "V2611"：在 LLOS 下方约 16px 处。版本串不写死：取自宿主新加的
-;;      `(native App)` 接口 `(App.version)`，它返回 platform.h 的 `NANO_VERSION`
+;;   ① 版本号 "V"+LLOS_VERSION：在 LLOS 下方约 16px 处。版本串不写死：取自宿主新加的
+;;      `(native App)` 接口 `(App.version)`，它返回 platform.h 的 `LLOS_VERSION`
 ;;      （"2611"），"V" 前缀由 App 自己拼 —— 显示习惯不写进宿主。
 ;;   ② 页脚 "Powered by Animac"：贴屏幕底边（留 3px）；"Powered by " 纯白、
 ;;      "Animac" 用 #66ccff。
@@ -89,7 +89,7 @@
 (native System)
 (native Touch)
 (native String)
-(native App)                       ; (App.version)：版本号取自宿主 platform.h 的 NANO_VERSION
+(native App)                       ; (App.version)：版本号取自宿主 platform.h 的 LLOS_VERSION
 
 (import EX "app/lib/exit.scm")
 
@@ -302,13 +302,13 @@
 (define STAG 1.6)                  ; 本次"出发"的错峰量（秒）：首聚 1.6 / 轻触重放 0.6
 ;; ---- 两行白字标签（**36% 粒子落位的那一刻**起按同一规律渐显）------------------
 ;;   ① 版本号（LLOS 下方 VGAP=16px）：版本串由宿主给，(App.version) 返回 platform.h 的
-;;      NANO_VERSION（形如 "2611"），App 自己加 "V" 前缀 —— 显示习惯不写进宿主接口。
+;;      LLOS_VERSION（形如 "2611"），App 自己加 "V" 前缀 —— 显示习惯不写进宿主接口。
 ;;   ② 页脚 "Powered by Animac"（贴屏幕底边、上下留 3px）。
 ;; 渐显的**起点不是固定秒数，而是"36% 的粒子已经落到字形上"的那一刻**：
 ;; 落位数 = NP − 在飞数(INFLT)。每拍检查一次，第一次越过阈值时把时刻记进 VSTART；
 ;; 两行共用同一个 VA（同一规律、同时出现）。**轻触重放会把 VON/VSTART/VA 一起清零**，
 ;; 于是标签随粒子重新凝聚而重新渐显（"所有动作一起重放"）。
-(define VSTR "V2611")              ; 启动时用 (App.version) 覆盖
+(define VSTR "V")                  ; 占位；启动时用 (App.version)（宿主 LLOS_VERSION）覆盖
 (define PSTR "Powered by Animac")  ; 页脚署名（整行，仅用于算宽度/居中）
 (define PPRE "Powered by ")        ; 页脚前段（白）
 (define PSUF "Animac")             ; 页脚后段（#66ccff）

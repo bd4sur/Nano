@@ -29,7 +29,7 @@ static wchar_t s_animac_root[128] = L"/";
 
 // 启动画面（进入控制台时显示，也用于 .clear 指令恢复）
 #define UI_ANIMAC_STARTUP_MESSAGE \
-    L"灵机计算引擎 V2608 | M5Core2(ESP32)\n(c) 2018-2026 BD4SUR\nEnter执行, Ctrl+Enter换行, Ctrl+0或页脚[键盘]呼出键盘\nCtrl+V恢复上次输入, .ls列出文件, .load载入, .save保存, .clear清屏重置, .editor/.repl切换模式\n"
+    L"灵机计算引擎 V" LLOS_VERSION L" | " LLOS_PLATFORM L"\n(c) 2018-2026 BD4SUR\nEnter执行, Ctrl+Enter换行, Ctrl+0或页脚[键盘]呼出键盘\nCtrl+V恢复上次输入, .ls列出文件, .load载入, .save保存, .clear清屏重置, .editor/.repl切换模式\n"
 
 // 上一次提交的输入内容（供 Ctrl+V 恢复；空串表示无）
 // 以下三个缓冲区分配于 PSRAM（ui_animac_init 分配、ui_animac_close 释放），避免常驻内部 DRAM

@@ -14427,7 +14427,7 @@ Nano-WASM-GUI（`build_wasm_gui.sh` → `webgui/`，真 wasm32 + 无头 Chromium
   `WO_NIGHT_RAD` 回到 `7.0e-3`、`CLOUD_NIGHT_RAD` 回到 `1.2e-2`（标定注释同步还原）。
   实测午夜采样点数值与上调前逐项一致（模型 5 天顶 (9,17,19)、海面 (10,19,23)；
   模型 4 天顶 (15,20,19)）。回滚只影响夜间 `night` 权重 > 0 时，日间帧仍逐字节不变。
-- **版本号**：`infer/platform.h` 的 `NANO_VERSION` 2610 → **2611**（天象仪左下角
+- **版本号**：`infer/platform.h` 的 `LLOS_VERSION` 2610 → **2611**（天象仪左下角
   「玲珑天象仪 V2611」）。
 - **构建**：`build_wasm_gui.sh` 重新构建（`nano_gui.wasm` 5,612,480 B），产物内已确认
   含 UTF-32 编码的 `2611`。9002 端口静态服务未启停（同一进程继续提供新产物）。
@@ -24030,8 +24030,8 @@ cd ../tools/e2e/browser && node probe_llosglow.js https://127.0.0.1:9012/index.h
 的那一刻**（演进：初版固定"启动 5 秒后" → 跟随凝聚进度 60% → 50% → 按需求收到 **36%**）。
 
 - **宿主侧新增接口 `(App.version)` : String**（`am_native_App.c/.h`）：返回
-  `platform.h` 的 `NANO_VERSION`（当前 `"2611"`）。实现就一行：
-  `app_push_wstring(proc, L"" NANO_VERSION)` —— 空宽字面量与窄字面量相邻拼接得到宽串
+  `platform.h` 的 `LLOS_VERSION`（当前 `"2611"`）。实现就一行：
+  `app_push_wstring(proc, L"" LLOS_VERSION)` —— 空宽字面量与窄字面量相邻拼接得到宽串
   （C11 6.4.5p5，`ui_app.c` 的自述页同样是这个写法），不额外分配缓冲区。
   **契约**：只返回"纯数字串"，要不要 `V` 前缀/怎么排版由 App 决定（宿主不掺显示习惯）；
   与自述页共用同一份常量，升级版本号只改 `platform.h` 一处。已在默认/`NANO_WASM_GUI`/

@@ -220,7 +220,62 @@ extern "C" {
 // 全局字符串常量
 // ===============================================================================
 
-#define NANO_VERSION "2611"
+#define LLOS_VERSION "2611"
+
+// -------------------------------------------------------------------------------
+// 平台标识串（UI 显示用，例如 "M5Core2(ESP32)" / "WASM" / "Android"）
+//   * 由下方构建期平台宏自动选择，是"当前跑在什么平台"的**唯一来源**；
+//     UI 文本不得再自行写死平台名。
+//   * 值必须是**纯字符串字面量**（可与宽/窄字面量相邻拼接）。
+//   * 特殊目标可构建期覆盖：Android 复用 NANO_WEB 平台块（见
+//     android/app/src/main/cpp/CMakeLists.txt），但额外定义 NANO_ANDROID
+//     以获得正确标识；也可直接 -DLLOS_PLATFORM='"Xxx"'（此处 #ifndef 保护）。
+// -------------------------------------------------------------------------------
+#ifndef LLOS_PLATFORM
+    #if defined(NANO_ANDROID)
+        #define LLOS_PLATFORM "Android"
+    #elif defined(NANO_WASM_GUI)
+        #define LLOS_PLATFORM "WASM"
+    #elif defined(NANO_WEB)
+        #define LLOS_PLATFORM "Linux/Web"
+    #elif defined(NANO_TTY)
+        #define LLOS_PLATFORM "Linux/TTY"
+    #elif defined(NANO_POD_LITE_RPI5) || defined(NANO_POD_RPI5)
+        #define LLOS_PLATFORM "RaspberryPi5"
+    #elif defined(NANO_POD_POCKETTERM35)
+        #define LLOS_PLATFORM "PocketTerm35"
+    #elif defined(NANO_POD_LITE_ROCK5BP)
+        #define LLOS_PLATFORM "ROCK5B+"
+    #elif defined(NANO_POD_LITE_CUBIE_A7Z) || defined(NANO_POD_CUBIE_A7Z)
+        #define LLOS_PLATFORM "CubieA7Z"
+    #elif defined(NANO_POD_LUCKFOX)
+        #define LLOS_PLATFORM "LuckfoxPico"
+    #elif defined(NANO_POD_MP135)
+        #define LLOS_PLATFORM "MP135"
+    #elif defined(NANO_POD_LITE_MARGA)
+        #define LLOS_PLATFORM "MARGA"
+    #elif defined(NANO_ESP32_S3)
+        #define LLOS_PLATFORM "ESP32-S3"
+    #elif defined(NANO_ESP32_P4)
+        #define LLOS_PLATFORM "ESP32-P4"
+    #elif defined(NANO_IS_M5ESP) && (NANO_IS_M5ESP)
+        // NANO_PLATFORM_M5CORE2 在非 Arduino 环境也会被缺省定义，故必须与
+        // NANO_IS_M5ESP 相与（判据与上面的 M5 ESP32 判定完全一致）。
+        #if defined(NANO_PLATFORM_M5TAB5)
+            #define LLOS_PLATFORM "M5Tab5(ESP32)"
+        #elif defined(NANO_PLATFORM_M5COREP4X)
+            #define LLOS_PLATFORM "M5CoreP4X(ESP32)"
+        #elif defined(NANO_PLATFORM_M5CORES3)
+            #define LLOS_PLATFORM "M5CoreS3(ESP32)"
+        #else
+            #define LLOS_PLATFORM "M5Core2(ESP32)"
+        #endif
+    #elif defined(__linux__)
+        #define LLOS_PLATFORM "Linux"
+    #else
+        #define LLOS_PLATFORM "Unknown"
+    #endif
+#endif
 
 #define LOG_FILE_PATH PLATFORM_ROOT_DIR "/chat.jsonl"
 

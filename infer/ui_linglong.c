@@ -684,7 +684,7 @@ void ui_linglong_render_frame(Key_Event *key_event, Global_State *global_state) 
     if (linglong_state == LL_STATE_SETTING || linglong_state == LL_STATE_SETTING_CALLBACK) {
         ui_linglong_setting_draw(key_event, global_state);
     }
-    gfx_font_draw_text(global_state->llgfx, GFX_FONT_ALPHA_12, (wchar_t *)L"玲珑天象仪 V" NANO_VERSION,
+    gfx_font_draw_text(global_state->llgfx, GFX_FONT_ALPHA_12, (wchar_t *)L"玲珑天象仪 V" LLOS_VERSION,
         1, global_state->llgfx->height - gfx_font_line_height(GFX_FONT_ALPHA_12), 255, 255, 255, 200);
 
     wchar_t timestr[30];

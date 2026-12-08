@@ -147,9 +147,9 @@ int32_t am_native_App_name(am_runtime_t *rt, am_process_t *proc);
 // (App.platform) : String —— 平台标识（"wasm-gui"/"web"/"tty"/"m5esp"/"linux"…）
 int32_t am_native_App_platform(am_runtime_t *rt, am_process_t *proc);
 
-// (App.version) : String —— **宿主系统的版本号**，取自 platform.h 的 `NANO_VERSION`
+// (App.version) : String —— **宿主系统的版本号**，取自 platform.h 的 `LLOS_VERSION`
 //   （例如 "2611"）。返回值是"纯数字串"：要不要加 "V" 前缀、怎么排版是 App 自己的
-//   事（app/llosglow.scm 就拼成 "V2611" 显示在 LLOS 下方）——宿主不该把显示习惯
+//   事（app/llosglow.scm 就拼成 "V"+版本号 显示在 LLOS 下方）——宿主不该把显示习惯
 //   写进接口。只读、纯信息性；与自述页（ui_app.c 的 "LinglongOS V..."）同一份常量，
 //   因此升级版本号只需改 platform.h 一处。
 int32_t am_native_App_version(am_runtime_t *rt, am_process_t *proc);
