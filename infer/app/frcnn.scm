@@ -38,7 +38,7 @@
 (native Diag)
 
 (import EX "app/lib/exit.scm")
-(import BTN "app/lib/button.scm")   ; 通用按钮控件（圆角底/描边/居中标签），与 waterpool_raster 同一套
+(import BTN "app/lib/button.scm")   ; 通用按钮控件（圆角底/描边/居中标签），与 waterpool 同一套
 (import FR "app/lib/frcnn_core.scm")
 
 ;; ---- 版面 ---------------------------------------------------------------
@@ -198,7 +198,7 @@
   }))
 
 ;; ---- 按钮：统一用 app/lib/button.scm 的控件 ----------------------------------
-;; 与 waterpool_raster.scm / exit.scm 用的是同一枚控件（BTN 描述表：圆角底板 +
+;; 与 waterpool.scm / exit.scm 用的是同一枚控件（BTN 描述表：圆角底板 +
 ;; 1px 描边 + **居中**标签 + 按下高亮），不再自己拼 fill_rect/draw_rect/draw_text。
 ;;   · 矩形在启动时一次性设好：各模式**复用同一组槽位**，位置恒定 → 每拍只改标签与
 ;;     激活态（(BTN.set_label) 只写字段，不分配），命中与绘制永远用同一份矩形；

@@ -24396,3 +24396,93 @@ splash。用户看到的不是硬切，而是"星尘 LLOS 与壁纸/日期文字
 - `app/lib/button.scm` 的两处注释、`app/waterpool_raster.scm` 里 m4inv 的历史注记同步指向新
   文件名；`infer/tools/memprobe/report.py` / `doc/灵机App内存池需求实测.md` 中 "
   `waterpool` App" 的历史测量条目保持原样（记录的是当时的事实）。
+
+# 2026-12-08（二十四）WASM 静态服务启用 gzip（节约流量）
+
+## 需求与实现
+
+托管 WASM 产物的 `tools/https_static_server.py` 加 **gzip 内容协商压缩**：页面拉 wasm/js/资源
+的流量栈里最贵的一段（`llos_gui.wasm` 5.8MB、`dict/ecdict.csv` 8.1MB）都不再按原样传。
+
+- **只压文本/可压类**：扩展名白名单 `GZIP_EXTS`（html/htm/css/js/mjs/json/map/**wasm**/txt/md/
+  csv/tsv/scm/b64/svg/xml/idx）。`.bin` 模型权重、`.wav`/`.mp3` 音频、png 等本就不压——既无收益，
+  也避免把 GB 级文件读进内存（`llm/qwen35-0b8.q80.bin` 853MB）。
+- **大小区间**：`< 1KB` 不值得压（头开销 + CPU）；`> 16MB` 不压（压缩在内存里整体做）。
+- **协商**：解析 `Accept-Encoding` 的 `gzip`/`x-gzip` 与 `q=`（`q=0` 视为不接受）；可压类型一律
+  回 `Vary: Accept-Encoding`（含未压缩的情况），便于中间缓存正确区分。
+- **保留 Content-Length**（= 压缩后长度）：页面加载进度条靠它算百分比
+  （`webgui/loader.js` 的 `nanoFetchWithProgress`）。实现方式是 `send_header()` 里改写
+  `Content-Length` 字段 + `end_headers()` 加分 `Content-Encoding: gzip`，`copyfile()` 直接写出
+  已压好的字节（不引入 chunked、不改 `protocol_version`）。
+- **压不动就原样发**：`len(gzip) >= size` 时退回 identity（顺手覆盖"已是压缩数据"的情形）。
+  `gzip.compress(..., mtime=0)` 让输出确定，便于回归比对。
+- **目录请求与基类语义对齐**：`GET /` 会取 `index.html`/`index.htm`（首页 97KB 照样压）——早先
+  的"见到目录就跳过"会让首页白丢 2/3 体积；无尾斜杠的目录（基类回 301）与目录列表（现生成、
+  极小）明确跳过，避免把重定向/列表的小 body 误标 `Content-Encoding`。
+- **`/v1/*` 同源反代不参与压缩**：它逐块透传 SSE，上游本身以 `skip_accept_encoding` 走 identity。
+- **开关**：`NANO_GZIP=0` 关闭；启动时打印 `[https-static] gzip: on (level 6)`。
+- **页面上的体积是"压缩前"（= 解压后、真正写进 MEMFS/IndexedDB 的体积）**，与 `manifest.json`
+  的 `size`、资源面板/按钮文案同一把尺子；线缆上的实际传输量不在界面显示。
+- **踩坑（页面进度条冲到 152%）**：`Content-Length` 报的是**压缩后**的线缆长度，而浏览器
+  fetch 的 `response.body` 流读到的是**解压后**的字节（undici 同样如此：实测 wasm 解压
+  5,809,858 B / 线缆 3,620,838 B）。`webgui/loader.js` 的 `nanoFetchWithProgress` 原来直接拿
+  `Content-Length` 当总量，加 gzip 后百分比会超过 100%、进度条提前满格。修法：服务端压缩时
+  额外下发 `X-Uncompressed-Length`，loader 优先用它；没有该头且 `Content-Encoding: gzip`
+  时一律当"总量未知"（不定态进度条），不再猜。
+
+## 实测（`cd infer/webgui && python3 ../tools/https_static_server.py 9311 .`，curl 验证）
+
+| 路径 | 原始 | gzip 后 | 比例 |
+|---|---|---|---|
+| `llos_gui.wasm` | 5,809,858 | 3,620,838 | 62% |
+| `files/dict/ecdict.csv` | 8,087,639 | 3,480,331 | 43% |
+| `llos_gui.js` | 105,250 | 27,597 | 26% |
+| `index.html`（含 `GET /`） | 96,677 | 33,534 | 35% |
+| `manifest.json` | 36,477 | 5,550 | 15% |
+| `store.js` | 8,188 | 2,626 | 32% |
+
+- 上述每份响应 `gunzip` 后与磁盘文件 `cmp` 逐字节一致；`Content-Length` 等于压缩后长度，
+  `X-Uncompressed-Length` 等于原文件长度。
+- **真浏览器（Playwright Chromium 1248 + 本服务 9313）**：`llos_gui.js` 响应头
+  `content-length=27597 / x-uncompressed-length=105250 / content-encoding=gzip`；
+  loader 进度末值 `[105250, 105250]`（=100%，不再是 380%）；页面照常跑到
+  `● 运行中 · 59 fps · 320×240`，无 pageerror。node 侧
+  `node tools/e2e/webgui/test_webgui_vfs.js` 仍 **49/49 PASS**。
+- 不带 `Accept-Encoding` → identity（长度=原文件）+ `Vary`；`gzip;q=0` → identity。
+- `.png`（335B）、`llm/nano-56m-q80.bin`（57.7MB）、`<1KB` 小文件、`/files`（301）、`/files/`
+  （目录列表）、404 均未压缩、未被误标编码；`/v1/models`（未配 `NANO_API_PROXY`）仍回 503。
+
+## 已知取舍 / 遗留
+
+- 压缩在内存里整体完成（≤16MB），不做流式/chunked：换来 `Content-Length` 与进度条不变，
+  代价是首字节延迟（本机实测 5.8MB wasm 压缩 ~197ms、8.1MB csv ~243ms）与每连接峰值内存 ≤16MB。
+- **`infer/web/server.py`（Flask + `SimpleHTTPRequestHandler` 的 `infer/web` 推理页）未改动**：
+  它是另一条 wasm 托管路径，若也需要省流量，可把本节的白名单/协商逻辑照搬过去。
+
+# 2026-12-08（二十四）水池入口改名：`app/waterpool_raster.scm` → `app/waterpool.scm`
+
+「参考实现移入库、入口加按钮」两次改动完成后，水池只剩**一个** App，于是把入口文件名从
+`waterpool_raster.scm` 改回 `waterpool.scm`（`git mv`，与「液态玻璃」`glass_fast.scm → glass.scm`
+同一先例：唯一入口不再带实现方式的字样）。
+
+- **元数据**：`;@id=waterpool`（文件名去后缀；`;@title=水池` 与 `;@version=2026-12-08` 不变）。
+  资源目录扫描仍是 71 个 App（只是 `waterpool_raster` 这个名字消失）。
+- **同步更新的引用**（都是注释/描述，无逻辑改动）：
+  `app/lib/waterpool_ref.scm` 库头三处、`infer/am_native_Raster.h` / `.c`、
+  `infer/ui_scheme_app.c`（Raster 本地库注册处与 include 处两条注释）、
+  `app/lib/button.scm`（控件栏样式的出处）、`app/frcnn.scm`、`app/ephemeris.scm`
+  （都写「与 app/waterpool.scm 的控件栏同一套」）。
+- **`infer/tools/memprobe/report.py`**：应用描述表里原有 `waterpool`（逐函数直译版）与
+  `waterpool_raster`（薄后端版）两条，合并后只剩一个 App，故删掉前者、把后者改名为
+  `waterpool` 并在描述里点明"参考算法来自 `app/lib/waterpool_ref.scm`"。
+- **回归脚本**：`tools/e2e/browser/regress_waterpool_{algo,native}.js` 的 `APP` 默认值改为
+  `waterpool`（两者都按 manifest 现算主菜单格子序号，无需改坐标）。
+
+## 验证
+
+- `bash build_wasm_gui.sh` 重新生成资源清单（`app/waterpool.scm` 在位、`app/waterpool_raster.scm`
+  已随 `rsync --delete` 从资源目录消失）；`tools/check_scm_arity.py` 对全部改动过的 .scm 均 0 问题。
+- `regress_waterpool_algo.js`：Chromium **40/40**、Firefox **40/40**；
+  `regress_waterpool_native.js`：Chromium **22/22**（主菜单第 74 格，与原序号一致）。
+- `doc/灵机App内存池需求实测.md` 里的历史测量表仍按当时的 App id（`waterpool_raster` /
+  纯 Scheme 版 `waterpool`）记录，保持原样。

@@ -30,7 +30,7 @@
 #include "am_native_Ui.h"
 #include "am_native_App.h"
 #include "am_native_Chat.h"   // 鹦鹉笼端侧 LLM 推理引擎（(native Chat)）
-#include "am_native_Raster.h" // 水池软光栅后端（(native Raster)，见 app/waterpool_raster.scm）
+#include "am_native_Raster.h" // 水池软光栅后端（(native Raster)，见 app/waterpool.scm）
 #include "am_native_Glass.h"  // 液态玻璃逐像素着色后端（(native Glass)，见 app/glass.scm）
 #include "am_native_Music.h"  // 音乐播放引擎（(native Music)，见 app/musicbox.scm）
 #include "am_native_Audio.h"  // 音频采集 + 频谱分析（(native Audio)，见 app/spectrogram.scm）
@@ -1337,7 +1337,7 @@ static int32_t app_instance_cold_start(Global_State *global_state) {
     // "实例内设过字模就不再重设"的 App。
     am_native_gfx_reset();
     printf("[scheme-app] Gfx 绘制设置已复位（字模→默认 12px 抗锯齿）\n");
-    // Raster：水池的 3D 软光栅**后端**（薄 C / 重 Scheme 版，见 app/waterpool_raster.scm）。
+    // Raster：水池的 3D 软光栅**后端**（薄 C / 重 Scheme 版，见 app/waterpool.scm）。
     // 只持帧缓冲/z-buffer/波场/焦散纹理/已上传网格；相机、几何、物理、交互、HUD 在 Scheme。
     am_runtime_register_native_lib(s_app->rt, &am_native_Raster_lib);
     // Glass：液态玻璃的**逐像素着色后端**（薄 C / 重 Scheme，见 app/glass.scm）。

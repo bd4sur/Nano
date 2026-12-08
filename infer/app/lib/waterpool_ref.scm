@@ -2,7 +2,7 @@
 ;; 水池 · 参考实现（Water Pool, reference）—— 灵机 App 库（app/lib/waterpool_ref.scm）
 ;;
 ;; 来源：原 App `infer/app/waterpool.scm`（2026-11-17 版）**整文件原样搬迁**，着色、
-;; 光栅化、焦散、仿真、物理与交互逻辑一字未改。它现在是 `infer/app/waterpool_raster.scm`
+;; 光栅化、焦散、仿真、物理与交互逻辑一字未改。它现在是 `infer/app/waterpool.scm`
 ;; （唯一入口，薄 C 后端 + 重 Scheme 前端）的**参考实现**，由该 App 底部第 5 枚按钮
 ;; 「加速 / 参考」切换：
 ;;   · 加速版（默认）：光栅化/着色/仿真/焦散的内层循环在 C 侧（(native Raster)，
@@ -14,7 +14,7 @@
 ;;   1. 元数据三行（;@id= / ;@title= / ;@version=）去掉——本库不是 App，不进主菜单；
 ;;   2. 原文件的启动段（(EX.install) + (wt_alloc) + 首帧 + 定时器）包进 (ref_boot)，
 ;;      **不再自动执行**：App 的节拍、状态机、触屏、控件栏与物理全部由
-;;      app/waterpool_raster.scm 承担（相机/圆球/光源由入口注入，见"库接口"）；
+;;      app/waterpool.scm 承担（相机/圆球/光源由入口注入，见"库接口"）；
 ;;   3. 文件末尾新增一小组库接口（init/sync/scene/step/draw），见文件末尾"库接口"一节——
 ;;      这是本文件**唯一新增的代码**。
 ;;
@@ -2328,7 +2328,7 @@
 ;; ============================================================================
 ;; 库接口（本文件唯一新增的代码）
 ;;
-;; 入口 app/waterpool_raster.scm 底部第 5 枚按钮在「加速」（(native Raster)）与
+;; 入口 app/waterpool.scm 底部第 5 枚按钮在「加速」（(native Raster)）与
 ;; 「参考」（本库）之间切换。切到参考实现后，入口 App **每拍**做三件事：
 ;;
 ;;   (WR.scene 相机x 相机y 球.x 球.y 球.z 球半径 光.x 光.y 光.z)  ; 注入同一拍的状态

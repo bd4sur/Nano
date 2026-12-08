@@ -8,7 +8,7 @@
 //    (native Raster)   ：C 只持有**逐像素/逐格点/逐三角形内层循环**与它们必需的数据
 //                        （帧缓冲、z-buffer、波场双页、焦散纹理、已上传的网格）；
 //                        几何、相机、绘制顺序、剔除策略、光照、物理、交互、HUD 全在
-//                        Scheme（app/waterpool_raster.scm，约 1000 行）。
+//                        Scheme（app/waterpool.scm，约 1200 行）。
 //
 //  边界为什么不能再细（实测，见 am_native_Raster.c 头部的分段归因表）：
 //  水面 pass 光是"逐顶点 + 逐三角形 setup"就要 816 ms/帧、焦散约 900 ms、圆球 86 ms
