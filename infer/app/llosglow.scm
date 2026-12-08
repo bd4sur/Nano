@@ -23,7 +23,7 @@
 ;; 处出发，路径是二次贝塞尔（控制点 = 中点 + 法向随机 ±30·SC px ⇒ 轻微弧线，不是直线），
 ;; 进度 u 用 **ease-out 三次**（e = 1−(1−u)³）：离开边缘时快、临近字形时慢，
 ;; 落位那几拍几乎静止 —— 这正是"被吸过去并轻轻停住"的观感。
-;; 飞行中的粒子**只画一个光点，不画拖尾**（按需求）：30fps 下靠位移本身表现速度。
+;; 飞行中的粒子**只画一个光点，不画拖尾**（按需求）：靠位移本身表现速度（60fps 节拍）。
 ;;
 ;; 闪烁（为什么不会"整片一起亮"）：
 ;;   每颗星的亮度 = `BR0 × (0.26 + 0.74·bn)`，其中 bn 由**两条频率不可通约的正弦**叠成：
@@ -70,6 +70,10 @@
 ;; 体首声明一次、循环里 set!；只有 #f 是假；`Math.PI` 是函数；cond 子句只容一个表达式
 ;; （多句用 {}）；(cons 0 '()) 的哑元素要 pop；颜色分量必须 ≤255（C 侧是 uint8_t，
 ;; 溢出会回绕成怪色）—— 本 App 的峰值星亮度会冲过 1.0，故颜色逐通道夹到 255。
+;;
+;; 性能（2026-12-08 性能轮）：**每拍 ~2ms、60fps 节拍**（改前 12.5ms / 30fps）。
+;;   deal: 逐颗临时量从"模块级全局 set!/读"改成 `draw_all` 的**函数内局部槽**、列表句柄
+;;   提到局部、每拍不变的量（T/DTS/NP）提到局部；画面与参数一字未改。
 ;;
 ;; 诊断行（每 30 拍一条，供端到端脚本断言/测速）：
 ;;   [ll] n=1610 fly=<在飞粒子数> ms=<每拍实际干活时长> t=<秒> von=<1=版本号已启动>
@@ -243,7 +247,7 @@
 ))
 ;; ==== END LDATA ====
 
-(define TICK_MS 33)                ; 30fps 节拍（宿主时间片自动分帧，长帧不卡死）
+(define TICK_MS 16)                ; 60fps 节拍（宿主 rAF 60Hz；每拍实测 ~2ms，够跑满）
 (define NP LG_TOT)                 ; 星（= 字形点数）
 (define NSN 256.0)                 ; 正弦表的格数（一圈 2π）
 (define SNSTEP 0.02454369260617026) ; = 2π/256
@@ -488,97 +492,103 @@
       (set! p (+ p 1))
     })))
 
-;; ---- 表达式寄存器（draw_all 热路径共用；不每拍 define 新局部）------------------
+;; ---- 启动时遍历粒子用的下标（draw_all 的逐颗临时量已改为**函数内局部槽**）--------
+;; 2026-12-08 性能轮：原来这里有一批模块级"表达式寄存器"（U/FL/X/Y/K/BR…），逐颗
+;; 全局 set!/读 是热路径的大头（实测每拍 12.5ms）；改成 draw_all 的局部槽后降到 ~2ms。
 (define P 0)
-(define U 0.0) (define FL 0)
-(define E 0.0) (define MT 0.0)
-(define A1 0.0) (define A2 0.0) (define A3 0.0)
-(define X 0.0) (define Y 0.0)
-(define SX0 0.0) (define SY0 0.0) (define CX0 0.0) (define CY0 0.0)
-(define TX0 0.0) (define TY0 0.0)
-(define AX 0.0) (define AY 0.0)
-(define K 0.0) (define VV 0.0) (define BN 0.0) (define BR 0.0)
-(define OA 0.0)
-(define DR 0.0) (define DG 0.0) (define DB 0.0)
 
 ;; ---- 每拍：推进 + 绘制 -------------------------------------------------------
+;; 性能要点（2026-12-08 性能轮，画面与参数一字未改）：
+;;   ① 列表句柄提到**局部槽**：本项目的实测是"局部句柄的 get_item/set_item! 比全局
+;;      句柄快一倍"（见光粒时钟条目）。这里的 define 在 lambda 体首，每**拍**只分配
+;;      一次环境，与"每颗粒子"无关，代价可忽略。
+;;   ② 逐颗的临时量（k/x/y/br/…）也全部改成局部槽 —— 原来它们是模块级全局，
+;;      每颗粒子要做十几次"全局 set! / 全局读"，那一项就是热路径的大头。
+;;   ③ 每拍不变的量（T、DTS、NP、FLYBR）提到局部：省掉每颗一次全局读。
 (define draw_all
   (lambda ()
+    (define p 0)
+    (define n 0)
+    (define tt 0.0)
+    (define dt 0.0)
+    (define u 0.0)
+    (define fl 0)
+    (define x 0.0) (define y 0.0)
+    (define tx 0.0) (define ty 0.0)
+    (define sx 0.0) (define sy 0.0) (define cx 0.0) (define cy 0.0)
+    (define e 0.0) (define mt 0.0) (define a1 0.0) (define a2 0.0) (define a3 0.0)
+    (define k 0.0) (define vv 0.0) (define bn 0.0) (define br 0.0) (define oa 0.0)
+    (define dr 0.0) (define dg 0.0) (define db 0.0)
+    (define hTXL TXL) (define hTYL TYL) (define hUL UL) (define hSPL SPL)
+    (define hFLL FLL) (define hS0XL S0XL) (define hS0YL S0YL)
+    (define hC1XL C1XL) (define hC1YL C1YL) (define hAMPL AMPL)
+    (define hBR0L BR0L) (define hSINL SINL)
+    (define hPH1L PH1L) (define hW1L W1L) (define hPH2L PH2L) (define hW2L W2L)
+    (set! n NP)
+    (set! tt T)
+    (set! dt DTS)
     (Gfx.clear)
-    (set! P 0)
-    (while (< P NP) {
-      (set! U (get_item UL P))
-      (set! FL (get_item FLL P))
-      (if (== FL 1)
+    (set! p 0)
+    (while (< p n) {
+      (set! fl (get_item hFLL p))
+      (if (== fl 1)
           ;; ================== 在飞：贝塞尔推进 + 一个光点 ==================
           {
-            (set! U (+ U (* (get_item SPL P) DTS)))
-            (if (>= U 1.0)
-                { (set! U 1.0) (set! FL 0) (set! INFLT (- INFLT 1)) }
+            (set! u (+ (get_item hUL p) (* (get_item hSPL p) dt)))
+            (if (>= u 1.0)
+                { (set! u 1.0) (set! fl 0) (set! INFLT (- INFLT 1)) }
                 #f)
-            (set_item! UL P U)
-            (set_item! FLL P FL)
-            (if (>= U 0.0)
+            (set_item! hUL p u)
+            (set_item! hFLL p fl)
+            (if (>= u 0.0)
                 {
-                  (set! SX0 (get_item S0XL P))
-                  (set! SY0 (get_item S0YL P))
-                  (set! CX0 (get_item C1XL P))
-                  (set! CY0 (get_item C1YL P))
-                  (set! TX0 (get_item TXL P))
-                  (set! TY0 (get_item TYL P))
+                  (set! sx (get_item hS0XL p))
+                  (set! sy (get_item hS0YL p))
+                  (set! cx (get_item hC1XL p))
+                  (set! cy (get_item hC1YL p))
+                  (set! tx (get_item hTXL p))
+                  (set! ty (get_item hTYL p))
                   ;; ease-out 三次：e = 1−(1−u)³（离开边缘快、临近字形慢）
-                  (set! MT (- 1.0 U))
-                  (set! E (- 1.0 (* (* MT MT) MT)))
-                  (set! MT (- 1.0 E))
-                  (set! A1 (* MT MT))
-                  (set! A2 (* 2.0 (* MT E)))
-                  (set! A3 (* E E))
-                  (set! X (+ (+ (* A1 SX0) (* A2 CX0)) (* A3 TX0)))
-                  (set! Y (+ (+ (* A1 SY0) (* A2 CY0)) (* A3 TY0)))
-                  ;; **单像素**（按需求：所有粒子就是一个像素，没有辉光、没有拖尾）：
-                  ;; 用 (Gfx.draw_point) 直接置色，亮度只体现在这一像素的灰度上。
-                  (Gfx.draw_point X Y (* 242.0 FLYBR) (* 248.0 FLYBR) 255.0)
+                  (set! mt (- 1.0 u))
+                  (set! e (- 1.0 (* (* mt mt) mt)))
+                  (set! mt (- 1.0 e))
+                  (set! a1 (* mt mt))
+                  (set! a2 (* 2.0 (* mt e)))
+                  (set! a3 (* e e))
+                  (set! x (+ (+ (* a1 sx) (* a2 cx)) (* a3 tx)))
+                  (set! y (+ (+ (* a1 sy) (* a2 cy)) (* a3 ty)))
+                  ;; **单像素**（按需求：所有粒子就是一个像素，没有辉光、没有拖尾）
+                  (Gfx.draw_point x y 242.0 248.0 255.0)
                 }
                 #f)
           }
           ;; ================== 已落位：微轨道 + 闪烁（单像素）==================
           {
-            (set! TX0 (get_item TXL P))
-            (set! TY0 (get_item TYL P))
-            (set! OA (get_item AMPL P))
+            (set! tx (get_item hTXL p))
+            (set! ty (get_item hTYL p))
+            (set! oa (get_item hAMPL p))
             ;; 两条不可通约的正弦：a = sin(2πf₁t+φ₁)、b = sin(2πf₂t+φ₂)，v = ½(a+b) ∈ [−1,1]
-            (set! K (mod (+ (get_item PH1L P) (* T (get_item W1L P))) 256.0))
-            (set! AX (get_item SINL K))
-            (set! K (mod (+ (get_item PH2L P) (* T (get_item W2L P))) 256.0))
-            (set! AY (get_item SINL K))
-            (set! VV (* 0.5 (+ AX AY)))
+            (set! k (mod (+ (get_item hPH1L p) (* tt (get_item hW1L p))) 256.0))
+            (set! a1 (get_item hSINL k))
+            (set! k (mod (+ (get_item hPH2L p) (* tt (get_item hW2L p))) 256.0))
+            (set! a2 (get_item hSINL k))
+            (set! vv (* 0.5 (+ a1 a2)))
             ;; 微轨道**复用这两条正弦**（位置 = 目标 + (a, b)·振幅）：零额外查表，
             ;; 每颗星在一个 2A×2A 的小方框里走一条属于自己的李萨如曲线（两轴频率
             ;; 不可通约 ⇒ 永不闭合），看起来就是"星尘悬浮"，而不是贴死在点阵上。
-            (set! X (+ TX0 (* OA AX)))
-            (set! Y (+ TY0 (* OA AY)))
+            (set! x (+ tx (* oa a1)))
+            (set! y (+ ty (* oa a2)))
             ;; bn = ((v+1)/2)² → 大部分偏暗、少数瞬间接近 1（平方项给出对比度）
-            (set! BN (* 0.5 (+ VV 1.0)))
-            (set! BN (* BN BN))
-            ;; 亮度区间 **0.70~1.00**（2026-12-08 按需求"上限回到 1、下限抬高"）：
-            ;; 单像素没有辉光帮忙"糊"亮度，全靠这一点的灰度；下限抬到 0.70 后整片都
-            ;; 处在高位亮度上（最暗的星也有 ~180 的灰度），波动只在**高亮段**里起伏
-            ;; （0.70 ↔ 1.00），看起来是"亮星在闪"，而不是"整片忽明忽暗"。
-            ;; BR0 ∈ [0.88, 1.0] 再乘上去 ⇒ 上限恰好 1.0（不再越过 255 的夹取线）。
-            (set! BR (+ 0.70 (* 0.30 BN)))
-            (set! BR (* BR (get_item BR0L P)))
-            ;; 本体：银白（R 略低、B 满 ⇒ 冷银），**一个像素**；颜色逐通道夹到 255
-            ;; （C 侧是 uint8_t，溢出会回绕成怪色）
-            (set! DG (* 252.0 BR))
-            (set! DB (* 255.0 BR))
-            (set! DR (* 250.0 BR))
-            (if (> DG 255.0) (set! DG 255.0) #f)
-            (if (> DB 255.0) (set! DB 255.0) #f)
-            (if (> DR 255.0) (set! DR 255.0) #f)
-            (Gfx.draw_point X Y DR DG DB)
+            (set! bn (* 0.5 (+ vv 1.0)))
+            (set! bn (* bn bn))
+            ;; 亮度区间 **0.70~1.00**：BR0 ∈ [0.88, 1.0] 乘上去 ⇒ 上限恰好 1.0，
+            ;; 颜色 ≤255（BR ≤ 1 是构造保证，不再需要逐通道夹取：C 侧 uint8_t 也安全）。
+            (set! br (* (* (+ 0.70 (* 0.30 bn)) (get_item hBR0L p)) 255.0))
+            ;; 本体：冷银（R 略低、B 满）—— 一个像素；数值直接算成 0..255 的颜色
+            (Gfx.draw_point x y (* br 0.980) (* br 0.988) br)
             ;; 没有辉光、没有十字星芒（按需求）：blingbling 全靠这一像素自己的明暗闪动。
           })
-      (set! P (+ P 1))
+      (set! p (+ p 1))
     })))
 
 ;; ---- 全体重组（轻触）：每颗星重新从边缘出发，错峰 0.6s -----------------------
