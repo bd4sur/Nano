@@ -1134,9 +1134,19 @@ static void app_load_source(Nano_GFX *gfx) {
     }
 
 #if MB_ILCACHE_ENABLE
-    am_ast_t *linked = am_link(ast, s_app_root, ilc_read_source, &ilc);
+    // 链接：被 import 的模块用 **am_link_ex(AM_PARSE_COMPACT)**，与入口文件同一口径。
+    // 收益（上游 C1/C2，2026-12）：
+    //   · 被 import 模块解析后立即丢弃 tokens，并**即时释放该模块的源码缓冲区**（ast->code 置 NULL）；
+    //     旧实现把所有模块的 code 一直留到链接结束，白占整个 merge 阶段的峰值；
+    //     释放条件严格限定为 “tokens == NULL”，本处已满足，且读源回调按契约用
+    //     am_malloc(alloc, …) 分配（链接器用同一 alloc 释放），无所有权歧义；
+    //   · 模块 merge 完成后立即销毁 importee AST（am_ast_merge 是深拷贝，合并后不再被引用），
+    //     峰值从 “全局 AST + Σ 全部模块 AST” 降为 “全局 AST + 单个模块 AST”。
+    // ILCACHE 不受影响：来源清单（路径/字节数/内容哈希）在**读源回调**里登记，早于缓冲区释放。
+    am_ast_t *linked = am_link_ex(ast, s_app_root, ilc_read_source, &ilc, AM_PARSE_COMPACT);
 #else
-    am_ast_t *linked = am_link(ast, s_app_root, am_host_read_source_from_file, NULL);
+    am_ast_t *linked = am_link_ex(ast, s_app_root, am_host_read_source_from_file, NULL,
+                                  AM_PARSE_COMPACT);
 #endif
     if (!linked) {
         am_ast_destroy(ast);

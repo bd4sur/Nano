@@ -6,7 +6,7 @@
  *           按依赖顺序合并；局部 #include 已剔除；
  *           跨文件重名的 static 符号已按 “<文件基名>__<原名>” 规则改名。
  *           不含 am_host.c / am_native_*.c / am_highlight.c / am_repl.c 等宿主相关实现。
- * 生成时间：2026-12-08 09:59:20 +0800
+ * 生成时间：2026-12-08 13:34:44 +0800
  * ============================================================================ */
 
 #include "animac_core.h"
@@ -12353,6 +12353,7 @@ struct am_linker_ctx_t {
     wchar_t *base_dir;               // 基准工作目录
     am_linker_read_source_fn read_source;  // 模块源码读取回调（由调用方注入）
     void *read_source_user_data;     // 透传给 read_source 的上下文指针
+    uint32_t parse_flags;            // 被 import 模块的解析选项（AM_PARSE_*）
 };
 
 
@@ -12462,7 +12463,8 @@ static void import_analysis_dep_iter_cb(am_value_t key, am_value_t value, void *
 
 // 创建链接器上下文。成功返回指针；失败返回 NULL。
 static am_linker_ctx_t *linker_ctx_create(am_allocator_t *alloc, am_ast_t *main_ast, wchar_t *base_dir,
-                                          am_linker_read_source_fn read_source, void *user_data) {
+                                          am_linker_read_source_fn read_source, void *user_data,
+                                          uint32_t parse_flags) {
     if (!alloc || !main_ast || !read_source) return NULL;
 
     am_linker_ctx_t *ctx = (am_linker_ctx_t *)am_malloc(alloc, sizeof(am_linker_ctx_t));
@@ -12473,6 +12475,7 @@ static am_linker_ctx_t *linker_ctx_create(am_allocator_t *alloc, am_ast_t *main_
     ctx->base_dir = base_dir;
     ctx->read_source = read_source;
     ctx->read_source_user_data = user_data;
+    ctx->parse_flags = parse_flags;
     ctx->edge_num = 0;
     ctx->module_counter = 0;
 
@@ -12579,11 +12582,20 @@ static int32_t import_analysis(am_linker_ctx_t *ctx, wchar_t *importee_path, siz
             code[pos] = L'\0';
             am_free(ctx->alloc, raw_code);
 
-            current_ast = am_parse(ctx->alloc, code, path_copy, 0);
+            current_ast = am_parse_ex(ctx->alloc, code, path_copy, 0, ctx->parse_flags);
             if (!current_ast) {
                 am_free(ctx->alloc, code);
                 am_free(ctx->alloc, path_copy);
                 return -1;
+            }
+
+            // 紧凑解析（未保留 tokens）时，源码缓冲区只服务于解析期：AST 内的字符串/词表
+            // 均为独立副本，解析结束即可释放，否则全部模块的源码要一直留到链接结束（峰值内存）。
+            // 保留 tokens 的模式下必须保持 code 存活（token 的 index/length 指向它）。
+            if (current_ast->tokens == NULL) {
+                am_free(ctx->alloc, code);
+                current_ast->code = NULL;
+                code = NULL;
             }
 
             ctx->ALLAST[current_module_index] = current_ast;
@@ -12936,16 +12948,27 @@ static int32_t linker_mark_all_nodes_static(am_ast_t *ast) {
 // 链接器入口
 // ===============================================================================
 
-// 功能描述：链接器入口。从 main_ast 出发，递归解析所有依赖模块，按拓扑顺序合并成一个大 AST。
-// 参数说明：main_ast 为引用根模块的 AST；base_dir 为基准工作目录（用于解析相对路径 import）；
-//          read_source 为模块源码读取回调（不可为 NULL）；user_data 透传给 read_source。
-// 返回值：  成功返回链接后的 AST（即基于 main_ast 修改后的 AST）；失败返回 NULL。
+// 功能描述：链接器入口（保留被 import 模块的 tokens 与源码缓冲区，无信息损失）。
 am_ast_t *am_link(am_ast_t *main_ast, wchar_t *base_dir,
                   am_linker_read_source_fn read_source, void *user_data) {
+    return am_link_ex(main_ast, base_dir, read_source, user_data, AM_PARSE_DEFAULT);
+}
+
+
+// 功能描述：带解析选项的链接器入口。从 main_ast 出发，递归解析所有依赖模块，按拓扑顺序合并成一个大 AST。
+// 参数说明：main_ast 为引用根模块的 AST；base_dir 为基准工作目录（用于解析相对路径 import）；
+//          read_source 为模块源码读取回调（不可为 NULL）；user_data 透传给 read_source；
+//          parse_flags 为被 import 模块的解析选项（AM_PARSE_*）。
+// 返回值：  成功返回链接后的 AST（即基于 main_ast 修改后的 AST）；失败返回 NULL。
+// 实现说明：parse_flags 不含 AM_PARSE_KEEP_TOKENS 时，被 import 模块解析完即释放源码缓冲区
+//          （见 import_analysis），这是调用方显式选择的信息损失（源码/词法信息不可再追溯）。
+am_ast_t *am_link_ex(am_ast_t *main_ast, wchar_t *base_dir,
+                     am_linker_read_source_fn read_source, void *user_data,
+                     uint32_t parse_flags) {
     if (!main_ast || !main_ast->alloc || !main_ast->absolute_path || !read_source) return NULL;
 
     am_linker_ctx_t *ctx = linker_ctx_create(main_ast->alloc, main_ast, base_dir,
-                                             read_source, user_data);
+                                             read_source, user_data, parse_flags);
     if (!ctx) return NULL;
 
     // 递归解析所有依赖模块
@@ -12976,10 +12999,24 @@ am_ast_t *am_link(am_ast_t *main_ast, wchar_t *base_dir,
         global_ast = ctx->ALLAST[sorted[0]];
         for (size_t i = 1; i < ctx->module_counter; i++) {
             size_t importee_index = sorted[i];
-            if (am_ast_merge(global_ast, ctx->ALLAST[importee_index], 0) != 0) {
+            am_ast_t *importee = ctx->ALLAST[importee_index];
+            if (am_ast_merge(global_ast, importee, 0) != 0) {
                 am_free(ctx->alloc, sorted);
                 linker_ctx_destroy(ctx);
                 return NULL;
+            }
+            // 【峰值】am_ast_merge 是深拷贝：importee 的节点/词表/文本/strindex 都已复制进
+            // global_ast（handle 全部重映射），此后不需要该模块的 AST。立即销毁它，
+            // 把“Σ 全部模块 AST”的峰值降为“global_ast + 单个模块 AST”。
+            // 护栏：不销毁 main_ast（宿主所有）、不销毁 global_ast 自身；
+            //      置空 ctx 中的槽位，避免 linker_ctx_destroy 二次释放。
+            if (importee && importee != global_ast && importee != ctx->main_ast) {
+                am_ast_destroy(importee);
+                ctx->ALLAST[importee_index] = NULL;
+                if (ctx->codes[importee_index]) {
+                    am_free(ctx->alloc, ctx->codes[importee_index]);
+                    ctx->codes[importee_index] = NULL;
+                }
             }
         }
         am_free(ctx->alloc, sorted);
@@ -13369,9 +13406,14 @@ static int32_t while_tag_stack_pop(am_compiler_ctx_t *ctx) {
 // 功能说明：向am_compiler_ctx_t的ilcode中，增加一个am_instruction_t，并更新icount。
 // 实现说明：成功返回0；失败返回-1
 #define AM_ILCODE_POSFLAG_TARGET (0x01) // 该 iaddr 是跳转目标
+// call_argc 侧表的“未知”哨兵：分析遇到未知时退回保守估计（与旧行为等价）。
+#define AM_COMPILER_CALL_ARGC_UNKNOWN (0xFFu)
+// call_argc 可记录的最大实参数（0..254；超过即按未知处理）。
+#define AM_COMPILER_CALL_ARGC_MAX (254u)
 
-// 确保 ilcode 与其平行位置标志数组的容量至少为 need（两者同步扩容）。
-// 说明：位置标志用于 peephole 的保护——跳转目标处的指令不得被删除。
+// 确保 ilcode 与其平行数组（位置标志、调用点 argc）的容量至少为 need（同步扩容）。
+// 说明：位置标志用于 peephole 的保护——跳转目标处的指令不得被删除；
+//       call_argc 用于静态栈深分析还原每个调用点的实参数。
 static int32_t compiler_ensure_ilcode_capacity(am_compiler_ctx_t *ctx, am_iaddr_t need) {
     if (!ctx) return -1;
     if (ctx->ilcode_capacity >= need) return 0;
@@ -13389,6 +13431,13 @@ static int32_t compiler_ensure_ilcode_capacity(am_compiler_ctx_t *ctx, am_iaddr_
     if (!new_flags) return -1;
     ctx->ilcode_posflags = new_flags;
     memset(ctx->ilcode_posflags + ctx->ilcode_capacity, 0,
+           (size_t)(new_cap - ctx->ilcode_capacity) * sizeof(uint8_t));
+
+    uint8_t *new_argc = (uint8_t *)am_realloc(
+        ctx->ast->alloc, ctx->call_argc, (size_t)new_cap * sizeof(uint8_t));
+    if (!new_argc) return -1;
+    ctx->call_argc = new_argc;
+    memset(ctx->call_argc + ctx->ilcode_capacity, AM_COMPILER_CALL_ARGC_UNKNOWN,
            (size_t)(new_cap - ctx->ilcode_capacity) * sizeof(uint8_t));
 
     ctx->ilcode_capacity = new_cap;
@@ -13419,8 +13468,21 @@ static int32_t emit_instruction(am_compiler_ctx_t *ctx, uint32_t opcode, am_valu
 
     ctx->ilcode[ctx->icount].opcode = opcode;
     ctx->ilcode[ctx->icount].operand = operand;
+    // 每个槽位先置为“未知”：peephole 回退 icount 后复用槽位时不会残留上一条指令的 argc。
+    ctx->call_argc[ctx->icount] = (uint8_t)AM_COMPILER_CALL_ARGC_UNKNOWN;
     ctx->icount++;
     return 0;
+}
+
+
+// 记录“刚发射的那条 call/tailcall 指令”的实参数（供静态栈深分析使用）。
+// 说明：必须在对应的 emit_instruction 之后立即调用（写入 iaddr = icount-1 的侧表项）。
+//       未登记的调用点在分析阶段按“未知”处理，退回旧的保守估计，不会错。（安全性优先级高于精度）
+static void compiler_note_call_argc(am_compiler_ctx_t *ctx, size_t argc) {
+    if (!ctx || !ctx->call_argc || ctx->icount == 0) return;
+    ctx->call_argc[ctx->icount - 1] = (argc <= AM_COMPILER_CALL_ARGC_MAX)
+                                          ? (uint8_t)argc
+                                          : (uint8_t)AM_COMPILER_CALL_ARGC_UNKNOWN;
 }
 
 
@@ -13916,6 +13978,8 @@ static int32_t compile_application(am_compiler_ctx_t *ctx, am_handle_t handle, i
         else {
             return -1;
         }
+        // 记录调用点实参数：静态栈深分析据此把后继深度算成 d - argc + 1（含变量/native 目标）。
+        compiler_note_call_argc(ctx, node->length - 1);
 
         if (drop && call_opcode == AM_VM_OP_call) {
             return emit_instruction(ctx, AM_VM_OP_pop, AM_VALUE_UNDEFINED);
@@ -14006,7 +14070,7 @@ static int32_t compile_callcc(am_compiler_ctx_t *ctx, am_handle_t handle) {
     // load cont_varid
     if (emit_instruction(ctx, AM_VM_OP_load, cont_idx) != 0) return -1;
 
-    // 调用thunk
+    // 调用thunk（实参恰为 1 个：刚捕获的续体）
     if (am_value_is_handle(thunk) && compiler_node_kind(ctx, am_value_to_handle(thunk)) == AM_COMPILER_NODE_KIND_LAMBDA) {
         if (emit_instruction(ctx, AM_VM_OP_call, am_compiler_make_label(ctx, thunk)) != 0) return -1;
     }
@@ -14016,6 +14080,7 @@ static int32_t compile_callcc(am_compiler_ctx_t *ctx, am_handle_t handle) {
     else {
         return -1;
     }
+    compiler_note_call_argc(ctx, 1);
 
     // 续体返回点标签
     am_value_t cont_label = am_compiler_make_label(ctx, cont_idx);
@@ -14504,6 +14569,13 @@ static int32_t compiler_stack_effect(am_compiler_ctx_t *ctx, am_iaddr_t iaddr) {
         case AM_VM_OP_swap:        return 0;
         case AM_VM_OP_set:         return -1;
         case AM_VM_OP_call:        return 0;
+        // 槽位寻址指令只在帧分析（am_frame_analysis）之后出现，而栈深分析在其之前运行，
+        // 正常情况下不会命中；这里显式登记实际效应，避免将来流水线调整后落入 default 被静默按 0 估计。
+        case AM_VM_OP_load_slot:   return 1;
+        case AM_VM_OP_store_slot:  return -1;
+        case AM_VM_OP_set_slot:    return -1;
+        case AM_VM_OP_call_slot:   return 0;
+        case AM_VM_OP_tailcall_slot: return 0;
         case AM_VM_OP_callnative:  return 0;
         case AM_VM_OP_tailcall:    return 0;
         case AM_VM_OP_return:      return 0;
@@ -14617,6 +14689,14 @@ typedef struct {
 } compiler_depth_frame_t;
 
 
+// DFS 深度的硬上限：净压栈的回边（循环携栈增长，或多参 native 调用被保守估计时）
+// 会让抽象深度无界增长，超过该上限即停止跟随该路径。
+// 由于单条指令的净效应最大为 +1，任何超过上限的路径必然先经过"恰好等于上限"的状态，
+// 因此"global_max 达到上限"等价于"本次分析的结果已经饱和"：之后不可能算出更大的值。
+// 见 compiler_depth_search 中的饱和提前返回：它只砍掉不影响返回值的探索。
+#define COMPILER_DEPTH_LIMIT(ctx) ((size_t)(ctx)->icount + 16)
+
+
 // 显式 DFS 栈：按需增长。相比固定 icount*4，避免为小控制流预留几十 MB。
 static int32_t compiler_depth_grow(am_compiler_ctx_t *ctx, compiler_depth_frame_t **stack,
                                    size_t *capacity) {
@@ -14653,11 +14733,16 @@ static int32_t compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, s
         if (iaddr >= ctx->icount) continue;
         if (stamp[iaddr] == gen && depth <= best_depth[iaddr]) continue;
         // 防止循环体净压栈导致无限展开：深度超过指令数时停止跟随该路径
-        if (depth > ctx->icount + 16) continue;
+        if (depth > COMPILER_DEPTH_LIMIT(ctx)) continue;
 
         stamp[iaddr] = gen;
         best_depth[iaddr] = depth;
         if (depth > *global_max) *global_max = depth;
+
+        // 结果已饱和：立刻结束本次搜索。返回的 global_max 与"跑满全程"完全一致，
+        // 但避免继续把工作栈撑到 O(icount × 上限) 帧（曾使 34k 指令的 markdown
+        // 需求 8MB 连续块）。饱和判定必须是 >=（深度每步最多 +1，到达上限即封顶）。
+        if (*global_max >= COMPILER_DEPTH_LIMIT(ctx)) return 0;
 
         uint32_t op = ctx->ilcode[iaddr].opcode;
         int32_t effect = compiler_stack_effect(ctx, iaddr);
@@ -14693,26 +14778,39 @@ static int32_t compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, s
                 DEPTH_PUSH(iaddr + 1, next_depth);
                 break;
             }
-            case AM_VM_OP_call: {
+            case AM_VM_OP_call:
+            case AM_VM_OP_call_slot: {
                 // 不进入被调用函数。单值纪律下任何函数返回恰好 1 个值（net ≡ 1），
                 // 故 call 的后继深度 = 调用点深度 - argc + 1。
-                // 对 label/iaddr 可解析的直接调用，argc 由被调方序言的 store 串长度精确读出；
-                // 不可解析的间接调用（变量目标、native）保守按效应 0 处理。
+                // argc 优先取自发射时登记的侧表（对所有目标形态都精确，含变量/native）；
+                // 侧表未登记时，对 label/iaddr 可解析的直接调用，用被调方序言的 store 串长度估计；
+                // 两者都不可得时退回效应 0（与历史行为等价，保守）。
                 size_t cont_depth = next_depth;
-                am_value_t target_op = ctx->ilcode[iaddr].operand;
-                am_iaddr_t target = SIZE_MAX;
-                if (am_value_is_label(target_op)) {
-                    target = am_compiler_parse_label_to_iaddr(ctx, target_op);
+                size_t argc = 0;
+                int has_argc = 0;
+                if (ctx->call_argc && iaddr < ctx->icount &&
+                    ctx->call_argc[iaddr] != AM_COMPILER_CALL_ARGC_UNKNOWN) {
+                    argc = (size_t)ctx->call_argc[iaddr];
+                    has_argc = 1;
                 }
-                else if (am_value_is_iaddr(target_op)) {
-                    target = am_value_to_iaddr(target_op);
-                }
-                if (target != SIZE_MAX && target < ctx->icount) {
-                    size_t argc = 0;
-                    for (am_iaddr_t j = target; j < ctx->icount &&
-                         ctx->ilcode[j].opcode == AM_VM_OP_store; j++) {
-                        argc++;
+                if (!has_argc) {
+                    am_value_t target_op = ctx->ilcode[iaddr].operand;
+                    am_iaddr_t target = SIZE_MAX;
+                    if (am_value_is_label(target_op)) {
+                        target = am_compiler_parse_label_to_iaddr(ctx, target_op);
                     }
+                    else if (am_value_is_iaddr(target_op)) {
+                        target = am_value_to_iaddr(target_op);
+                    }
+                    if (target != SIZE_MAX && target < ctx->icount) {
+                        for (am_iaddr_t j = target; j < ctx->icount &&
+                             ctx->ilcode[j].opcode == AM_VM_OP_store; j++) {
+                            argc++;
+                        }
+                        has_argc = 1;
+                    }
+                }
+                if (has_argc) {
                     cont_depth = (next_depth > argc) ? (next_depth - argc + 1) : 1;
                 }
                 DEPTH_PUSH(iaddr + 1, cont_depth);
@@ -14731,7 +14829,8 @@ static int32_t compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, s
                 // 尾调用不返回，停止当前路径
                 break;
             }
-            case AM_VM_OP_tailcall: {
+            case AM_VM_OP_tailcall:
+            case AM_VM_OP_tailcall_slot: {
                 // 尾调用不返回，停止当前路径
                 break;
             }
@@ -14752,8 +14851,62 @@ static int32_t compiler_depth_search(am_compiler_ctx_t *ctx, am_iaddr_t entry, s
 }
 
 
+// 【自检】call_argc 侧表一致性（仅 -DAM_COMPILER_VERIFY_ARGC 时编译）。
+// 侧表是“发射指令时按 iaddr 打标、优化器压缩时同步搬运”的，一旦漏搬或错位，
+// 栈深分析会用错 argc（精度下降；错得离谱也会让环携栈增长重新出现）。这里在分析入口做一次全量核对：
+//   ① 未登记的 call/tailcall 点：合法（分析会退回保守估计），只统计输出；
+//   ② 目标为 label/iaddr 的直接调用：登记值应等于被调方序言的 store 串长度。
+//      不相等通常意味着调用点实参数 ≠ 形参数（本方言对用户 λ 不做 arity 检查，属合法程序），
+//      所以只告警、不 abort；若在现有回归用例上出现任何输出，则说明侧表/优化器有问题。
+#ifdef AM_COMPILER_VERIFY_ARGC
+static void compiler_verify_call_argc(am_compiler_ctx_t *ctx) {
+    size_t unknown = 0;
+    size_t mismatch = 0;
+    for (am_iaddr_t i = 0; i < ctx->icount; i++) {
+        uint32_t op = ctx->ilcode[i].opcode;
+        if (op != AM_VM_OP_call && op != AM_VM_OP_tailcall &&
+            op != AM_VM_OP_call_slot && op != AM_VM_OP_tailcall_slot) continue;
+
+        uint8_t recorded = ctx->call_argc ? ctx->call_argc[i] : AM_COMPILER_CALL_ARGC_UNKNOWN;
+        if (recorded == AM_COMPILER_CALL_ARGC_UNKNOWN) {
+            unknown++;
+            continue;
+        }
+
+        am_value_t target_op = ctx->ilcode[i].operand;
+        am_iaddr_t target = SIZE_MAX;
+        if (am_value_is_label(target_op)) {
+            target = am_compiler_parse_label_to_iaddr(ctx, target_op);
+        }
+        else if (am_value_is_iaddr(target_op)) {
+            target = am_value_to_iaddr(target_op);
+        }
+        if (target == SIZE_MAX || target >= ctx->icount) continue;
+
+        size_t prologue = 0;
+        for (am_iaddr_t j = target; j < ctx->icount && ctx->ilcode[j].opcode == AM_VM_OP_store; j++) {
+            prologue++;
+        }
+        if (prologue != (size_t)recorded) {
+            mismatch++;
+            fprintf(stderr, "[Compiler] call_argc: iaddr=%zu 登记=%u 序言store=%zu\n",
+                    (size_t)i, (unsigned)recorded, prologue);
+        }
+    }
+    if (unknown || mismatch) {
+        fprintf(stderr, "[Compiler] call_argc 自检：未登记=%zu 与序言不等=%zu（icount=%zu）\n",
+                unknown, mismatch, (size_t)ctx->icount);
+    }
+}
+#endif
+
+
 size_t am_compiler_opstack_depth_analysis(am_compiler_ctx_t *ctx) {
     if (!ctx || !ctx->ilcode || ctx->icount == 0) return SIZE_MAX;
+
+#ifdef AM_COMPILER_VERIFY_ARGC
+    compiler_verify_call_argc(ctx);
+#endif
 
     size_t global_max = 0;
     compiler_depth_entry_t *entries = NULL;
@@ -14859,6 +15012,8 @@ size_t am_compiler_opstack_depth_analysis(am_compiler_ctx_t *ctx) {
             memset(stamp, 0, ctx->icount * sizeof(uint32_t));
             gen = 1;
         }
+        // 结果已饱和：其余入口不可能算出更大的值，无需再分析。
+        if (global_max >= COMPILER_DEPTH_LIMIT(ctx)) break;
         if (compiler_depth_search(ctx, entries[i].iaddr, entries[i].init_depth,
                                   best_depth, &global_max,
                                   &stack, &stack_capacity, stamp, gen) != 0) {
@@ -14926,12 +15081,13 @@ static int32_t compiler_optimize_ilcode(am_compiler_ctx_t *ctx) {
         return 0;
     }
 
-    // 原地压缩 ilcode / posflags。
+    // 原地压缩 ilcode / posflags / call_argc。
     size_t w = 0;
     for (size_t i = 0; i < old_count; i++) {
         if (!keep[i]) continue;
         ctx->ilcode[w] = ctx->ilcode[i];
         ctx->ilcode_posflags[w] = ctx->ilcode_posflags[i];
+        ctx->call_argc[w] = ctx->call_argc[i];
         w++;
     }
     ctx->icount = (am_iaddr_t)new_count;
@@ -14983,6 +15139,8 @@ int32_t am_compile_all(am_compiler_ctx_t *ctx) {
                         am_compiler_make_label(ctx, am_make_value_of_handle(top_lambda))) != 0) {
         return -1;
     }
+    // 顶层 thunk 不带参数（进入后由 halt/goto 结束）。
+    compiler_note_call_argc(ctx, 0);
     // ret 为 0 时程序结束使用 halt；否则跳转到返回目标
     if (ctx->ret > 0) {
         if (emit_instruction(ctx, AM_VM_OP_goto, am_make_value_of_iaddr(ctx->ret)) != 0) return -1;
@@ -15132,6 +15290,7 @@ void am_compiler_ctx_destroy(am_compiler_ctx_t *ctx) {
 
     if (ctx->ilcode) am_free(alloc, ctx->ilcode);
     if (ctx->ilcode_posflags) am_free(alloc, ctx->ilcode_posflags);
+    if (ctx->call_argc) am_free(alloc, ctx->call_argc);
     if (ctx->lambda_regions) am_free(alloc, ctx->lambda_regions);
     if (ctx->value_label_mapping) am_map_destroy(alloc, ctx->value_label_mapping);
     if (ctx->label_iaddr) am_free(alloc, ctx->label_iaddr);

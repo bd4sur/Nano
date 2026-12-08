@@ -5,7 +5,7 @@
  * 内容来源：include/animac.h 伞形头文件登记的解释器核心头文件，
  *           按依赖顺序拓扑排序合并；局部 #include 已剔除。
  *           不含 am_host.h / am_native_*.h / am_highlight.h / am_repl.h 等宿主相关头文件。
- * 生成时间：2026-12-08 09:59:20 +0800
+ * 生成时间：2026-12-08 13:34:44 +0800
  * ============================================================================ */
 
 #ifndef __ANIMAC_CORE_H__
@@ -2988,6 +2988,7 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+#include <stdint.h>
 #include <wchar.h>
 
 
@@ -3005,8 +3006,23 @@ typedef wchar_t *(*am_linker_read_source_fn)(am_allocator_t *alloc, const wchar_
 // 参数说明：main_ast 为引用根模块的 AST；base_dir 为基准工作目录（用于解析相对路径 import）；
 //          read_source 为模块源码读取回调（不可为 NULL）；user_data 透传给 read_source。
 // 返回值：  成功返回链接后的 AST（即基于 main_ast 修改后的 AST）；失败返回 NULL。
+// 说明：    等价于 am_link_ex(..., AM_PARSE_DEFAULT)，即被 import 的模块保留 tokens 与源码缓冲区
+//          （供 REPL/高亮/调试使用，无信息损失）；批处理宿主应改用 am_link_ex 传 AM_PARSE_COMPACT。
 am_ast_t *am_link(am_ast_t *main_ast, wchar_t *base_dir,
                   am_linker_read_source_fn read_source, void *user_data);
+
+
+// 功能描述：带解析选项的链接器入口。
+// 参数说明：前四个参数同 am_link；parse_flags 为被 import 模块的解析选项（见 am_parser.h 的
+//          AM_PARSE_*，与入口文件的解析选项保持同一口径即可）。
+// 返回值：  成功返回链接后的 AST；失败返回 NULL。
+// 说明：    parse_flags 不包含 AM_PARSE_KEEP_TOKENS 时（AM_PARSE_COMPACT），被 import 模块的
+//          tokens 在解析后即被丢弃，链接器同时立即释放该模块的源码缓冲区并把 ast->code 置 NULL
+//          （AST 内的字符串均为独立副本）——这会在“被 import 文件的源码/词法信息”上造成信息损失，
+//          因此必须由调用方显式选择，默认行为（am_link）不变。
+am_ast_t *am_link_ex(am_ast_t *main_ast, wchar_t *base_dir,
+                     am_linker_read_source_fn read_source, void *user_data,
+                     uint32_t parse_flags);
 
 
 // 前向声明：链接器上下文（opaque pointer）
@@ -3061,6 +3077,12 @@ typedef struct am_compiler_ctx_t {
     // label -> iaddr 直接数组索引：label id 由 label_counter 连续生成，比通用 map 更快
     am_iaddr_t *label_iaddr;
     size_t label_iaddr_capacity;
+    // 【P0】与 ilcode 平行的“调用点实参数”侧表（长度 = ilcode_capacity）：
+    // 0..254 = 该 call/tailcall 的实参数；0xFF = 未知。
+    // 用途：静态栈深分析必须按“后继深度 = 调用点深度 - argc + 1”推进；
+    // 而 argc 在 ilcode 层（尤其是变量/native 目标）无法反推，故在发射时记录。
+    // 见 src/am_compiler.c 的 compiler_note_call_argc / AM_COMPILER_CALL_ARGC_UNKNOWN。
+    uint8_t *call_argc;
     am_list_t *while_tag_stack; // while块的标签跟踪栈：用于处理break/continue
     size_t unique_id_counter; // 用于生成唯一枚举值的计数器
     // 【P1】λ 代码区间记录：掌握编译期就知道的每一个 λ 的指令区间（帧分析的输入）

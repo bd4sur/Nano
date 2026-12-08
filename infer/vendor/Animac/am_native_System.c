@@ -712,7 +712,9 @@ int32_t am_native_System_exec(am_runtime_t *rt, am_process_t *proc) {
     am_ast_t *ast = am_parse_ex(proc->vm_alloc, wrapped_code, path_buf, 0, AM_PARSE_COMPACT);
     if (!ast) goto fail;
 
-    am_ast_t *linked = am_link(ast, rt->working_dir, am_host_read_source_from_file, NULL);
+    // eval 的入口代码已按 AM_PARSE_COMPACT 解析，被 import 的模块保持同一口径。
+    am_ast_t *linked = am_link_ex(ast, rt->working_dir, am_host_read_source_from_file, NULL,
+                                  AM_PARSE_COMPACT);
     if (!linked) {
         am_ast_destroy(ast);
         goto fail;
