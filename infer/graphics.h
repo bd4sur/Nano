@@ -83,6 +83,22 @@ void gfx_reset_clip(Nano_GFX *gfx);
 typedef void (*GFX_Refresh_Hook)(Nano_GFX *gfx);
 void gfx_set_refresh_hook(GFX_Refresh_Hook pre_hook, GFX_Refresh_Hook post_hook);
 
+// 帧缓冲整帧快照 / 恢复 / 两帧混合（布局细节封装于图形层：RGB565 单/双缓冲、RGB888）
+//
+// 快照字节数由 gfx_frame_snapshot_bytes() 给出（不支持的色彩模式——如二值——返回 0）。
+// 快照内容与帧缓冲同格式：RGB565 为 width*height 个 uint16_t，RGB888 为 width*height*3 字节。
+// 调用方只需准备一块该大小的缓冲，不需要知道双缓冲的上下半屏布局。
+//
+// gfx_frame_blend(gfx, a, b, alpha)：把“a 到 b”的交叉叠化结果写回帧缓冲，
+//   alpha=0 → a，alpha=255 → b；中间值按通道线性混合。
+// 恢复到/混合到帧缓冲后会标记全屏脏，调用方随后自行 gfx_refresh() 推屏。
+// 典型用途：开机自启 App 最后一帧与 splash 第一帧的交叉叠化（见 ui_app.c 的
+// STATE_BOOT_FADE）。
+uint32_t gfx_frame_snapshot_bytes(Nano_GFX *gfx);
+void     gfx_frame_snapshot(Nano_GFX *gfx, void *dst);
+void     gfx_frame_restore(Nano_GFX *gfx, const void *src);
+void     gfx_frame_blend(Nano_GFX *gfx, const void *a, const void *b, uint8_t alpha);
+
 // 脏区域标记（A1 局部推帧，见 Nano_GFX 脏区字段注释）：将指定矩形并入脏区
 // （自动裁剪到屏幕）；gfx_mark_dirty_full 置全屏脏。仅供绕过图形层绘制 API、
 // 直写帧缓冲的模块调用；经 gfx_* 绘制接口的写操作由图形层内部自动维护。

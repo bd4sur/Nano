@@ -24207,3 +24207,86 @@ splash。用于把「LLOS 星聚」这类展示型 App 放到开机第一屏。
   用 gdb 在 `ui_app_splash_render_frame` 下断点：启动后**第一次**命中正是 LLOS
   自动退出之后（调用栈 `main → main_event_handler → ui_app_splash_render_frame`），
   即"自启 App 先跑、退出后才 splash"成立；此前启动阶段不再经过该函数。
+
+# 2026-12-08（二十二）开机自启 App 最后一帧与 splash 第一帧的交叉叠化（方案 A）
+
+在（二十一）的"App 退出 → splash"之间新增 `STATE_BOOT_FADE`：退出瞬间抓取 App 最后
+一帧 A、画一帧 splash 并抓取 B，在 300ms 内逐帧写回 `A*(1−t)+B*t`，然后交还正常
+splash。用户看到的不是硬切，而是"星尘 LLOS 与壁纸/日期文字同时可见、再逐渐让位"的
+叠化（WASM 实测中间帧截图同时能看到 LLOS 星点与 splash 壁纸/日期/V2611）。
+
+## 参数（全部是构建期宏）
+
+`infer/ui_app.h`：
+
+```c
+#define NANO_BOOT_FADE_MS           (300)  // 叠化时长；0 = 关闭，App 退出后直接进 splash
+#define NANO_BOOT_FADE_FRAME_MS     (16)   // 过渡期间两次合成/上屏的最小间隔；0 = 每轮都合成
+#define NANO_BOOT_FADE_SKIP_ON_INPUT (1)   // 1 = 过渡期间任意按键/触屏立即跳到 splash
+```
+
+- 三个宏都有 `#ifndef` 保护，可用 `-DNANO_BOOT_FADE_MS=0` 等构建选项覆盖。
+- 时长是**按真实时间**算的，不是固定帧数：SPI 慢的机器自动少几帧，过渡时长不变。
+
+## 实现
+
+### graphics.h / graphics.c
+
+恢复并扩展了历史上被移除的整帧快照能力（`849423e` 那版只有 snapshot/restore）：
+
+- `gfx_frame_snapshot_bytes()`：RGB565 = w·h·2，RGB888 = w·h·3，二值等模式返回 0。
+- `gfx_frame_snapshot()` / `gfx_frame_restore()`：**逐行走 `rgb565_access`**，因此
+  ESP32 的 RGB565 双缓冲（上下半屏）与单缓冲、RGB888 连续整帧都统一处理；
+  restore 后 `gfx_mark_dirty_full()`。
+- `gfx_frame_blend(gfx, a, b, alpha)`：alpha=0 → a，255 → b（直接 restore，无误差），
+  中间值按通道线性混合；RGB565 在 5/6/5 位内混合，RGB888 按字节混合，写回后标全屏脏。
+  除数是常量 255，编译期转乘+移位。
+
+### ui_app.c
+
+- 原 `ui_app_splash_render_frame()` 拆成：
+  - `ui_app_splash_draw()`：只绘制、不推屏；
+  - `ui_app_splash_render_frame()`：draw + `gfx_refresh`，现有调用点语义不变。
+- App 退出分支（`perform_exit` 返回 `EXIT_TO_SPLASH`）默认改切 `STATE_BOOT_FADE`；
+  `NANO_BOOT_FADE_MS=0` 时仍直接进 splash。
+- `STATE_BOOT_FADE` 首帧（`PREV_STATE != STATE`）：
+  1. `platform_malloc` 两块整帧快照；
+  2. 快照 A = 当前帧缓冲（App 最后一帧；实例销毁不清屏）；
+  3. 用 `ui_app_splash_draw()` 画一帧 splash（不推屏），快照 B；
+  4. 记录起始时间。若色彩模式不支持或内存不足：释放并直接落 splash（打印日志）。
+- 过渡帧：`t = elapsed / NANO_BOOT_FADE_MS`，`smoothstep` 后取 alpha，调用
+  `gfx_frame_blend()` + `gfx_refresh()`；按 `NANO_BOOT_FADE_FRAME_MS` 节流，
+  避免桌面/WASM 的忙循环每轮全屏合成上屏。
+- 结束：`smoothstep` 结束条件满足（或用户输入跳过）→ `gfx_frame_restore(B)` +
+  `gfx_refresh`（保证最后一帧与 splash 首帧逐像素一致）→ 设 `last_splash_timestamp`
+  避免下一帧重复整屏重绘 → 释放两块快照 → `STATE_SPLASH_SCREEN`。
+- 过渡期间任意按键/触屏立即结束过渡（`NANO_BOOT_FADE_SKIP_ON_INPUT`）。
+  电源键锁屏仍走现有全局拦截；解锁后过渡已超时，下一帧直接落 splash。
+
+## 内存
+
+| 平台 | 一帧快照 | 双快照 |
+|---|---:|---:|
+| 320×240 RGB565（ESP32 掌机） | 150KB | **300KB** |
+| 320×240 RGB888（Linux/WASM） | 225KB | **450KB** |
+
+- 用 `platform_malloc`（ESP32 = PSRAM，桌面/WASM = malloc）；过渡结束立即 `free`。
+- 分配失败不是致命错误：打印 `[boot-fade] 快照内存不足…` 后退化为直接进 splash。
+- 快照格式与当前帧缓冲一致；未做"统一压成 RGB565"的省内存优化（会牺牲 RGB888 平台的
+  过渡色深），需要时再按平台加宏。
+
+## 验证
+
+- 构建：`make -j8 bin/nano_web` 通过；`ui_app.c` 分别用默认宏、
+  `-DNANO_BOOT_FADE_MS=0`、`-DNANO_BOOT_FADE_MS=500 -DNANO_BOOT_FADE_FRAME_MS=0`、
+  `-DNANO_BOOT_FADE_SKIP_ON_INPUT=0` 做 `-Wall -fsyntax-only`，均 0 错误。
+- 宿主（`./bin/nano_web`，stdbuf -o0）：LLOS 播完自动退出后日志出现
+  `[boot-fade] 开始：300ms，320x240，快照 230400 字节 ×2` →
+  `[boot-fade] 完成，进入 splash`。
+- 真 WASM（`build_wasm_gui.sh` → 9002 静态服务，无头 Chromium）：
+  - 状态序列 `80（App 运行）→ 83（STATE_BOOT_FADE）→ -1（splash）`；
+  - 30ms 采样下 83 状态共取到 **9 个互不相同的帧缓冲**（9 个不同 CRC）；
+  - 同一像素统计的平均亮度沿 `4.59 → 8.61 → 25.19 → … → 162.39 → 187.78 → 202.79`
+    单调上升，最后落到 splash 的 206.8（LLOS 是黑底星点、splash 是亮壁纸）；
+  - 过渡中间帧截图同时可见 LLOS 星点文字与 splash 壁纸/日期/版本号/页脚；
+  - `pageerror` 为 0。

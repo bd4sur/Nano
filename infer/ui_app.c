@@ -76,6 +76,14 @@
 
 static uint64_t last_splash_timestamp = 0;
 
+// 开机自启 App → splash 的交叉叠化过渡（见 ui_app.h 的 NANO_BOOT_FADE_* 与
+// STATE_BOOT_FADE）。A/B 是整帧快照，格式与当前帧缓冲一致；过渡结束即释放。
+static uint8_t *s_boot_fade_frame_a = NULL;   // App 最后一帧
+static uint8_t *s_boot_fade_frame_b = NULL;   // splash 第一帧
+static uint32_t s_boot_fade_bytes = 0;
+static uint64_t s_boot_fade_start_ms = 0;
+static uint64_t s_boot_fade_last_ms = 0;
+
 // 指向图像缓冲区的指针
 static uint8_t *s_image_file_buffer = NULL;
 static size_t s_image_file_size = 0;
@@ -549,7 +557,9 @@ static void ui_draw_copyright_notice(Key_Event *key_event, Global_State *global_
 // 电量信息行紧贴在日期时间行上方。
 #define SPLASH_SHOW_NONGLI          (1)
 
-void ui_app_splash_render_frame(Key_Event *key_event, Global_State *global_state) {
+// 启动画面：只绘制、不推屏。供正常 splash 刷新与开机叠化过渡（STATE_BOOT_FADE）
+// 抓取“splash 第一帧”共用；过渡期间不能因为这一次绘制就把硬切暴露出去。
+static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state) {
 
     // 清屏
     if (global_state->ui_color_style == UI_COLOR_LIGHT) {
@@ -738,7 +748,116 @@ void ui_app_splash_render_frame(Key_Event *key_event, Global_State *global_state
     }
 #endif
 
+}
+
+// 正常 splash 刷新：绘制 + 推屏（保持原有调用点语义不变）
+void ui_app_splash_render_frame(Key_Event *key_event, Global_State *global_state) {
+    ui_app_splash_draw(key_event, global_state);
     gfx_refresh(global_state->gfx);
+}
+
+// ===============================================================================
+// 开机自启 App → splash 的交叉叠化过渡
+//
+// 进入本状态时帧缓冲仍是 App 最后一帧（实例销毁不清屏），所以：
+//   ① 快照 A = 当前帧缓冲（App 最后一帧）；
+//   ② 用 ui_app_splash_draw() 画一帧 splash 到帧缓冲（不推屏），快照 B；
+//   ③ 逐帧写回 A/B 的加权混合并推屏，屏幕从 A 平滑过渡到 B；
+//   ④ 交还正常 splash（B 已经是最新的 splash 帧）。
+// 两张快照是拿内存换“真叠化”：分配失败就退化为直接进 splash（不影响开机）。
+// ===============================================================================
+static void ui_boot_fade_release(void) {
+    if (s_boot_fade_frame_a != NULL) { free(s_boot_fade_frame_a); s_boot_fade_frame_a = NULL; }
+    if (s_boot_fade_frame_b != NULL) { free(s_boot_fade_frame_b); s_boot_fade_frame_b = NULL; }
+    s_boot_fade_bytes = 0;
+    s_boot_fade_start_ms = 0;
+    s_boot_fade_last_ms = 0;
+}
+
+// 返回值：1 = 过渡就绪（STATE_BOOT_FADE 继续跑）；0 = 不支持/内存不足（调用方直接进 splash）
+static int32_t ui_boot_fade_enter(Global_State *global_state) {
+    ui_boot_fade_release();   // 防御：异常路径上残留的旧快照不泄漏
+    if (NANO_BOOT_FADE_MS <= 0) return 0;
+
+    uint32_t bytes = gfx_frame_snapshot_bytes(global_state->gfx);
+    if (bytes == 0) {
+        printf("[boot-fade] 当前色彩模式不支持整帧混合，直接进 splash\n");
+        return 0;
+    }
+
+    s_boot_fade_frame_a = (uint8_t *)platform_malloc(bytes);
+    s_boot_fade_frame_b = (uint8_t *)platform_malloc(bytes);
+    if (s_boot_fade_frame_a == NULL || s_boot_fade_frame_b == NULL) {
+        printf("[boot-fade] 快照内存不足（需要 %u ×2 字节），直接进 splash\n", (uint32_t)bytes);
+        ui_boot_fade_release();
+        return 0;
+    }
+    s_boot_fade_bytes = bytes;
+
+    // A：App 最后一帧（当前帧缓冲；屏幕上也正显示它）
+    gfx_frame_snapshot(global_state->gfx, s_boot_fade_frame_a);
+
+    // B：splash 第一帧。传一个空事件：本函数只用于绘制，不应消费真实输入。
+    Key_Event fade_key = {0};
+    fade_key.key_code = NANO_KEY_IDLE;
+    ui_app_splash_draw(&fade_key, global_state);
+    gfx_frame_snapshot(global_state->gfx, s_boot_fade_frame_b);
+
+    s_boot_fade_start_ms = get_timestamp_in_ms();
+    s_boot_fade_last_ms = s_boot_fade_start_ms;
+    printf("[boot-fade] 开始：%ums，%ux%u，快照 %u 字节 ×2\n",
+           (int32_t)NANO_BOOT_FADE_MS, (uint32_t)global_state->gfx->width,
+           (uint32_t)global_state->gfx->height, (uint32_t)s_boot_fade_bytes);
+    return 1;
+}
+
+// 结束过渡：恢复 B（保证最后一帧与 splash 首帧逐像素一致）→ 推屏 → 交还 splash
+static void ui_boot_fade_finish(Global_State *global_state) {
+    if (s_boot_fade_frame_b != NULL) {
+        gfx_frame_restore(global_state->gfx, s_boot_fade_frame_b);
+        gfx_refresh(global_state->gfx);
+    }
+    // 下一帧 splash 不应立刻再整屏重绘（它每 100ms 刷新一次时钟）。
+    last_splash_timestamp = global_state->timestamp;
+    printf("[boot-fade] 完成，进入 splash\n");
+    ui_boot_fade_release();
+}
+
+// 返回值：1 = 过渡已结束（调用方切到 STATE_SPLASH_SCREEN）；0 = 继续过渡
+static int32_t ui_boot_fade_frame(Key_Event *key_event, Global_State *global_state) {
+    uint64_t now = get_timestamp_in_ms();
+    uint64_t elapsed = (now >= s_boot_fade_start_ms) ? (now - s_boot_fade_start_ms) : 0;
+    int32_t skip = 0;
+
+    (void)key_event;   // NANO_BOOT_FADE_SKIP_ON_INPUT=0 时本参数不参与
+#if NANO_BOOT_FADE_SKIP_ON_INPUT
+    if (key_event != NULL) {
+        if (key_event->key_edge != 0 && key_event->key_code != NANO_KEY_IDLE) skip = 1;
+        if ((key_event->touch_edge & (TOUCH_EDGE_DOWN | TOUCH_EDGE_UP)) != 0) skip = 1;
+    }
+#endif
+
+    if (skip || elapsed >= (uint64_t)NANO_BOOT_FADE_MS) {
+        ui_boot_fade_finish(global_state);
+        return 1;
+    }
+
+#if NANO_BOOT_FADE_FRAME_MS > 0
+    if (now - s_boot_fade_last_ms < (uint64_t)NANO_BOOT_FADE_FRAME_MS) {
+        return 0;   // 节流：WASM/桌面的忙循环不必每轮都全屏合成+上屏
+    }
+#endif
+
+    // smoothstep：比线性更自然（起步/收尾都慢）
+    float t = (float)elapsed / (float)NANO_BOOT_FADE_MS;
+    t = t * t * (3.0f - 2.0f * t);
+    uint32_t alpha = (uint32_t)(t * 255.0f + 0.5f);
+    if (alpha > 255u) alpha = 255u;
+
+    gfx_frame_blend(global_state->gfx, s_boot_fade_frame_a, s_boot_fade_frame_b, (uint8_t)alpha);
+    gfx_refresh(global_state->gfx);
+    s_boot_fade_last_ms = now;
+    return 0;
 }
 
 
@@ -1252,6 +1371,30 @@ int32_t main_event_handler(Key_Event *key_event, Global_State *global_state) {
         break;
 
     /////////////////////////////////////////////
+    // 开机自启 App → splash 的交叉叠化过渡（见 ui_app.h 的 NANO_BOOT_FADE_*）
+    /////////////////////////////////////////////
+
+    case STATE_BOOT_FADE:
+
+        // 首次获得焦点：抓 A/B 两张快照。失败（不支持/内存不足）直接落 splash。
+        if (global_state->PREV_STATE != global_state->STATE) {
+            if (!ui_boot_fade_enter(global_state)) {
+                global_state->PREV_STATE = STATE_SPLASH_SCREEN;
+                global_state->STATE = STATE_SPLASH_SCREEN;
+                break;
+            }
+        }
+        global_state->PREV_STATE = global_state->STATE;
+
+        // 逐帧合成；任意输入可直接跳到最后一帧（见 NANO_BOOT_FADE_SKIP_ON_INPUT）。
+        if (ui_boot_fade_frame(key_event, global_state)) {
+            global_state->PREV_STATE = STATE_SPLASH_SCREEN;
+            global_state->STATE = STATE_SPLASH_SCREEN;
+        }
+
+        break;
+
+    /////////////////////////////////////////////
     // 主菜单。
     /////////////////////////////////////////////
 
@@ -1656,7 +1799,11 @@ int32_t main_event_handler(Key_Event *key_event, Global_State *global_state) {
                     global_state->STATE = STATE_MAIN_MENU;
                 }
                 else if (exit_to == UI_SCHEME_APP_EXIT_TO_SPLASH) {
-                    global_state->STATE = STATE_SPLASH_SCREEN;
+                    // 默认走“App 最后一帧 ↔ splash 第一帧”的交叉叠化；
+                    // NANO_BOOT_FADE_MS=0 / 色彩模式不支持 / 快照内存不足时，
+                    // STATE_BOOT_FADE 的进入逻辑会自动退化为直接进 splash。
+                    global_state->STATE = (NANO_BOOT_FADE_MS > 0)
+                                        ? STATE_BOOT_FADE : STATE_SPLASH_SCREEN;
                 }
             }
         }

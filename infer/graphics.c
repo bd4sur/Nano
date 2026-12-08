@@ -380,6 +380,102 @@ void gfx_refresh(Nano_GFX *gfx) {
 
 }
 
+// ===============================================================================
+// 帧缓冲整帧快照 / 恢复 / 交叉叠化（布局细节封装于此）
+//
+// 双缓冲 RGB565 是**上下两个半屏**（不是两个整帧页面），必须逐行走 rgb565_access，
+// 不能把 frame_buffer_rgb565 当成连续整帧；RGB888 是连续整帧。
+// ===============================================================================
+
+uint32_t gfx_frame_snapshot_bytes(Nano_GFX *gfx) {
+    if (gfx == NULL) return 0;
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
+        return gfx->width * gfx->height * (uint32_t)sizeof(uint16_t);
+    }
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB888) {
+        return gfx->width * gfx->height * 3u;
+    }
+    return 0;   // 二值等模式不支持整帧混合
+}
+
+void gfx_frame_snapshot(Nano_GFX *gfx, void *dst) {
+    if (gfx == NULL || dst == NULL) return;
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
+        uint8_t *out = (uint8_t *)dst;
+        size_t row_bytes = (size_t)gfx->width * sizeof(uint16_t);
+        for (uint32_t y = 0; y < gfx->height; y++) {
+            uint32_t off = 0;
+            uint16_t *fb = gfx->rgb565_access(gfx, 0, y, &off);
+            memcpy(out + (size_t)y * row_bytes, fb + off, row_bytes);
+        }
+    }
+    else if (gfx->color_mode == GFX_COLOR_MODE_RGB888) {
+        memcpy(dst, gfx->frame_buffer_rgb888, (size_t)gfx->width * gfx->height * 3u);
+    }
+}
+
+void gfx_frame_restore(Nano_GFX *gfx, const void *src) {
+    if (gfx == NULL || src == NULL) return;
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
+        const uint8_t *in = (const uint8_t *)src;
+        size_t row_bytes = (size_t)gfx->width * sizeof(uint16_t);
+        for (uint32_t y = 0; y < gfx->height; y++) {
+            uint32_t off = 0;
+            uint16_t *fb = gfx->rgb565_access(gfx, 0, y, &off);
+            memcpy(fb + off, in + (size_t)y * row_bytes, row_bytes);
+        }
+        gfx_mark_dirty_full(gfx);
+    }
+    else if (gfx->color_mode == GFX_COLOR_MODE_RGB888) {
+        memcpy(gfx->frame_buffer_rgb888, src, (size_t)gfx->width * gfx->height * 3u);
+        gfx_mark_dirty_full(gfx);
+    }
+}
+
+// 单通道线性混合（x*(1-a) + y*a，a=0..255）。除数是常量 255，编译器会转成乘+移位。
+static inline uint32_t gfx_blend_channel(uint32_t x, uint32_t y, uint32_t ia, uint32_t a) {
+    return (x * ia + y * a + 127u) / 255u;
+}
+
+void gfx_frame_blend(Nano_GFX *gfx, const void *a, const void *b, uint8_t alpha) {
+    if (gfx == NULL || a == NULL || b == NULL) return;
+    if (alpha == 0)   { gfx_frame_restore(gfx, a); return; }
+    if (alpha == 255) { gfx_frame_restore(gfx, b); return; }
+
+    uint32_t ia = 255u - (uint32_t)alpha;
+    uint32_t av = (uint32_t)alpha;
+
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
+        const uint16_t *pa = (const uint16_t *)a;
+        const uint16_t *pb = (const uint16_t *)b;
+        for (uint32_t y = 0; y < gfx->height; y++) {
+            uint32_t off = 0;
+            uint16_t *dst = gfx->rgb565_access(gfx, 0, y, &off);
+            const uint16_t *ra = pa + (size_t)y * gfx->width;
+            const uint16_t *rb = pb + (size_t)y * gfx->width;
+            for (uint32_t x = 0; x < gfx->width; x++) {
+                uint16_t va = ra[x];
+                uint16_t vb = rb[x];
+                uint32_t r = gfx_blend_channel((va >> 11) & 0x1Fu, (vb >> 11) & 0x1Fu, ia, av);
+                uint32_t g = gfx_blend_channel((va >> 5) & 0x3Fu, (vb >> 5) & 0x3Fu, ia, av);
+                uint32_t bl = gfx_blend_channel(va & 0x1Fu, vb & 0x1Fu, ia, av);
+                dst[off + x] = (uint16_t)((r << 11) | (g << 5) | bl);
+            }
+        }
+        gfx_mark_dirty_full(gfx);
+    }
+    else if (gfx->color_mode == GFX_COLOR_MODE_RGB888) {
+        const uint8_t *pa = (const uint8_t *)a;
+        const uint8_t *pb = (const uint8_t *)b;
+        uint8_t *dst = gfx->frame_buffer_rgb888;
+        size_t n = (size_t)gfx->width * gfx->height * 3u;
+        for (size_t i = 0; i < n; i++) {
+            dst[i] = (uint8_t)gfx_blend_channel(pa[i], pb[i], ia, av);
+        }
+        gfx_mark_dirty_full(gfx);
+    }
+}
+
 // 将一幅与帧缓冲同尺寸的 RGB565 帧整体写入帧缓冲
 // （RGB565 单/双缓冲按布局直拷；RGB888 逐像素转换；布局细节封装于图形层）
 void gfx_blit_rgb565(Nano_GFX *gfx, const uint16_t *src) {

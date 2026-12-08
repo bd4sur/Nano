@@ -8,6 +8,30 @@ extern "C" {
 #include "ui.h"
 
 
+// ===============================================================================
+// 开机自启 App → splash 的交叉叠化过渡（STATE_BOOT_FADE）
+//
+// 时序：开机自启的灵机 App 退出 → 抓取 App 最后一帧 A → 画一帧 splash 并抓取 B
+//      → 在 NANO_BOOT_FADE_MS 内逐帧 out = A*(1-t) + B*t → 交还正常 splash。
+//
+// 参数：
+//   NANO_BOOT_FADE_MS：叠化总时长（ms）；0 = 关闭过渡，App 退出后直接进 splash。
+//   NANO_BOOT_FADE_FRAME_MS：过渡期间两次合成/上屏的最小间隔（ms）；
+//       0 = 每个主循环都合成（WASM/桌面由 rAF/推屏自然限速，一般无需改）。
+//   NANO_BOOT_FADE_SKIP_ON_INPUT：1 = 过渡期间任意按键/触屏立即跳到 splash。
+// 快照缓冲占用 = 2 × gfx_frame_snapshot_bytes()：320×240 RGB565 约 300KB，
+// RGB888 约 450KB。分配失败自动退化为直接进 splash，不影响开机。
+// ===============================================================================
+#ifndef NANO_BOOT_FADE_MS
+#define NANO_BOOT_FADE_MS           (300)
+#endif
+#ifndef NANO_BOOT_FADE_FRAME_MS
+#define NANO_BOOT_FADE_FRAME_MS     (16)
+#endif
+#ifndef NANO_BOOT_FADE_SKIP_ON_INPUT
+#define NANO_BOOT_FADE_SKIP_ON_INPUT (1)
+#endif
+
 // UI应用层全局状态定义
 #define STATE_DEFAULT           (-100)
 #define STATE_SPLASH_SCREEN     (-1)
@@ -76,6 +100,7 @@ extern "C" {
 // 仅推理引擎不同（nano_min，见 ui_llm.c 引擎适配层）；保留编号空缺避免冲突
 #define STATE_OFDM_MSG          (81)  // 寻呼机：消息收发（对话式记录 + 接收/发射按钮，收发在本页内完成）
 #define STATE_OFDM_MSG_INPUT    (82)  // 寻呼机：消息收发的发报文本输入（输入控件宿主）
+#define STATE_BOOT_FADE         (83)  // 开机自启 App 退出 → splash 的交叉叠化过渡（见文件头宏说明）
 #define STATE_LOCK_SCREEN       (77)  // 电源键锁屏（灭屏低功耗；处理见 main_event_handler 入口全局拦截）
 #define STATE_ANIMAC_EXIT_CONFIRM (78)  // 电子核桃控制台退出确认模态框（页眉“返回”拦截，见 ui_app.c）
 #define STATE_SHUTDOWN          (99)
