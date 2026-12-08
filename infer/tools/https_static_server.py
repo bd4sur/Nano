@@ -18,6 +18,7 @@
 证书：默认使用 infer/bin/web_cert.pem + web_key.pem（tools/gen_web_cert.sh 生成，
 SAN 含本机全部 IP）；环境变量 NANO_TLS_CERT / NANO_TLS_KEY 可覆盖。
 """
+import gzip
 import http.client
 import http.server
 import os
@@ -47,6 +48,22 @@ API_PROXY_PASS_HEADERS = ("content-type", "accept", "authorization", "user-agent
 # 反代响应中不透传的头（逐跳/长度相关，由本服务重新决定）
 API_PROXY_DROP_HEADERS = ("transfer-encoding", "content-length", "connection", "keep-alive", "server", "date")
 
+# ---------------- gzip 压缩（节约流量，WASM 产物收益最大） ----------------
+# 只对**文本/可压类**产物压缩（.bin 模型权重、.wav/.mp3 音频、png 本就不压，既无收益又
+# 会把 GB 级文件读进内存）：实测 llos_gui.wasm 5.8MB→3.6MB、dict/ecdict.csv 8.1MB→3.5MB、
+# llos_gui.js 105KB→28KB、index.html 97KB→34KB。
+# 压缩在**内存里整体完成**，因此 Content-Length 照旧可用（=压缩后长度）：页面下载进度条靠它
+# 算百分比（webgui/loader.js 的 nanoFetchWithProgress）；压缩后反而更大则原样发送。
+# 关闭开关：环境变量 NANO_GZIP=0。
+GZIP_ENABLE = os.environ.get("NANO_GZIP", "1").strip().lower() not in ("0", "off", "false", "no")
+GZIP_LEVEL = 6
+GZIP_MIN_SIZE = 1024                 # 小于 1KB 不值得压（头开销 + CPU）
+GZIP_MAX_SIZE = 16 * 1024 * 1024     # 超过 16MB 不压（不读进内存）
+GZIP_EXTS = frozenset({
+    ".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".wasm",
+    ".txt", ".md", ".csv", ".tsv", ".scm", ".b64", ".svg", ".xml", ".idx",
+})
+
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     # .wasm 必须带 application/wasm（WebAssembly.instantiateStreaming 的 MIME 要求）
@@ -61,10 +78,100 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
+        # gzip：内容编码 + 让缓存/中间层按 Accept-Encoding 区分（可压类型一律带 Vary）
+        if self._gz is not None:
+            self.send_header("Content-Encoding", "gzip")
+            # Content-Length 报的是**压缩后**的线缆长度，而浏览器 fetch 的 body 流读到的是
+            # **解压后**的字节。页面下载进度条要的是后者，故另给一个头（webgui/loader.js 用）
+            self.send_header("X-Uncompressed-Length", str(self._gz_raw_len))
+        if self._gz_eligible:
+            self.send_header("Vary", "Accept-Encoding")
         super().end_headers()
 
     def __init__(self, *args, **kwargs):
+        # 注意：基类 __init__ 里就跑完了整个请求（setup/handle/finish），故状态必须先置好
+        self._gz = None            # 压缩后的响应体（None = 本次不压缩，见 _gzip_prepare）
+        self._gz_raw_len = 0       # 压缩前长度（随 X-Uncompressed-Length 下发，供进度条用）
+        self._gz_eligible = False  # 本次响应是否属于可压类型（决定 Vary: Accept-Encoding）
         super().__init__(*args, directory=web_dir, **kwargs)
+
+    # ---------------- gzip：协商 / 压缩 / 改写头部 ----------------
+    def _client_accepts_gzip(self):
+        for part in (self.headers.get("Accept-Encoding") or "").split(","):
+            fields = part.strip().split(";")
+            if fields[0].strip().lower() not in ("gzip", "x-gzip"):
+                continue
+            q = 1.0
+            for f in fields[1:]:
+                k, _, v = f.partition("=")
+                if k.strip().lower() == "q":
+                    try:
+                        q = float(v.strip())
+                    except ValueError:
+                        q = 0.0
+            if q > 0:
+                return True
+        return False
+
+    def _gzip_prepare(self):
+        """决定本次 GET/HEAD 是否压缩：命中则把整份压缩结果放进 self._gz。"""
+        self._gz = None
+        self._gz_raw_len = 0
+        self._gz_eligible = False
+        if not GZIP_ENABLE:
+            return
+        path = self.translate_path(self.path)
+        if os.path.isdir(path):
+            # 与基类的 send_head 对齐：无尾斜杠 → 基类回 301（body 极小，不压）；
+            # 有尾斜杠 → 基类改用 index.html/index.htm（首页 97KB，值得压）或现生成目录列表
+            if not urlsplit(self.path).path.endswith("/"):
+                return
+            for name in ("index.html", "index.htm"):
+                cand = os.path.join(path, name)
+                if os.path.isfile(cand):
+                    path = cand
+                    break
+            else:
+                return
+        if os.path.splitext(path)[1].lower() not in GZIP_EXTS:
+            return
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            return                       # 交给基类去回 404
+        if size < GZIP_MIN_SIZE or size > GZIP_MAX_SIZE:
+            return
+        self._gz_eligible = True
+        if not self._client_accepts_gzip():
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return
+        body = gzip.compress(raw, GZIP_LEVEL, mtime=0)  # mtime=0：输出确定，便于回归比对
+        if len(body) >= size:
+            return                       # 已是压缩数据：原样发，别做无用功
+        self._gz = body
+        self._gz_raw_len = size
+
+    def send_head(self):
+        self._gzip_prepare()
+        return super().send_head()
+
+    def send_header(self, keyword, value):
+        # 压缩后长度变了：Content-Length 改报压缩后长度（下载进度条依赖它）
+        if self._gz is not None and keyword.lower() == "content-length":
+            value = str(len(self._gz))
+        super().send_header(keyword, value)
+
+    def copyfile(self, source, outputfile):
+        if self._gz is None:
+            return super().copyfile(source, outputfile)
+        try:
+            outputfile.write(self._gz)   # 已整体压好，一次写出
+        finally:
+            source.close()
 
     def log_message(self, fmt, *args):  # 精简日志
         sys.stderr.write("[https-static] %s - %s\n" % (self.address_string(), fmt % args))
@@ -186,6 +293,7 @@ httpd = TLSServer(("0.0.0.0", port), Handler, ctx)
 print(f"[https-static] serving {os.path.abspath(web_dir)} on https://0.0.0.0:{port}/ (cert={cert})")
 if API_PROXY_KEY:
     print("[https-static] API key: injected server-side (NANO_API_KEY)")
+print("[https-static] gzip: %s" % ("on (level %d)" % GZIP_LEVEL if GZIP_ENABLE else "off (NANO_GZIP=0)"))
 if API_PROXY_UPSTREAM:
     print(f"[https-static] API proxy: /v1/ -> {API_PROXY_UPSTREAM}")
 else:

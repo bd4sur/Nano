@@ -44,8 +44,17 @@
 async function nanoFetchWithProgress(url, onProgress) {
   const resp = await fetchImpl(url);
   if (!resp.ok && resp.ok !== undefined) throw new Error("HTTP " + resp.status);
-  const total = (resp.headers && resp.headers.get)
-    ? (parseInt(resp.headers.get("Content-Length") || "0", 10) || 0) : 0;
+  // 总量（算百分比用）优先取服务端的 X-Uncompressed-Length。
+  // 坑：经 gzip 传输时 Content-Length 是**压缩后的线缆长度**，而 body 流读到的是**解压后**
+  // 的字节（浏览器与 undici 都自动解压）——直接拿 Content-Length 当总量会让百分比冲到
+  // 150%+（曾实测 llos_gui.wasm 5.81MB 解压字节 / 3.62MB 线缆长度）；无此头且是 gzip 时
+  // 只能当未知总量（不定态进度条），绝不猜。
+  const hget = (name) => (resp.headers && resp.headers.get) ? (resp.headers.get(name) || "") : "";
+  let total = parseInt(hget("X-Uncompressed-Length") || "0", 10) || 0;
+  if (!total) {
+    total = hget("Content-Encoding").toLowerCase().indexOf("gzip") >= 0
+      ? 0 : (parseInt(hget("Content-Length") || "0", 10) || 0);
+  }
   if (resp.body && resp.body.getReader) {
     const reader = resp.body.getReader();
     const chunks = [];

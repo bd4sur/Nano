@@ -24459,7 +24459,7 @@ splash。用户看到的不是硬切，而是"星尘 LLOS 与壁纸/日期文字
 - **`infer/web/server.py`（Flask + `SimpleHTTPRequestHandler` 的 `infer/web` 推理页）未改动**：
   它是另一条 wasm 托管路径，若也需要省流量，可把本节的白名单/协商逻辑照搬过去。
 
-# 2026-12-08（二十四）水池入口改名：`app/waterpool_raster.scm` → `app/waterpool.scm`
+# 2026-12-08（二十五）水池入口改名：`app/waterpool_raster.scm` → `app/waterpool.scm`
 
 「参考实现移入库、入口加按钮」两次改动完成后，水池只剩**一个** App，于是把入口文件名从
 `waterpool_raster.scm` 改回 `waterpool.scm`（`git mv`，与「液态玻璃」`glass_fast.scm → glass.scm`
