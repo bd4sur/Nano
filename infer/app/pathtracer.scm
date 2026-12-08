@@ -1,6 +1,6 @@
 ;@id=pathtracer
 ;@title=光线追踪
-;@version=2026-11-17
+;@version=2026-12-08
 ;; ============================================================================
 ;; 渐进路径追踪（Progressive Path Tracer）—— 灵机应用程序
 ;;
@@ -8,9 +8,15 @@
 ;;
 ;; 做法：40×30 低分辨率路径追踪，**每 tick 为每个像素追加 1 个采样**
 ;; （1200 采样/帧），累积缓冲 acc[] 取平均后经 色调映射（曝光 → Reinhard →
-;; gamma 2.2）以 8×8 方块上屏铺满 320×240 —— 画面从满屏噪声开始，像胶片
-;; 显影一样逐渐收敛成照片。与 sdfprog 的"逐行显影"同哲学（重活摊到多帧的
-;; 解释器协作调度），但观感不同：这里是整幅画面同步地"从噪声里长出来"。
+;; gamma 2.2）上屏 —— 画面从噪声开始，像胶片显影一样逐渐收敛成照片。与
+;; sdfprog 的"逐行显影"同哲学（重活摊到多帧的解释器协作调度），但观感不同：
+;; 这里是整幅画面同步地"从噪声里长出来"。
+;;
+;; 上屏布局：**1 个画面像素 = 3×3 = 9 个画布像素**（长宽各放大 3 倍），于是
+;; 40×30 的画面在画布上占 120×90，**整幅居中**放在画布正中（左右各留 100px、
+;; 上下各留 75px 的黑色留白，320×240 时），与画布实际尺寸解耦（偏移按
+;; (Gfx.width)/(Gfx.height) 现算，换屏幕不用改常量）。HUD 条与右上角退出
+;; 按钮画在留白上，不压住画面。
 ;;
 ;; 场景（Cornell box 简版）：单位盒子 [0,1]^3（前口 z=0 敞开，相机在盒外
 ;; 向内看），左墙黄、右墙蓝、地板/天花板/后墙白，天花板上有一块 0.24×0.24
@@ -23,11 +29,45 @@
 ;; 弹射深度固定 3（无俄罗斯轮盘）；弹射射线命中光源不再重复计发射项
 ;; （该连接已由上一次命中点的 NEE 采样过）；射线从前口逸出记 0 贡献。
 ;;
-;; 成本实测（host x86-64，解释器吞吐 ≈108M VM 指令/秒）：每 tick ≈ 1.5M 指令
-;; （1200 采样 × ~1200 指令/采样 + 1200 次色调映射/上屏）≈ 14ms/tick，宿主
-;; 时间片 312500 指令/帧 → 约 5 帧推进 1 个采样层。浏览器 wasm32（≈18.7M
-;; 指令/秒）约 80ms/tick ≈ 12 层/秒：显影过程肉眼可见（1 秒辨认轮廓，10 秒
-;; 柔和成形，60 秒接近干净）。
+;; ---------------------------------------------------------------------------
+;; 性能（热循环的五条硬约束，改代码前请先读这一段）
+;;
+;; 解释器里每条 IL 指令都要按"值栈 + 帧槽"搬运，一次本地库调用还要按名字查表，
+;; 所以**每 tick 的耗时几乎全等于热循环执行了多少条指令**。本版据此做了五件事：
+;;
+;;   ① **热循环只用局部槽**：trace_sample 内联进 tick_fn，场景/相机/光照常量在
+;;      进入循环前全部快照成 lambda 局部变量（k 前缀），累积结果也用局部量
+;;      （rr/rg/rb）承接、循环外才写回 acc —— 模块级变量在 lambda 里是自由变量，
+;;      读比槽读贵，被 set! 过的更是走通用路径（每次写要扫闭包链）。
+;;   ② **不调本地库**：Math.random 换成**预生成的 Halton 低差异序列**（QJ/QL/QD
+;;      三张表，热循环里只剩 get_item）；余弦加权采样所需的 sqrt/cos/sin 在建表
+;;      时一次算好（表里直接存切平面系数 cu/cv/cw）；|nx|>0.1 用两次比较代替
+;;      Math.abs。剩下的 Math.sqrt 每采样只剩 1~2 次（几何求交的判别式）。
+;;   ③ **几何早退**：三个球先测一次**联合包围球**（BX,BY,BZ,BR2 已含全部三球），
+;;      未穿过就跳过三个二次方程——相机射线/弹射射线/阴影射线都一样。
+;;      阴影射线多数空过，这一条省掉的正是 NEE 里最贵的一段。
+;;   ④ **NEE 不归一化**：直接光方向用**未归一化的 L**（指向光源点），于是不必求
+;;      dist 与三次除法；g = ndotl·cosl·(A/π)/d² 化成 ndl·Ly·(A/π)/d⁴（ndl=n·L，
+;;      Ly=L.y>0 恒成立）；遮挡判据也从"t < dist-0.001"变成 **0 < t < 1**（t 是
+;;      "着色点→光源点"之间的比例），更省且更直观。
+;;   ⑤ **低差异采样**：Halton(2,3)/(5,7)/(11,13) 分别用于像素抖动、光源采样、
+;;      半球采样，按 (spp + 像素相位) 取表；相邻像素相位步进 37（与表长 1024 互质）
+;;      打散相关性。六维基底两两不同，否则两处采样会同值相关（画面上表现为结块
+;;      的假纹理）。表长 1024：前 1024 个采样严格分层（噪点随 spp 单调下降）。
+;;
+;; 成本实测（每 tick 1200 采样，采样循环自身的墙钟耗时）：
+;;   · host x86-64：47ms → **11ms**（≈4×）。宿主上省掉的主要是**昂贵指令**——每次
+;;     本地库调用要按名字查表、被 set! 过的模块变量要走通用路径（扫闭包链 + 复制
+;;     闭包）；这类指令计数上只算 1 条，实际耗时相当于几十条普通 IL。
+;;   · 浏览器 wasm32：103ms → **84ms/tick**，显影速率 ≈9.9 → **11.5 层/秒**。
+;;     wasm 上每帧只给解释器一个时间片（312500 条 IL），一个 tick 要切成整数个
+;;     时间片执行，所以墙钟耗时按 16.7ms 一档跳：本版指令数约少 25%（实测
+;;     ~1.9M → ~1.5M 条 IL/tick），正好从 6 片降到 5 片。要再上一档（≤3 片、
+;;     逼近 40ms 的节拍上限 25 层/秒），得把每采样的 IL 再砍一半——那属于
+;;     算法层面的取舍（见 doc/AGENTS.md 的性能清单），不是这五条能给的。
+;;   · 剩余可优化的大头：逐像素色调映射与上屏（1200 次 fill_rect + 3600 次
+;;     Math.pow），已不在上面的耗时里（last_ms 只括住采样循环），约占新 tick
+;;     的 1/4。
 ;;
 ;; 书写约定（本解释器的坑，详见手册与 app/sdfprog.scm 头部；写前已对照）：
 ;;   算术一律二元嵌套（三操作数会被错误编译且静默算错，可用
@@ -50,11 +90,22 @@
 
 ;; ---- 渲染/调度常量 ---------------------------------------------------------
 
-(define RW 40)                    ; 渲染分辨率（像素）
+(define RW 40)                    ; 渲染分辨率（画面像素）
 (define RH 30)
-(define PXW 8)                    ; 上屏方块边长（40×8=320, 30×8=240）
+(define PXW 3)                    ; 上屏方块边长：1 画面像素 = 3×3 = 9 个画布像素
 (define RWF 40.0)
 (define RHF 30.0)
+
+;; ---- 上屏布局（画面居中）--------------------------------------------------
+;; PWW×PHH 是画面在画布上占的矩形（120×90），(OX, OY) 是它的左上角。
+(define CW (Gfx.width))                   ; 画布（屏幕）宽度
+(define CH (Gfx.height))                  ; 画布（屏幕）高度
+(define PWW (* RW PXW))
+(define PHH (* RH PXW))
+(define OX (Math.floor (/ (- CW PWW) 2.0)))   ; 水平居中偏移（画布更窄时夹到 0）
+(define OY (Math.floor (/ (- CH PHH) 2.0)))   ; 垂直居中偏移
+(if (< OX 0.0) { (set! OX 0.0) })
+(if (< OY 0.0) { (set! OY 0.0) })
 (define SPP_MAX 4096)             ; 累积上限（浮点有效位与时长双保险）
 (define TICK_MS 40)
 (define MAXD 3)                   ; 弹射深度（相机命中 + 2 次间接弹射）
@@ -77,6 +128,10 @@
 (define S2X 0.55) (define S2Y 0.10) (define S2Z 0.20)
 (define S2R2 0.01) (define S2RI 10.0)
 (define S2AR 0.60) (define S2AG 0.68) (define S2AB 0.82)
+
+;; 三球**联合包围球**（早退用）：|c-Si|+ri ≤ 0.46 对三球都成立（最紧的是球 0/1，
+;; 各差 0.011），R² = 0.2116。只用于"一定打不到"的判定，故留 1% 余量。
+(define BX 0.49) (define BY 0.21) (define BZ 0.42) (define BR2 0.2116)
 
 ;; 面光源：天花板（y=1）上的矩形 [LX0,LX1]×[LZ0,LZ1]，法线 (0,-1,0)，暖色
 (define LX0 0.38) (define LZ0 0.38) (define LSZ 0.24)
@@ -121,272 +176,57 @@
     (set! up_y (- (* fwd_z rgt_x) (* fwd_x rgt_z)))
     (set! up_z (- (* fwd_x rgt_y) (* fwd_y rgt_x)))))
 
-;; ---- 路径追踪核心 ----------------------------------------------------------
-;; 结果写模块级 res_r/res_g/res_b（解释器无多值返回）。
+;; ---- 低差异采样序列表（启动时一次生成，热循环只 get_item）-------------------
+;;
+;; 三张表各 QN 项，扁平存放、每项 2~3 个浮点：
+;;   QJ —— 像素内抖动 (j1,j2)（抗锯齿；胶片颗粒的来源）      Halton(2,3)
+;;   QL —— 光源矩形上的采样点参数 (u,v)                     Halton(5,7)
+;;   QD —— 余弦加权半球采样在切平面内的系数 (cu,cv,cw)       Halton(11,13)
+;; QD 里直接存好 cos/sin/sqrt 的结果，热循环因此不再需要三角函数与开方。
+;; 六维基两两不同（2,3,5,7,11,13）：同一下标取出的联合点才是低差异的整点，
+;; 两处采样若共用基底就会彼此相关（例如光源 u 与抖动 j2 完全相同），画面会出现
+;; 结块的假纹理。
 
-(define res_r 0.0) (define res_g 0.0) (define res_b 0.0)
+(define QN 1024)                   ; 每张表的点数：显影前 1024 个采样是严格分层的（之后
+                                   ; 序列按 1024 周期复用，画面基本冻结）。1024×7 个浮点
+                                   ; ≈几十 KB，启动时生成约 1~2 ms
 
-(define trace_sample
-  (lambda (ox oy oz dx dy dz)
-    (define depth 0)
-    (define th_r 1.0) (define th_g 1.0) (define th_b 1.0)   ; 路径吞吐量
-    (define tb 1.0e9) (define tobj -1)                       ; 最近命中 t / 物体号
-    (define ocx 0.0) (define ocy 0.0) (define ocz 0.0)
-    (define bq 0.0) (define cq 0.0) (define disc 0.0) (define sq 0.0) (define tt 0.0)
-    (define hx 0.0) (define hy 0.0) (define hz 0.0)          ; 命中点
-    (define nx 0.0) (define ny 1.0) (define nz 0.0)          ; 法线
-    (define ar 0.73) (define ag 0.73) (define ab 0.73)       ; 反照率
-    (define is_light 0)
-    (define lx 0.0) (define lz 0.0)
-    (define Lx 0.0) (define Ly 0.0) (define Lz 0.0)
-    (define d2 0.0) (define dist 0.0)
-    (define wx 0.0) (define wy 0.0) (define wz 0.0)
-    (define ndotl 0.0) (define blk 0) (define gg 0.0)
-    (define r1 0.0) (define r2 0.0) (define rr2 0.0) (define phi 0.0)
-    (define cu 0.0) (define cv 0.0) (define cw2 0.0)
-    (define ux 0.0) (define uy 0.0) (define uz 0.0) (define ul 0.0)
-    (define vx 0.0) (define vy 0.0) (define vz 0.0)
-    (set! res_r 0.0) (set! res_g 0.0) (set! res_b 0.0)
-    (while (< depth MAXD) {
-      ;; ================ 最近求交 ================
-      (set! tb 1.0e9)
-      (set! tobj -1)
-      ;; ---- 球 0 ----（d 已单位化：t = -b ± sqrt(b²-c)，b=oc·d，c=|oc|²-r²）
-      (set! ocx (- ox S0X))
-      (set! ocy (- oy S0Y))
-      (set! ocz (- oz S0Z))
-      (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
-      (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S0R2))
-      (set! disc (- (* bq bq) cq))
-      (if (> disc 0.0) {
-        (set! sq (Math.sqrt disc))
-        (set! tt (- (- 0.0 bq) sq))
-        (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-        (if (and (> tt EPS_T) (< tt tb)) { (set! tb tt) (set! tobj 0) })
-      })
-      ;; ---- 球 1 ----
-      (set! ocx (- ox S1X))
-      (set! ocy (- oy S1Y))
-      (set! ocz (- oz S1Z))
-      (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
-      (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S1R2))
-      (set! disc (- (* bq bq) cq))
-      (if (> disc 0.0) {
-        (set! sq (Math.sqrt disc))
-        (set! tt (- (- 0.0 bq) sq))
-        (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-        (if (and (> tt EPS_T) (< tt tb)) { (set! tb tt) (set! tobj 1) })
-      })
-      ;; ---- 球 2 ----
-      (set! ocx (- ox S2X))
-      (set! ocy (- oy S2Y))
-      (set! ocz (- oz S2Z))
-      (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
-      (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S2R2))
-      (set! disc (- (* bq bq) cq))
-      (if (> disc 0.0) {
-        (set! sq (Math.sqrt disc))
-        (set! tt (- (- 0.0 bq) sq))
-        (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-        (if (and (> tt EPS_T) (< tt tb)) { (set! tb tt) (set! tobj 2) })
-      })
-      ;; ---- 地板 y=0（仅向下时相交；墙是有限平面，须做边界检查）----
-      (if (< dy 0.0) {
-        (set! tt (/ (- 0.0 oy) dy))
-        (if (and (> tt EPS_T) (< tt tb)) {
-          (set! hx (+ ox (* tt dx)))
-          (if (and (>= hx 0.0) (<= hx 1.0)) {
-            (set! hz (+ oz (* tt dz)))
-            (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 3) })
-          })
-        })
-      })
-      ;; ---- 天花板 y=1（含光源矩形）----
-      (if (> dy 0.0) {
-        (set! tt (/ (- 1.0 oy) dy))
-        (if (and (> tt EPS_T) (< tt tb)) {
-          (set! hx (+ ox (* tt dx)))
-          (if (and (>= hx 0.0) (<= hx 1.0)) {
-            (set! hz (+ oz (* tt dz)))
-            (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 4) })
-          })
-        })
-      })
-      ;; ---- 后墙 z=1 ----
-      (if (> dz 0.0) {
-        (set! tt (/ (- 1.0 oz) dz))
-        (if (and (> tt EPS_T) (< tt tb)) {
-          (set! hx (+ ox (* tt dx)))
-          (if (and (>= hx 0.0) (<= hx 1.0)) {
-            (set! hy (+ oy (* tt dy)))
-            (if (and (>= hy 0.0) (<= hy 1.0)) { (set! tb tt) (set! tobj 5) })
-          })
-        })
-      })
-      ;; ---- 左墙 x=0（黄）----
-      (if (< dx 0.0) {
-        (set! tt (/ (- 0.0 ox) dx))
-        (if (and (> tt EPS_T) (< tt tb)) {
-          (set! hy (+ oy (* tt dy)))
-          (if (and (>= hy 0.0) (<= hy 1.0)) {
-            (set! hz (+ oz (* tt dz)))
-            (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 6) })
-          })
-        })
-      })
-      ;; ---- 右墙 x=1（蓝）----
-      (if (> dx 0.0) {
-        (set! tt (/ (- 1.0 ox) dx))
-        (if (and (> tt EPS_T) (< tt tb)) {
-          (set! hy (+ oy (* tt dy)))
-          (if (and (>= hy 0.0) (<= hy 1.0)) {
-            (set! hz (+ oz (* tt dz)))
-            (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 7) })
-          })
-        })
-      })
-      (if (< tobj 0) break)                  ; 从前口逸出：0 贡献
-      ;; ================ 命中点 / 法线 / 材质 ================
-      (set! hx (+ ox (* tb dx)))
-      (set! hy (+ oy (* tb dy)))
-      (set! hz (+ oz (* tb dz)))
-      (set! is_light 0)
-      (if (== tobj 0) {
-        (set! nx (* (- hx S0X) S0RI)) (set! ny (* (- hy S0Y) S0RI)) (set! nz (* (- hz S0Z) S0RI))
-        (set! ar S0AR) (set! ag S0AG) (set! ab S0AB) })
-      (if (== tobj 1) {
-        (set! nx (* (- hx S1X) S1RI)) (set! ny (* (- hy S1Y) S1RI)) (set! nz (* (- hz S1Z) S1RI))
-        (set! ar S1AR) (set! ag S1AG) (set! ab S1AB) })
-      (if (== tobj 2) {
-        (set! nx (* (- hx S2X) S2RI)) (set! ny (* (- hy S2Y) S2RI)) (set! nz (* (- hz S2Z) S2RI))
-        (set! ar S2AR) (set! ag S2AG) (set! ab S2AB) })
-      (if (== tobj 3) { (set! nx 0.0) (set! ny 1.0) (set! nz 0.0)
-                        (set! ar WA) (set! ag WA) (set! ab WA) })
-      (if (== tobj 5) { (set! nx 0.0) (set! ny 0.0) (set! nz -1.0)
-                        (set! ar WA) (set! ag WA) (set! ab WA) })
-      (if (== tobj 6) { (set! nx 1.0) (set! ny 0.0) (set! nz 0.0)
-                        (set! ar LR_R) (set! ag LR_G) (set! ab LR_B) })
-      (if (== tobj 7) { (set! nx -1.0) (set! ny 0.0) (set! nz 0.0)
-                        (set! ar RR_R) (set! ag RR_G) (set! ab RR_B) })
-      (if (== tobj 4) {
-        (if (and (>= hx LX0) (and (<= hx LX1) (and (>= hz LZ0) (<= hz LZ1))))
-            { (set! is_light 1) }
-            { (set! nx 0.0) (set! ny -1.0) (set! nz 0.0)
-              (set! ar WA) (set! ag WA) (set! ab WA) })
-      })
-      ;; 相机直接看见光源：计发射项；弹射射线命中光源：NEE 已采样过，不加（防双计）
-      (if (== is_light 1) {
-        (if (== depth 0) {
-          (set! res_r (* th_r LE_R))
-          (set! res_g (* th_g LE_G))
-          (set! res_b (* th_b LE_B)) })
-        break
-      })
-      ;; ================ NEE 直接光 ================
-      ;; 弹射原点沿法线移出表面（阴影射线与弹射射线共用）
-      (set! ox (+ hx (* nx EPS_O)))
-      (set! oy (+ hy (* ny EPS_O)))
-      (set! oz (+ hz (* nz EPS_O)))
-      (set! lx (+ LX0 (* LSZ (Math.random))))
-      (set! lz (+ LZ0 (* LSZ (Math.random))))
-      (set! Lx (- lx ox))
-      (set! Ly (- 1.0 oy))
-      (set! Lz (- lz oz))
-      (set! d2 (+ (+ (* Lx Lx) (* Ly Ly)) (* Lz Lz)))
-      (set! dist (Math.sqrt d2))
-      (set! wx (/ Lx dist))
-      (set! wy (/ Ly dist))
-      (set! wz (/ Lz dist))
-      (set! ndotl (+ (+ (* nx wx) (* ny wy)) (* nz wz)))
-      ;; cosl = -w·(0,-1,0) = wy；ndotl>0 且 wy>0 时才有直接光
-      (if (and (> ndotl 0.0) (> wy 0.0)) {
-        (set! blk 0)
-        ;; 阴影测试只测 3 个球（盒子凸，墙不会遮挡到光源的连线）
-        (set! ocx (- ox S0X))
-        (set! ocy (- oy S0Y))
-        (set! ocz (- oz S0Z))
-        (set! bq (+ (+ (* ocx wx) (* ocy wy)) (* ocz wz)))
-        (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S0R2))
-        (set! disc (- (* bq bq) cq))
-        (if (> disc 0.0) {
-          (set! sq (Math.sqrt disc))
-          (set! tt (- (- 0.0 bq) sq))
-          (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-          (if (and (> tt EPS_T) (< tt (- dist 0.001))) { (set! blk 1) })
-        })
-        (if (== blk 0) {
-          (set! ocx (- ox S1X))
-          (set! ocy (- oy S1Y))
-          (set! ocz (- oz S1Z))
-          (set! bq (+ (+ (* ocx wx) (* ocy wy)) (* ocz wz)))
-          (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S1R2))
-          (set! disc (- (* bq bq) cq))
-          (if (> disc 0.0) {
-            (set! sq (Math.sqrt disc))
-            (set! tt (- (- 0.0 bq) sq))
-            (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-            (if (and (> tt EPS_T) (< tt (- dist 0.001))) { (set! blk 1) })
-          })
-        })
-        (if (== blk 0) {
-          (set! ocx (- ox S2X))
-          (set! ocy (- oy S2Y))
-          (set! ocz (- oz S2Z))
-          (set! bq (+ (+ (* ocx wx) (* ocy wy)) (* ocz wz)))
-          (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) S2R2))
-          (set! disc (- (* bq bq) cq))
-          (if (> disc 0.0) {
-            (set! sq (Math.sqrt disc))
-            (set! tt (- (- 0.0 bq) sq))
-            (if (<= tt EPS_T) { (set! tt (+ (- 0.0 bq) sq)) })
-            (if (and (> tt EPS_T) (< tt (- dist 0.001))) { (set! blk 1) })
-          })
-        })
-        (if (== blk 0) {
-          ;; g = ndotl · cosl · (A/π) / d²；贡献 = 吞吐 × 反照率 × Le × g
-          (set! gg (* ndotl (* wy (/ L_AOPI d2))))
-          (set! res_r (+ res_r (* th_r (* ar (* LE_R gg)))))
-          (set! res_g (+ res_g (* th_g (* ag (* LE_G gg)))))
-          (set! res_b (+ res_b (* th_b (* ab (* LE_B gg)))))
-        })
-      })
-      ;; ================ 余弦加权半球弹射 ================
-      ;; Lambertian：BRDF/pdf 相消，吞吐量只乘反照率
-      (set! th_r (* th_r ar))
-      (set! th_g (* th_g ag))
-      (set! th_b (* th_b ab))
-      ;; 最后一弹的方向不再使用（循环即结束），跳过采样省 ~5%
-      (if (< depth (- MAXD 1)) {
-        (set! r1 (Math.random))
-        (if (> r1 0.9999) { (set! r1 0.9999) })    ; 兜住 1-r1 <= 0
-        (set! r2 (Math.random))
-        (set! rr2 (Math.sqrt r1))
-        (set! phi (* TAU r2))
-        (set! cu (* rr2 (Math.cos phi)))
-        (set! cv (* rr2 (Math.sin phi)))
-        (set! cw2 (Math.sqrt (- 1.0 r1)))
-        ;; 局部标架（smallpt 技巧，|nx|>0.1 时取 (0,1,0)×n 否则 (1,0,0)×n）
-        (if (> (Math.abs nx) 0.1)
-            { (set! ux nz) (set! uy 0.0) (set! uz (- 0.0 nx)) }
-            { (set! ux 0.0) (set! uy (- 0.0 nz)) (set! uz ny) })
-        (set! ul (Math.sqrt (+ (+ (* ux ux) (* uy uy)) (* uz uz))))
-        (set! ux (/ ux ul))
-        (set! uy (/ uy ul))
-        (set! uz (/ uz ul))
-        ;; v = cross(n, u)
-        (set! vx (- (* ny uz) (* nz uy)))
-        (set! vy (- (* nz ux) (* nx uz)))
-        (set! vz (- (* nx uy) (* ny ux)))
-        ;; d = u·cu + v·cv + n·cw（标架正交，结果已单位化）
-        (set! dx (+ (+ (* ux cu) (* vx cv)) (* nx cw2)))
-        (set! dy (+ (+ (* uy cu) (* vy cv)) (* ny cw2)))
-        (set! dz (+ (+ (* uz cu) (* vz cv)) (* nz cw2)))
-      })
-      (set! depth (+ depth 1))
+(define rad_inv
+  (lambda (k base)
+    (define kk 0) (define f 0.0) (define r 0.0) (define dg 0.0)
+    (set! kk k)
+    (set! f (/ 1.0 base))
+    (while (> kk 0) {
+      (set! dg (mod kk base))
+      (set! r (+ r (* f dg)))
+      (set! kk (Math.floor (/ (- kk dg) base)))
+      (set! f (/ f base))
     })
-    res_r))
+    r))
 
-;; ---- 上屏（色调映射 + 8×8 方块）---------------------------------------------
+(define QJ (cdr '(0.0)))
+(define QL (cdr '(0.0)))
+(define QD (cdr '(0.0)))
+
+(define build_tables
+  (lambda ()
+    (define k 0) (define r1 0.0) (define r2 0.0) (define rr 0.0) (define phi 0.0)
+    (while (< k QN) {
+      (push QJ (rad_inv k 2))
+      (push QJ (rad_inv k 3))
+      (push QL (rad_inv k 5))
+      (push QL (rad_inv k 7))
+      (set! r1 (rad_inv k 11))
+      (set! r2 (rad_inv k 13))
+      (set! rr (Math.sqrt r1))
+      (set! phi (* TAU r2))
+      (push QD (* rr (Math.cos phi)))
+      (push QD (* rr (Math.sin phi)))
+      (push QD (Math.sqrt (- 1.0 r1)))
+      (set! k (+ k 1))
+    })))
+
+;; ---- 上屏（色调映射 + 3×3 方块、画面居中）-----------------------------------
 
 (define acc (cdr '(0.0)))          ; 3600 项累积缓冲（扁平 rgb 交错）
 (define spp 0)                     ; 已累积的每像素采样数
@@ -398,12 +238,16 @@
     (define lr 0.0) (define lg 0.0) (define lb 0.0)
     (define cr 0) (define cg 0) (define cb 0)
     (define inv 1.0)
+    (define sx 0.0) (define sy 0.0)
+    ;; 画面只占画布中央的 120×90：先整块擦黑（留白 + 抹掉退出确认框的残影）
+    (Gfx.fill_rect 0 0 CW CH 0 0 0)
     (if (> spp 0)
         {
           (set! inv (/ 1.0 spp))
           (set! py 0)
           (while (< py RH) {
             (set! px 0)
+            (set! sy (+ OY (* py PXW)))
             (while (< px RW) {
               ;; 均值 → 曝光 → Reinhard → gamma → 0..255
               (set! lr (* (* (get_item acc i) inv) EXPOS))
@@ -421,14 +265,14 @@
               (if (> cg 255) { (set! cg 255) })
               (if (< cb 0) { (set! cb 0) })
               (if (> cb 255) { (set! cb 255) })
-              (Gfx.fill_rect (* px PXW) (* py PXW) PXW PXW cr cg cb)
+              (set! sx (+ OX (* px PXW)))
+              (Gfx.fill_rect sx sy PXW PXW cr cg cb)
               (set! i (+ i 3))
               (set! px (+ px 1))
             })
             (set! py (+ py 1))
           })
-        }
-        { (Gfx.fill_rect 0 0 (Gfx.width) (Gfx.height) 0 0 0) })
+        })
     (draw_hud)))
 
 ;; ---- HUD -------------------------------------------------------------------
@@ -454,47 +298,345 @@
     (Gfx.fill_rect 0 14 pw 2 215 178 92)
     (Gfx.fill_rect pw 14 (- 200 pw) 2 40 42 50)))
 
-;; ---- 主流程 ----------------------------------------------------------------
-
-(define tk_px 0) (define tk_py 0)
-(define tk_j1 0.0) (define tk_j2 0.0)
-(define tk_u 0.0) (define tk_v 0.0)
-(define tk_dx 0.0) (define tk_dy 0.0) (define tk_dz 0.0) (define tk_dl 0.0)
-(define tk_ii 0)
+;; ---- 主流程：一个 tick = 全画面各加 1 个采样 ---------------------------------
+;;
+;; 路径追踪整体内联在这里（原 trace_sample 闭包已去掉）：每个采样一次闭包调用要
+;; 分配一整帧槽（~50 项），而且槽外的东西都退化成自由变量访问；内联后一个 tick
+;; 只分配一次帧，常量全部通过局部槽访问。k 前缀 = 常量快照（场景/光照/相机/ε），
+;; 其余为工作寄存器；所有名字在本 lambda 内唯一（同一区域不得重名）。
 
 (define tick_fn
   (lambda ()
     (EX.check)
     (define t0 0.0)
+    ;; ---- 常量快照 ----
+    (define kS0X S0X) (define kS0Y S0Y) (define kS0Z S0Z)
+    (define kS0R2 S0R2) (define kS0RI S0RI)
+    (define kS0AR S0AR) (define kS0AG S0AG) (define kS0AB S0AB)
+    (define kS1X S1X) (define kS1Y S1Y) (define kS1Z S1Z)
+    (define kS1R2 S1R2) (define kS1RI S1RI)
+    (define kS1AR S1AR) (define kS1AG S1AG) (define kS1AB S1AB)
+    (define kS2X S2X) (define kS2Y S2Y) (define kS2Z S2Z)
+    (define kS2R2 S2R2) (define kS2RI S2RI)
+    (define kS2AR S2AR) (define kS2AG S2AG) (define kS2AB S2AB)
+    (define kBX BX) (define kBY BY) (define kBZ BZ) (define kBR2 BR2)
+    (define kLX0 LX0) (define kLZ0 LZ0) (define kLSZ LSZ)
+    (define kLX1 LX1) (define kLZ1 LZ1)
+    (define kLAOPI L_AOPI) (define kLER LE_R) (define kLEG LE_G) (define kLEB LE_B)
+    (define kWA WA) (define kLRR LR_R) (define kLRG LR_G) (define kLRB LR_B)
+    (define kRRR RR_R) (define kRRG RR_G) (define kRRB RR_B)
+    (define kMD MAXD) (define kET EPS_T) (define kEO EPS_O)
+    (define kRW RWF) (define kRH RHF) (define kUM U_MAX) (define kVM V_MAX)
+    (define kEX eye_x) (define kEY eye_y) (define kEZ eye_z)
+    (define kFX fwd_x) (define kFY fwd_y) (define kFZ fwd_z)
+    (define kRX rgt_x) (define kRY rgt_y) (define kRZ rgt_z)
+    (define kUX up_x) (define kUY up_y) (define kUZ up_z)
+    ;; ---- 表 / 画布 ----
+    (define tJ QJ) (define tL QL) (define tD QD)
+    (define ac acc)
+    (define nrw RW) (define nrh RH)
+    ;; ---- 循环状态 ----
+    (define i 0) (define px 0) (define py 0)
+    (define sq 0.0) (define poff 0) (define qi 0.0) (define q2 0.0) (define q3 0.0)
+    (define j1 0.0) (define j2 0.0) (define u 0.0) (define v 0.0)
+    (define dx 0.0) (define dy 0.0) (define dz 0.0) (define dl 0.0)
+    ;; ---- 追踪寄存器 ----
+    (define rr 0.0) (define rg 0.0) (define rb 0.0)
+    (define depth 0) (define thr 1.0) (define thg 1.0) (define thb 1.0)
+    (define ox 0.0) (define oy 0.0) (define oz 0.0)
+    (define tb 0.0) (define tobj 0) (define ocx 0.0) (define ocy 0.0) (define ocz 0.0)
+    (define bq 0.0) (define cq 0.0) (define disc 0.0) (define dst 0.0) (define tt 0.0)
+    (define hx 0.0) (define hy 0.0) (define hz 0.0)
+    (define nx 0.0) (define ny 1.0) (define nz 0.0)
+    (define ar 0.73) (define ag 0.73) (define ab 0.73)
+    (define islit 0) (define lx 0.0) (define lz 0.0)
+    (define Lx 0.0) (define Ly 0.0) (define Lz 0.0) (define d2 0.0) (define ndl 0.0)
+    (define blk 0) (define gg 0.0)
+    (define cu 0.0) (define cv 0.0) (define cw 0.0)
+    (define ux 0.0) (define uy 0.0) (define uz 0.0) (define ul 0.0)
+    (define vx 0.0) (define vy 0.0) (define vz 0.0)
     (if (< spp SPP_MAX)
         {
           (set! t0 (Diag.ms))
           (set! spp (+ spp 1))
-          (set! tk_py 0)
-          (while (< tk_py RH) {
-            (set! tk_px 0)
-            (while (< tk_px RW) {
-              ;; 像素内抖动采样（抗锯齿；胶片颗粒的来源）
-              (set! tk_j1 (Math.random))
-              (set! tk_j2 (Math.random))
-              (set! tk_u (* (- (* 2.0 (/ (+ tk_px tk_j1) RWF)) 1.0) U_MAX))
-              (set! tk_v (* (- 1.0 (* 2.0 (/ (+ tk_py tk_j2) RHF))) V_MAX))
-              (set! tk_dx (+ fwd_x (+ (* rgt_x tk_u) (* up_x tk_v))))
-              (set! tk_dy (+ fwd_y (+ (* rgt_y tk_u) (* up_y tk_v))))
-              (set! tk_dz (+ fwd_z (+ (* rgt_z tk_u) (* up_z tk_v))))
-              (set! tk_dl (Math.sqrt (+ (+ (* tk_dx tk_dx) (* tk_dy tk_dy)) (* tk_dz tk_dz))))
-              (set! tk_dx (/ tk_dx tk_dl))
-              (set! tk_dy (/ tk_dy tk_dl))
-              (set! tk_dz (/ tk_dz tk_dl))
-              (trace_sample eye_x eye_y eye_z tk_dx tk_dy tk_dz)
-              ;; 累积
-              (set! tk_ii (* (+ (* tk_py RW) tk_px) 3))
-              (set_item! acc tk_ii (+ (get_item acc tk_ii) res_r))
-              (set_item! acc (+ tk_ii 1) (+ (get_item acc (+ tk_ii 1)) res_g))
-              (set_item! acc (+ tk_ii 2) (+ (get_item acc (+ tk_ii 2)) res_b))
-              (set! tk_px (+ tk_px 1))
+          (set! sq (mod spp QN))          ; 序列相位：本拍的 spp mod QN
+          (set! poff 0)
+          (set! i 0)
+          (set! py 0)
+          (while (< py nrh) {
+            (set! px 0)
+            (while (< px nrw) {
+              ;; ===== 序列相位（每像素步进 37，与表长 1024 互质，打散相邻像素相关性）=====
+              (set! poff (+ poff 37))
+              (if (>= poff QN) { (set! poff (- poff QN)) })
+              (set! qi (+ sq poff))
+              (if (>= qi QN) { (set! qi (- qi QN)) })
+              (set! q2 (* qi 2))
+              ;; ===== 像素内抖动 → 相机射线 =====
+              (set! j1 (get_item tJ q2))
+              (set! j2 (get_item tJ (+ q2 1)))
+              (set! u (* (- (* 2.0 (/ (+ px j1) kRW)) 1.0) kUM))
+              (set! v (* (- 1.0 (* 2.0 (/ (+ py j2) kRH))) kVM))
+              (set! dx (+ kFX (+ (* kRX u) (* kUX v))))
+              (set! dy (+ kFY (+ (* kRY u) (* kUY v))))
+              (set! dz (+ kFZ (+ (* kRZ u) (* kUZ v))))
+              (set! dl (Math.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz))))
+              (set! dx (/ dx dl))
+              (set! dy (/ dy dl))
+              (set! dz (/ dz dl))
+              ;; ===== 路径追踪（内联）=====
+              (set! ox kEX) (set! oy kEY) (set! oz kEZ)
+              (set! thr 1.0) (set! thg 1.0) (set! thb 1.0)
+              (set! rr 0.0) (set! rg 0.0) (set! rb 0.0)
+              (set! depth 0)
+              (while (< depth kMD) {
+                ;; ---- 最近求交 ----
+                (set! tb 1.0e9)
+                (set! tobj -1)
+                ;; 三球联合包围球：线未穿过它 → 三个二次方程全部跳过
+                (set! ocx (- ox kBX))
+                (set! ocy (- oy kBY))
+                (set! ocz (- oz kBZ))
+                (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
+                (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kBR2))
+                (if (> (- (* bq bq) cq) 0.0) {
+                  ;; 球 0（d 已单位化：t = -b ± sqrt(b²-c)，b=oc·d，c=|oc|²-r²）
+                  (set! ocx (- ox kS0X))
+                  (set! ocy (- oy kS0Y))
+                  (set! ocz (- oz kS0Z))
+                  (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
+                  (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS0R2))
+                  (set! disc (- (* bq bq) cq))
+                  (if (> disc 0.0) {
+                    (set! dst (Math.sqrt disc))
+                    (set! tt (- (- 0.0 bq) dst))
+                    (if (<= tt kET) { (set! tt (+ (- 0.0 bq) dst)) })
+                    (if (and (> tt kET) (< tt tb)) { (set! tb tt) (set! tobj 0) })
+                  })
+                  ;; 球 1
+                  (set! ocx (- ox kS1X))
+                  (set! ocy (- oy kS1Y))
+                  (set! ocz (- oz kS1Z))
+                  (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
+                  (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS1R2))
+                  (set! disc (- (* bq bq) cq))
+                  (if (> disc 0.0) {
+                    (set! dst (Math.sqrt disc))
+                    (set! tt (- (- 0.0 bq) dst))
+                    (if (<= tt kET) { (set! tt (+ (- 0.0 bq) dst)) })
+                    (if (and (> tt kET) (< tt tb)) { (set! tb tt) (set! tobj 1) })
+                  })
+                  ;; 球 2
+                  (set! ocx (- ox kS2X))
+                  (set! ocy (- oy kS2Y))
+                  (set! ocz (- oz kS2Z))
+                  (set! bq (+ (+ (* ocx dx) (* ocy dy)) (* ocz dz)))
+                  (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS2R2))
+                  (set! disc (- (* bq bq) cq))
+                  (if (> disc 0.0) {
+                    (set! dst (Math.sqrt disc))
+                    (set! tt (- (- 0.0 bq) dst))
+                    (if (<= tt kET) { (set! tt (+ (- 0.0 bq) dst)) })
+                    (if (and (> tt kET) (< tt tb)) { (set! tb tt) (set! tobj 2) })
+                  })
+                })
+                ;; ---- 地板 y=0（仅向下时相交；墙是有限平面，须做边界检查）----
+                (if (< dy 0.0) {
+                  (set! tt (/ (- 0.0 oy) dy))
+                  (if (and (> tt kET) (< tt tb)) {
+                    (set! hx (+ ox (* tt dx)))
+                    (if (and (>= hx 0.0) (<= hx 1.0)) {
+                      (set! hz (+ oz (* tt dz)))
+                      (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 3) })
+                    })
+                  })
+                })
+                ;; ---- 天花板 y=1（含光源矩形）----
+                (if (> dy 0.0) {
+                  (set! tt (/ (- 1.0 oy) dy))
+                  (if (and (> tt kET) (< tt tb)) {
+                    (set! hx (+ ox (* tt dx)))
+                    (if (and (>= hx 0.0) (<= hx 1.0)) {
+                      (set! hz (+ oz (* tt dz)))
+                      (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 4) })
+                    })
+                  })
+                })
+                ;; ---- 后墙 z=1 ----
+                (if (> dz 0.0) {
+                  (set! tt (/ (- 1.0 oz) dz))
+                  (if (and (> tt kET) (< tt tb)) {
+                    (set! hx (+ ox (* tt dx)))
+                    (if (and (>= hx 0.0) (<= hx 1.0)) {
+                      (set! hy (+ oy (* tt dy)))
+                      (if (and (>= hy 0.0) (<= hy 1.0)) { (set! tb tt) (set! tobj 5) })
+                    })
+                  })
+                })
+                ;; ---- 左墙 x=0（黄）----
+                (if (< dx 0.0) {
+                  (set! tt (/ (- 0.0 ox) dx))
+                  (if (and (> tt kET) (< tt tb)) {
+                    (set! hy (+ oy (* tt dy)))
+                    (if (and (>= hy 0.0) (<= hy 1.0)) {
+                      (set! hz (+ oz (* tt dz)))
+                      (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 6) })
+                    })
+                  })
+                })
+                ;; ---- 右墙 x=1（蓝）----
+                (if (> dx 0.0) {
+                  (set! tt (/ (- 1.0 ox) dx))
+                  (if (and (> tt kET) (< tt tb)) {
+                    (set! hy (+ oy (* tt dy)))
+                    (if (and (>= hy 0.0) (<= hy 1.0)) {
+                      (set! hz (+ oz (* tt dz)))
+                      (if (and (>= hz 0.0) (<= hz 1.0)) { (set! tb tt) (set! tobj 7) })
+                    })
+                  })
+                })
+                (if (< tobj 0) break)              ; 从前口逸出：0 贡献
+                ;; ---- 命中点 / 法线 / 材质 ----
+                (set! hx (+ ox (* tb dx)))
+                (set! hy (+ oy (* tb dy)))
+                (set! hz (+ oz (* tb dz)))
+                (set! islit 0)
+                (if (== tobj 0) {
+                  (set! nx (* (- hx kS0X) kS0RI)) (set! ny (* (- hy kS0Y) kS0RI)) (set! nz (* (- hz kS0Z) kS0RI))
+                  (set! ar kS0AR) (set! ag kS0AG) (set! ab kS0AB) })
+                (if (== tobj 1) {
+                  (set! nx (* (- hx kS1X) kS1RI)) (set! ny (* (- hy kS1Y) kS1RI)) (set! nz (* (- hz kS1Z) kS1RI))
+                  (set! ar kS1AR) (set! ag kS1AG) (set! ab kS1AB) })
+                (if (== tobj 2) {
+                  (set! nx (* (- hx kS2X) kS2RI)) (set! ny (* (- hy kS2Y) kS2RI)) (set! nz (* (- hz kS2Z) kS2RI))
+                  (set! ar kS2AR) (set! ag kS2AG) (set! ab kS2AB) })
+                (if (== tobj 3) { (set! nx 0.0) (set! ny 1.0) (set! nz 0.0)
+                                  (set! ar kWA) (set! ag kWA) (set! ab kWA) })
+                (if (== tobj 5) { (set! nx 0.0) (set! ny 0.0) (set! nz -1.0)
+                                  (set! ar kWA) (set! ag kWA) (set! ab kWA) })
+                (if (== tobj 6) { (set! nx 1.0) (set! ny 0.0) (set! nz 0.0)
+                                  (set! ar kLRR) (set! ag kLRG) (set! ab kLRB) })
+                (if (== tobj 7) { (set! nx -1.0) (set! ny 0.0) (set! nz 0.0)
+                                  (set! ar kRRR) (set! ag kRRG) (set! ab kRRB) })
+                (if (== tobj 4) {
+                  (if (and (>= hx kLX0) (and (<= hx kLX1) (and (>= hz kLZ0) (<= hz kLZ1))))
+                      { (set! islit 1) }
+                      { (set! nx 0.0) (set! ny -1.0) (set! nz 0.0)
+                        (set! ar kWA) (set! ag kWA) (set! ab kWA) })
+                })
+                ;; 相机直接看见光源：计发射项；弹射射线命中光源：NEE 已采样过，不加
+                (if (== islit 1) {
+                  (if (== depth 0) {
+                    (set! rr (* thr kLER))
+                    (set! rg (* thg kLEG))
+                    (set! rb (* thb kLEB)) })
+                  break
+                })
+                ;; ===== NEE 直接光（L 不归一化：省一次开方与三次除法）=====
+                (set! ox (+ hx (* nx kEO)))
+                (set! oy (+ hy (* ny kEO)))
+                (set! oz (+ hz (* nz kEO)))
+                (set! lx (+ kLX0 (* kLSZ (get_item tL q2))))
+                (set! lz (+ kLZ0 (* kLSZ (get_item tL (+ q2 1)))))
+                (set! Lx (- lx ox))
+                (set! Ly (- 1.0 oy))
+                (set! Lz (- lz oz))
+                (set! d2 (+ (+ (* Lx Lx) (* Ly Ly)) (* Lz Lz)))
+                ;; ndl = n·L（= ndotl·|L|，符号与 ndotl 相同）；Ly>0 在本场景恒成立
+                (set! ndl (+ (+ (* nx Lx) (* ny Ly)) (* nz Lz)))
+                (if (> ndl 0.0) {
+                  (set! blk 0)
+                  ;; 三球联合包围球：阴影射线多数空过，一次测试省掉三个二次方程
+                  (set! ocx (- ox kBX))
+                  (set! ocy (- oy kBY))
+                  (set! ocz (- oz kBZ))
+                  (set! bq (+ (+ (* ocx Lx) (* ocy Ly)) (* ocz Lz)))
+                  (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kBR2))
+                  (if (> (- (* bq bq) (* d2 cq)) 0.0) {
+                    ;; t∈(0,1) 即交点落在"着色点→光源点"之间（L 未归一化，无需 dist）
+                    (set! ocx (- ox kS0X))
+                    (set! ocy (- oy kS0Y))
+                    (set! ocz (- oz kS0Z))
+                    (set! bq (+ (+ (* ocx Lx) (* ocy Ly)) (* ocz Lz)))
+                    (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS0R2))
+                    (set! disc (- (* bq bq) (* d2 cq)))
+                    (if (> disc 0.0) {
+                      (set! dst (Math.sqrt disc))
+                      (set! tt (/ (- (- 0.0 bq) dst) d2))
+                      (if (< tt 0.0002) { (set! tt (/ (+ (- 0.0 bq) dst) d2)) })
+                      (if (and (> tt 0.0002) (< tt 0.9998)) { (set! blk 1) })
+                    })
+                    (set! ocx (- ox kS1X))
+                    (set! ocy (- oy kS1Y))
+                    (set! ocz (- oz kS1Z))
+                    (set! bq (+ (+ (* ocx Lx) (* ocy Ly)) (* ocz Lz)))
+                    (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS1R2))
+                    (set! disc (- (* bq bq) (* d2 cq)))
+                    (if (> disc 0.0) {
+                      (set! dst (Math.sqrt disc))
+                      (set! tt (/ (- (- 0.0 bq) dst) d2))
+                      (if (< tt 0.0002) { (set! tt (/ (+ (- 0.0 bq) dst) d2)) })
+                      (if (and (> tt 0.0002) (< tt 0.9998)) { (set! blk 1) })
+                    })
+                    (set! ocx (- ox kS2X))
+                    (set! ocy (- oy kS2Y))
+                    (set! ocz (- oz kS2Z))
+                    (set! bq (+ (+ (* ocx Lx) (* ocy Ly)) (* ocz Lz)))
+                    (set! cq (- (+ (+ (* ocx ocx) (* ocy ocy)) (* ocz ocz)) kS2R2))
+                    (set! disc (- (* bq bq) (* d2 cq)))
+                    (if (> disc 0.0) {
+                      (set! dst (Math.sqrt disc))
+                      (set! tt (/ (- (- 0.0 bq) dst) d2))
+                      (if (< tt 0.0002) { (set! tt (/ (+ (- 0.0 bq) dst) d2)) })
+                      (if (and (> tt 0.0002) (< tt 0.9998)) { (set! blk 1) })
+                    })
+                  })
+                  (if (== blk 0) {
+                    ;; g = ndotl·cosl·(A/π)/d² = ndl·Ly·(A/π)/d⁴
+                    (set! gg (* ndl (* Ly (/ kLAOPI (* d2 d2)))))
+                    (set! rr (+ rr (* thr (* ar (* kLER gg)))))
+                    (set! rg (+ rg (* thg (* ag (* kLEG gg)))))
+                    (set! rb (+ rb (* thb (* ab (* kLEB gg)))))
+                  })
+                })
+                ;; ===== 余弦加权半球弹射（切平面系数由序列表预生成）=====
+                ;; Lambertian：BRDF/pdf 相消，吞吐量只乘反照率
+                (set! thr (* thr ar))
+                (set! thg (* thg ag))
+                (set! thb (* thb ab))
+                ;; 最后一弹的方向不再使用（循环即结束），跳过采样
+                (if (< depth (- kMD 1)) {
+                  (set! q3 (* qi 3))
+                  (set! cu (get_item tD q3))
+                  (set! cv (get_item tD (+ q3 1)))
+                  (set! cw (get_item tD (+ q3 2)))
+                  ;; 局部标架（smallpt 技巧，|nx|>0.1 时取 (0,1,0)×n 否则 (1,0,0)×n）
+                  (if (or (< nx -0.1) (> nx 0.1))
+                      { (set! ux nz) (set! uy 0.0) (set! uz (- 0.0 nx)) }
+                      { (set! ux 0.0) (set! uy (- 0.0 nz)) (set! uz ny) })
+                  (set! ul (Math.sqrt (+ (+ (* ux ux) (* uy uy)) (* uz uz))))
+                  (set! ux (/ ux ul))
+                  (set! uy (/ uy ul))
+                  (set! uz (/ uz ul))
+                  ;; v = cross(n, u)
+                  (set! vx (- (* ny uz) (* nz uy)))
+                  (set! vy (- (* nz ux) (* nx uz)))
+                  (set! vz (- (* nx uy) (* ny ux)))
+                  ;; d = u·cu + v·cv + n·cw（标架正交，结果已单位化）
+                  (set! dx (+ (+ (* ux cu) (* vx cv)) (* nx cw)))
+                  (set! dy (+ (+ (* uy cu) (* vy cv)) (* ny cw)))
+                  (set! dz (+ (+ (* uz cu) (* vz cv)) (* nz cw)))
+                })
+                (set! depth (+ depth 1))
+              })
+              ;; ===== 累积（局部槽承接，循环外写回 acc）=====
+              (set_item! ac i (+ (get_item ac i) rr))
+              (set_item! ac (+ i 1) (+ (get_item ac (+ i 1)) rg))
+              (set_item! ac (+ i 2) (+ (get_item ac (+ i 2)) rb))
+              (set! i (+ i 3))
+              (set! px (+ px 1))
             })
-            (set! tk_py (+ tk_py 1))
+            (set! py (+ py 1))
           })
           (set! last_ms (Math.floor (- (Diag.ms) t0)))
           (redraw_all)
@@ -509,6 +651,7 @@
 (while (< init_i 3600) { (push acc 0.0) (set! init_i (+ init_i 1)) })
 
 (setup_camera)
+(build_tables)
 (Gfx.clear)
 (redraw_all)
 (EX.draw_button)
