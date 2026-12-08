@@ -58,10 +58,12 @@
 ;;   计时用**不环绕**的 ET（T 每 1000s 回绕一次，拿 T 记时刻会在回绕时让标签消失）。
 ;;   **轻触重放会把标签一起重放**：VON/VSTART/VA 清零 ⇒ 随粒子重新凝聚再渐显一次。
 ;;
-;; 交互：
-;;   · **轻触画面**（非右上角按钮）→ 全体星**重新从四面八方飞入、重放一次凝聚**
-;;     （同时让右上角「退出」按钮出现 6 秒，超时自动隐藏，平时画面只有星）。
-;;   · 硬 A/ESC 与右上角按钮 → 全局退出确认框（app/lib/exit.scm）。
+;; 生命周期（2026-12-08 按需求改了交互）：
+;;   · 右上角「退出」按钮：**已注释掉**（不画、不显隐）；
+;;   · 轻触重播：**已注释掉**（点屏幕不再重放凝聚）；
+;;   · **自动退出**：两行字渐显完成后再等 3 秒，App 自己退出（(App.exit_now)，
+;;     不弹确认框，宿主在本帧末销毁实例并回主菜单）；
+;;   · 硬 A/ESC 仍走 (EX.check) 的全局退出确认框（需要手动退出时还能用）。
 ;;
 ;; 版面：文字块**宽度固定 160px**、横纵居中（任意分辨率通用，读 (Gfx.width)/(Gfx.height)
 ;;   只用来算居中偏移）；SC = 160/设计宽 ≈ 0.85 ⇒ 点距 ≈1.2px（单像素粒子的密度更高）。
@@ -317,6 +319,7 @@
 (define VON 0)                     ; 0 = 还没到阈值，1 = 已记录起点
 (define VSTART 0.0)                ; 触发时刻（秒，ET 时间轴）
 (define VDUR 1.2)                  ; 渐显时长（秒）
+(define VEXD 3.0)                  ; 渐显完成后再等多久自动退出（秒）
 (define VGAP 16.0)                 ; 与 LLOS 字块底边的间距（px）
 (define PADB 2.0)                  ; 页脚行框与屏幕底边的间距（px）：12px 字模下深 2px，
 ;;                                   ⇒ 墨迹底边距屏幕底边恰好 3px
@@ -623,19 +626,22 @@
     })
     (set! INFLT NP)))
 
-;; ---- 触屏：轻触 = 重组（右上角「退出」的按下沿已被 EX.check 吞掉）-------------
+;; ---- 触屏：**已停用**（2026-12-08 按需求注释掉"点击屏幕重播"与「退出」按钮显隐）----
+;;   想恢复时把下面整段取消注释、并恢复 tick 里的 (EX.draw_button) 即可。
+;;   现在本函数是空操作；硬 A/ESC 仍由 (EX.check) 处理（可手动退出）。
 (define handle_touch
   (lambda ()
-    (if (> BTMR 0.0) (set! BTMR (- BTMR DTS)) #f)
-    (if (< BTMR 0.0) (set! BTMR 0.0) #f)
-    (if (Touch.is_available)
-        (if (Touch.take_press)
-            { (set! BTMR 6.0) (regather) }
-            #f)
-        #f)
-    ;; 按钮可见性：触摸后出现 6 秒，超时消失（平时画面只有星）
-    (if (and (> BTMR 0.0) (== VIS 0)) { (set! VIS 1) (EX.set_shown 1) } #f)
-    (if (and (== BTMR 0.0) (== VIS 1)) { (set! VIS 0) (EX.set_shown 0) } #f)))
+    ;; (if (> BTMR 0.0) (set! BTMR (- BTMR DTS)) #f)
+    ;; (if (< BTMR 0.0) (set! BTMR 0.0) #f)
+    ;; (if (Touch.is_available)
+    ;;     (if (Touch.take_press)
+    ;;         { (set! BTMR 6.0) (regather) }
+    ;;         #f)
+    ;;     #f)
+    ;; ;; 按钮可见性：触摸后出现 6 秒，超时消失（平时画面只有星）
+    ;; (if (and (> BTMR 0.0) (== VIS 0)) { (set! VIS 1) (EX.set_shown 1) } #f)
+    ;; (if (and (== BTMR 0.0) (== VIS 1)) { (set! VIS 0) (EX.set_shown 0) } #f)
+    #t))
 
 ;; ---- 标签：从"36% 粒子落位"的那一刻起，用 VDUR 秒从 0 渐显到白色，之后常亮 ----
 ;;   两行（版本号 + 页脚署名）用同一个 VA ⇒ 同一规律、同时出现。
@@ -658,6 +664,17 @@
         }
         #f)))
 
+;; ---- 自动退出：两行字**渐显完成后**再等 VEXD 秒，直接退出 App --------------
+;;   用 (App.exit_now)（不弹确认框）：宿主在**本帧末**销毁实例并回主菜单。
+;;   时机 = VSTART + VDUR（渐显结束）+ VEXD。
+(define auto_exit
+  (lambda ()
+    (if (== VON 1)
+        (if (>= ET (+ (+ VSTART VDUR) VEXD))
+            (App.exit_now)
+            #f)
+        #f)))
+
 ;; ---- 每拍 ------------------------------------------------------------------
 (define tick
   (lambda ()
@@ -677,7 +694,8 @@
     (handle_touch)
     (draw_all)
     (draw_labels)
-    (EX.draw_button)
+    ;; (EX.draw_button)              ; 2026-12-08 按需求：注释掉右上角「退出」按钮
+    (auto_exit)
     (Gfx.refresh)
     (set! ACC (+ ACC (- (Diag.ms) W0)))
     (set! FRAMES (+ FRAMES 1))
@@ -699,7 +717,7 @@
 (define _timer 0)
 
 (EX.install)
-(EX.set_shown 0)                   ; 「退出」按钮默认隐藏（触摸后出现 6 秒）
+(EX.set_shown 0)                   ; 「退出」按钮隐藏（并清空宿主热区；本轮已停用按钮）
 (build_layout)
 (build_targets)
 (build_sintab)
@@ -716,5 +734,6 @@
 (set! LASTMS (Diag.ms))
 (draw_all)
 (draw_labels)
+;; (EX.draw_button)              ; 2026-12-08 按需求：注释掉右上角「退出」按钮
 (Gfx.refresh)
 (set! _timer (System.set_interval TICK_MS tick))

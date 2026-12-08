@@ -24125,3 +24125,19 @@ cd ../tools/e2e/browser && node probe_llosglow_perf.js     # 稳态 fps + 每拍
   两段各自用 `draw_text_centered` 以自身中心 `PPREX`/`PSUFX` 绘制 ⇒ 视觉上仍是一行居中的
   文字，只是后半截换色。实测像素：左段 (169,169,169) 为白、右段 (69,138,173)
   = `(102,204,255)×0.663`（正是同一 `VA` 下的 `#66ccff`）。
+
+## 八轮（生命周期）：停用退出按钮与轻触重播，渐显完成后 3 秒自动退出
+
+按需求改成本"播完就退"的展示型 App（代码保留、注释掉，便于随时恢复）：
+
+1. **右上角「退出」按钮**：`tick` 与启动首帧里的 `(EX.draw_button)` 都注释掉；
+   `(EX.set_shown 0)` 保留（它会顺带 `App.set_exit_button 0 0 0 0`，把宿主热区清空）。
+2. **轻触重播**：`handle_touch` 整个函数体注释掉（现在是空操作 `#t`），`regather` 保留但
+   不再被调用；恢复方式写在注释里（取消注释 + 恢复 `(EX.draw_button)`）。
+3. **自动退出**：新增 `auto_exit` —— `VON=1` 且 `ET ≥ VSTART + VDUR + VEXD`（VDUR=1.2 渐显、
+   VEXD=3.0 停留）时调用 **`(App.exit_now)`**：不弹确认框，宿主在本帧末销毁实例并回主菜单。
+   硬 A/ESC 仍走 `(EX.check)` 的确认框（手动退出通道保留）。
+
+实测（真 WASM + 无头 Chromium，320×240）：进入 App 后 `VSTART≈2.02`、渐显到 3.22 结束，
+**t≈6.1s 时 state 从 80 变成 −2（回主菜单）**，与 `VSTART+1.2+3.0` 吻合（轮询粒度 150ms）；
+轻触画面后 `state` 仍是 80（重播确实停用）；`pageerror` 0。
