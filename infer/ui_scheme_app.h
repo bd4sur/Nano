@@ -61,6 +61,19 @@ extern "C" {
 // 改动时与本文件的目录接口一起核对。
 #define UI_SCHEME_APP_MAX (128)
 
+// ---------------- 开机自启 App（2026-12） ----------------
+// 系统完成初始化后、**显示 splash 之前**先自动运行这个灵机 App；它退出（手动或
+// 自动）之后才进入 splash。写法与 (App.launch) 相同，只按 basename 匹配：
+//   "llosglow" / "llosglow.scm" / "app/llosglow.scm" / "@infer/app/llosglow.scm"
+// "@infer/" 前缀只是标注「仓库内路径」，匹配时会连同目录一起忽略（App 侧仍从
+// 业务资源根 app/ 扫描，与设备上的实际挂载位置无关）。
+// 置空字符串（""）即关闭开机自启，开机直接显示 splash。构建期可覆盖：
+//   -DNANO_BOOT_APP_ID='""'
+//   -DNANO_BOOT_APP_ID='"app/xxx.scm"'
+#ifndef NANO_BOOT_APP_ID
+#define NANO_BOOT_APP_ID "@infer/app/llosglow.scm"
+#endif
+
 // ---------------- 主菜单表驱动用的目录视图 ----------------
 // 主菜单把 app/ 下的每个 Scheme App 也当作一个图标（标题取源码元数据 ;@title=）。
 // 用法：进入主菜单时 ui_scheme_app_catalog_refresh() 重新扫描（支持热插拔），
@@ -86,6 +99,13 @@ int32_t ui_scheme_app_list_init(Key_Event *key_event, Global_State *global_state
 int32_t ui_scheme_app_list_event_handler(Key_Event *key_event, Global_State *global_state);
 int32_t ui_scheme_app_list_item_action(Key_Event *key_event, Global_State *global_state,
                                        Widget_Menu_State *menu_state);
+
+// ---------------- 开机自启 ----------------
+// 由 main_init() 在**全部初始化完成之后、主循环开始之前**调用。按 NANO_BOOT_APP_ID
+// 扫描 app/ 并选中目标 App；成功返回 1 并把 STATE 切到 STATE_SCHEME_APP_RUN
+//（首个主循环帧由 ui_scheme_app_init 冷启动；不会先画 splash）。
+// 配置为空、目录为空或找不到该 App 时返回 0（STATE 保持 STATE_SPLASH_SCREEN）。
+int32_t ui_scheme_app_boot_autostart(Global_State *global_state);
 
 // ---------------- 运行宿主 ----------------
 // 进入运行态时调用：**已有同源实例（后台冻结中）则恢复**，否则冷启动一个新实例。
@@ -137,14 +157,21 @@ int32_t ui_scheme_app_perform_launch(Global_State *global_state);
 int32_t ui_scheme_app_should_exit(Global_State *global_state);
 
 // 结束当前前台实例（**所有**退出路径的唯一出口，“退出 > 拉起 > 切后台”里的第一位）：
-//   1 = 有活着的返回链 → 已恢复到上一 App（状态机仍是 STATE_SCHEME_APP_RUN，
-//       下一帧由被恢复的 App 自己绘制，ui_app.c 什么都不要做）；
-//   0 = 实例已销毁 → 调用方把 STATE 切到 STATE_MAIN_MENU（主菜单里就摆着该 App 的
-//       图标，退出即回主菜单；列表菜单入口仍在“小游戏”里，但退出统一回主菜单）。
+//   UI_SCHEME_APP_EXIT_TO_PARENT = 有活着的返回链 → 已恢复到上一 App（状态机仍是
+//       STATE_SCHEME_APP_RUN，下一帧由被恢复的 App 自己绘制，ui_app.c 什么都不要做）；
+//   UI_SCHEME_APP_EXIT_TO_MENU   = 实例已销毁 → 调用方把 STATE 切到 STATE_MAIN_MENU
+//       （主菜单里就摆着该 App 的图标，退出即回主菜单）；
+//   UI_SCHEME_APP_EXIT_TO_SPLASH = 实例已销毁，且它是**开机自启**的 App → 调用方把
+//       STATE 切到 STATE_SPLASH_SCREEN（开机自启的落点：splash 在 App 退出后才出现）。
 // 会内部完成实例收尾（模态框/退出请求/Chat 引擎/解释器池/Gfx 解绑），调用方**不要**
 // 再调 ui_scheme_app_on_exit（那是“直接回列表”的旧入口，保留给“加载失败时按 A”以外的
 // 特殊路径；正常退出都走本函数）。
 int32_t ui_scheme_app_perform_exit(Global_State *global_state);
+
+// ui_scheme_app_perform_exit 的返回值
+#define UI_SCHEME_APP_EXIT_TO_MENU   (0)
+#define UI_SCHEME_APP_EXIT_TO_PARENT (1)
+#define UI_SCHEME_APP_EXIT_TO_SPLASH (2)
 
 // 模态文本输入/输出（本地库 (native Ui)）是否正在显示。
 // 模态框显示期间触屏归宿主文本控件所有（WASM 宿主据此关闭亚帧点按锁存）。

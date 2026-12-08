@@ -298,7 +298,11 @@ void setup() {
     misc_led_init();
 
 
-    ui_app_splash_render_frame(&key_event_1, global_state);
+    // 正常开机：先画一帧 splash。若 main_init 已把状态切到开机自启的灵机 App
+    //（STATE_SCHEME_APP_RUN），这一步必须跳过：splash 要等该 App 退出后才出现。
+    if (global_state->STATE == STATE_SPLASH_SCREEN) {
+        ui_app_splash_render_frame(&key_event_1, global_state);
+    }
 
 
     setenv("TZ", "CST-8", 1);

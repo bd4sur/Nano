@@ -150,6 +150,7 @@ static Scheme_App_Desc *s_apps = NULL;                  // 扫描结果（进入
 static int32_t scheme_app_buffers_init(void);           // 一次性分配（定义见扫描区块前）
 static int32_t s_app_count = 0;                 // 有效 App 数
 static int32_t s_selected = -1;                 // 运行中的 App 下标（-1 无）
+static int32_t s_boot_pending = 0;             // 开机自启一次性标记：下一个冷启动的实例归属自启
 static int32_t s_list_empty = 0;                // app 目录下没有 .scm（菜单显示占位项）
 
 // 「在途触摸序列」余波抑制（退出 App → 回列表时置位，序列结束后自动解除）：
@@ -217,6 +218,7 @@ typedef struct {
     int32_t suspended;                // 1=被宿主挂起（切后台或锁屏），(App.is_active)=#f
     uint64_t last_active_ms;          // 前台/活跃时刻（LRU 驱逐依据）
     int32_t error_drawn;              // 加载失败画面已画过（每实例一份，冷启动清零）
+    int32_t boot_app;                 // 1=开机自启的实例（退出时回 splash，而不是主菜单）
     // ---- 返回链（App → App 的“回上一 App”，2026-11）----
     // “我是被谁拉起的”：本实例退出（销毁）后要回到的 App，同样用**源码相对路径**
     // 做身份键。空串 = 顶层（从应用列表进入），退出回应用列表。
@@ -1221,6 +1223,7 @@ int32_t ui_scheme_app_init(Key_Event *key_event, Global_State *global_state) {
     // ① 同一个 App 已有实例（后台冻结中）→ 直接恢复，不重建解释器
     inst = app_instance_find(s_apps[s_selected].source_rel);
     if (inst != NULL) {
+        s_boot_pending = 0;   // 开机自启只标记“紧接着的冷启动”；恢复旧实例按普通路径处理
         s_app = inst;
         // **从应用列表进来 = 顶层**：抹掉旧的返回链，退出时回列表（而不是跳回上一个 App）。
         // 规则只有一句：返回链只由「拉起」建立，进列表即复位。（“后台”按钮 = 回列表，
@@ -1240,6 +1243,8 @@ int32_t ui_scheme_app_init(Key_Event *key_event, Global_State *global_state) {
         printf("[scheme-app] 实例槽位不足且无可驱逐的后台实例\n");
         return 0;
     }
+    s_app->boot_app = s_boot_pending;   // 本次冷启动是否由开机自启发起（退出落点用）
+    s_boot_pending = 0;
     return app_instance_cold_start(global_state);
 }
 
@@ -2271,6 +2276,7 @@ int32_t ui_scheme_app_perform_exit(Global_State *global_state) {
     wchar_t inst_title[SCHEME_APP_NAME_MAX];
     char back[192];
     size_t back_len = 0;
+    int32_t boot_app = 0;
 
     back[0] = '\0';
     inst_title[0] = L'\0';
@@ -2282,6 +2288,7 @@ int32_t ui_scheme_app_perform_exit(Global_State *global_state) {
         back[back_len] = '\0';
         wcsncpy(inst_title, inst->title, SCHEME_APP_NAME_MAX - 1);
         inst_title[SCHEME_APP_NAME_MAX - 1] = L'\0';
+        boot_app = inst->boot_app;
         if (back[0] != '\0') caller = app_instance_find(back);
         if (caller == inst) caller = NULL;   // 防御：链指向自己（不应发生）
     }
@@ -2295,7 +2302,8 @@ int32_t ui_scheme_app_perform_exit(Global_State *global_state) {
         // 回列表：与 ui_scheme_app_on_exit 同一份在途触摸余波抑制
         s_list_touch_guard = 1;
         s_list_touch_guard_until_ms = get_timestamp_in_ms() + 600;
-        return 0;
+        // 开机自启的 App 退出后进入 splash（而不是主菜单）：splash 在它之后才首次上屏。
+        return boot_app ? UI_SCHEME_APP_EXIT_TO_SPLASH : UI_SCHEME_APP_EXIT_TO_MENU;
     }
 
     // 回上一 App：与“在应用列表里选中 ● 运行中”完全同一条恢复路径（实例/状态全保留）
@@ -2305,7 +2313,7 @@ int32_t ui_scheme_app_perform_exit(Global_State *global_state) {
     app_instance_foreground(caller);
     global_state->is_full_refresh = 1;
     printf("[scheme-app] 退出 %ls → 返回 %ls（实例保留，状态不变）\n", inst_title, caller->title);
-    return 1;
+    return UI_SCHEME_APP_EXIT_TO_PARENT;
 }
 
 // 切后台：保留实例与内存池，只把前台让出去（回主菜单，该 App 图标带运行角标）
@@ -2386,6 +2394,62 @@ int32_t ui_scheme_app_catalog_enter(int32_t index) {
     // 决定恢复后台实例还是冷启动
     s_selected = index;
     return STATE_SCHEME_APP_RUN;
+}
+
+// ===============================================================================
+// 开机自启：main_init() 末尾（全部初始化完成、主循环开始之前）调用一次
+// ===============================================================================
+int32_t ui_scheme_app_boot_autostart(Global_State *global_state) {
+    const char *cfg = NANO_BOOT_APP_ID;
+    const char *base;
+    const char *p;
+    size_t base_len;
+    wchar_t wname[SCHEME_APP_NAME_MAX * 2];
+    int32_t idx;
+
+    s_boot_pending = 0;
+    if (cfg == NULL || cfg[0] == '\0') {
+        printf("[scheme-app] 开机自启：未配置（NANO_BOOT_APP_ID 为空），跳过\n");
+        return 0;
+    }
+
+    // 只认 basename：兼容 (App.launch) 的三种写法，也允许 "@infer/app/xxx.scm" 这种
+    // 标注仓库内路径的写法（"@infer/" 只是人的备注，设备上的资源根由 PLATFORM_ROOT_* 决定）。
+    base = cfg;
+    for (p = cfg; *p != '\0'; p++) {
+        if (*p == '/') base = p + 1;
+    }
+    if (base[0] == '\0') {
+        printf("[scheme-app] 开机自启：配置「%s」没有文件名，跳过\n", cfg);
+        return 0;
+    }
+    base_len = strlen(base);
+    if (base_len >= sizeof(wname) / sizeof(wname[0])) {
+        printf("[scheme-app] 开机自启：配置「%s」过长，跳过\n", cfg);
+        return 0;
+    }
+
+    // 与主菜单/列表同一份目录扫描（失败时 s_app_count = 0）
+    if (ui_scheme_app_catalog_refresh() <= 0) {
+        printf("[scheme-app] 开机自启：app 目录下没有可用的 App（配置 %s）\n", cfg);
+        return 0;
+    }
+
+    am_mbstowcs(wname, base, (uint32_t)base_len);
+    idx = app_desc_find_name(wname);
+    if (idx < 0) {
+        printf("[scheme-app] 开机自启：找不到 App「%s」\n", cfg);
+        return 0;
+    }
+
+    // 与 ui_scheme_app_catalog_enter 同一条选中路径；额外标记“这是开机自启实例”，
+    // 使它在退出时落到 splash（而不是主菜单）。冷启动时由 ui_scheme_app_init 消费。
+    s_selected = idx;
+    s_boot_pending = 1;
+    global_state->PREV_STATE = STATE_DEFAULT;
+    global_state->STATE = STATE_SCHEME_APP_RUN;
+    printf("[scheme-app] 开机自启：%s → %ls（%s）\n", cfg, s_apps[idx].title, s_apps[idx].source_rel);
+    return 1;
 }
 
 // ===============================================================================

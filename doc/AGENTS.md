@@ -24141,3 +24141,69 @@ cd ../tools/e2e/browser && node probe_llosglow_perf.js     # 稳态 fps + 每拍
 实测（真 WASM + 无头 Chromium，320×240）：进入 App 后 `VSTART≈2.02`、渐显到 3.22 结束，
 **t≈6.1s 时 state 从 80 变成 −2（回主菜单）**，与 `VSTART+1.2+3.0` 吻合（轮询粒度 150ms）；
 轻触画面后 `state` 仍是 80（重播确实停用）；`pageerror` 0。
+
+# 2026-12-08（二十一）开机自启灵机 App：splash 之前先跑一次，退出后再进 splash
+
+新增"开机自启 App"：系统**完成全部初始化之后、第一次显示 splash 之前**，自动运行一个
+灵机 App；该 App 退出（手动退出或 App 自己调 `(App.exit_now)` 自动退出）之后，才进入
+splash。用于把「LLOS 星聚」这类展示型 App 放到开机第一屏。
+
+## 配置
+
+`infer/ui_scheme_app.h`：
+
+```c
+#ifndef NANO_BOOT_APP_ID
+#define NANO_BOOT_APP_ID "@infer/app/llosglow.scm"
+#endif
+```
+
+- 写法与 `(App.launch)` 相同，**只按 basename 匹配**：`"llosglow"` /
+  `"llosglow.scm"` / `"app/llosglow.scm"` / `"@infer/app/llosglow.scm"` 都指向
+  `app/llosglow.scm`。`@infer/` 只是"仓库内路径"的标注，设备上的资源根仍由
+  `PLATFORM_ROOT_DIR/PATH` 决定（ESP32 = SD 根，桌面/WASM = 资源目录）。
+- **置空字符串即关闭**：`-DNANO_BOOT_APP_ID='""'` ⇒ 不扫描、不启动，开机直接 splash。
+- 构建期换 App：`-DNANO_BOOT_APP_ID='"app/pathtracer.scm"'`。
+
+## 实现
+
+- `ui_scheme_app.c` 新增 `ui_scheme_app_boot_autostart()`：`main_init()` 末尾（`fs_init()`
+  之后）调用。它与主菜单/列表共用同一份 `ui_scheme_app_catalog_refresh()` 扫描结果，
+  用 `app_desc_find_name()` 解析配置项；成功后 `s_selected = idx`、`s_boot_pending = 1`，
+  并把 `STATE` 直接置为 `STATE_SCHEME_APP_RUN`（`PREV_STATE = STATE_DEFAULT`）。此时
+  **一帧都还没画**，所以 splash 不会先闪一下；真正冷启动发生在下一个主循环帧
+  （`ui_scheme_app_init`），与从主菜单点图标进 App 走同一条路径。
+- 实例结构新增 `boot_app` 标记（`s_boot_pending` 在冷启动时消费掉）。`perform_exit`
+  的返回值从布尔值扩展为三态（`ui_scheme_app.h` 新增宏）：
+  - `UI_SCHEME_APP_EXIT_TO_PARENT (1)`：返回链恢复上一 App，状态机不动；
+  - `UI_SCHEME_APP_EXIT_TO_MENU (0)`：普通 App → 主菜单（原行为）；
+  - `UI_SCHEME_APP_EXIT_TO_SPLASH (2)`：**开机自启实例**退出 → splash（`ui_app.c`
+    把 `STATE` 切到 `STATE_SPLASH_SCREEN`）。
+  判定依据是实例自己的 `boot_app` 字段，不是全局开关——被 App 拉起的子 App 退出仍回
+  调用者（`perform_exit` 先处理返回链），只有"开机自启那一个实例"的终点是 splash。
+  `(App.hide)` 仍是普通"切后台→主菜单"语义，不触发 splash。
+- `main_init()`（`ui_app.c`）末尾调用自启；`linglong_m5core2.ino` 的启动首帧改为
+  **仅当 `STATE == STATE_SPLASH_SCREEN` 时**才 `ui_app_splash_render_frame()`，否则
+  让主循环直接进入 App。Linux/WASM 入口本来就没有额外预画 splash，无需改动。
+
+## 验证
+
+- `make -j8 bin/nano_web` 完整编译 + 链接通过（包含 `ui_app.c` / `ui_scheme_app.c`）。
+  `nano_tty` 目标在本机因**缺 alsa 开发头**（`alsa/asoundlib.h`）无法编译，属环境缺失。
+- `ui_scheme_app.c` 分别用默认值、`-DNANO_BOOT_APP_ID='""'`、
+  `-DNANO_BOOT_APP_ID='"app/pathtracer.scm"'` 做 `gcc -Wall -Wextra -fsyntax-only`，
+  均 0 告警/0 错误。
+- 真机宿主路径（`./bin/nano_web`，资源根 `/home/bd4sur/linglong`）实测启动日志：
+
+  ```
+  [scheme-app] 扫描到 72 个 Scheme App： … LLOS星聚 …
+  [scheme-app] 开机自启：@infer/app/llosglow.scm → LLOS星聚（app/llosglow.scm）
+  [scheme-app] 解释器内存池：83886080 字节 …
+  [scheme-app] LLOS星聚：/home/bd4sur/linglong/app/llosglow.scm（43727 字节）
+  [ll] n=1610 fly=1610 …            ← App 首帧直接开始，期间没有 splash 日志/重绘
+  … fly=0（凝聚完成）→ vst=1.984（36% 落位）→ 约 3 秒后自动 (App.exit_now)
+  ```
+
+  用 gdb 在 `ui_app_splash_render_frame` 下断点：启动后**第一次**命中正是 LLOS
+  自动退出之后（调用栈 `main → main_event_handler → ui_app_splash_render_frame`），
+  即"自启 App 先跑、退出后才 splash"成立；此前启动阶段不再经过该函数。

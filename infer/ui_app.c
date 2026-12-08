@@ -815,6 +815,13 @@ int32_t main_init(Key_Event *key_event, Global_State *global_state) {
     global_state->longitude = 119.0f;
     global_state->latitude = 32.0f;
 
+    ///////////////////////////////////////
+    // 开机自启灵机 App：必须放在全部初始化之后（尤其 fs_init：要扫描 app/、读源码）。
+    // 成功时把 STATE 直接切到 STATE_SCHEME_APP_RUN（下一个主循环帧才真正冷启动实例），
+    // 因此 splash 不会先闪一下；该 App 退出后 ui_app.c 再把 STATE 切回 splash。
+    // 配置为空 / 找不到 App 时不改 STATE（照旧从 splash 开机）。
+    ui_scheme_app_boot_autostart(global_state);
+
     return 0;
 }
 
@@ -1640,10 +1647,17 @@ int32_t main_event_handler(Key_Event *key_event, Global_State *global_state) {
         if (ui_scheme_app_should_exit(global_state)) {
             // 所有退出的唯一出口：有活着的“返回链”（本 App 是被另一个 App 拉起的）就
             // 回上一 App 并**留在运行态**（与 perform_launch 同一手法：PREV_STATE 未变，
-            // 下一帧不会再跑 init）；否则销毁实例回**主菜单**（2026-11：灵机 App 的图标
-            // 现在就摆在主菜单里，退出即回主菜单，与“切后台”同一落点）。
-            if (!ui_scheme_app_perform_exit(global_state)) {
-                global_state->STATE = STATE_MAIN_MENU;
+            // 下一帧不会再跑 init）；否则销毁实例：普通 App 回**主菜单**（2026-11：灵机 App
+            // 的图标现在就摆在主菜单里，退出即回主菜单，与“切后台”同一落点），开机自启
+            // 的那个 App 则回 **splash**（开机流程：自启 App → 退出 → splash）。
+            {
+                int32_t exit_to = ui_scheme_app_perform_exit(global_state);
+                if (exit_to == UI_SCHEME_APP_EXIT_TO_MENU) {
+                    global_state->STATE = STATE_MAIN_MENU;
+                }
+                else if (exit_to == UI_SCHEME_APP_EXIT_TO_SPLASH) {
+                    global_state->STATE = STATE_SPLASH_SCREEN;
+                }
             }
         }
         else if (ui_scheme_app_perform_launch(global_state)) {
