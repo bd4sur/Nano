@@ -49,11 +49,12 @@
 ;;     816 → 1610 点）；笔画上平均每 ~2 个像素一颗星。
 ;;   · 背景整屏纯黑（每拍 Gfx.clear 必需：置色绘制不累积，但上一帧的星必须擦掉）。
 ;;
-;; 两行白字标签：**50% 的粒子落到字形上那一刻**起按同一规律渐显（1.2 秒淡入、之后常亮）——
+;; 两行白字标签：**36% 的粒子落到字形上那一刻**起按同一规律渐显（1.2 秒淡入、之后常亮）——
 ;;   ① 版本号 "V2611"：在 LLOS 下方约 16px 处。版本串不写死：取自宿主新加的
 ;;      `(native App)` 接口 `(App.version)`，它返回 platform.h 的 `NANO_VERSION`
 ;;      （"2611"），"V" 前缀由 App 自己拼 —— 显示习惯不写进宿主。
-;;   ② 页脚 "Powered by Animac"：贴屏幕底边、与底边留 3px。
+;;   ② 页脚 "Powered by Animac"：贴屏幕底边（留 3px）；"Powered by " 纯白、
+;;      "Animac" 用 #66ccff。
 ;;   计时用**不环绕**的 ET（T 每 1000s 回绕一次，拿 T 记时刻会在回绕时让标签消失）。
 ;;   **轻触重放会把标签一起重放**：VON/VSTART/VA 清零 ⇒ 随粒子重新凝聚再渐显一次。
 ;;
@@ -77,7 +78,7 @@
 ;;
 ;; 诊断行（每 30 拍一条，供端到端脚本断言/测速）：
 ;;   [ll] n=1610 fly=<在飞粒子数> ms=<每拍实际干活时长> t=<秒> von=<1=版本号已启动>
-;;        vst=<版本号渐显起点的 ET 秒>（= "50% 粒子落位"的那一刻）
+;;        vst=<版本号渐显起点的 ET 秒>（= "36% 粒子落位"的那一刻）
 ;; ============================================================================
 
 (native Gfx)
@@ -297,17 +298,22 @@
 
 (define INFLT 0)                   ; 当前在飞粒子数
 (define STAG 1.6)                  ; 本次"出发"的错峰量（秒）：首聚 1.6 / 轻触重放 0.6
-;; ---- 两行白字标签（**50% 粒子落位的那一刻**起按同一规律渐显）------------------
+;; ---- 两行白字标签（**36% 粒子落位的那一刻**起按同一规律渐显）------------------
 ;;   ① 版本号（LLOS 下方 VGAP=16px）：版本串由宿主给，(App.version) 返回 platform.h 的
 ;;      NANO_VERSION（形如 "2611"），App 自己加 "V" 前缀 —— 显示习惯不写进宿主接口。
 ;;   ② 页脚 "Powered by Animac"（贴屏幕底边、上下留 3px）。
-;; 渐显的**起点不是固定秒数，而是"50% 的粒子已经落到字形上"的那一刻**：
+;; 渐显的**起点不是固定秒数，而是"36% 的粒子已经落到字形上"的那一刻**：
 ;; 落位数 = NP − 在飞数(INFLT)。每拍检查一次，第一次越过阈值时把时刻记进 VSTART；
 ;; 两行共用同一个 VA（同一规律、同时出现）。**轻触重放会把 VON/VSTART/VA 一起清零**，
 ;; 于是标签随粒子重新凝聚而重新渐显（"所有动作一起重放"）。
 (define VSTR "V2611")              ; 启动时用 (App.version) 覆盖
-(define PSTR "Powered by Animac")  ; 页脚署名
-(define VFRAC 0.50)                ; 触发阈值（落位粒子占比）
+(define PSTR "Powered by Animac")  ; 页脚署名（整行，仅用于算宽度/居中）
+(define PPRE "Powered by ")        ; 页脚前段（白）
+(define PSUF "Animac")             ; 页脚后段（#66ccff）
+(define PPREL 11.0)                ; 前段字符数（用来算两段的中心 x）
+(define PSUFL 6.0)                 ; 后段字符数
+(define PUDV 7.0)                  ; 字体 1 的半角步进（启动时读 font_info 覆盖）
+(define VFRAC 0.36)                ; 触发阈值（落位粒子占比）
 (define VON 0)                     ; 0 = 还没到阈值，1 = 已记录起点
 (define VSTART 0.0)                ; 触发时刻（秒，ET 时间轴）
 (define VDUR 1.2)                  ; 渐显时长（秒）
@@ -316,7 +322,10 @@
 ;;                                   ⇒ 墨迹底边距屏幕底边恰好 3px
 (define VCX 160.0)                 ; 版本号中心 x（启动时按画布算）
 (define VCY 200.0)                 ; 版本号中心 y（启动时按字块底边算）
-(define PCX 160.0)                 ; 页脚中心 x
+(define PCX 160.0)                 ; 页脚整行中心 x（仅参考）
+(define PLX 0.0)                   ; 页脚整行左端 x（启动时算）
+(define PPREX 0.0)                 ; 前段中心 x
+(define PSUFX 0.0)                 ; 后段中心 x
 (define PCY 220.0)                 ; 页脚中心 y（启动时按屏幕底边算）
 (define VA 0.0)                    ; 当前渐显系数 0~1（两行共用）
 ;; 版本号用**另一条不环绕的时间轴** ET：T 为了 sine 相位精度每 1000s 回绕一次，
@@ -367,7 +376,13 @@
     (set! VCX (/ SW 2.0))
     (set! PCX (/ SW 2.0))
     (set! VCY (+ (+ (+ Y0 (* SC LG_H)) VGAP) (/ lh 2.0)))
-    (set! PCY (- (- SH PADB) (/ lh 2.0)))))
+    (set! PCY (- (- SH PADB) (/ lh 2.0)))
+    ;; 页脚分两段画（前段白、后段 #66ccff）：先按半角步进算出整行左端，
+    ;; 再给两段各自的中心 x（draw_text_centered 按各段自身宽度居中）。
+    (set! PUDV (get_item fi 0))
+    (set! PLX (/ (- SW (* (+ PPREL PSUFL) PUDV)) 2.0))
+    (set! PPREX (+ PLX (/ (* PPREL PUDV) 2.0)))
+    (set! PSUFX (+ (+ PLX (* PPREL PUDV)) (/ (* PSUFL PUDV) 2.0)))))
 
 ;; ---- 目标点：四个字母依次排开（设计坐标 × SC + 块原点）------------------------
 (define build_targets
@@ -593,7 +608,7 @@
 
 ;; ---- 全体重组（轻触）：每颗星重新从边缘出发，错峰 0.6s -----------------------
 ;;   **所有动作一起重放**：清 INFLT 的代价是标签的渐显也要重来 —— 把 VON/VSTART/VA
-;;   清零后，"50% 落位"的阈值会在这一轮重新被触发，于是两行白字随粒子重新渐显。
+;;   清零后，"36% 落位"的阈值会在这一轮重新被触发，于是两行白字随粒子重新渐显。
 (define regather
   (lambda ()
     (define p 0)
@@ -622,7 +637,7 @@
     (if (and (> BTMR 0.0) (== VIS 0)) { (set! VIS 1) (EX.set_shown 1) } #f)
     (if (and (== BTMR 0.0) (== VIS 1)) { (set! VIS 0) (EX.set_shown 0) } #f)))
 
-;; ---- 标签：从"50% 粒子落位"的那一刻起，用 VDUR 秒从 0 渐显到白色，之后常亮 ----
+;; ---- 标签：从"36% 粒子落位"的那一刻起，用 VDUR 秒从 0 渐显到白色，之后常亮 ----
 ;;   两行（版本号 + 页脚署名）用同一个 VA ⇒ 同一规律、同时出现。
 (define draw_labels
   (lambda ()
@@ -637,7 +652,9 @@
           (set! VA (/ (- ET VSTART) VDUR))
           (if (> VA 1.0) (set! VA 1.0) #f)
           (Gfx.draw_text_centered 1 VSTR VCX VCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
-          (Gfx.draw_text_centered 1 PSTR PCX PCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+          ;; 页脚："Powered by " 纯白 + "Animac" 用 #66ccff (102,204,255)，同一渐显系数
+          (Gfx.draw_text_centered 1 PPRE PPREX PCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+          (Gfx.draw_text_centered 1 PSUF PSUFX PCY (* 102.0 VA) (* 204.0 VA) (* 255.0 VA) 1)
         }
         #f)))
 
