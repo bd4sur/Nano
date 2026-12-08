@@ -32,7 +32,12 @@ GUI_MODULE_SRCS := ui_button.c ui_dict.c ui_ebook.c ui_flip.c \
 # AM_NATIVE_MAX_LIBS：上游解释器的宿主本地库数量上限（vendor/Animac 里默认 16，本项目已用满；
 # 第 17 个是 am_native_Audio.c）。上游该宏有 #ifndef 保护，属"宿主可覆盖"的构建选项，
 # 因此**不改 vendor 源码**，只在编译命令行覆盖。见 am_native_Audio.c 的编译期断言与 VENDOR.md。
-ANIMAC_DEFS = -DAM_NATIVE_MAX_LIBS=32
+# 版本号（YYWW）：当前 ISO 8601 年周。`date +%g%V` = 两位 ISO 周年 + 两位周数
+# （第 1 周含 1 月 4 日；跨年周按 ISO 规定归属上/下一年）。构建期可覆盖：
+#   make tty LLOS_VERSION=2701
+# 注意：构建主机需支持 date 的 %g/%V（GNU coreutils / busybox 新版均可）。
+LLOS_VERSION ?= $(shell date +%g%V)
+ANIMAC_DEFS = -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION='"$(LLOS_VERSION)"'
 
 ifeq ($(IS_RASPBERRY_PI),yes)
     CCFLAGS = -O3 -march=native -ffast-math -Wall -pthread $(ANIMAC_DEFS) -I$(ANIMAC_INC) -I$(ANIMAC_DIR)

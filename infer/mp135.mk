@@ -30,7 +30,9 @@ ANIMAC_HOST_SRCS := am_native_Gfx.c am_native_Time.c am_native_Diag.c \
 
 # -DAM_NATIVE_MAX_LIBS=32：宿主本地库数量上限（默认 16 已用满，第 17 个是 am_native_Audio.c；
 # 上游该宏有 #ifndef 保护，属构建期可覆盖项，故不改 vendor 源码）——见 am_native_Audio.c 断言
-CCFLAGS = -I$(SYSROOT)/usr/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DAM_NATIVE_MAX_LIBS=32 -I$(ANIMAC_INC) -I$(ANIMAC_DIR)
+# 版本号（YYWW）：当前 ISO 8601 年周（与 infer/Makefile 同一定义）；可 make ... LLOS_VERSION=2701 覆盖。
+LLOS_VERSION ?= $(shell date +%g%V)
+CCFLAGS = -I$(SYSROOT)/usr/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION='"$(LLOS_VERSION)"' -I$(ANIMAC_INC) -I$(ANIMAC_DIR)
 LDFLAGS = -L$(SYSROOT)/usr/lib --sysroot=$(SYSROOT) -lm
 
 BIN_DIR := bin

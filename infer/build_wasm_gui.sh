@@ -169,8 +169,11 @@ WASM_OPT="-O3 -ffast-math -mnontrapping-fptoint -mbulk-memory"
 if [ "$WASM_SIMD" = "1" ]; then WASM_OPT="$WASM_OPT -msimd128"; fi
 if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
 
+# 版本号（YYWW）：当前 ISO 8601 年周。可用 LLOS_VERSION=2701 ./build_wasm_gui.sh 覆盖。
+LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
+
 # -DAM_NATIVE_MAX_LIBS=32：宿主本地库数量上限（默认 16 已用满，第 17 个是 am_native_Audio.c）
-"$EMCC" $WASM_OPT -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 \
+"$EMCC" $WASM_OPT -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
     -I. -I$ANIMAC_DIR \
     $ANIMAC_SRCS \
     main_wasm_gui.c \

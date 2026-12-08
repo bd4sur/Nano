@@ -73,7 +73,9 @@ endif
 # uClibc 的宽格式输出遇非 ASCII 会退化为 "Invalid wide format string."。
 # 强制包含现有兼容层，覆盖 ui_scheme_app 之外的 Animac 核心及全部宿主翻译单元。
 # _GNU_SOURCE 须先于强制包含生效，否则 features.h 会提前封口，丢失 CPU_ZERO/CPU_SET。
-CCFLAGS = -D_GNU_SOURCE -DAM_NATIVE_MAX_LIBS=32 -I$(EXTRA_ROOT)/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DFB_DEVICE='"/dev/fb0"' -DFB_SWAP_RB=1 $(LCD_DEFS) -I$(ANIMAC_INC) -I$(ANIMAC_DIR) -include nano_wfmt.h
+# 版本号（YYWW）：当前 ISO 8601 年周（与 infer/Makefile 同一定义）；可 make ... LLOS_VERSION=2701 覆盖。
+LLOS_VERSION ?= $(shell date +%g%V)
+CCFLAGS = -D_GNU_SOURCE -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION='"$(LLOS_VERSION)"' -I$(EXTRA_ROOT)/include --sysroot=$(SYSROOT) -O3 -ffast-math -Wall -DFB_DEVICE='"/dev/fb0"' -DFB_SWAP_RB=1 $(LCD_DEFS) -I$(ANIMAC_INC) -I$(ANIMAC_DIR) -include nano_wfmt.h
 LDFLAGS = -L$(EXTRA_ROOT)/lib --sysroot=$(SYSROOT) -lm $(LCD_LDFLAGS)
 
 BIN_DIR := bin

@@ -19,6 +19,7 @@
 #   RBIN=/root/nano_pod         可执行文件落点（与 S99nanopod 的 DAEMON 一致）
 #   RES_SRC=/home/bd4sur/linglong  业务资源母本（本机，非仓库内容；缺哪目录就跳过）
 #   SSH_OPTS                    额外 ssh 参数，默认 -o StrictHostKeyChecking=no
+#   LLOS_VERSION                版本号（YYWW）；默认取当前 ISO 8601 年周（date +%g%V），与 mp135.mk 一致
 #
 # 工具链：mp135/ 下的 Linaro GCC 7.5（原 mp135.mk 指向的 buildroot output/host
 # 里没有 gcc / sysroot，故本脚本改用独立工具链 + 源码自带 tinyalsa 静态库）。
@@ -45,7 +46,9 @@ RES_SRC=${RES_SRC:-/home/bd4sur/linglong}
 SSH_OPTS=${SSH_OPTS:--o StrictHostKeyChecking=no}
 
 ARCH_FLAGS="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -mthumb"
-DEFS="-DNANO_POD_MP135 -DAM_NATIVE_MAX_LIBS=32"
+# 版本号（YYWW）：当前 ISO 8601 年周（与 mp135.mk / infer/Makefile 同一定义）。
+LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
+DEFS="-DNANO_POD_MP135 -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION=\"$LLOS_VERSION\""
 INC="-I$INFER -I$INFER/vendor/Animac -I$INFER/toolchains/tinyalsa/include"
 OPT="-O3 -ffast-math -Wall"
 JOBS=$(nproc)
