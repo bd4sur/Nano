@@ -709,7 +709,7 @@ int32_t am_native_System_exec(am_runtime_t *rt, am_process_t *proc) {
     wcscat(wrapped_code, suffix);
 
     // 解析、链接、编译
-    am_ast_t *ast = am_parse(proc->vm_alloc, wrapped_code, path_buf, 0);
+    am_ast_t *ast = am_parse_ex(proc->vm_alloc, wrapped_code, path_buf, 0, AM_PARSE_COMPACT);
     if (!ast) goto fail;
 
     am_ast_t *linked = am_link(ast, rt->working_dir, am_host_read_source_from_file, NULL);
@@ -1659,7 +1659,7 @@ int32_t am_native_System_eval(am_runtime_t *rt, am_process_t *proc) {
     wcscat(wrapped_code, suffix);
 
     // 解析为孤立 AST，保留 GLOBAL_FREE
-    am_ast_t *evalee = am_parse(proc->vm_alloc, wrapped_code, path_buf, 1);
+    am_ast_t *evalee = am_parse_ex(proc->vm_alloc, wrapped_code, path_buf, 1, AM_PARSE_COMPACT);
     if (!evalee) {
         am_free(proc->vm_alloc, wrapped_code);
         am_free(proc->vm_alloc, code_buf);

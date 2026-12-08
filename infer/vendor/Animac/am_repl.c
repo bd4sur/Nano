@@ -301,7 +301,7 @@ static wchar_t *repl_build_session_code(am_repl_ctx_t *ctx, const wchar_t *sessi
     }
 
     if (n_body == 0 || repl_last_expr_has_side_effect(ast, am_value_to_handle(bodies[n_body - 1]))) {
-        if (bodies) free(bodies);
+        if (bodies) am_free(ast->alloc, bodies);
         am_ast_destroy(ast);
         return wrapped_code; // 无需包装，调用者负责释放
     }
@@ -313,7 +313,7 @@ static wchar_t *repl_build_session_code(am_repl_ctx_t *ctx, const wchar_t *sessi
         char_index = ast->tokens[last_token_idx].index;
     }
 
-    if (bodies) free(bodies);
+    if (bodies) am_free(ast->alloc, bodies);
     am_ast_destroy(ast);
 
     // char_index 是最后一个表达式在 wrapped_code 中的起始字符偏移。

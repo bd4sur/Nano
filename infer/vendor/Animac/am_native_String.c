@@ -354,10 +354,13 @@ int32_t am_native_String_parseNumber(am_runtime_t *rt, am_process_t *proc) {
 
     wchar_t *endptr = NULL;
     double val = wcstod(buf, &endptr);
+
+    // endptr 指向 buf 内部；必须在释放 buf 之前完成完整性判断。
+    int fully_parsed = (endptr != buf && *endptr == L'\0');
     am_free(proc->heap_alloc, buf);
 
     // 必须完整解析整个字符串
-    if (endptr == buf || *endptr != L'\0') {
+    if (!fully_parsed) {
         if (am_process_push_operand(proc, AM_VALUE_UNDEFINED) != 0) return -1;
         am_process_step(proc);
         return 0;

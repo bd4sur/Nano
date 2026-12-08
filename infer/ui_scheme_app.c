@@ -607,7 +607,12 @@ int32_t ui_scheme_app_list_event_handler(Key_Event *key_event, Global_State *glo
 #define MB_ILCACHE_DIR            "data/ilcache"
 #define MB_ILCACHE_MAGIC          "AMILCH01"   // 8 字节
 #define MB_ILCACHE_FORMAT         1u
-#define MB_ILCACHE_ABI            9u   // 手工维护：同步 vendor / 改本地库注册表后 +1（9：(native Ui) 新增
+#define MB_ILCACHE_ABI            10u  // 手工维护：同步 vendor / 改本地库注册表后 +1（10：vendor 同步至 Animac 4b11b25——
+                                       //     前端正确性修复（macro 把 WString 误当 List 的越界读、String.parseNumber 的 UAF）
+                                       //     + 核心分配依赖倒置（parser/macro/ast 改用注入 allocator）+ heap 元数据惰性化
+                                       //     + heap 深转储重写；旧缓存里的 IL 可能由带缺陷的前端产出，故统一失效重编
+                                       //     （实测：ABI 9 的旧缓存仍能装载，bump 属于预防性措施，代价只是大 App 重编一次）；
+                                       //     9：(native Ui) 新增
                                        //     edit / input_ascii——C 文本编辑控件的多行/ASCII 直通封装；
                                        //     8：新增 (native Flip)——
                                        //     沙漏番茄钟的 Scheme 版中介层，注册表末尾追加；
@@ -1110,7 +1115,18 @@ static void app_load_source(Nano_GFX *gfx) {
     (void)gfx;
 #endif
 
-    am_ast_t *ast = am_parse(s_app->vm_alloc, code_w, mod_name_w, 0);
+    // 解析：走 **compact** 路径（AM_PARSE_COMPACT，2026-12 上游引入）。
+    // 为什么安全：App 走的是批处理链路（parse → link → compile → load → 销毁 AST），
+    //   · 本项目无任何代码读 ast->tokens / ast->node_token_mapping（运行期错误不带行列号，
+    //     手册 §1.1.1“错误消息不含行列号”；高亮/行长定位只在控制台编辑器用）；
+    //   · ILCACHE 的 am_module_dump 把“节点→token”映射当**可选区段**（手册 §7.4：
+    //     缺失时正常加载并执行），compact 时不建该索引 → dump 自动省掉这一段，
+    //     am_module_load 对 offset==0 的区段跳过。
+    // 收益：tokens 数组与节点→token 映射在解析成功后立即归还内存池，降低编译峰值
+    //   （整份源码的 token 数组 + 每个 AST 节点的映射项，对大 App 是数 MB 量级）。
+    // 注意：import 进来的模块由上游链接器用默认 am_parse 解析（保留 tokens），
+    //   所以本优化只作用于入口文件——与该模块的生命周期一致，无需也不应在本文件处理。
+    am_ast_t *ast = am_parse_ex(s_app->vm_alloc, code_w, mod_name_w, 0, AM_PARSE_COMPACT);
     if (!ast) {
         wcscpy(s_app->err_load, L"Scheme 语法解析失败");
         s_app->load_failed = 1;

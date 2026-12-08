@@ -6,7 +6,7 @@
  *           按依赖顺序合并；局部 #include 已剔除；
  *           跨文件重名的 static 符号已按 “<文件基名>__<原名>” 规则改名。
  *           不含 am_host.c / am_native_*.c / am_highlight.c / am_repl.c 等宿主相关实现。
- * 生成时间：2026-12-07 00:25:01 +0800
+ * 生成时间：2026-12-08 09:59:20 +0800
  * ============================================================================ */
 
 #include "animac_core.h"
@@ -2175,8 +2175,7 @@ size_t am_list_lambda_get_body_number(am_allocator_t *alloc, am_list_t *lst) {
 
 
 am_value_t *am_list_lambda_get_bodies(am_allocator_t *alloc, am_list_t *lst, size_t *n_body) {
-    (void)alloc;
-    if (!lst || lst->type != AM_LIST_TYPE_LAMBDA) {
+    if (!alloc || !lst || lst->type != AM_LIST_TYPE_LAMBDA) {
         if (n_body) *n_body = 0;
         return NULL;
     }
@@ -2188,7 +2187,7 @@ am_value_t *am_list_lambda_get_bodies(am_allocator_t *alloc, am_list_t *lst, siz
     if (n_body) *n_body = body_count;
     if (body_count == 0) return NULL;
 
-    am_value_t *bodies = (am_value_t *)malloc(body_count * sizeof(am_value_t));
+    am_value_t *bodies = (am_value_t *)am_malloc(alloc, body_count * sizeof(am_value_t));
     if (!bodies) {
         if (n_body) *n_body = 0;
         return NULL;
@@ -3412,12 +3411,12 @@ am_heap_t *am_heap_create(am_allocator_t *container_alloc, am_allocator_t *obj_a
 
     heap->capacity = capacity;
     heap->table = am_map_create(container_alloc, capacity);
-    heap->metadata = am_map_create(container_alloc, capacity);
+    // metadata 目前没有任何写入路径（set/get_metadata 为 TODO）。延迟到真正
+    // 需要时再创建，避免每个 heap 都白分配一张与 table 同容量的 map。
+    heap->metadata = NULL;
     heap->handle_counter = g_heap_handle_counter;
 
-    if (!heap->table || !heap->metadata) {
-        if (heap->table) am_map_destroy(container_alloc, heap->table);
-        if (heap->metadata) am_map_destroy(container_alloc, heap->metadata);
+    if (!heap->table) {
         am_free(container_alloc, heap);
         return NULL;
     }
@@ -3648,10 +3647,11 @@ am_heap_t *am_heap_load(am_allocator_t *container_alloc, am_allocator_t *obj_all
 size_t am_heap_deep_dump(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, uint8_t *buffer, size_t offset) {
     if (!container_alloc || !heap || !heap->table) return SIZE_MAX;
 
-    // 收集需要转储的有效条目，跳过编译期作用域对象
+    // 收集需要转储的有效条目，跳过编译期作用域对象。
+    // 分两遍：先计数，再一次性分配并填充。旧实现每收集一条就 realloc 一次，
+    // 叠加 VM 分配器“扫描空闲链表选最高地址块”的策略会退化为 O(n²)。
     size_t capacity = heap->table->capacity;
     size_t count = 0;
-    am_heap_entry_t *entries = NULL;
     for (size_t i = 0; i < capacity; i++) {
         am_value_t k = heap->table->slots[i].key;
         if (k == AM_MAP_KEY_EMPTY || k == AM_MAP_KEY_TOMBSTONE) continue;
@@ -3662,20 +3662,37 @@ size_t am_heap_deep_dump(am_allocator_t *container_alloc, am_allocator_t *obj_al
         am_object_t *obj = am_value_to_ptr(v);
         if (obj->type == AM_OBJECT_TYPE_SCOPE) continue;
 
-        am_heap_entry_t *new_entries = (am_heap_entry_t *)am_realloc(container_alloc, entries, (count + 1) * sizeof(am_heap_entry_t));
-        if (!new_entries) {
-            am_free(container_alloc, entries);
-            return SIZE_MAX;
-        }
-        entries = new_entries;
-
-        entries[count].key = k;
-        entries[count].value = v;
-        entries[count].slot = &heap->table->slots[i];
         count++;
     }
 
-    qsort(entries, count, sizeof(am_heap_entry_t), am_heap_entry_compare);
+    am_heap_entry_t *entries = NULL;
+    if (count > 0) {
+        entries = (am_heap_entry_t *)am_malloc(container_alloc,
+                                               count * sizeof(am_heap_entry_t));
+        if (!entries) return SIZE_MAX;
+
+        size_t write = 0;
+        for (size_t i = 0; i < capacity; i++) {
+            am_value_t k = heap->table->slots[i].key;
+            if (k == AM_MAP_KEY_EMPTY || k == AM_MAP_KEY_TOMBSTONE) continue;
+
+            am_value_t v = heap->table->slots[i].value;
+            if (!am_value_is_ptr(v)) continue;
+
+            am_object_t *obj = am_value_to_ptr(v);
+            if (obj->type == AM_OBJECT_TYPE_SCOPE) continue;
+
+            entries[write].key = k;
+            entries[write].value = v;
+            entries[write].slot = &heap->table->slots[i];
+            write++;
+        }
+        count = write;
+    }
+
+    if (count > 1) {
+        qsort(entries, count, sizeof(am_heap_entry_t), am_heap_entry_compare);
+    }
 
     // 构造临时heap，仅包含需要转储的条目，避免修改原始heap
     am_heap_t temp_heap;
@@ -3998,7 +4015,9 @@ am_value_t am_heap_get(am_allocator_t *container_alloc, am_allocator_t *obj_allo
 }
 
 
-int32_t am_heap_set(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, am_handle_t handle, am_value_t value) {
+static int32_t am_heap_set_impl(am_allocator_t *container_alloc, am_allocator_t *obj_alloc,
+                                 am_heap_t *heap, am_handle_t handle, am_value_t value,
+                                 int free_old) {
     (void)container_alloc;
     if (!heap || !heap->table) return -1;
 
@@ -4014,10 +4033,18 @@ int32_t am_heap_set(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, 
     heap->table->slots[idx].value = value;
 
     // 旧值若为对象指针，由 obj_alloc 释放（容器 alloc 与对象 alloc 语义不同）。
-    if (am_value_is_ptr(old) && old != value) {
+    if (free_old && am_value_is_ptr(old) && old != value) {
         am_free(obj_alloc, am_value_to_ptr(old));
     }
     return 0;
+}
+
+int32_t am_heap_set(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, am_handle_t handle, am_value_t value) {
+    return am_heap_set_impl(container_alloc, obj_alloc, heap, handle, value, 1);
+}
+
+int32_t am_heap_set_no_free(am_allocator_t *container_alloc, am_allocator_t *obj_alloc, am_heap_t *heap, am_handle_t handle, am_value_t value) {
+    return am_heap_set_impl(container_alloc, obj_alloc, heap, handle, value, 0);
 }
 /* ===== end:   src/am_heap.c ===== */
 
@@ -6207,15 +6234,16 @@ wchar_t *am_absolute_path_to_module_id(am_allocator_t *alloc, const wchar_t *abs
 }
 
 
-// 提取token对应的源码文本，返回新分配的以L'\0'结尾的宽字符串（使用系统malloc）。
-// 调用者负责free。虚拟token（index == SIZE_MAX）返回NULL，但begin虚拟token返回L"begin"。
-static wchar_t *am_token_text_dup(am_token_t *tok, wchar_t *code) {
-    if (!tok) return NULL;
+// 提取token对应的源码文本，返回新分配的以L'\0'结尾的宽字符串。
+// 使用调用者注入的 allocator；调用者负责用 am_free(alloc, ...) 释放。
+// 虚拟token（index == SIZE_MAX）返回NULL，但begin虚拟token返回L"begin"。
+static wchar_t *am_token_text_dup(am_allocator_t *alloc, am_token_t *tok, wchar_t *code) {
+    if (!alloc || !tok) return NULL;
 
     // 虚拟token：仅begin返回对应文本，其他返回NULL
     if (tok->index == SIZE_MAX) {
         if (tok->type == AM_TOKEN_TYPE_KEYWORD && tok->length == 5) {
-            wchar_t *buf = (wchar_t *)malloc(6 * sizeof(wchar_t));
+            wchar_t *buf = (wchar_t *)am_malloc(alloc, 6 * sizeof(wchar_t));
             if (!buf) return NULL;
             wcscpy(buf, L"begin");
             return buf;
@@ -6226,7 +6254,7 @@ static wchar_t *am_token_text_dup(am_token_t *tok, wchar_t *code) {
     if (!code) return NULL;
 
     size_t len = tok->length;
-    wchar_t *buf = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    wchar_t *buf = (wchar_t *)am_malloc(alloc, (len + 1) * sizeof(wchar_t));
     if (!buf) return NULL;
 
     wcsncpy(buf, &code[tok->index], len);
@@ -6402,6 +6430,7 @@ typedef struct {
 } merge_node_entry_t;
 
 typedef struct {
+    am_allocator_t     *alloc;
     merge_node_entry_t *entries;
     size_t              length;
     size_t              capacity;
@@ -6418,8 +6447,8 @@ static void merge_collect_node_cb(am_handle_t handle, am_value_t value, void *us
 
     if (ctx->length >= ctx->capacity) {
         size_t new_cap = ctx->capacity ? ctx->capacity * 2 : 16;
-        merge_node_entry_t *new_entries = (merge_node_entry_t *)realloc(ctx->entries,
-                                                                         new_cap * sizeof(merge_node_entry_t));
+        merge_node_entry_t *new_entries = (merge_node_entry_t *)am_realloc(ctx->alloc, ctx->entries,
+                                                                             new_cap * sizeof(merge_node_entry_t));
         if (!new_entries) return;
         ctx->entries = new_entries;
         ctx->capacity = new_cap;
@@ -6562,7 +6591,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     }
 
     // 预先收集 importee->nodes 中所有节点，便于多遍扫描
-    merge_node_collect_ctx_t node_ctx = { NULL, 0, 0 };
+    merge_node_collect_ctx_t node_ctx = { importer->alloc, NULL, 0, 0 };
     if (importee->nodes) {
         am_heap_iter(importee->alloc, importee->alloc, importee->nodes, merge_collect_node_cb, &node_ctx);
     }
@@ -6572,21 +6601,21 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     am_map_t *handle_merge_mapping = am_map_create(importer->alloc,
                                                     n_nodes > 0 ? n_nodes : 8);
     if (!handle_merge_mapping) {
-        free(node_ctx.entries);
+        am_free(importer->alloc, node_ctx.entries);
         return -1;
     }
 
     for (size_t i = 0; i < n_nodes; i++) {
         am_handle_t new_handle = am_heap_alloc_handle(importer->alloc, importer->alloc, importer->nodes);
         if (new_handle == AM_HANDLE_NULL) {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
         am_map_t *m = am_map_set(importer->alloc, handle_merge_mapping,
                                   am_make_value_of_handle(node_ctx.entries[i].old_handle),
                                   am_make_value_of_handle(new_handle));
         if (!m) {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
         handle_merge_mapping = m;
@@ -6600,7 +6629,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             if (!am_value_is_handle(new_hv)) continue;
             am_list_t *lst = am_list_push(importer->alloc, importer->lambda_handles, new_hv);
             if (!lst) {
-                free(node_ctx.entries);
+                am_free(importer->alloc, node_ctx.entries);
                 return -1;
             }
             importer->lambda_handles = lst;
@@ -6615,7 +6644,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             if (!am_value_is_handle(new_hv)) continue;
             am_list_t *lst = am_list_push(importer->alloc, importer->tailcall_handles, new_hv);
             if (!lst) {
-                free(node_ctx.entries);
+                am_free(importer->alloc, node_ctx.entries);
                 return -1;
             }
             importer->tailcall_handles = lst;
@@ -6636,7 +6665,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
                                           new_varid_val, new_h_val);
                 if (!m) {
                     am_free(importee->alloc, dep_keys);
-                    free(node_ctx.entries);
+                    am_free(importer->alloc, node_ctx.entries);
                     return -1;
                 }
                 importer->dependencies = m;
@@ -6659,7 +6688,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
                                           new_varid_val, new_h_val);
                 if (!m) {
                     am_free(importee->alloc, nat_keys);
-                    free(node_ctx.entries);
+                    am_free(importer->alloc, node_ctx.entries);
                     return -1;
                 }
                 importer->natives = m;
@@ -6672,7 +6701,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     for (size_t i = 0; i < n_nodes; i++) {
         am_value_t val = node_ctx.entries[i].old_value;
         if (!am_value_is_ptr(val)) {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
         am_object_t *obj = am_value_to_ptr(val);
@@ -6695,7 +6724,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             }
             if (replaced && new_child != child) {
                 if (am_list_set(importee->alloc, lst, j, new_child) != 0) {
-                    free(node_ctx.entries);
+                    am_free(importer->alloc, node_ctx.entries);
                     return -1;
                 }
             }
@@ -6715,7 +6744,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
         importee_top_lambda = am_ast_get_top_lambda_node_handle(importee);
     }
     if (importer_top_lambda == AM_HANDLE_NULL || importee_top_lambda == AM_HANDLE_NULL) {
-        free(node_ctx.entries);
+        am_free(importer->alloc, node_ctx.entries);
         return -1;
     }
 
@@ -6730,7 +6759,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
 
         am_value_t val = node_ctx.entries[i].old_value;
         if (!am_value_is_ptr(val)) {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
         am_object_t *obj = am_value_to_ptr(val);
@@ -6739,7 +6768,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             am_list_t *old_lst = (am_list_t *)obj;
             am_list_t *new_lst = am_list_copy(importer->alloc, old_lst);
             if (!new_lst) {
-                free(node_ctx.entries);
+                am_free(importer->alloc, node_ctx.entries);
                 return -1;
             }
             if (new_lst->parent != AM_HANDLE_NULL) {
@@ -6753,7 +6782,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
         } else if (obj->type == AM_OBJECT_TYPE_WSTRING) {
             am_wstring_t *new_ws = merge_copy_wstring(importer->alloc, (am_wstring_t *)obj);
             if (!new_ws) {
-                free(node_ctx.entries);
+                am_free(importer->alloc, node_ctx.entries);
                 return -1;
             }
             new_val = am_make_value_of_ptr((am_object_t *)new_ws);
@@ -6761,12 +6790,12 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             // scope 对象是编译期词法作用域，不参与模块合并
             continue;
         } else {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
 
         if (am_heap_set(importer->alloc, importer->alloc, importer->nodes, new_h, new_val) != 0) {
-            free(node_ctx.entries);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
     }
@@ -6788,7 +6817,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
             am_strindex_t *new_si = am_strindex_set_raw(importer->alloc, importer->strindex,
                                                          hash, new_h_val);
             if (!new_si) {
-                free(node_ctx.entries);
+                am_free(importer->alloc, node_ctx.entries);
                 return -1;
             }
             importer->strindex = new_si;
@@ -6803,7 +6832,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     am_value_t importee_top_lambda_val = am_heap_get(importee->alloc, importee->alloc, importee->nodes,
                                                        importee_top_lambda);
     if (!am_value_is_ptr(importee_top_lambda_val)) {
-        free(node_ctx.entries);
+        am_free(importer->alloc, node_ctx.entries);
         return -1;
     }
     am_list_t *importee_top_lambda_lst = (am_list_t *)am_value_to_ptr(importee_top_lambda_val);
@@ -6816,7 +6845,7 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     // importee_bodies 中的 handle 已在第1步第三遍扫描中被替换为 importer->nodes 中的新 handle，
     // 因此可以直接使用，无需再次查表映射。
     if (n_importee_bodies > 0 && !importee_bodies) {
-        free(node_ctx.entries);
+        am_free(importer->alloc, node_ctx.entries);
         return -1;
     }
 
@@ -6839,8 +6868,8 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     am_value_t importer_top_lambda_val = am_heap_get(importer->alloc, importer->alloc, importer->nodes,
                                                        importer_top_lambda);
     if (!am_value_is_ptr(importer_top_lambda_val)) {
-        free(importee_bodies);
-        free(node_ctx.entries);
+        am_free(importee->alloc, importee_bodies);
+        am_free(importer->alloc, node_ctx.entries);
         return -1;
     }
     am_list_t *importer_top_lambda_lst = (am_list_t *)am_value_to_ptr(importer_top_lambda_val);
@@ -6852,11 +6881,11 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
     size_t total_bodies = n_importee_bodies + n_importer_bodies;
     am_value_t *new_bodies = NULL;
     if (total_bodies > 0) {
-        new_bodies = (am_value_t *)malloc(total_bodies * sizeof(am_value_t));
+        new_bodies = (am_value_t *)am_malloc(importer->alloc, total_bodies * sizeof(am_value_t));
         if (!new_bodies) {
-            free(importer_bodies);
-            free(importee_bodies);
-            free(node_ctx.entries);
+            am_free(importer->alloc, importer_bodies);
+            am_free(importee->alloc, importee_bodies);
+            am_free(importer->alloc, node_ctx.entries);
             return -1;
         }
         if (order == 0) {
@@ -6887,8 +6916,8 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
         if (!new_lambda) {
             set_result = -1;
         } else if (new_lambda != importer_top_lambda_lst) {
-            if (am_heap_set(importer->alloc, importer->alloc, importer->nodes, importer_top_lambda,
-                            am_make_value_of_ptr((am_object_t *)new_lambda)) != 0) {
+            if (am_heap_set_no_free(importer->alloc, importer->alloc, importer->nodes, importer_top_lambda,
+                                    am_make_value_of_ptr((am_object_t *)new_lambda)) != 0) {
                 /* 扩容成功但 heap 更新失败：新 lambda 已不再被任何 handle 引用，
                  * 必须释放，否则会造成泄漏。 */
                 am_list_destroy(importer->alloc, new_lambda);
@@ -6921,10 +6950,10 @@ int32_t am_ast_merge(am_ast_t *importer, am_ast_t *importee, int32_t order) {
         }
     }
 
-    free(new_bodies);
-    free(importer_bodies);
-    free(importee_bodies);
-    free(node_ctx.entries);
+    am_free(importer->alloc, new_bodies);
+    am_free(importer->alloc, importer_bodies);
+    am_free(importee->alloc, importee_bodies);
+    am_free(importer->alloc, node_ctx.entries);
 
     am_map_destroy(importer->alloc, symbol_merge_mapping);
     am_map_destroy(importer->alloc, varid_merge_mapping);
@@ -6959,10 +6988,10 @@ size_t am_build_symbol_vocabulary(am_ast_t *ast) {
             // （虚拟的 begin token 同样如此），正常情况下无需再取文本比较。
             // 这里仅对 t->id 缺失的异常输入做兜底，避免外部构造的 token 破坏解析。
             if (t->id == SIZE_MAX) {
-                wchar_t *text = am_token_text_dup(t, ast->code);
+                wchar_t *text = am_token_text_dup(ast->alloc, t, ast->code);
                 if (!text) return 0;
                 size_t kw_idx = keyword_index(text);
-                free(text);
+                am_free(ast->alloc, text);
                 if (kw_idx != SIZE_MAX) {
                     t->id = kw_idx;
                 }
@@ -6976,10 +7005,10 @@ size_t am_build_symbol_vocabulary(am_ast_t *ast) {
                                                        &ast->code[t->index], t->length, &idx);
             } else {
                 // 虚拟 token 兜底（当前词法器不会产生虚拟 SYMBOL token）。
-                wchar_t *text = am_token_text_dup(t, ast->code);
+                wchar_t *text = am_token_text_dup(ast->alloc, t, ast->code);
                 if (!text) return 0;
                 ast->symbol_vocab = am_vocab_insert(ast->alloc, ast->symbol_vocab, text, &idx);
-                free(text);
+                am_free(ast->alloc, text);
             }
             if (!ast->symbol_vocab || idx == SIZE_MAX) return 0;
             t->id = idx;
@@ -6999,12 +7028,11 @@ size_t am_build_variable_vocabulary(am_ast_t *ast) {
         if (t->index == SIZE_MAX) continue; // 跳过虚拟token
 
         if (t->type == AM_TOKEN_TYPE_IDENTIFIER) {
-            wchar_t *text = am_token_text_dup(t, ast->code);
-            if (!text) return 0;
+            // 直接使用源码区间插入，避免为每个标识符分配临时 NUL 缓冲区。
             size_t old_len = ast->var_vocab->length;
             size_t idx;
-            ast->var_vocab = am_vocab_insert(ast->alloc, ast->var_vocab, text, &idx);
-            free(text);
+            ast->var_vocab = am_vocab_insert_n(ast->alloc, ast->var_vocab,
+                                               &ast->code[t->index], t->length, &idx);
             if (!ast->var_vocab || idx == SIZE_MAX) return 0;
             // 新变量加入时，同步在 var_type 中追加默认类型
             if (idx == old_len) {
@@ -7203,7 +7231,7 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
     // 从token指示的位置截取字符串（去掉两侧引号）
     size_t len = str_token->length;
     if (len >= 2) len -= 2;
-    wchar_t *text = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    wchar_t *text = (wchar_t *)am_malloc(ast->alloc, (len + 1) * sizeof(wchar_t));
     if (!text) return AM_HANDLE_NULL;
     wcsncpy(text, &ast->code[str_token->index + 1], len);
     text[len] = L'\0';
@@ -7218,12 +7246,12 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
     size_t n_candidates = am_strindex_get_all_by_hash(ast->alloc, ast->strindex, hash, NULL, 0);
     if (n_candidates > 0) {
         if (n_candidates == SIZE_MAX || n_candidates > SIZE_MAX / sizeof(am_value_t)) {
-            free(text);
+            am_free(ast->alloc, text);
             return AM_HANDLE_NULL;
         }
-        am_value_t *candidates = (am_value_t *)malloc(n_candidates * sizeof(am_value_t));
+        am_value_t *candidates = (am_value_t *)am_malloc(ast->alloc, n_candidates * sizeof(am_value_t));
         if (!candidates) {
-            free(text);
+            am_free(ast->alloc, text);
             return AM_HANDLE_NULL;
         }
         size_t got = am_strindex_get_all_by_hash(ast->alloc, ast->strindex, hash,
@@ -7248,25 +7276,25 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
                 }
             }
             if (match) {
-                free(candidates);
-                free(text);
+                am_free(ast->alloc, candidates);
+                am_free(ast->alloc, text);
                 return cand_h;
             }
         }
-        free(candidates);
+        am_free(ast->alloc, candidates);
     }
 
     // 不存在可复用的字符串，新建对象
     am_handle_t handle = am_heap_alloc_handle(ast->alloc, ast->alloc, ast->nodes);
     if (handle == AM_HANDLE_NULL) {
-        free(text);
+        am_free(ast->alloc, text);
         return AM_HANDLE_NULL;
     }
 
     am_wstring_t *ws = am_wstring_create(ast->alloc, text, len);
     if (!ws) {
         am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        free(text);
+        am_free(ast->alloc, text);
         return AM_HANDLE_NULL;
     }
 
@@ -7277,7 +7305,7 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
         // 注：am_wstring_t 的 content 是柔性数组，am_free 即可释放整个对象
         am_free(ast->alloc, ws);
         am_heap_free_handle(ast->alloc, ast->alloc, ast->nodes, handle);
-        free(text);
+        am_free(ast->alloc, text);
         return AM_HANDLE_NULL;
     }
 
@@ -7289,7 +7317,7 @@ am_handle_t am_ast_make_wstring_node(am_ast_t *ast, am_token_t *str_token) {
     }
     // 即使 strindex 登记失败，字符串对象已经创建并绑定到 heap，仍返回 handle。
 
-    free(text);
+    am_free(ast->alloc, text);
     return handle;
 }
 
@@ -7953,6 +7981,7 @@ typedef struct parser_ctx_t {
     size_t special_app_stack_length;
 
     int32_t is_keep_free; // 为 1 时，将未定义变量视为全局自由变量
+    uint32_t flags;       // AM_PARSE_* 解析选项
 
     int error;
     wchar_t error_msg[256];
@@ -8011,7 +8040,7 @@ static void state_stack_push(parser_ctx_t *ctx, int state) {
     if (!ctx) return;
     if (ctx->state_stack_length >= ctx->state_stack_capacity) {
         size_t new_cap = ctx->state_stack_capacity ? ctx->state_stack_capacity * 2 : 16;
-        int *new_stack = (int *)realloc(ctx->state_stack, new_cap * sizeof(int));
+        int *new_stack = (int *)am_realloc(ctx->ast->alloc, ctx->state_stack, new_cap * sizeof(int));
         if (!new_stack) {
             parser_set_error(ctx, L"state stack out of memory");
             return;
@@ -8039,7 +8068,7 @@ static void special_app_stack_push(parser_ctx_t *ctx, int state) {
     if (!ctx) return;
     if (ctx->special_app_stack_length >= ctx->special_app_stack_capacity) {
         size_t new_cap = ctx->special_app_stack_capacity ? ctx->special_app_stack_capacity * 2 : 16;
-        int *new_stack = (int *)realloc(ctx->special_app_stack, new_cap * sizeof(int));
+        int *new_stack = (int *)am_realloc(ctx->ast->alloc, ctx->special_app_stack, new_cap * sizeof(int));
         if (!new_stack) {
             parser_set_error(ctx, L"special app stack out of memory");
             return;
@@ -8061,7 +8090,7 @@ static void lambda_stack_push(parser_ctx_t *ctx, am_handle_t lambda_handle) {
     if (!ctx) return;
     if (ctx->lambda_stack_length >= ctx->lambda_stack_capacity) {
         size_t new_cap = ctx->lambda_stack_capacity ? ctx->lambda_stack_capacity * 2 : 16;
-        am_handle_t *new_stack = (am_handle_t *)realloc(ctx->lambda_stack, new_cap * sizeof(am_handle_t));
+        am_handle_t *new_stack = (am_handle_t *)am_realloc(ctx->ast->alloc, ctx->lambda_stack, new_cap * sizeof(am_handle_t));
         if (!new_stack) {
             parser_set_error(ctx, L"lambda stack out of memory");
             return;
@@ -8089,7 +8118,7 @@ static void node_stack_push(parser_ctx_t *ctx, am_value_t value) {
     if (!ctx) return;
     if (ctx->node_stack_length >= ctx->node_stack_capacity) {
         size_t new_cap = ctx->node_stack_capacity ? ctx->node_stack_capacity * 2 : 16;
-        am_value_t *new_stack = (am_value_t *)realloc(ctx->node_stack, new_cap * sizeof(am_value_t));
+        am_value_t *new_stack = (am_value_t *)am_realloc(ctx->ast->alloc, ctx->node_stack, new_cap * sizeof(am_value_t));
         if (!new_stack) {
             parser_set_error(ctx, L"node stack out of memory");
             return;
@@ -8162,9 +8191,9 @@ static int is_term_start_token(am_token_t *tok) {
 }
 
 
-static wchar_t *token_text_dup(am_token_t *tok, wchar_t *code) {
-    if (!tok || !code) return NULL;
-    wchar_t *s = (wchar_t *)malloc((tok->length + 1) * sizeof(wchar_t));
+static wchar_t *token_text_dup(am_allocator_t *alloc, am_token_t *tok, wchar_t *code) {
+    if (!alloc || !tok || !code) return NULL;
+    wchar_t *s = (wchar_t *)am_malloc(alloc, (tok->length + 1) * sizeof(wchar_t));
     if (!s) return NULL;
     wcsncpy(s, code + tok->index, tok->length);
     s[tok->length] = L'\0';
@@ -8172,10 +8201,10 @@ static wchar_t *token_text_dup(am_token_t *tok, wchar_t *code) {
 }
 
 
-static am_value_t parse_number_token(am_token_t *tok, wchar_t *code) {
-    if (!tok || !code) return AM_VALUE_UNDEFINED;
+static am_value_t parse_number_token(am_allocator_t *alloc, am_token_t *tok, wchar_t *code) {
+    if (!alloc || !tok || !code) return AM_VALUE_UNDEFINED;
 
-    wchar_t *text = token_text_dup(tok, code);
+    wchar_t *text = token_text_dup(alloc, tok, code);
     if (!text) return AM_VALUE_UNDEFINED;
 
     am_value_t result = AM_VALUE_UNDEFINED;
@@ -8202,7 +8231,7 @@ static am_value_t parse_number_token(am_token_t *tok, wchar_t *code) {
         }
     }
 
-    free(text);
+    am_free(alloc, text);
     return result;
 }
 
@@ -8244,8 +8273,8 @@ static int32_t append_child_to_top(parser_ctx_t *ctx) {
     }
 
     if (new_lst != lst) {
-        if (am_heap_set(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, parent_handle,
-                        am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
+        if (am_heap_set_no_free(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, parent_handle,
+                                am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
             am_list_destroy(ctx->ast->alloc, new_lst);
             parser_set_error(ctx, L"failed to update parent node");
             return -1;
@@ -8280,8 +8309,8 @@ static int32_t add_parameter_to_top_lambda(parser_ctx_t *ctx, am_value_t param) 
     }
 
     if (new_lst != lst) {
-        if (am_heap_set(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, lambda_handle,
-                        am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
+        if (am_heap_set_no_free(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, lambda_handle,
+                                am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
             am_list_destroy(ctx->ast->alloc, new_lst);
             parser_set_error(ctx, L"failed to update lambda node");
             return -1;
@@ -8316,8 +8345,8 @@ static int32_t add_body_to_top_lambda(parser_ctx_t *ctx, am_value_t body) {
     }
 
     if (new_lst != lst) {
-        if (am_heap_set(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, lambda_handle,
-                        am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
+        if (am_heap_set_no_free(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, lambda_handle,
+                                am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
             am_list_destroy(ctx->ast->alloc, new_lst);
             parser_set_error(ctx, L"failed to update lambda node");
             return -1;
@@ -8502,7 +8531,9 @@ static size_t parse_slist(parser_ctx_t *ctx, size_t index) { PARSER_LOG("SList\n
     }
 
     node_stack_push(ctx, am_make_value_of_handle(list_handle));
-    am_ast_set_node_token_index(ctx->ast, list_handle, index);
+    if (ctx->flags & AM_PARSE_KEEP_NODE_TOKEN_MAP) {
+        am_ast_set_node_token_index(ctx->ast, list_handle, index);
+    }
 
     size_t next_index = parse_slist_seq(ctx, index + 1);
     if (ctx->error) return index;
@@ -8572,7 +8603,9 @@ static size_t parse_lambda(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Lambda
     }
 
     node_stack_push(ctx, am_make_value_of_handle(lambda_handle));
-    am_ast_set_node_token_index(ctx->ast, lambda_handle, index);
+    if (ctx->flags & AM_PARSE_KEEP_NODE_TOKEN_MAP) {
+        am_ast_set_node_token_index(ctx->ast, lambda_handle, index);
+    }
     lambda_stack_push(ctx, lambda_handle);
 
     size_t result = index; // 出错时默认返回原索引
@@ -8805,7 +8838,9 @@ static size_t parse_unquote_splicing(parser_ctx_t *ctx, size_t index) {
     }
 
     node_stack_push(ctx, am_make_value_of_handle(list_handle));
-    am_ast_set_node_token_index(ctx->ast, list_handle, index);
+    if (ctx->flags & AM_PARSE_KEEP_NODE_TOKEN_MAP) {
+        am_ast_set_node_token_index(ctx->ast, list_handle, index);
+    }
 
     // 将解析结果 append 进包裹节点（append_child_to_top 会弹出 child 并挂到栈顶节点）
     node_stack_push(ctx, child);
@@ -8875,7 +8910,7 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
 
     switch (tok->type) {
         case AM_TOKEN_TYPE_NUMBER: {
-            value = parse_number_token(tok, ctx->ast->code);
+            value = parse_number_token(ctx->ast->alloc, tok, ctx->ast->code);
             if (value == AM_VALUE_UNDEFINED) {
                 parser_set_error(ctx, L"invalid number token");
                 return index;
@@ -8889,7 +8924,9 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
                 parser_set_error(ctx, L"failed to create string node");
                 return index;
             }
-            am_ast_set_node_token_index(ctx->ast, str_handle, index);
+            if (ctx->flags & AM_PARSE_KEEP_NODE_TOKEN_MAP) {
+                am_ast_set_node_token_index(ctx->ast, str_handle, index);
+            }
             value = am_make_value_of_handle(str_handle);
             break;
         }
@@ -8925,24 +8962,24 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
         case AM_TOKEN_TYPE_KEYWORD: {
             if (state == AM_PARSER_STATE_QUOTE || state == AM_PARSER_STATE_QUASIQUOTE) {
                 // 被 quote 的标识符/关键字变成 symbol，前加单引号
-                wchar_t *text = token_text_dup(tok, ctx->ast->code);
+                wchar_t *text = token_text_dup(ctx->ast->alloc, tok, ctx->ast->code);
                 if (!text) {
                     parser_set_error(ctx, L"out of memory");
                     return index;
                 }
                 size_t len = wcslen(text);
-                wchar_t *sym_text = (wchar_t *)malloc((len + 2) * sizeof(wchar_t));
+                wchar_t *sym_text = (wchar_t *)am_malloc(ctx->ast->alloc, (len + 2) * sizeof(wchar_t));
                 if (!sym_text) {
-                    free(text);
+                    am_free(ctx->ast->alloc, text);
                     parser_set_error(ctx, L"out of memory");
                     return index;
                 }
                 sym_text[0] = L'\'';
                 wcscpy(sym_text + 1, text);
-                free(text);
+                am_free(ctx->ast->alloc, text);
 
                 am_symbol_t sym_id = ensure_symbol(ctx, sym_text);
-                free(sym_text);
+                am_free(ctx->ast->alloc, sym_text);
                 if (sym_id == SIZE_MAX) {
                     parser_set_error(ctx, L"failed to create symbol");
                     return index;
@@ -8951,7 +8988,7 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
             }
             // else if (state == AM_PARSER_STATE_UNQUOTE) {
             //     // 作为变量处理
-            //     wchar_t *text = token_text_dup(tok, ctx->ast->code);
+            //     wchar_t *text = token_text_dup(ctx->ast->alloc, tok, ctx->ast->code);
             //     if (!text) {
             //         parser_set_error(ctx, L"out of memory");
             //         return index;
@@ -9021,13 +9058,13 @@ static size_t parse_identifier(parser_ctx_t *ctx, size_t index) { PARSER_LOG("Id
         }
 
         case AM_TOKEN_TYPE_BOOLEAN: {
-            wchar_t *text = token_text_dup(tok, ctx->ast->code);
+            wchar_t *text = token_text_dup(ctx->ast->alloc, tok, ctx->ast->code);
             if (!text) {
                 parser_set_error(ctx, L"out of memory");
                 return index;
             }
             value = (wcscmp(text, L"#t") == 0) ? AM_VALUE_TRUE : AM_VALUE_FALSE;
-            free(text);
+            am_free(ctx->ast->alloc, text);
             break;
         }
 
@@ -9172,7 +9209,7 @@ typedef struct {
 static void arn_free_lambda_collect(arn_lambda_collect_t *data) {
     if (!data) return;
     if (data->handles) {
-        free(data->handles);
+        am_free(data->ctx->ast->alloc, data->handles);
         data->handles = NULL;
     }
     data->count = 0;
@@ -9183,7 +9220,7 @@ static void arn_free_lambda_collect(arn_lambda_collect_t *data) {
 static void arn_free_define_collect(arn_define_collect_t *data) {
     if (!data) return;
     if (data->entries) {
-        free(data->entries);
+        am_free(data->ctx->ast->alloc, data->entries);
         data->entries = NULL;
     }
     data->count = 0;
@@ -9207,7 +9244,7 @@ static void arn_collect_lambda_cb(am_handle_t handle, am_value_t value, void *us
 
     if (data->count >= data->capacity) {
         size_t new_cap = data->capacity ? data->capacity * 2 : 16;
-        am_handle_t *new_arr = (am_handle_t *)realloc(data->handles, new_cap * sizeof(am_handle_t));
+        am_handle_t *new_arr = (am_handle_t *)am_realloc(ctx->ast->alloc, data->handles, new_cap * sizeof(am_handle_t));
         if (!new_arr) {
             parser_set_error(ctx, L"out of memory collecting lambda handles");
             return;
@@ -9240,7 +9277,7 @@ static int32_t arn_create_scopes(parser_ctx_t *ctx, arn_lambda_collect_t *lambda
             }
         }
 
-        am_scope_t *scope = am_scope_create(ast->alloc, parent_scope, parent_lambda, lambda_handle, 16);
+        am_scope_t *scope = am_scope_create(ast->alloc, parent_scope, parent_lambda, lambda_handle, 4);
         if (!scope) return -1;
 
         am_handle_t scope_handle = am_heap_alloc_with_value(ast->alloc, ast->alloc, ast->nodes,
@@ -9291,8 +9328,8 @@ static int32_t arn_add_lambda_params_to_scope(parser_ctx_t *ctx, am_handle_t lam
         if (!new_scope) return -1;
 
         if (new_scope != scope) {
-            if (am_heap_set(ast->alloc, ast->alloc, ast->nodes, scope_handle,
-                            am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
+            if (am_heap_set_no_free(ast->alloc, ast->alloc, ast->nodes, scope_handle,
+                                    am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
                 return -1;
             }
             scope = new_scope;
@@ -9344,8 +9381,8 @@ static void arn_collect_defines_cb(am_handle_t handle, am_value_t value, void *u
 
     if (data->count >= data->capacity) {
         size_t new_cap = data->capacity ? data->capacity * 2 : 16;
-        arn_define_entry_t *new_arr = (arn_define_entry_t *)realloc(data->entries,
-                                                                     new_cap * sizeof(arn_define_entry_t));
+        arn_define_entry_t *new_arr = (arn_define_entry_t *)am_realloc(ctx->ast->alloc, data->entries,
+                                                                           new_cap * sizeof(arn_define_entry_t));
         if (!new_arr) {
             parser_set_error(ctx, L"out of memory collecting defines");
             return;
@@ -9378,8 +9415,8 @@ static int32_t arn_add_defines_to_scope(parser_ctx_t *ctx, arn_define_collect_t 
         if (!new_scope) return -1;
 
         if (new_scope != scope) {
-            if (am_heap_set(ast->alloc, ast->alloc, ast->nodes, scope_handle,
-                            am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
+            if (am_heap_set_no_free(ast->alloc, ast->alloc, ast->nodes, scope_handle,
+                                    am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
                 return -1;
             }
             scope = new_scope;
@@ -9627,7 +9664,7 @@ static void arn_collect_scope_handles_cb(am_handle_t handle, am_value_t value, v
 
     if (data->count >= data->capacity) {
         size_t new_cap = data->capacity ? data->capacity * 2 : 16;
-        am_handle_t *new_arr = (am_handle_t *)realloc(data->scope_handles, new_cap * sizeof(am_handle_t));
+        am_handle_t *new_arr = (am_handle_t *)am_realloc(ctx->ast->alloc, data->scope_handles, new_cap * sizeof(am_handle_t));
         if (!new_arr) {
             parser_set_error(ctx, L"out of memory collecting scope handles");
             return;
@@ -9658,7 +9695,7 @@ static void cleanup_scope_objects(parser_ctx_t *ctx) {
             parser_set_error(ctx, L"failed to reset scopes map");
         }
     }
-    free(data.scope_handles);
+    am_free(ctx->ast->alloc, data.scope_handles);
 }
 
 
@@ -9677,7 +9714,7 @@ static int alias_rename_record_old_alias(alias_rename_iter_data_t *data, am_vari
     if (!data) return 0;
     if (data->old_aliases_length >= data->old_aliases_capacity) {
         size_t new_cap = data->old_aliases_capacity ? data->old_aliases_capacity * 2 : 8;
-        am_varid_t *new_arr = (am_varid_t *)realloc(data->old_aliases, new_cap * sizeof(am_varid_t));
+        am_varid_t *new_arr = (am_varid_t *)am_realloc(data->ctx->ast->alloc, data->old_aliases, new_cap * sizeof(am_varid_t));
         if (!new_arr) return 0;
         data->old_aliases = new_arr;
         data->old_aliases_capacity = new_cap;
@@ -9688,7 +9725,7 @@ static int alias_rename_record_old_alias(alias_rename_iter_data_t *data, am_vari
 
 static void alias_rename_free_old_aliases(alias_rename_iter_data_t *data) {
     if (!data) return;
-    free(data->old_aliases);
+    am_free(data->ctx->ast->alloc, data->old_aliases);
     data->old_aliases = NULL;
     data->old_aliases_capacity = 0;
     data->old_aliases_length = 0;
@@ -9822,7 +9859,7 @@ static void populate_top_lambda_and_var_top(parser_ctx_t *ctx) {
 
     am_value_t lambda_val = am_ast_get_node(ast, ast->top_lambda_handle);
     if (!am_value_is_ptr(lambda_val)) {
-        free(bodies);
+        am_free(ast->alloc, bodies);
         parser_set_error(ctx, L"top lambda node not found");
         return;
     }
@@ -9858,7 +9895,7 @@ static void populate_top_lambda_and_var_top(parser_ctx_t *ctx) {
         }
     }
 
-    free(bodies);
+    am_free(ast->alloc, bodies);
 }
 
 
@@ -9968,7 +10005,7 @@ static int32_t tail_call_analysis_item(am_ast_t *ast, am_value_t item, int is_ta
                 break;
             }
         }
-        free(bodies);
+        am_free(ast->alloc, bodies);
         return result;
     }
     // QUOTE / QUASIQUOTE / UNQUOTE 不进入深层分析（被引用的代码不参与执行）
@@ -9998,6 +10035,11 @@ int32_t am_parser_tail_call_analysis(am_ast_t *ast) {
 // ===============================================================================
 
 am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path, int32_t is_keep_free) {
+    return am_parse_ex(alloc, code, absolute_path, is_keep_free, AM_PARSE_DEFAULT);
+}
+
+am_ast_t *am_parse_ex(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
+                      int32_t is_keep_free, uint32_t flags) {
     if (!alloc || !code || !absolute_path) return NULL;
 
     // 词法分析
@@ -10037,6 +10079,17 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
         token_capacity = new_capacity;
     }
 
+    // 几何扩容会留下大量未用槽位（10k 函数负载约 28% 冗余）。词法分析完成后
+    // 按实际 token 数收缩一次；即使收缩失败也不影响正确性，保留原数组即可。
+    if (count > 0 && (size_t)count < token_capacity) {
+        am_token_t *shrunk = (am_token_t *)am_realloc(alloc, tokens,
+                                                      (size_t)count * sizeof(am_token_t));
+        if (shrunk) {
+            tokens = shrunk;
+            token_capacity = (size_t)count;
+        }
+    }
+
     // 创建 AST
     am_ast_t *ast = am_ast_create(alloc, code, absolute_path, tokens, (size_t)count);
     if (!ast) {
@@ -10055,6 +10108,7 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     ctx.tokens = tokens;
     ctx.token_count = (size_t)count;
     ctx.is_keep_free = is_keep_free;
+    ctx.flags = flags;
 
     // 初始栈：顶部为 TOP_NODE_HANDLE（已是编码后的 am_value_t）
     node_stack_push(&ctx, am_make_value_of_handle(AM_TOP_NODE_HANDLE));
@@ -10067,12 +10121,12 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
             parser_set_error(&ctx, L"trailing tokens after parse");
         }
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10080,12 +10134,12 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     preprocess_analysis(&ctx);
     if (ctx.error) {
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10093,12 +10147,12 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     alias_rename_analysis(&ctx);
     if (ctx.error) {
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10106,23 +10160,23 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     alpha_rename_analysis(&ctx);
     if (ctx.error) {
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
     // syntax-rules 卫生宏展开
     if (am_macro_expand(ast) != 0) {
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10130,12 +10184,12 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     cleanup_scope_objects(&ctx);
     if (ctx.error) {
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10143,12 +10197,12 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     populate_top_lambda_and_var_top(&ctx);
     if (ctx.error) {
         fprintf(stderr, "[Parser Error] %ls\n", ctx.error_msg);
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
@@ -10156,19 +10210,28 @@ am_ast_t *am_parse(am_allocator_t *alloc, wchar_t *code, wchar_t *absolute_path,
     // 经 am_link 的主流程会在模块融合后清空并重新分析
     if (am_parser_tail_call_analysis(ast) != 0) {
         fprintf(stderr, "[Parser Error] tail call analysis failed\n");
-        free(ctx.node_stack);
-        free(ctx.state_stack);
-        free(ctx.lambda_stack);
-        free(ctx.special_app_stack);
+        am_free(alloc, ctx.node_stack);
+        am_free(alloc, ctx.state_stack);
+        am_free(alloc, ctx.lambda_stack);
+        am_free(alloc, ctx.special_app_stack);
+        // ast 拥有 tokens，am_ast_destroy 会释放；不得在此再次 am_free。
         am_ast_destroy(ast);
-        am_free(alloc, tokens);
         return NULL;
     }
 
-    free(ctx.node_stack);
-    free(ctx.state_stack);
-    free(ctx.lambda_stack);
-    free(ctx.special_app_stack);
+    am_free(alloc, ctx.node_stack);
+    am_free(alloc, ctx.state_stack);
+    am_free(alloc, ctx.lambda_stack);
+    am_free(alloc, ctx.special_app_stack);
+
+    // 批处理模式：tokens 与节点→token 映射只服务于 REPL/调试/高亮；
+    // 解析成功后即可丢弃，ast 不再持有它们。
+    if (!(flags & AM_PARSE_KEEP_TOKENS)) {
+        am_free(alloc, tokens);
+        ast->tokens = NULL;
+        ast->token_count = 0;
+    }
+
     return ast;
 }
 /* ===== end:   src/am_parser.c ===== */
@@ -10243,15 +10306,20 @@ static am_list_t *macro_list_from_handle(am_ast_t *ast, am_handle_t h) {
     if (!ast || h == AM_HANDLE_NULL) return NULL;
     am_value_t v = am_ast_get_node(ast, h);
     if (!am_value_is_ptr(v)) return NULL;
-    return (am_list_t *)am_value_to_ptr(v);
+    // 该把柄也可能指向 WString（字符串字面量）；绝不能把任意对象强转为
+    // am_list_t 后读取 lst->type，否则是越界读，且会把字符串内容误当子节点
+    // 递归展开（在堆布局变化时表现为无限递归）。
+    am_object_t *obj = am_value_to_ptr(v);
+    if (obj->type != AM_OBJECT_TYPE_LIST) return NULL;
+    return (am_list_t *)obj;
 }
 
 
 static int macro_update_list_handle(am_ast_t *ast, am_handle_t h, am_list_t *old_lst, am_list_t *new_lst) {
     if (!ast || h == AM_HANDLE_NULL || !new_lst) return -1;
     if (new_lst == old_lst) return 0;
-    return am_heap_set(ast->alloc, ast->alloc, ast->nodes, h,
-                       am_make_value_of_ptr((am_object_t *)new_lst));
+    return am_heap_set_no_free(ast->alloc, ast->alloc, ast->nodes, h,
+                               am_make_value_of_ptr((am_object_t *)new_lst));
 }
 
 
@@ -10360,7 +10428,7 @@ static int macro_register_lambda_scope(am_macro_expand_ctx_t *ctx, am_handle_t l
         }
     }
 
-    am_scope_t *scope = am_scope_create(ctx->ast->alloc, parent_scope_h, parent_lambda, lambda_h, 16);
+    am_scope_t *scope = am_scope_create(ctx->ast->alloc, parent_scope_h, parent_lambda, lambda_h, 4);
     if (!scope) return -1;
 
     am_handle_t scope_h = am_heap_alloc_with_value(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes,
@@ -10390,8 +10458,8 @@ static int macro_lambda_scope_add_var(am_macro_expand_ctx_t *ctx, am_handle_t la
     am_scope_t *new_scope = am_scope_add_var(ctx->ast->alloc, scope, var, AM_VALUE_UNDEFINED);
     if (!new_scope) return -1;
     if (new_scope != scope) {
-        if (am_heap_set(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, scope_h,
-                        am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
+        if (am_heap_set_no_free(ctx->ast->alloc, ctx->ast->alloc, ctx->ast->nodes, scope_h,
+                                am_make_value_of_ptr((am_object_t *)new_scope)) != 0) {
             return -1;
         }
     }
@@ -10404,13 +10472,13 @@ static int macro_lambda_scope_add_var(am_macro_expand_ctx_t *ctx, am_handle_t la
 // ===============================================================================
 
 static am_macro_env_frame_t *macro_env_frame_create(am_ast_t *ast) {
-    am_macro_env_frame_t *frame = (am_macro_env_frame_t *)malloc(sizeof(am_macro_env_frame_t));
+    am_macro_env_frame_t *frame = (am_macro_env_frame_t *)am_malloc(ast->alloc, sizeof(am_macro_env_frame_t));
     if (!frame) return NULL;
     frame->bindings = am_map_create(ast->alloc, 16);
     frame->parent = NULL;
     frame->ast = ast;
     if (!frame->bindings) {
-        free(frame);
+        am_free(ast->alloc, frame);
         return NULL;
     }
     return frame;
@@ -10430,7 +10498,7 @@ static void macro_env_frame_destroy(am_macro_env_frame_t *frame) {
         }
         am_map_destroy(frame->ast->alloc, frame->bindings);
     }
-    free(frame);
+    am_free(frame->ast->alloc, frame);
 }
 
 
@@ -10477,7 +10545,7 @@ static int macro_pvar_collect_add(macro_pvar_collect_t *collect, am_value_t v) {
     }
     if (collect->count >= collect->capacity) {
         size_t new_cap = collect->capacity ? collect->capacity * 2 : 8;
-        am_value_t *new_arr = (am_value_t *)realloc(collect->pvars, new_cap * sizeof(am_value_t));
+        am_value_t *new_arr = (am_value_t *)am_realloc(collect->ast->alloc, collect->pvars, new_cap * sizeof(am_value_t));
         if (!new_arr) return -1;
         collect->pvars = new_arr;
         collect->capacity = new_cap;
@@ -10530,11 +10598,11 @@ static void macro_free_macro(am_macro_t *macro) {
     if (!macro) return;
     if (macro->clauses) {
         for (size_t i = 0; i < macro->clause_count; i++) {
-            free(macro->clauses[i].pvars);
+            am_free(macro->ast->alloc, macro->clauses[i].pvars);
         }
-        free(macro->clauses);
+        am_free(macro->ast->alloc, macro->clauses);
     }
-    free(macro);
+    am_free(macro->ast->alloc, macro);
 }
 
 
@@ -10618,16 +10686,16 @@ static am_macro_t *macro_parse_syntax_rules(am_ast_t *ast, am_varid_t name, am_h
     size_t clause_count = sr_lst->length - 2;
     if (clause_count == 0) return NULL;
 
-    am_macro_t *macro = (am_macro_t *)calloc(1, sizeof(am_macro_t));
+    am_macro_t *macro = (am_macro_t *)am_calloc(ast->alloc, sizeof(am_macro_t));
     if (!macro) return NULL;
     macro->name = name;
     macro->ast = ast;
     macro->literals = literals;
     macro->expansion_counter = 0;
     macro->clause_count = clause_count;
-    macro->clauses = (am_macro_clause_t *)calloc(clause_count, sizeof(am_macro_clause_t));
+    macro->clauses = (am_macro_clause_t *)am_calloc(ast->alloc, clause_count * sizeof(am_macro_clause_t));
     if (!macro->clauses) {
-        free(macro);
+        am_free(ast->alloc, macro);
         return NULL;
     }
 
@@ -10649,25 +10717,25 @@ static am_macro_t *macro_parse_syntax_rules(am_ast_t *ast, am_varid_t name, am_h
 
         macro_pvar_collect_t collect = { ast, NULL, 0, 0, literals };
         if (macro_collect_pattern_vars_recursive(&collect, clause->pattern) != 0) {
-            free(collect.pvars);
+            am_free(ast->alloc, collect.pvars);
             macro_free_macro(macro);
             return NULL;
         }
         clause->pvar_count = collect.count;
-        clause->pvars = (am_varid_t *)malloc(collect.count * sizeof(am_varid_t));
+        clause->pvars = (am_varid_t *)am_malloc(ast->alloc, (collect.count ? collect.count : 1) * sizeof(am_varid_t));
         if (!clause->pvars) {
-            free(collect.pvars);
+            am_free(ast->alloc, collect.pvars);
             macro_free_macro(macro);
             return NULL;
         }
         for (size_t j = 0; j < collect.count; j++) {
             clause->pvars[j] = am_value_to_varid(collect.pvars[j]);
         }
-        free(collect.pvars);
+        am_free(ast->alloc, collect.pvars);
 
         // 规范化模板中的模式变量：把与模式变量同名的标识符统一成模式变量的 varid。
         if (clause->pvar_count > 0) {
-            wchar_t **pvar_names = (wchar_t **)malloc(clause->pvar_count * sizeof(wchar_t *));
+            wchar_t **pvar_names = (wchar_t **)am_malloc(ast->alloc, clause->pvar_count * sizeof(wchar_t *));
             if (!pvar_names) {
                 macro_free_macro(macro);
                 return NULL;
@@ -10681,12 +10749,12 @@ static am_macro_t *macro_parse_syntax_rules(am_ast_t *ast, am_varid_t name, am_h
             } else if (am_value_is_handle(clause->template)) {
                 if (macro_canonicalize_template_vars(ast, clause->template, clause->pvars,
                                                      pvar_names, clause->pvar_count) != 0) {
-                    free(pvar_names);
+                    am_free(ast->alloc, pvar_names);
                     macro_free_macro(macro);
                     return NULL;
                 }
             }
-            free(pvar_names);
+            am_free(ast->alloc, pvar_names);
         }
     }
 
@@ -10821,11 +10889,11 @@ static int macro_match_list(am_macro_expand_ctx_t *ctx, am_macro_t *macro,
     }
     for (size_t j = 0; j < ellip_pvar_count; j++) {
         if (macro_ellipsis_list_get_or_create(ctx, am_value_to_varid(ellip_pvars[j])) == AM_HANDLE_NULL) {
-            free(ellip_pvars);
+            am_free(ctx->ast->alloc, ellip_pvars);
             return -1;
         }
     }
-    free(ellip_pvars);
+    am_free(ctx->ast->alloc, ellip_pvars);
 
     for (size_t i = 0; i < k; i++) {
         am_value_t in = am_list_get(ctx->ast->alloc, in_lst, prefix_len + i);
@@ -10984,11 +11052,11 @@ static int macro_collect_template_bindings_list(am_macro_t *macro, am_macro_clau
         if (bodies) {
             for (size_t i = 0; i < n_body; i++) {
                 if (macro_collect_template_bindings_recursive(macro, clause, bodies[i], bindings_out) != 0) {
-                    free(bodies);
+                    am_free(macro->ast->alloc, bodies);
                     return -1;
                 }
             }
-            free(bodies);
+            am_free(macro->ast->alloc, bodies);
         }
         return 0;
     }
@@ -11103,14 +11171,14 @@ static am_value_t macro_deep_copy_list(am_macro_expand_ctx_t *ctx, am_list_t *ls
         if (bodies) {
             for (size_t i = 0; i < n_body; i++) {
                 am_value_t copied = macro_deep_copy_value(ctx, bodies[i], new_h);
-                if (ctx->error) { free(bodies); return AM_VALUE_UNDEFINED; }
+                if (ctx->error) { am_free(ctx->ast->alloc, bodies); return AM_VALUE_UNDEFINED; }
                 if (macro_lambda_add_body(ctx->ast, new_h, copied, NULL) != 0) {
                     macro_set_error(ctx, L"failed to copy lambda body");
-                    free(bodies);
+                    am_free(ctx->ast->alloc, bodies);
                     return AM_VALUE_UNDEFINED;
                 }
             }
-            free(bodies);
+            am_free(ctx->ast->alloc, bodies);
         }
     } else {
         for (size_t i = 0; i < lst->length; i++) {
@@ -11158,7 +11226,7 @@ static int macro_collect_pvars_in_value(am_macro_t *macro, am_macro_clause_t *cl
         for (size_t i = 0; i < *out_count; i++) {
             if (am_value_equal((*out_pvars)[i], value)) return 0;
         }
-        am_value_t *new_arr = (am_value_t *)realloc(*out_pvars, (*out_count + 1) * sizeof(am_value_t));
+        am_value_t *new_arr = (am_value_t *)am_realloc(macro->ast->alloc, *out_pvars, (*out_count + 1) * sizeof(am_value_t));
         if (!new_arr) return -1;
         *out_pvars = new_arr;
         (*out_pvars)[(*out_count)++] = value;
@@ -11183,7 +11251,7 @@ static size_t macro_ellipsis_length(am_macro_expand_ctx_t *ctx, am_macro_t *macr
         return SIZE_MAX;
     }
     if (*out_pvar_count == 0) {
-        free(*out_pvars);
+        am_free(ctx->ast->alloc, *out_pvars);
         *out_pvars = NULL;
         return SIZE_MAX;
     }
@@ -11193,13 +11261,13 @@ static size_t macro_ellipsis_length(am_macro_expand_ctx_t *ctx, am_macro_t *macr
     for (size_t j = 0; j < *out_pvar_count; j++) {
         am_value_t list_val = am_map_get(NULL, ctx->subst, (*out_pvars)[j]);
         if (!am_value_is_handle(list_val)) {
-            free(*out_pvars);
+            am_free(ctx->ast->alloc, *out_pvars);
             *out_pvars = NULL;
             return SIZE_MAX;
         }
         am_list_t *ellip_list = macro_list_from_handle(ctx->ast, am_value_to_handle(list_val));
         if (!ellip_list) {
-            free(*out_pvars);
+            am_free(ctx->ast->alloc, *out_pvars);
             *out_pvars = NULL;
             return SIZE_MAX;
         }
@@ -11207,7 +11275,7 @@ static size_t macro_ellipsis_length(am_macro_expand_ctx_t *ctx, am_macro_t *macr
             n = ellip_list->length;
             first = 0;
         } else if (ellip_list->length != n) {
-            free(*out_pvars);
+            am_free(ctx->ast->alloc, *out_pvars);
             *out_pvars = NULL;
             return SIZE_MAX;
         }
@@ -11303,7 +11371,7 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
         for (size_t j = 0; j < n; j++) {
             am_macro_expand_ctx_t iter_ctx = *ctx;
             if (macro_ellipsis_iter_setup(ctx, &iter_ctx, pvars, pvar_count, j) != 0) {
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 macro_set_error(ctx, L"out of memory in lambda parameter ellipsis");
                 return AM_VALUE_UNDEFINED;
             }
@@ -11313,26 +11381,26 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
             if (iter_ctx.error) {
                 ctx->error = 1;
                 wcsncpy(ctx->error_msg, iter_ctx.error_msg, 256);
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 return AM_VALUE_UNDEFINED;
             }
             if (!am_value_is_varid(inst_p)) {
                 macro_set_error(ctx, L"lambda ellipsis parameter must be variable");
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 return AM_VALUE_UNDEFINED;
             }
             if (macro_lambda_add_param(ctx->ast, new_h, am_value_to_varid(inst_p)) != 0) {
                 macro_set_error(ctx, L"failed to add lambda ellipsis param");
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 return AM_VALUE_UNDEFINED;
             }
             if (macro_lambda_scope_add_var(ctx, new_h, am_value_to_varid(inst_p)) != 0) {
                 macro_set_error(ctx, L"failed to add lambda ellipsis param to scope");
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 return AM_VALUE_UNDEFINED;
             }
         }
-        free(pvars);
+        am_free(ctx->ast->alloc, pvars);
     }
 
     // 函数体处理
@@ -11352,12 +11420,12 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
     for (size_t i = 0; i < body_fixed_end; i++) {
         am_value_t inst = macro_instantiate(ctx, macro, clause, bodies[i], template_bindings, new_h);
         if (ctx->error) {
-            free(bodies);
+            am_free(ctx->ast->alloc, bodies);
             return AM_VALUE_UNDEFINED;
         }
         if (macro_lambda_add_body(ctx->ast, new_h, inst, NULL) != 0) {
             macro_set_error(ctx, L"failed to add instantiated lambda body");
-            free(bodies);
+            am_free(ctx->ast->alloc, bodies);
             return AM_VALUE_UNDEFINED;
         }
     }
@@ -11368,7 +11436,7 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
         size_t pvar_count = 0;
         size_t n = macro_ellipsis_length(ctx, macro, clause, ellip_template, &pvars, &pvar_count);
         if (n == SIZE_MAX) {
-            free(bodies);
+            am_free(ctx->ast->alloc, bodies);
             macro_set_error(ctx, L"invalid ellipsis in lambda body");
             return AM_VALUE_UNDEFINED;
         }
@@ -11376,8 +11444,8 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
         for (size_t j = 0; j < n; j++) {
             am_macro_expand_ctx_t iter_ctx = *ctx;
             if (macro_ellipsis_iter_setup(ctx, &iter_ctx, pvars, pvar_count, j) != 0) {
-                free(pvars);
-                free(bodies);
+                am_free(ctx->ast->alloc, pvars);
+                am_free(ctx->ast->alloc, bodies);
                 macro_set_error(ctx, L"out of memory in lambda body ellipsis");
                 return AM_VALUE_UNDEFINED;
             }
@@ -11387,21 +11455,21 @@ static am_value_t macro_instantiate_lambda(am_macro_expand_ctx_t *ctx, am_macro_
             if (iter_ctx.error) {
                 ctx->error = 1;
                 wcsncpy(ctx->error_msg, iter_ctx.error_msg, 256);
-                free(pvars);
-                free(bodies);
+                am_free(ctx->ast->alloc, pvars);
+                am_free(ctx->ast->alloc, bodies);
                 return AM_VALUE_UNDEFINED;
             }
             if (macro_lambda_add_body(ctx->ast, new_h, inst, NULL) != 0) {
                 macro_set_error(ctx, L"failed to add lambda ellipsis body");
-                free(pvars);
-                free(bodies);
+                am_free(ctx->ast->alloc, pvars);
+                am_free(ctx->ast->alloc, bodies);
                 return AM_VALUE_UNDEFINED;
             }
         }
-        free(pvars);
+        am_free(ctx->ast->alloc, pvars);
     }
 
-    free(bodies);
+    am_free(ctx->ast->alloc, bodies);
     return am_make_value_of_handle(new_h);
 }
 
@@ -11440,7 +11508,7 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
             }
             if (pvar_count == 0) {
                 macro_set_error(ctx, L"ellipsis template contains no pattern variables");
-                free(pvars);
+                am_free(ctx->ast->alloc, pvars);
                 return AM_VALUE_UNDEFINED;
             }
 
@@ -11451,13 +11519,13 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
                 am_value_t list_val = am_map_get(NULL, ctx->subst, pvars[j]);
                 if (!am_value_is_handle(list_val)) {
                     macro_set_error(ctx, L"ellipsis pattern variable not bound to list");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
                 am_list_t *ellip_list = macro_list_from_handle(ctx->ast, am_value_to_handle(list_val));
                 if (!ellip_list) {
                     macro_set_error(ctx, L"ellipsis binding is not a list");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
                 if (first) {
@@ -11465,7 +11533,7 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
                     first = 0;
                 } else if (ellip_list->length != n) {
                     macro_set_error(ctx, L"ellipsis pattern variables have inconsistent lengths");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
             }
@@ -11476,7 +11544,7 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
                 iter_ctx.subst = am_map_copy(ctx->ast->alloc, ctx->subst);
                 if (!iter_ctx.subst) {
                     macro_set_error(ctx, L"out of memory in ellipsis instantiation");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
                 int subst_ok = 1;
@@ -11491,7 +11559,7 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
                 if (!subst_ok) {
                     am_map_destroy(ctx->ast->alloc, iter_ctx.subst);
                     macro_set_error(ctx, L"out of memory in ellipsis instantiation");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
                 am_value_t inst = macro_instantiate(&iter_ctx, macro, clause, ellip_template,
@@ -11500,17 +11568,17 @@ static am_value_t macro_instantiate_list(am_macro_expand_ctx_t *ctx, am_macro_t 
                 if (iter_ctx.error) {
                     ctx->error = 1;
                     wcsncpy(ctx->error_msg, iter_ctx.error_msg, 256);
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
                 if (macro_list_push(ctx->ast, new_h, inst, NULL) != 0) {
                     macro_set_error(ctx, L"failed to push ellipsis instantiation");
-                    free(pvars);
+                    am_free(ctx->ast->alloc, pvars);
                     return AM_VALUE_UNDEFINED;
                 }
             }
 
-            free(pvars);
+            am_free(ctx->ast->alloc, pvars);
             i += 2;
         } else {
             am_value_t inst = macro_instantiate(ctx, macro, clause, child, template_bindings, new_h);
@@ -11600,7 +11668,7 @@ static int macro_is_define_syntax(am_ast_t *ast, am_list_t *lst) {
 static int macro_track_allocated_macro(am_macro_expand_ctx_t *ctx, am_macro_t *macro) {
     if (ctx->allocated_macro_count >= ctx->allocated_macro_capacity) {
         size_t new_cap = ctx->allocated_macro_capacity ? ctx->allocated_macro_capacity * 2 : 16;
-        am_macro_t **new_arr = (am_macro_t **)realloc(ctx->allocated_macros, new_cap * sizeof(am_macro_t *));
+        am_macro_t **new_arr = (am_macro_t **)am_realloc(ctx->ast->alloc, ctx->allocated_macros, new_cap * sizeof(am_macro_t *));
         if (!new_arr) return -1;
         ctx->allocated_macros = new_arr;
         ctx->allocated_macro_capacity = new_cap;
@@ -11660,7 +11728,7 @@ static int macro_expand_body_sequence(am_macro_expand_ctx_t *ctx, am_value_t *bo
     }
 
     // 第二趟：展开非 define-syntax 的 body
-    am_value_t *new_bodies = (am_value_t *)malloc(n_body * sizeof(am_value_t));
+    am_value_t *new_bodies = (am_value_t *)am_malloc(ctx->ast->alloc, (n_body ? n_body : 1) * sizeof(am_value_t));
     if (!new_bodies) {
         macro_env_frame_destroy(new_frame);
         macro_set_error(ctx, L"out of memory expanding body sequence");
@@ -11678,7 +11746,7 @@ static int macro_expand_body_sequence(am_macro_expand_ctx_t *ctx, am_value_t *bo
         }
         am_value_t expanded = macro_expand_value(ctx, body, new_frame, parent);
         if (ctx->error) {
-            free(new_bodies);
+            am_free(ctx->ast->alloc, new_bodies);
             macro_env_frame_destroy(new_frame);
             return -1;
         }
@@ -11700,7 +11768,7 @@ static am_value_t macro_expand_lambda(am_macro_expand_ctx_t *ctx, am_handle_t ol
     size_t new_n_body = 0;
     if (bodies) {
         if (macro_expand_body_sequence(ctx, bodies, n_body, env, old_h, &new_bodies, &new_n_body) != 0) {
-            free(bodies);
+            am_free(ctx->ast->alloc, bodies);
             return AM_VALUE_UNDEFINED;
         }
     }
@@ -11719,22 +11787,22 @@ static am_value_t macro_expand_lambda(am_macro_expand_ctx_t *ctx, am_handle_t ol
     }
 
     if (!bodies_changed) {
-        free(bodies);
-        free(new_bodies);
+        am_free(ctx->ast->alloc, bodies);
+        am_free(ctx->ast->alloc, new_bodies);
         return am_make_value_of_handle(old_h);
     }
 
     am_handle_t new_h = am_ast_make_lambda_node(ctx->ast, parent);
     if (new_h == AM_HANDLE_NULL) {
-        free(bodies);
-        free(new_bodies);
+        am_free(ctx->ast->alloc, bodies);
+        am_free(ctx->ast->alloc, new_bodies);
         macro_set_error(ctx, L"out of memory expanding lambda");
         return AM_VALUE_UNDEFINED;
     }
 
     if (macro_register_lambda_scope(ctx, new_h, parent) != 0) {
-        free(bodies);
-        free(new_bodies);
+        am_free(ctx->ast->alloc, bodies);
+        am_free(ctx->ast->alloc, new_bodies);
         macro_set_error(ctx, L"failed to register expanded lambda scope");
         return AM_VALUE_UNDEFINED;
     }
@@ -11747,14 +11815,14 @@ static am_value_t macro_expand_lambda(am_macro_expand_ctx_t *ctx, am_handle_t ol
     for (size_t i = 0; i < (size_t)n_param; i++) {
         am_value_t p = am_list_get(ctx->ast->alloc, old_lst, 2 + i);
         if (macro_lambda_add_param(ctx->ast, new_h, am_value_to_varid(p)) != 0) {
-            free(bodies);
-            free(new_bodies);
+            am_free(ctx->ast->alloc, bodies);
+            am_free(ctx->ast->alloc, new_bodies);
             macro_set_error(ctx, L"failed to copy lambda param");
             return AM_VALUE_UNDEFINED;
         }
         if (macro_lambda_scope_add_var(ctx, new_h, am_value_to_varid(p)) != 0) {
-            free(bodies);
-            free(new_bodies);
+            am_free(ctx->ast->alloc, bodies);
+            am_free(ctx->ast->alloc, new_bodies);
             macro_set_error(ctx, L"failed to add expanded lambda param to scope");
             return AM_VALUE_UNDEFINED;
         }
@@ -11763,23 +11831,23 @@ static am_value_t macro_expand_lambda(am_macro_expand_ctx_t *ctx, am_handle_t ol
     if (new_bodies) {
         for (size_t i = 0; i < new_n_body; i++) {
             if (macro_lambda_add_body(ctx->ast, new_h, new_bodies[i], NULL) != 0) {
-                free(bodies);
-                free(new_bodies);
+                am_free(ctx->ast->alloc, bodies);
+                am_free(ctx->ast->alloc, new_bodies);
                 macro_set_error(ctx, L"failed to add expanded lambda body");
                 return AM_VALUE_UNDEFINED;
             }
         }
     }
 
-    free(bodies);
-    free(new_bodies);
+    am_free(ctx->ast->alloc, bodies);
+    am_free(ctx->ast->alloc, new_bodies);
     return am_make_value_of_handle(new_h);
 }
 
 
 static am_value_t macro_expand_slist(am_macro_expand_ctx_t *ctx, am_handle_t old_h, am_list_t *old_lst,
                                       am_macro_env_frame_t *env, am_handle_t parent) {
-    am_value_t *expanded_children = (am_value_t *)malloc(old_lst->length * sizeof(am_value_t));
+    am_value_t *expanded_children = (am_value_t *)am_malloc(ctx->ast->alloc, (old_lst->length ? old_lst->length : 1) * sizeof(am_value_t));
     if (!expanded_children) {
         macro_set_error(ctx, L"out of memory expanding slist");
         return AM_VALUE_UNDEFINED;
@@ -11790,7 +11858,7 @@ static am_value_t macro_expand_slist(am_macro_expand_ctx_t *ctx, am_handle_t old
         am_value_t child = am_list_get(ctx->ast->alloc, old_lst, i);
         am_value_t expanded = macro_expand_value(ctx, child, env, old_h);
         if (ctx->error) {
-            free(expanded_children);
+            am_free(ctx->ast->alloc, expanded_children);
             return AM_VALUE_UNDEFINED;
         }
         expanded_children[i] = expanded;
@@ -11800,25 +11868,25 @@ static am_value_t macro_expand_slist(am_macro_expand_ctx_t *ctx, am_handle_t old
     }
 
     if (!any_changed) {
-        free(expanded_children);
+        am_free(ctx->ast->alloc, expanded_children);
         return am_make_value_of_handle(old_h);
     }
 
     am_handle_t new_h = am_ast_make_slist_node(ctx->ast, parent, old_lst->type);
     if (new_h == AM_HANDLE_NULL) {
-        free(expanded_children);
+        am_free(ctx->ast->alloc, expanded_children);
         macro_set_error(ctx, L"out of memory expanding slist");
         return AM_VALUE_UNDEFINED;
     }
 
     for (size_t i = 0; i < old_lst->length; i++) {
         if (macro_list_push(ctx->ast, new_h, expanded_children[i], NULL) != 0) {
-            free(expanded_children);
+            am_free(ctx->ast->alloc, expanded_children);
             macro_set_error(ctx, L"failed to push expanded child");
             return AM_VALUE_UNDEFINED;
         }
     }
-    free(expanded_children);
+    am_free(ctx->ast->alloc, expanded_children);
 
     return am_make_value_of_handle(new_h);
 }
@@ -11965,7 +12033,7 @@ static am_value_t macro_expand_let_syntax(am_macro_expand_ctx_t *ctx, am_handle_
     }
 
     size_t n_body = lst->length - 2;
-    am_value_t *expanded_bodies = (am_value_t *)malloc(n_body * sizeof(am_value_t));
+    am_value_t *expanded_bodies = (am_value_t *)am_malloc(ctx->ast->alloc, (n_body ? n_body : 1) * sizeof(am_value_t));
     if (!expanded_bodies) {
         macro_env_frame_destroy(new_frame);
         macro_set_error(ctx, L"out of memory expanding let-syntax bodies");
@@ -11976,7 +12044,7 @@ static am_value_t macro_expand_let_syntax(am_macro_expand_ctx_t *ctx, am_handle_
         am_value_t body = am_list_get(ctx->ast->alloc, lst, i);
         am_value_t expanded = macro_expand_value(ctx, body, new_frame, parent);
         if (ctx->error) {
-            free(expanded_bodies);
+            am_free(ctx->ast->alloc, expanded_bodies);
             macro_env_frame_destroy(new_frame);
             return AM_VALUE_UNDEFINED;
         }
@@ -11986,30 +12054,30 @@ static am_value_t macro_expand_let_syntax(am_macro_expand_ctx_t *ctx, am_handle_
 
     if (count == 1) {
         am_value_t result = expanded_bodies[0];
-        free(expanded_bodies);
+        am_free(ctx->ast->alloc, expanded_bodies);
         return result;
     }
 
     // 多 body 时包装为 begin
     am_handle_t begin_h = am_ast_make_slist_node(ctx->ast, parent, AM_LIST_TYPE_APPLICATION);
     if (begin_h == AM_HANDLE_NULL) {
-        free(expanded_bodies);
+        am_free(ctx->ast->alloc, expanded_bodies);
         macro_set_error(ctx, L"out of memory creating begin wrapper");
         return AM_VALUE_UNDEFINED;
     }
     if (macro_list_push(ctx->ast, begin_h, AM_VALUE_KW_begin, NULL) != 0) {
-        free(expanded_bodies);
+        am_free(ctx->ast->alloc, expanded_bodies);
         macro_set_error(ctx, L"failed to push begin keyword");
         return AM_VALUE_UNDEFINED;
     }
     for (size_t i = 0; i < count; i++) {
         if (macro_list_push(ctx->ast, begin_h, expanded_bodies[i], NULL) != 0) {
-            free(expanded_bodies);
+            am_free(ctx->ast->alloc, expanded_bodies);
             macro_set_error(ctx, L"failed to push begin body");
             return AM_VALUE_UNDEFINED;
         }
     }
-    free(expanded_bodies);
+    am_free(ctx->ast->alloc, expanded_bodies);
     return am_make_value_of_handle(begin_h);
 }
 
@@ -12134,7 +12202,7 @@ static void macro_rebuild_var_top(am_ast_t *ast) {
         am_ast_add_var_top(ast, am_value_to_varid(second));
     }
 
-    free(bodies);
+    am_free(ast->alloc, bodies);
 }
 
 
@@ -12212,14 +12280,14 @@ int32_t am_macro_expand(am_ast_t *ast) {
     size_t new_n_body = 0;
     int ok = macro_expand_body_sequence(&ctx, bodies, n_body, NULL, top_lambda,
                                          &new_bodies, &new_n_body);
-    free(bodies);
+    am_free(ast->alloc, bodies);
 
     if (ok != 0 || ctx.error) {
-        free(new_bodies);
+        am_free(ast->alloc, new_bodies);
         for (size_t i = 0; i < ctx.allocated_macro_count; i++) {
             macro_free_macro(ctx.allocated_macros[i]);
         }
-        free(ctx.allocated_macros);
+        am_free(ast->alloc, ctx.allocated_macros);
         if (ctx.error) {
             fprintf(stderr, "[Macro Error] %ls\n", ctx.error_msg);
         }
@@ -12230,29 +12298,29 @@ int32_t am_macro_expand(am_ast_t *ast) {
     // 无宏时直接复用原 AST，避免制造冗余节点与重复元数据。
     if (ctx.changed) {
         if (am_ast_set_global_nodes(ast, new_bodies, new_n_body) != 0) {
-            free(new_bodies);
+            am_free(ast->alloc, new_bodies);
             for (size_t i = 0; i < ctx.allocated_macro_count; i++) {
                 macro_free_macro(ctx.allocated_macros[i]);
             }
-            free(ctx.allocated_macros);
+            am_free(ast->alloc, ctx.allocated_macros);
             macro_set_error(&ctx, L"failed to set global nodes");
             fprintf(stderr, "[Macro Error] %ls\n", ctx.error_msg);
             return -1;
         }
-        free(new_bodies);
+        am_free(ast->alloc, new_bodies);
 
         // 刷新元数据（tailcall_handles 由 am_parse / am_link 的尾位置分析统一重建）
         macro_rebuild_lambda_handles(ast);
         macro_rebuild_var_top(ast);
     } else {
-        free(new_bodies);
+        am_free(ast->alloc, new_bodies);
     }
 
     // 释放宏描述符
     for (size_t i = 0; i < ctx.allocated_macro_count; i++) {
         macro_free_macro(ctx.allocated_macros[i]);
     }
-    free(ctx.allocated_macros);
+    am_free(ast->alloc, ctx.allocated_macros);
 
     return 0;
 }
@@ -20744,8 +20812,8 @@ static int32_t op_list_push(am_runtime_t *rt, am_process_t *proc, am_value_t ope
     am_list_t *new_lst = am_list_push(proc->heap_alloc, lst, value);
     if (!new_lst) return -1;
     if (new_lst != lst) {
-        if (am_heap_set(proc->vm_alloc, proc->heap_alloc, proc->heap, list_hd,
-                        am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
+        if (am_heap_set_no_free(proc->vm_alloc, proc->heap_alloc, proc->heap, list_hd,
+                                am_make_value_of_ptr((am_object_t *)new_lst)) != 0) {
             am_list_destroy(proc->heap_alloc, new_lst);
             return -1;
         }
