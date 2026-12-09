@@ -18,7 +18,9 @@ extern "C" {
 //   - 把「背景 + 边框 + 文字/图标 + 按下态 + 命中矩形 + 文字位移」收敛到一处；
 //   - 不接管复杂页面自己的滚动/拖动/长按状态机：既提供无状态 draw/hit，
 //     也提供可选的简单 tracker + group event；
-//   - 默认保留「按下时文字下沉 1px」的拟物反馈（press_text_dy = 1）。
+//   - 默认保留「按下时文字下沉 1px」的拟物反馈（press_text_dy = 1）；
+//   - 文字垂直定位按字体实际墨迹盒做光学居中（不同字体/字号的基线与行框底部
+//     留白不同，不能直接用按钮几何中心画文字；见 ui_button_label_cy/ui_button_text_cy）。
 //
 // 重要约定：
 //   - 本控件只画到 Nano_GFX，不调用 gfx_refresh；刷新策略由宿主决定。
@@ -166,7 +168,14 @@ int32_t ui_button_group_hit(const Ui_Button_Group *g, int32_t x, int32_t y);
 Ui_Button_Visual ui_button_visual(const Ui_Button *b, const Ui_Button_Tracker *t);
 
 int32_t ui_button_label_cx(const Ui_Button *b, Ui_Button_Visual vis);
+// 文字视觉垂直定位：返回值可直接传给 gfx_font_draw_text_centered() 的 cy。
+// ui_button_label_cy() = 用 b->font_id + b->label 的实际墨迹盒做视觉居中；b->label 为空时
+// 回落到该字体的 CJK 墨迹样本。content_draw 自绘其他文本/字体时，用 ui_button_text_cy()
+// 按实际字符串居中。
+// 注意：两者都含按下态的 press_text_dy；不要再额外叠加 b->y + b->h/2。
 int32_t ui_button_label_cy(const Ui_Button *b, Ui_Button_Visual vis);
+int32_t ui_button_text_cy(const Ui_Button *b, uint32_t font_id, const wchar_t *text,
+                          Ui_Button_Visual vis);
 int32_t ui_button_icon_cx(const Ui_Button *b, Ui_Button_Visual vis);
 int32_t ui_button_icon_cy(const Ui_Button *b, Ui_Button_Visual vis);
 

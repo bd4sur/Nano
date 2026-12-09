@@ -130,9 +130,88 @@ int32_t ui_button_label_cx(const Ui_Button *b, Ui_Button_Visual vis) {
     return b->x + b->w / 2 + off;
 }
 
-int32_t ui_button_label_cy(const Ui_Button *b, Ui_Button_Visual vis) {
+// 字体墨迹盒相对行框中心的垂直偏移：把「行框中心」换算成「让文字墨迹在视觉上居中」
+// 所需的 gfx_font_draw_text_centered() cy。不同字体的行高/基线/字形墨迹位置不同
+// （尤其 CJK 字形的基线以下部分通常够不到行框底部），不能再用 b->y + b->h/2 直接画。
+//
+// 计算口径：
+//   line_h   = 字体行框高（字符集最大升部 + 最大降部）
+//   baseline = 行顶到基线
+//   单字墨迹顶 = baseline - y_offset（y_offset = 基线到字形位图顶部，向上为正）
+//   单字墨迹底 = baseline + (h - y_offset)
+//   dy = (line_h - 墨迹顶 - 墨迹底) / 2  （四舍五入）
+// 对一段文本取所有字形墨迹的并集；text 为空/全空白时回落到字体级 CJK 样本。
+static int32_t ui_button_ink_visual_dy(uint32_t font_id, const wchar_t *text, int32_t *out_dy) {
+    int32_t line_h, baseline;
+    int32_t found = 0;
+    int32_t ink_top = 0, ink_bottom = 0;
+
+    if (text == NULL || text[0] == L'\0') return 0;
+    if (font_id == GFX_FONT_BITMAP_12) return 0;          // 点阵字模墨迹本就贴行顶
+    if (gfx_font_native_size(font_id) <= 0.0f) return 0;  // 非法/非 alpha 字体
+
+    line_h = gfx_font_line_height(font_id);
+    baseline = gfx_font_baseline(font_id);
+    if (line_h <= 0 || baseline <= 0) return 0;
+
+    for (const wchar_t *p = text; *p != L'\0'; p++) {
+        float adv = 0.0f, asc = 0.0f, desc = 0.0f, gw = 0.0f, lsb = 0.0f;
+        if (!gfx_font_glyph_metrics(font_id, (uint32_t)*p, &adv, &asc, &desc, &gw, &lsb)) {
+            continue;   // 缺字/空白：没有墨迹
+        }
+        if (asc + desc <= 0.0f) {
+            continue;   // 无墨迹字形（空格等）
+        }
+        // asc/desc 是整数字形度量：asc = 基线到墨迹顶（向上为正），
+        // desc = 基线到墨迹底（向下为正）。直接截断即可，不要 +0.5（负 asc 会错位）。
+        int32_t top = baseline - (int32_t)asc;
+        int32_t bottom = baseline + (int32_t)desc;
+        if (!found) {
+            ink_top = top;
+            ink_bottom = bottom;
+            found = 1;
+        }
+        else {
+            if (top < ink_top) ink_top = top;
+            if (bottom > ink_bottom) ink_bottom = bottom;
+        }
+    }
+    if (!found) return 0;
+
+    int32_t num = line_h - ink_top - ink_bottom;
+    int32_t dy = (num >= 0) ? ((num + 1) / 2) : -((-num + 1) / 2);
+    // 防御：极端标点/下划线不应让文字整体跳出行框中心太多
+    int32_t lim = line_h / 4;
+    if (lim < 1) lim = 1;
+    if (dy > lim) dy = lim;
+    if (dy < -lim) dy = -lim;
+    *out_dy = dy;
+    return 1;
+}
+
+static int32_t ui_button_font_visual_dy(uint32_t font_id) {
+    static const wchar_t cjk_sample[] = L"中国永字";
+    int32_t dy = 0;
+    if (ui_button_ink_visual_dy(font_id, cjk_sample, &dy)) return dy;
+    return 0;
+}
+
+int32_t ui_button_text_cy(const Ui_Button *b, uint32_t font_id, const wchar_t *text,
+                          Ui_Button_Visual vis) {
+    if (b == NULL) return 0;
     int32_t off = ui_button_is_pressed_visual(vis) ? b->press_text_dy : 0;
-    return b->y + b->h / 2 + off;
+    int32_t dy = 0;
+    if (!ui_button_ink_visual_dy(font_id, text, &dy)) {
+        dy = ui_button_font_visual_dy(font_id);
+    }
+    return b->y + b->h / 2 + off + dy;
+}
+
+int32_t ui_button_label_cy(const Ui_Button *b, Ui_Button_Visual vis) {
+    if (b == NULL) return 0;
+    // 有 label 时按实际文本墨迹盒居中；没有 label（纯 content_draw 按钮）时
+    // 回落到该字体的 CJK 墨迹样本，至少保证不随字体行高变化而上下漂移。
+    return ui_button_text_cy(b, b->font_id, b->label, vis);
 }
 
 int32_t ui_button_icon_cx(const Ui_Button *b, Ui_Button_Visual vis) {
@@ -260,18 +339,21 @@ static void ui_button_draw_default_text(Nano_GFX *gfx, const Ui_Button *b,
     if (b->quiet) fg = theme->fg[UI_BTN_VIS_DISABLED];
 
     int32_t cx = ui_button_label_cx(b, vis);
-    int32_t cy = ui_button_label_cy(b, vis);
     uint8_t mode = (b->text_mode != 0) ? b->text_mode : 1;
 
+    // 单行按实际文本墨迹盒居中；双行分别按各自文本/字体居中后再叠加行偏移，
+    // 这样同一按钮里字号不同的 label/value 也不会各自被行框底部空白带偏。
+    int32_t label_cy = ui_button_text_cy(b, b->font_id, b->label, vis);
     if (b->value != NULL) {
+        int32_t value_cy = ui_button_text_cy(b, b->value_font_id, b->value, vis);
         gfx_font_draw_text_centered(gfx, b->font_id, (wchar_t *)b->label,
-            cx, cy + b->label_dy, fg.r, fg.g, fg.b, mode);
+            cx, label_cy + b->label_dy, fg.r, fg.g, fg.b, mode);
         gfx_font_draw_text_centered(gfx, b->value_font_id, (wchar_t *)b->value,
-            cx, cy + b->value_dy, fg.r, fg.g, fg.b, mode);
+            cx, value_cy + b->value_dy, fg.r, fg.g, fg.b, mode);
     }
     else {
         gfx_font_draw_text_centered(gfx, b->font_id, (wchar_t *)b->label,
-            cx, cy + b->label_dy, fg.r, fg.g, fg.b, mode);
+            cx, label_cy + b->label_dy, fg.r, fg.g, fg.b, mode);
     }
 }
 

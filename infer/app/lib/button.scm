@@ -41,6 +41,10 @@
 ;;                              (BTN.draw_state b (BTN.armed b))
 ;;   标签按按钮宽度自动裁剪：用 (Gfx.font_info) 的半角/全角步进算宽，**放得下就原样画**，
 ;;   真放不下才以 … 截断（不要求调用方提供字模度量表）；裁剪留两侧各 4px 内边距。
+;;   标签的垂直位置做光学居中：不同字体的行框底部留白不同，CJK 墨迹通常够不到行框底，
+;;   直接按行框中心画会整体偏上。每枚按钮在构造 / 标签变化 / 字体变化时按实际标签
+;;   墨迹算一次 dy = round((行高 − 墨迹顶 − 墨迹底) / 2)，缓存在描述表 F_INK；
+;;   之后每帧只读缓存（O(1)、零分配）。
 ;;   描边是"外圈 1px 圆角矩形 + 内缩 1px 的底色圆角矩形"，与 app/dict.scm 的键帽
 ;;   同一手法；圆角半径由图形层按 CSS 规则自动收敛，半径给大了也不会画歪。
 ;;
@@ -83,6 +87,7 @@
 (define F_BRD 7)      ;; (r g b) 或 #f（无描边）
 (define F_ST 8)       ;; (armed consumed prev_down)  交互状态
 (define F_MODE 9)     ;; (Gfx.rounded_rect) 的 mode（1=置色，>=4=定值 alpha）
+(define F_INK 10)     ;; 缓存的标签墨迹光学补偿 dy（构造/标签/字体变化时重算）
 
 ;; ---- 小工具 ---------------------------------------------------------------
 
@@ -97,12 +102,12 @@
 
 ;; ---- 构造 -----------------------------------------------------------------
 
-;; 按 10 个字段拼一张描述表（字段顺序见上面的 F_* 下标）
+;; 按 11 个字段拼一张描述表（字段顺序见上面的 F_* 下标）
 (define desc
-  (lambda (label font txt bg on rad rect brd st mode)
+  (lambda (label font txt bg on rad rect brd st mode ink)
     (cons label (cons font (cons txt (cons bg (cons on
       (cons rad (cons rect (cons brd (cons st (cons mode
-        (elist)))))))))))))
+        (cons ink (elist))))))))))))))
 
 ;; 一枚按钮（全部参数取默认值：60x24、圆角 6、12px 抗锯齿字、水池配色、不描边）
 (define new
@@ -116,13 +121,15 @@
           (quad 0 0 60 24)             ; 矩形
           #f                           ; 描边（#f = 无）
           (tri 0 0 0)                  ; 交互状态（armed / consumed / prev）
-          1)))                         ; 混合模式（1 = 置色）
+          1                            ; 混合模式（1 = 置色）
+          (label_ink_dy "按钮" 1))))   ; 缓存的墨迹补偿（默认标签/字体）
 
 ;; 常用构造：标签 + 矩形，其余取默认值
 (define make
   (lambda (label x y w h)
     (define b (new))
     (set_item! b F_LABEL label)
+    (set_item! b F_INK (label_ink_dy label (font_of b)))
     (set_item! b F_RECT (quad x y w h))
     b))
 
@@ -138,6 +145,7 @@
 (define brd_of (lambda (b) (get_item b F_BRD)))
 (define st_of (lambda (b) (get_item b F_ST)))
 (define mode_of (lambda (b) (get_item b F_MODE)))
+(define ink_dy_of (lambda (b) (get_item b F_INK)))
 
 (define x_of (lambda (b) (get_item (rect_of b) 0)))
 (define y_of (lambda (b) (get_item (rect_of b) 1)))
@@ -149,8 +157,22 @@
 
 ;; ---- 参数设置 -------------------------------------------------------------
 
-(define set_label (lambda (b s) { (set_item! b F_LABEL s) #t }))
-(define set_font (lambda (b id) { (set_item! b F_FONT id) #t }))
+(define set_label
+  (lambda (b s)
+    ;; 许多 App 每帧重设同一标签：内容没变就不重算墨迹补偿。
+    (if (equal? (label_of b) s)
+        #t
+        { (set_item! b F_LABEL s)
+          (set_item! b F_INK (label_ink_dy s (font_of b)))
+          #t })))
+
+(define set_font
+  (lambda (b id)
+    (if (== (font_of b) id)
+        #t
+        { (set_item! b F_FONT id)
+          (set_item! b F_INK (label_ink_dy (label_of b) id))
+          #t })))
 
 (define set_text_color
   (lambda (b r g bb)
@@ -219,6 +241,8 @@
 (define m_fid -1)
 (define m_half 7)
 (define m_full 12)
+(define m_line_h 15)
+(define m_base 12)
 
 (define ensure_metrics
   (lambda (fid)
@@ -228,8 +252,10 @@
         {
           (set! fi (Gfx.font_info fid))
           (if (null? fi)
-              { (set! m_half 7) (set! m_full 12) }
-              { (set! m_half (get_item fi 0)) (set! m_full (get_item fi 1)) })
+              { (set! m_half 7) (set! m_full 12)
+                (set! m_line_h 15) (set! m_base 12) }
+              { (set! m_half (get_item fi 0)) (set! m_full (get_item fi 1))
+                (set! m_line_h (get_item fi 2)) (set! m_base (get_item fi 3)) })
           (set! m_fid fid)
         })))
 
@@ -246,6 +272,59 @@
       { (set! w (+ w (char_w (String.charCodeAt i s))))
         (set! i (+ i 1)) })
     w))
+
+;; 文字墨迹的垂直光学补偿：让实际墨迹包围盒中心落在按钮中心。
+;; 逐字取 (Gfx.glyph_metrics font cp) = (步进 基线上高 基线下深 位图宽 左侧留白)：
+;;   墨迹顶 = 基线 − 基线上高；墨迹底 = 基线 + 基线下深
+;; 无墨迹字形（空格/缺字）跳过；整串都没有墨迹时返回 0（空标签无需补偿）。
+;; 注意：本函数只在“构造按钮 / 标签或字体变化时”调用一次；结果缓存在描述表 F_INK
+;; 字段，日常绘制直接读缓存，不再逐帧调用本函数。
+(define label_ink_dy
+  (lambda (s fid)
+    (ensure_metrics fid)
+    (define n (String.length s))
+    (define i 0)
+    (define gm #null)
+    (define cp 0)
+    (define top 0)
+    (define bot 0)
+    (define gt 0)
+    (define gb 0)
+    (define found #f)
+    (define num 0)
+    (define dy 0)
+    (define lim 0)
+    (while (< i n)
+      {
+        (set! cp (String.charCodeAt i s))
+        (set! gm (Gfx.glyph_metrics fid cp))
+        (if (null? gm)
+            #f
+            (if (> (get_item gm 3) 0)
+                {
+                  (set! gt (- m_base (get_item gm 1)))
+                  (set! gb (+ m_base (get_item gm 2)))
+                  (if (== found #f)
+                      { (set! top gt) (set! bot gb) (set! found #t) }
+                      {
+                        (if (< gt top) (set! top gt) #f)
+                        (if (> gb bot) (set! bot gb) #f)
+                      })
+                }
+                #f))
+        (set! i (+ i 1))
+      })
+    (if (== found #f)
+        0
+        {
+          (set! num (- (- m_line_h top) bot))
+          (set! dy (Math.round (/ num 2)))
+          (set! lim (Math.floor (/ m_line_h 4)))
+          (if (< lim 1) (set! lim 1) #f)
+          (if (> dy lim) (set! dy lim) #f)
+          (if (< dy (- 0 lim)) (set! dy (- 0 lim)) #f)
+          dy
+        })))
 
 ;; 放不下时按像素宽截断并以 … 结尾（调用前已确定放不下，故总要为 … 预留半角位）
 (define clip_ellipsis
@@ -316,11 +395,16 @@
     (define h (get_item r 3))
     (define rgb (if (is_on st) (on_of b) (bg_of b)))
     (define tc (txt_of b))
+    (define fid (font_of b))
+    (define shown (clip_label b))
+    ;; 墨迹补偿在构造/标签或字体变化时已算好；每帧只读 F_INK（O(1)、零分配）。
+    (define dy (ink_dy_of b))
     (paint rgb (rad_of b) x y w h (brd_of b) (mode_of b))
-    ;; (Gfx.draw_text_centered) 的参数是**行框中心**，字模由第一个参数显式给出
-    (Gfx.draw_text_centered (font_of b) (clip_label b)
+    ;; (Gfx.draw_text_centered) 的参数是**行框中心**，字模由第一个参数显式给出；
+    ;; dy 把行框中心换算成视觉墨迹中心（按按钮缓存，见 F_INK）
+    (Gfx.draw_text_centered fid shown
                             (+ x (Math.floor (/ w 2)))
-                            (+ y (Math.floor (/ h 2)))
+                            (+ (+ y (Math.floor (/ h 2))) dy)
                             (get_item tc 0) (get_item tc 1) (get_item tc 2) 1)
     #t))
 
