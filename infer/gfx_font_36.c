@@ -8,8 +8,9 @@
 // 由此文件支撑 GFX_FONT_ALPHA_36（备用字号，由 LLOS_ALPHA_BIG_FONTS 统一开关）。
 
 #include "graphics.h"
+#include "gfx_font_ttf.h"
 
-#if LLOS_ALPHA_BIG_FONTS
+#if LLOS_ALPHA_BIG_FONTS && LLOS_FONT_BAKED
 
 #include "glyph_misans_36.h"
 
@@ -19,7 +20,7 @@ uint8_t gfx_font_36_get_glyph(uint32_t codepoint, uint8_t *alpha,
     return mcu_font_get_glyph(codepoint, alpha, w, h, x_offset, y_offset, x_advance);
 }
 
-#else  /* !LLOS_ALPHA_BIG_FONTS：本目标不编入该字号（Flash 预算），提供空桩 */
+#else  /* 未编入：字号被 LLOS_ALPHA_BIG_FONTS 关掉，或改用矢量字体（LLOS_FONT_BAKED=0） */
 
 uint8_t gfx_font_36_get_glyph(uint32_t codepoint, uint8_t *alpha,
                               uint8_t *w, uint8_t *h,

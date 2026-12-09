@@ -25,6 +25,8 @@
 #include "ui_app.h"
 #include "ui_color.h"
 #include "ui_settings.h"
+#include "font_scale.h"
+#include "gfx_font_ttf.h"
 
 // ===============================================================================
 // 主题与通用绘图
@@ -214,6 +216,11 @@ enum {
     ROW_LON,
     ROW_LAT,
     ROW_BRIGHT,
+    ROW_FONT_S,
+    ROW_FONT_M,
+    ROW_FONT_L,
+    ROW_FONT_RESET,
+    ROW_FONT,
     ROW_THEME,
     ROW_CLOCK,
     ROW_VOLUME,
@@ -246,6 +253,11 @@ static const SettingsRowDef SETTINGS_ROWS[ROW_COUNT] = {
     {SEC_TIME,    ROW_LON,      L"经度"},
     {SEC_TIME,    ROW_LAT,      L"纬度"},
     {SEC_DISPLAY, ROW_BRIGHT,   L"屏幕亮度"},
+    {SEC_DISPLAY, ROW_FONT_S,   L"字号·小"},
+    {SEC_DISPLAY, ROW_FONT_M,   L"字号·中"},
+    {SEC_DISPLAY, ROW_FONT_L,   L"字号·大"},
+    {SEC_DISPLAY, ROW_FONT_RESET, L"字号·恢复默认"},
+    {SEC_DISPLAY, ROW_FONT,     L"字体"},
     {SEC_DISPLAY, ROW_THEME,    L"颜色风格"},
     {SEC_DISPLAY, ROW_CLOCK,    L"时钟样式"},
     {SEC_SOUND,   ROW_VOLUME,   L"音量"},
@@ -278,7 +290,10 @@ typedef struct {
 } SettingsMenuLayout;
 
 static int32_t settings_row_height(int32_t id) {
-    return (id == ROW_BRIGHT || id == ROW_VOLUME) ? 44 : 34;
+    if (id == ROW_BRIGHT || id == ROW_VOLUME) return 44;
+    // 字号三档是步进行（-/+），比普通行略高一点便于触控
+    if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) return 38;
+    return 34;
 }
 
 // 设置菜单当前滚动位置（内容区局部坐标的负偏移）
@@ -463,6 +478,25 @@ static void settings_menu_row_value(Global_State *gs, int32_t id, wchar_t *out, 
     }
     else if (id == ROW_VOLUME) {
         swprintf(out, n, L"%d%%", (int)((gs->volume * 100) / 255));
+    }
+    else if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
+        int32_t role = (id == ROW_FONT_S) ? FONT_ROLE_SMALL
+                     : (id == ROW_FONT_M) ? FONT_ROLE_MEDIUM : FONT_ROLE_LARGE;
+        swprintf(out, n, L"%d", (int)font_scale_px((font_role_t)role));
+    }
+    else if (id == ROW_FONT) {
+        // 注意：这里的 n 是调用方给的**缓冲区长度**，字体个数另用 cnt，别遮蔽
+        int32_t cnt = gfx_font_ttf_count();
+        int32_t sel = gfx_font_ttf_selected();
+        if (cnt <= 0) {
+            wcsncpy(out, L"未找到字体", n - 1);
+            out[n - 1] = L'\0';
+        }
+        else {
+            const wchar_t *nm = gfx_font_ttf_display_name(sel >= 0 ? sel : 0);
+            wcsncpy(out, nm, n - 1);
+            out[n - 1] = L'\0';
+        }
     }
     else if (id == ROW_AUTOOFF) {
         if (gs->auto_shutdown_minutes <= 0) wcscpy(out, L"关闭");
@@ -655,7 +689,8 @@ static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L
         if (y < sy || y >= sy + sh) continue;
 
         out->row = id;
-        if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF) {
+        if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
+            id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
             int32_t minus_x, val_x, plus_x, btn_y;
             settings_stepper_geom(gs, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
             (void)val_x;
@@ -761,6 +796,13 @@ static void settings_menu_cycle_key(Global_State *gs, int32_t key_code) {
 }
 
 static void settings_menu_adjust_stepper(Global_State *gs, int32_t id, int32_t dir) {
+    if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
+        int32_t role = (id == ROW_FONT_S) ? FONT_ROLE_SMALL
+                     : (id == ROW_FONT_M) ? FONT_ROLE_MEDIUM : FONT_ROLE_LARGE;
+        font_scale_step((font_role_t)role, dir);
+        (void)font_scale_save();     // 立即持久化（下次开机沿用）
+        return;
+    }
     if (id == ROW_BRIGHT) {
         int32_t v = gs->brightness + dir * 16;
         if (v < 16) v = 16;
@@ -820,6 +862,17 @@ static int32_t settings_menu_activate(Global_State *gs, const SettingsHit *hit) 
                     return 1;
                 case ROW_LLM:
                     gs->llm_enable_observation = (gs->llm_enable_observation == 0) ? 1 : 0;
+                    return 0;
+                case ROW_FONT: {
+                    int32_t n = gfx_font_ttf_count();
+                    if (n > 1) {
+                        int32_t cur = gfx_font_ttf_selected();
+                        (void)gfx_font_ttf_select((cur + 1) % n);
+                    }
+                    return 0;
+                }
+                case ROW_FONT_RESET:
+                    font_scale_reset();      // 恢复当前分辨率的预置值（内部会落盘）
                     return 0;
                 default:
                     return 0;
@@ -917,15 +970,26 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
     int32_t label_y = sy + (sh - label_h) / 2;
     settings_text(gfx, GFX_FONT_ALPHA_12, def->label, card_x + 14, label_y, p->text, 1);
 
-    if (id == ROW_DATE || id == ROW_TIME || id == ROW_LON || id == ROW_LAT) {
+    if (id == ROW_DATE || id == ROW_TIME || id == ROW_LON || id == ROW_LAT || id == ROW_FONT) {
         wchar_t value[48];
         settings_menu_row_value(gs, id, value, sizeof(value) / sizeof(value[0]));
         int32_t right = (int32_t)gfx->width - 24;
         settings_text_right(gfx, GFX_FONT_ALPHA_12, value, right - 16, label_y, p->text, 1);
         settings_chevron_right(gfx, right - 4, sy + sh / 2, p->dim);
     }
-    else if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF) {
+    else if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
+             id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
         settings_draw_stepper(gs, p, id, sy, sh, press);
+    }
+    else if (id == ROW_FONT_RESET) {
+        // 恢复默认：整行可点（走 ST_HIT_ROW → settings_menu_activate）
+        const wchar_t *txt = L"恢复";
+        int32_t pw = 56, ph = 22;
+        int32_t px = (int32_t)gfx->width - 24 - pw;
+        int32_t py = sy + (sh - ph) / 2;
+        int32_t pressed = (press != NULL && press->kind == ST_HIT_ROW && press->row == id);
+        settings_round_rect(gfx, px, py, pw, ph, ph / 2, pressed ? p->surface_press : p->track, 1);
+        settings_text_centered(gfx, GFX_FONT_ALPHA_12, txt, px + pw / 2, py + ph / 2, p->text, 1);
     }
     else if (settings_chip_count(id) > 0) {
         int32_t n = settings_chip_count(id);

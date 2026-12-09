@@ -58,7 +58,7 @@ $(BIN_DIR):
 pod_lite: $(BIN_DIR)/nano_pod_lite
 $(BIN_DIR)/nano_pod_lite: $(ANIMAC_SRCS) \
                         $(ANIMAC_HOST_SRCS) \
-                        main.c asr.c tts.c hal_power_rpi5.c hal_net_stub.c hal_audio_in_alsa_linux.c hal_ram_linux.c hal_fs_linux.c hal_os_linux.c hal_misc_linux.c hal_display_ssd130x_linux.c hal_imu_linux.c hal_touch_evdev_linux.c hal_key_matrix16_linux.c vsop87c_milli.c celestial.c celestial_ocean.c cloud.c ephemeris.c nongli.c flip.c nano_fft.c graphics.c gfx_font_12.c gfx_font_16.c gfx_font_24.c gfx_font_32.c gfx_font_18.c gfx_font_36.c ui_softkbd.c pinyin_ime.c ui_pinyin_ime.c ui.c ui_app.c ui_llm.c nano_min.c utils.c tokenizer.c tensor.c infer.c $(GUI_MODULE_SRCS) hal_audio_out_alsa_linux.c | $(BIN_DIR)
+                        main.c asr.c tts.c hal_power_rpi5.c hal_net_stub.c hal_audio_in_alsa_linux.c hal_ram_linux.c hal_fs_linux.c hal_os_linux.c hal_misc_linux.c hal_display_ssd130x_linux.c hal_imu_linux.c hal_touch_evdev_linux.c hal_key_matrix16_linux.c vsop87c_milli.c celestial.c celestial_ocean.c cloud.c ephemeris.c nongli.c flip.c nano_fft.c graphics.c gfx_font_12.c gfx_font_16.c gfx_font_24.c gfx_font_32.c gfx_font_18.c gfx_font_36.c gfx_font_ttf.c font_scale.c ui_softkbd.c pinyin_ime.c ui_pinyin_ime.c ui.c ui_app.c ui_llm.c nano_min.c utils.c tokenizer.c tensor.c infer.c $(GUI_MODULE_SRCS) hal_audio_out_alsa_linux.c | $(BIN_DIR)
 	$(CC) -DNANO_POD_LITE_RPI5 $(CCFLAGS) $^ -o $@ $(LDFLAGS) -lasound
 
 
@@ -91,6 +91,8 @@ $(BIN_DIR)/nano_pod: $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \
@@ -161,6 +163,8 @@ $(BIN_DIR)/nano_pod_pt35: $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \
@@ -224,6 +228,8 @@ $(BIN_DIR)/nano_tty: $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \
@@ -307,6 +313,8 @@ $(BIN_DIR)/nano_web: $(BIN_DIR)/web_client_html.h $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \

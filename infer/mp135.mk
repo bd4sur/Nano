@@ -70,6 +70,8 @@ $(BIN_DIR)/nano_pod: $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \
@@ -137,6 +139,8 @@ $(BIN_DIR)/nano_tty: $(ANIMAC_SRCS) \
                         gfx_font_32.c \
                         gfx_font_18.c \
                         gfx_font_36.c \
+                        gfx_font_ttf.c \
+                        font_scale.c \
                         pinyin_ime.c \
                         ui_button.c \
                         ui.c \

@@ -59,6 +59,20 @@ OUT_DIR=webgui
 mkdir -p "$OUT_DIR"
 ln -sfn "$LINGLONG" "$OUT_DIR/files"
 
+# 运行时矢量字体（gfx_font_ttf.c 经 hal_fs 读取）：MiSans 子集 TTF（7540 码点，约 1.6MB）。
+# 由 tools/gen_font_subset.py 从 tools/fonts/MiSans-Regular.ttf 生成；
+# 这里只做「拷进资源目录」——生成是显式步骤（字体文件不应由每次构建隐式重算）。
+# 可放多个字体（设置页可切换）：tools/fonts/*-subset.ttf 全量同步到 font/
+mkdir -p "$LINGLONG/font"
+if ls tools/fonts/*-subset.ttf >/dev/null 2>&1; then
+    for f in tools/fonts/*-subset.ttf; do
+        cp -f "$f" "$LINGLONG/font/$(basename "$f")"
+        echo "[font] $(basename "$f") -> $LINGLONG/font/（$(($(stat -c%s "$f") / 1024)) KB）"
+    done
+else
+    echo "[font] 警告：tools/fonts/ 下没有 *-subset.ttf，先用 tools/gen_font_subset.py 生成（否则回落到烧录字模）" >&2
+fi
+
 # 同步灵机 App 资源目录（infer/app/ → $LINGLONG/app/）
 #
 # app/ 是**一个整体**：里面既有 .scm 源码（含 app/lib/ 的库），也有运行时要读的数据
@@ -102,7 +116,7 @@ root, out = sys.argv[1], sys.argv[2]
 #      算 p1：它们在 infer/app/ 里，就跟着 app/ 一起整体同步、一起每次全量刷新）。
 #      它们也是**服务器唯一来源**（页面每次加载全量重拉、无条件覆盖 MEMFS，并清空
 #      IndexedDB 里属于这三处的条目）。页面靠 p1_dirs 判定“哪些路径归服务器管”。
-P1_DIRS = {"app", "icon", "wallpaper"}
+P1_DIRS = {"app", "icon", "wallpaper", "font"}   # font/ = 运行时矢量字体（启动即需）
 SKIP_DIRS = {"data"}   # data 是 App 运行时数据（不入产物）
 # 高清图标源图（icon/origin/）只用于生成 36x36 图标，不下发到浏览器：
 # 它虽在 icon/ 下，但属于素材而不是运行时图标，且体积远大于成品。
@@ -173,7 +187,11 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
 LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
 
 # -DAM_NATIVE_MAX_LIBS=32：宿主本地库数量上限（默认 16 已用满，第 17 个是 am_native_Audio.c）
-"$EMCC" $WASM_OPT -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
+# -DLLOS_FONT_BAKED=0：字形全部来自资源目录里的矢量字体（font/MiSans-Regular-subset.ttf），
+# 固件里不再编入任何烧录字模（省掉 12/16/18/24/32/36 共约 8.4MB 的位图数据）。
+# 想恢复烧录字模做对照：LLOS_FONT_BAKED=1 ./build_wasm_gui.sh
+WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-0}"
+"$EMCC" $WASM_OPT $WASM_FONT_FLAGS -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
     -I. -I$ANIMAC_DIR \
     $ANIMAC_SRCS \
     main_wasm_gui.c \
@@ -202,6 +220,8 @@ LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
     gfx_font_32.c \
     gfx_font_18.c \
     gfx_font_36.c \
+    gfx_font_ttf.c \
+    font_scale.c \
     graphics.c \
     am_native_Gfx.c \
     am_native_Time.c \

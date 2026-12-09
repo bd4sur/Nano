@@ -7,11 +7,13 @@
 // JS 以 epoch 计数器（每次 refresh +1）判断有无新帧，静态画面零拷贝。
 
 #include "hal_display.h"
+#include "platform.h"
 
 #include <emscripten.h>
 
-#define FB_WIDTH  (320)
-#define FB_HEIGHT (240)
+// 帧缓冲尺寸跟随平台逻辑分辨率（platform.h 的 SCREEN_WIDTH/HEIGHT）
+#define FB_WIDTH  (SCREEN_WIDTH)
+#define FB_HEIGHT (SCREEN_HEIGHT)
 
 // 整屏 RGBA side buffer（静态分配，地址不变，供 JS 直接读）
 static uint8_t  s_fb_rgba[FB_WIDTH * FB_HEIGHT * 4];

@@ -18,6 +18,7 @@
 #include <wchar.h>
 
 #include "am_native_Gfx.h"
+#include "font_scale.h"
 #include "am_native_Fs.h"   // 路径解析复用 Fs 本地库的规则
 #include "hal_ram.h"        // platform_malloc（位移栅格暂存缓冲）
 
@@ -82,26 +83,25 @@ static Nano_GFX *native_gfx(am_runtime_t *rt) {
 // 墨迹本来就贴 y_top，空隙为 0（保持历史行为）。
 // 注：(Gfx.draw_text_centered) 的参数是**行框中心**、由图形层按行高居中，抗锯齿字模的
 // 墨迹本就落在 cy 上，不需要这层补偿（故只在 draw_text 上做）。
-static int32_t s_text_top_gap[7] = { -1, -1, -1, -1, -1, -1, -1 };   // 每种字模的空隙只算一次
+// 合法字体 id：0（12px 二值点阵）或任何能解析出像素字号的 id
+// （历史字面 id、语义档位 GFX_FONT_SMALL/MEDIUM/LARGE、显式字号 GFX_FONT_PX(px)）
+static int32_t native_font_id_valid(uint32_t font_id) {
+    if (font_id == GFX_FONT_BITMAP_12) return 1;
+    return (gfx_font_native_size(font_id) > 0.0f) ? 1 : 0;
+}
 
 static int32_t native_text_top_gap(uint32_t font_id) {
-    if (font_id > 6u) return 0;
-    if (s_text_top_gap[font_id] < 0) {
-        int32_t gap = 0;
-        float adv = 0.0f, asc = 0.0f, desc = 0.0f, gw = 0.0f, lsb = 0.0f;
-        if (gfx_font_native_size(font_id) > 0.0f &&
-            gfx_font_glyph_metrics(font_id, (uint32_t)0x4E2D /* 中 */,
-                                   &adv, &asc, &desc, &gw, &lsb) != 0) {
-            gap = gfx_font_baseline(font_id) - (int32_t)(asc + 0.5f);
-            if (gap < 0) gap = 0;
-        }
-        s_text_top_gap[font_id] = gap;
-    }
-    return s_text_top_gap[font_id];
+    float adv = 0.0f, asc = 0.0f, desc = 0.0f, gw = 0.0f, lsb = 0.0f;
+    int32_t gap;
+    if (font_id == GFX_FONT_BITMAP_12) return 0;              // 点阵字模墨迹本就贴行顶
+    if (gfx_font_native_size(font_id) <= 0.0f) return 0;      // 非法 id
+    if (gfx_font_glyph_metrics(font_id, (uint32_t)0x4E2D /* 中 */,
+                               &adv, &asc, &desc, &gw, &lsb) == 0) return 0;
+    gap = gfx_font_baseline(font_id) - (int32_t)(asc + 0.5f);
+    return (gap < 0) ? 0 : gap;
 }
 
 
-// ===============================================================================
 // 操作数栈辅助
 // ===============================================================================
 
@@ -698,6 +698,146 @@ int32_t am_native_Gfx_rounded_rect(am_runtime_t *rt, am_process_t *proc) {
     return native_statement_done(proc);
 }
 
+// ===============================================================================
+// 显式像素字号 / 语义档位（见 graphics.h 与 font_scale.h）
+// ===============================================================================
+
+// (Gfx.draw_text_px px text x y red green blue) : #undefined
+// —— 与 (Gfx.draw_text) 同语义（y = 墨迹顶），但字号作为参数传入，纯函数式。
+int32_t am_native_Gfx_draw_text_px(am_runtime_t *rt, am_process_t *proc) {
+    Nano_GFX *g = native_gfx(rt);
+    if (g == NULL) return -1;
+    uint8_t b, gc, r;
+    int32_t y, x, px;
+    am_wstring_t *ws;
+    uint32_t id;
+    if (!native_pop_color(proc, &b))  return -1;
+    if (!native_pop_color(proc, &gc)) return -1;
+    if (!native_pop_color(proc, &r))  return -1;
+    if (!native_pop_int(proc, &y))    return -1;
+    if (!native_pop_int(proc, &x))    return -1;
+    if (!native_pop_wstring(proc, &ws)) return -1;
+    if (!native_pop_int(proc, &px)) return -1;
+    if (px < FONT_SCALE_MIN_PX || px > (int32_t)FONT_SCALE_MAX_PX) return native_statement_done(proc);
+    id = GFX_FONT_PX((uint32_t)px);
+    {
+        wchar_t *text = wstring_to_buffer(proc, ws);
+        if (text != NULL) {
+            gfx_font_draw_text(g, id, text, x, y - native_text_top_gap(id), r, gc, b, 1);
+            am_free(proc->heap_alloc, text);
+        }
+    }
+    return native_statement_done(proc);
+}
+
+// (Gfx.draw_text_centered_px px text cx cy red green blue mode) : #undefined
+int32_t am_native_Gfx_draw_text_centered_px(am_runtime_t *rt, am_process_t *proc) {
+    Nano_GFX *g = native_gfx(rt);
+    if (g == NULL) return -1;
+    int32_t mode, cy, cx, px;
+    uint8_t b, gc, r;
+    am_wstring_t *ws;
+    if (!native_pop_int(proc, &mode)) return -1;
+    if (!native_pop_color(proc, &b))  return -1;
+    if (!native_pop_color(proc, &gc)) return -1;
+    if (!native_pop_color(proc, &r))  return -1;
+    if (!native_pop_int(proc, &cy))   return -1;
+    if (!native_pop_int(proc, &cx))   return -1;
+    if (!native_pop_wstring(proc, &ws)) return -1;
+    if (!native_pop_int(proc, &px)) return -1;
+    if (px < FONT_SCALE_MIN_PX || px > (int32_t)FONT_SCALE_MAX_PX) return native_statement_done(proc);
+    {
+        wchar_t *text = wstring_to_buffer(proc, ws);
+        if (text != NULL) {
+            gfx_font_draw_text_centered(g, GFX_FONT_PX((uint32_t)px), text, cx, cy,
+                                        (uint8_t)r, (uint8_t)gc, (uint8_t)b, (uint8_t)mode);
+            am_free(proc->heap_alloc, text);
+        }
+    }
+    return native_statement_done(proc);
+}
+
+// (Gfx.text_width px text) : Number —— 该字号下一行的像素宽
+int32_t am_native_Gfx_text_width_px(am_runtime_t *rt, am_process_t *proc) {
+    int32_t px, w = 0;
+    am_wstring_t *ws;
+    (void)rt;
+    if (!native_pop_wstring(proc, &ws)) return -1;
+    if (!native_pop_int(proc, &px)) return -1;
+    {
+        wchar_t *text = wstring_to_buffer(proc, ws);
+        if (text != NULL) {
+            w = gfx_font_measure_text_px((uint32_t)px, text);
+            am_free(proc->heap_alloc, text);
+        }
+    }
+    return native_push_number(proc, (am_float_t)w);
+}
+
+// (Gfx.font_info_px px) : List | #null —— (半角步进 全角步进 行高 基线)
+int32_t am_native_Gfx_font_info_px(am_runtime_t *rt, am_process_t *proc) {
+    int32_t px = 0;
+    am_list_t *lst;
+    am_handle_t lhd;
+    (void)rt;
+    if (!native_pop_int(proc, &px)) return -1;
+    if (px < FONT_SCALE_MIN_PX || px > (int32_t)FONT_SCALE_MAX_PX) return native_push_null(proc);
+
+    lst = am_list_create(proc->heap_alloc, 4, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
+    if (lst == NULL) return native_push_null(proc);
+    {
+        const am_float_t vals[4] = {
+            (am_float_t)gfx_font_char_advance_px((uint32_t)px, (uint32_t)'i'),
+            (am_float_t)gfx_font_char_advance_px((uint32_t)px, (uint32_t)0x4E2D),
+            (am_float_t)gfx_font_line_height_px((uint32_t)px),
+            (am_float_t)gfx_font_baseline_px((uint32_t)px),
+        };
+        int32_t k;
+        for (k = 0; k < 4; k++) {
+            am_list_t *grown = am_list_push(proc->heap_alloc, lst, am_make_value_of_float(vals[k]));
+            if (grown == NULL) { am_list_destroy(proc->heap_alloc, lst); return native_push_null(proc); }
+            lst = grown;
+        }
+    }
+    lhd = am_heap_alloc_handle(proc->vm_alloc, proc->heap_alloc, proc->heap);
+    if (lhd == AM_HANDLE_NULL) { am_list_destroy(proc->heap_alloc, lst); return native_push_null(proc); }
+    if (am_heap_set(proc->vm_alloc, proc->heap_alloc, proc->heap, lhd,
+                    am_make_value_of_ptr((am_object_t *)lst)) != 0) {
+        am_list_destroy(proc->heap_alloc, lst);
+        am_heap_free_handle(proc->vm_alloc, proc->heap_alloc, proc->heap, lhd);
+        return native_push_null(proc);
+    }
+    if (am_process_push_operand(proc, am_make_value_of_handle(lhd)) != 0) return -1;
+    am_process_step(proc);
+    return 0;
+}
+
+// (Gfx.set_font_role role) : Boolean —— 0 = 小号、1 = 中号、2 = 大号（按逻辑分辨率预置）
+int32_t am_native_Gfx_set_font_role(am_runtime_t *rt, am_process_t *proc) {
+    int32_t role = 0;
+    (void)rt;
+    if (!native_pop_int(proc, &role)) return -1;
+    if (role < 0 || role >= (int32_t)FONT_ROLE_COUNT) {
+        if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
+        am_process_step(proc);
+        return 0;
+    }
+    s_font_id = GFX_FONT_SMALL + (uint32_t)role;
+    if (am_process_push_operand(proc, AM_VALUE_TRUE) != 0) return -1;
+    am_process_step(proc);
+    return 0;
+}
+
+// (Gfx.font_px id) : Number —— 该字体 id 当前解析出的像素字号（0 = 点阵/非法）
+int32_t am_native_Gfx_font_px(am_runtime_t *rt, am_process_t *proc) {
+    int32_t id = 0;
+    (void)rt;
+    if (!native_pop_int(proc, &id)) return -1;
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) return native_push_number(proc, 0.0f);
+    return native_push_number(proc, (am_float_t)gfx_font_native_size((uint32_t)id));
+}
+
+// ===============================================================================
 // (Gfx.draw_text_centered font text cx cy red green blue mode) : #undefined
 // —— 以 (cx,cy) 为行框中心绘制一行文本（= C 版 gfx_font_draw_text_centered）。
 int32_t am_native_Gfx_draw_text_centered(am_runtime_t *rt, am_process_t *proc) {
@@ -1000,7 +1140,7 @@ int32_t am_native_Gfx_set_font(am_runtime_t *rt, am_process_t *proc) {
     int32_t id = 0;
     (void)rt;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 6) {
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) {
         if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
         am_process_step(proc);
         return 0;
@@ -1030,7 +1170,7 @@ int32_t am_native_Gfx_font_info(am_runtime_t *rt, am_process_t *proc) {
     am_handle_t lhd;
     (void)rt;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 6) return native_push_null(proc);
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) return native_push_null(proc);
 
     lst = am_list_create(proc->heap_alloc, 4, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
     if (lst == NULL) return native_push_null(proc);
@@ -1076,7 +1216,7 @@ int32_t am_native_Gfx_glyph_metrics(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
     if (!native_pop_int(proc, &cp)) return -1;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 6 || gfx_font_native_size((uint32_t)id) <= 0.0f) return native_push_null(proc);
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) return native_push_null(proc);
     gfx_font_glyph_metrics((uint32_t)id, (uint32_t)cp, &adv, &asc, &desc, &gw, &lsb);
     vals[0] = (am_float_t)adv;
     vals[1] = (am_float_t)asc;
@@ -1165,8 +1305,14 @@ static const am_native_func_entry_t am_native_Gfx_funcs[] = {
     { L"fill_glow_aa_add", am_native_Gfx_fill_glow_aa_add },
     { L"draw_triangle", am_native_Gfx_draw_triangle },
     { L"draw_text",   am_native_Gfx_draw_text },
+    { L"draw_text_px", am_native_Gfx_draw_text_px },
     { L"rounded_rect", am_native_Gfx_rounded_rect },
     { L"draw_text_centered", am_native_Gfx_draw_text_centered },
+    { L"draw_text_centered_px", am_native_Gfx_draw_text_centered_px },
+    { L"text_width_px", am_native_Gfx_text_width_px },
+    { L"font_info_px", am_native_Gfx_font_info_px },
+    { L"font_px",     am_native_Gfx_font_px },
+    { L"set_font_role", am_native_Gfx_set_font_role },
     { L"set_font",    am_native_Gfx_set_font },
     { L"get_font",    am_native_Gfx_get_font },
     { L"font_info",   am_native_Gfx_font_info },

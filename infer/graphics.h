@@ -198,7 +198,11 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
 
 /* 18/24/32/36px 备用字号（MiSans）统一开关，默认启用。ESP32 目标的 Flash 装不下
  * 这四套字模（RLE 数据合计约 8.2MB），在 platformio.ini 里用 -DLLOS_ALPHA_BIG_FONTS=0 关掉：
- * 此时 gfx_font_{18,24,32,36}.c 编译成「全部缺字」的空桩，字模数据不进固件。 */
+ * 此时 gfx_font_{18,24,32,36}.c 编译成「全部缺字」的空桩，字模数据不进固件。
+ *
+ * LLOS_FONT_BAKED=0 则把所有字号（含 12/16px）的烧录字模一并关掉：字形全部改由
+ * gfx_font_ttf.c 从文件系统的矢量字体（stb_truetype）运行时栅格化，固件里不含任何
+ * 字形数据。见 gfx_font_ttf.h。 */
 #ifndef LLOS_ALPHA_BIG_FONTS
 #define LLOS_ALPHA_BIG_FONTS (1)
 #endif
@@ -210,6 +214,18 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
 #define GFX_FONT_ALPHA_32  (4)   // MiSans 32px
 #define GFX_FONT_ALPHA_18  (5)   // MiSans 18px
 #define GFX_FONT_ALPHA_36  (6)   // MiSans 36px
+
+/* 语义字号（font_scale.h）：px 按逻辑分辨率预置，用户可在运行时调整。
+ *   GFX_FONT_SMALL  小号（脚注/次要信息）
+ *   GFX_FONT_MEDIUM 中号（标准正文；= 旧 GFX_FONT_ALPHA_12 的语义）
+ *   GFX_FONT_LARGE  大号（标题/强调；= 旧 GFX_FONT_ALPHA_16 的语义）
+ * 另有 GFX_FONT_PX(px) 直接指定像素字号（8..48）。 */
+#define GFX_FONT_ID_ROLE_FLAG (0x100u)
+#define GFX_FONT_ID_PX_FLAG   (0x200u)
+#define GFX_FONT_SMALL        (GFX_FONT_ID_ROLE_FLAG | 0u)
+#define GFX_FONT_MEDIUM       (GFX_FONT_ID_ROLE_FLAG | 1u)
+#define GFX_FONT_LARGE        (GFX_FONT_ID_ROLE_FLAG | 2u)
+#define GFX_FONT_PX(px)       (GFX_FONT_ID_PX_FLAG | ((uint32_t)(px) & 0xFFu))
 
 // alpha 字模包装函数（分别由 gfx_font_12.c / gfx_font_16.c / gfx_font_24.c /
 // gfx_font_32.c / gfx_font_18.c / gfx_font_36.c 实现；自动生成的字模头文件内部符号
@@ -240,6 +256,9 @@ int32_t gfx_font_baseline(uint32_t font_id);
 // 逐字符笔位步进宽度（'\n' 为 0；缺字时返回回退字符的宽度）
 int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint);
 
+// 作废整个 alpha 字形缓存（切换矢量字体文件后必须调用）
+void gfx_glyph_cache_flush(void);
+
 // 在 (x, y_top) 处绘制一个字符，返回实际笔位步进宽度（缺字时绘制回退字符）
 // mode: 语义同 gfx_draw_point：0-置黑 1-置色 2-异或 3-加色 >=4-Alpha混合
 int32_t gfx_font_draw_char(Nano_GFX *gfx, uint32_t font_id, uint32_t codepoint, int32_t x, int32_t y_top,
@@ -255,6 +274,19 @@ void gfx_font_draw_text(Nano_GFX *gfx, uint32_t font_id, wchar_t *line, int32_t 
 // 绘制一行水平垂直居中的文本，(cx, cy) 为行框中心
 void gfx_font_draw_text_centered(Nano_GFX *gfx, uint32_t font_id, wchar_t *line, int32_t cx, int32_t cy,
                                  uint8_t red, uint8_t green, uint8_t blue, uint8_t mode);
+
+/* 显式像素字号接口（px = 8..48，对应矢量字体现栅格化；烧录字模模式下取最接近的字号）。
+ * 纯函数式：不改变任何"当前字体"状态，适合标题/数学排版/固定字号的场合。 */
+int32_t gfx_font_line_height_px(uint32_t px);
+int32_t gfx_font_baseline_px(uint32_t px);
+int32_t gfx_font_char_advance_px(uint32_t px, uint32_t codepoint);
+int32_t gfx_font_measure_text_px(uint32_t px, wchar_t *line);
+int32_t gfx_font_draw_char_px(Nano_GFX *gfx, uint32_t px, uint32_t codepoint, int32_t x, int32_t y_top,
+                              uint8_t red, uint8_t green, uint8_t blue, uint8_t mode);
+void gfx_font_draw_text_px(Nano_GFX *gfx, uint32_t px, wchar_t *line, int32_t x, int32_t y_top,
+                           uint8_t red, uint8_t green, uint8_t blue, uint8_t mode);
+void gfx_font_draw_text_centered_px(Nano_GFX *gfx, uint32_t px, wchar_t *line, int32_t cx, int32_t cy,
+                                    uint8_t red, uint8_t green, uint8_t blue, uint8_t mode);
 
 // ----------------------------------------------------------------------------
 // 可缩放字形（数学排版用）：同一字模按任意 em 大小、横纵独立拉伸、倾斜（斜体）绘制。

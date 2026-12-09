@@ -53,6 +53,8 @@
 
 #include "ui_color.h"
 #include "ui_app.h"
+#include "font_scale.h"
+#include "gfx_font_ttf.h"
 
 #include "ui_animac.h"
 
@@ -890,6 +892,11 @@ int32_t main_init(Key_Event *key_event, Global_State *global_state) {
 #endif
 
 
+    // 语义字号（小/中/大）：按逻辑分辨率取预置值，再叠加用户持久化的覆盖值。
+    // 必须在任何绘制之前完成——后续所有 gfx_font_line_height(GFX_FONT_ALPHA_12/16…)
+    // 都会经它换算成实际像素字号。
+    font_scale_init();
+
     ui_init(key_event, global_state);
 
     ui_widget_textarea_init(key_event, global_state, global_state->w_textarea_main, UI_STR_BUF_MAX_LENGTH);
@@ -928,6 +935,10 @@ int32_t main_init(Key_Event *key_event, Global_State *global_state) {
     // 初始化文件系统
 
     fs_init();
+
+    // 矢量字体：扫描 font/ 目录并按持久化的选择加载（切换字体走设置页）。
+    // 必须放在 fs_init() 之后；失败时 graphics.c 自动回落到烧录字模。
+    (void)gfx_font_ttf_init_saved();
 
 
     global_state->timezone = 8.0f;

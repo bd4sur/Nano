@@ -7,6 +7,8 @@
 #include "hal_os.h"
 
 #include "glyph.h"
+#include "gfx_font_ttf.h"
+#include "font_scale.h"
 
 // 注意：glyph_12.h / glyph_16.h 为自动生成的字模库，内部符号相互冲突，
 // 不直接包含于此；对它们的访问经由 gfx_font_12.c / gfx_font_16.c 提供的
@@ -1800,11 +1802,18 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
  * alpha 字模为 4bpp（0..15），映射到 8bit 覆盖率时 a8 = q * 17 = (q << 4) | q
  * ========================================================================== */
 
-// 缓存槽位能容纳的最大字模（12/16/18px 字体最大不过 24x20，留有余量）；
-// 超过此尺寸的字形（24/32/36px 备用字号：最大 48x38）**不进缓存**，走下面的
-// 静态 scratch 回退路径——保持槽位尺寸（与 PSRAM 占用）不变。
+// 缓存槽位能容纳的最大字模。
+//  * 矢量字体通路（LLOS_FONT_TTF）：字形是**现栅格化**的，必须能缓存住常用字号，
+//    否则每帧重复栅格化会拖垮帧率；48x48 覆盖到 36px（最大 48x38）。
+//  * 烧录字模通路：保持原样 24x24（12/16/18px 命中缓存；24/32/36px 走
+//    下面的静态 scratch 回退路径，因为烧录位图的解码很便宜）。
+#if LLOS_FONT_TTF
+#define GFX_ALPHA_GLYPH_MAX_W (48)
+#define GFX_ALPHA_GLYPH_MAX_H (48)
+#else
 #define GFX_ALPHA_GLYPH_MAX_W (24)
 #define GFX_ALPHA_GLYPH_MAX_H (24)
+#endif
 
 // 回退路径的静态解码缓冲：需覆盖全部 alpha 字体（36px 最大字模 48x38，留余量）。
 // alpha 字体只在 Core0 渲染任务上使用（同缓存的无锁前提），故用静态单缓冲而非栈缓冲。
@@ -1817,15 +1826,77 @@ typedef uint8_t (*Gfx_Font_Get_Glyph_Fn)(uint32_t codepoint, uint8_t *alpha,
                                          uint8_t *w, uint8_t *h,
                                          int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
 
+// ============================================================================
+// 字体 id → 像素字号
+//
+// id 命名空间（见 graphics.h）：
+//   0..63        历史字面 id（BITMAP_12 / ALPHA_12 / ALPHA_16 / ALPHA_18/24/32/36）
+//   0x100|role   语义档位（GFX_FONT_SMALL / MEDIUM / LARGE），px 由 font_scale 现取
+//   0x200|px     显式像素字号（_px 系列 API 内部使用）
+//
+// 历史 id 的语义映射（产品口径）：
+//   GFX_FONT_ALPHA_12 → 中号（中号 = 标准正文；320x240 下恰为 12px）
+//   GFX_FONT_ALPHA_16 → 大号（320x240 下恰为 16px）
+// 于是"同一份代码在更高逻辑分辨率下自动变大"，且在 320x240 下取到的仍是 12px / 16px
+//（与改造前相同；字形来源由烧录字模换成了矢量字体，细节见 gfx_font_ttf.c）。
+// ============================================================================
+static int32_t gfx_font_px_for_id(uint32_t font_id) {
+    if ((font_id & GFX_FONT_ID_PX_FLAG) != 0u) {
+        return (int32_t)(font_id & 0xFFu);
+    }
+    if ((font_id & GFX_FONT_ID_ROLE_FLAG) != 0u) {
+        uint32_t role = font_id & 0x7Fu;
+        if (role >= (uint32_t)FONT_ROLE_COUNT) return 0;
+        return font_scale_px((font_role_t)role);
+    }
+    switch (font_id) {
+        case GFX_FONT_ALPHA_12: return font_scale_px(FONT_ROLE_MEDIUM);
+        case GFX_FONT_ALPHA_16: return font_scale_px(FONT_ROLE_LARGE);
+        case GFX_FONT_ALPHA_18: return 18;
+        case GFX_FONT_ALPHA_24: return 24;
+        case GFX_FONT_ALPHA_32: return 32;
+        case GFX_FONT_ALPHA_36: return 36;
+        default:                return 0;    // 二值点阵等
+    }
+}
+
+// 像素字号 → 最接近的「烧录字模」取字函数（矢量字体不可用时的回落路径）
+static Gfx_Font_Get_Glyph_Fn gfx_font_nearest_baked(int32_t px) {
+    static const int32_t  sizes[6] = { 12, 16, 18, 24, 32, 36 };
+    static const uint32_t ids[6]   = { GFX_FONT_ALPHA_12, GFX_FONT_ALPHA_16, GFX_FONT_ALPHA_18,
+                                       GFX_FONT_ALPHA_24, GFX_FONT_ALPHA_32, GFX_FONT_ALPHA_36 };
+    int32_t best = 0, i;
+    for (i = 1; i < 6; i++) {
+        int32_t d = sizes[i] - px, db = sizes[best] - px;
+        if (d < 0) d = -d;
+        if (db < 0) db = -db;
+        if (d < db) best = i;
+    }
+    switch (ids[best]) {
+        case GFX_FONT_ALPHA_12: return gfx_font_12_get_glyph;
+        case GFX_FONT_ALPHA_16: return gfx_font_16_get_glyph;
+        case GFX_FONT_ALPHA_18: return gfx_font_18_get_glyph;
+        case GFX_FONT_ALPHA_24: return gfx_font_24_get_glyph;
+        case GFX_FONT_ALPHA_32: return gfx_font_32_get_glyph;
+        case GFX_FONT_ALPHA_36: return gfx_font_36_get_glyph;
+        default:                return NULL;
+    }
+}
+
 // 按字体ID取 alpha 字模访问函数；非 alpha 字体（二值点阵）返回 NULL
 static Gfx_Font_Get_Glyph_Fn gfx_font_alpha_accessor(uint32_t font_id) {
-    if (font_id == GFX_FONT_ALPHA_12) return gfx_font_12_get_glyph;
-    if (font_id == GFX_FONT_ALPHA_16) return gfx_font_16_get_glyph;
-    if (font_id == GFX_FONT_ALPHA_24) return gfx_font_24_get_glyph;
-    if (font_id == GFX_FONT_ALPHA_32) return gfx_font_32_get_glyph;
-    if (font_id == GFX_FONT_ALPHA_18) return gfx_font_18_get_glyph;
-    if (font_id == GFX_FONT_ALPHA_36) return gfx_font_36_get_glyph;
-    return NULL;
+    int32_t px = gfx_font_px_for_id(font_id);
+    if (px <= 0) return NULL;                 // 二值点阵：没有 alpha 字模
+#if LLOS_FONT_TTF
+    // 矢量字体通路优先：字形全部由 stb_truetype 现取现栅格化（每 px 一个 thunk，
+    // 函数指针即字体身份 ⇒ 字形缓存天然按字号区分）。
+    {
+        Gfx_Font_Fetch_Fn fn = gfx_font_ttf_fetch_for_px((uint32_t)px);
+        if (fn != NULL) return fn;
+    }
+#endif
+    // 回落：取像素字号最接近的烧录字模
+    return gfx_font_nearest_baked(px);
 }
 
 // ===================== alpha 字模缓存（B2 字体渲染优化） =====================
@@ -1907,32 +1978,73 @@ static const Gfx_Glyph_Cache_Entry *gfx_glyph_cache_get(Gfx_Font_Get_Glyph_Fn ge
     return victim;
 }
 
+// 作废整个字形缓存（切换字体文件后必须调用：缓存键是取字函数指针，不含文件路径，
+// 同一个 px 对应同一个 thunk，换文件后旧字形会被错误复用）
+void gfx_glyph_cache_flush(void) {
+    int32_t i;
+    if (s_glyph_cache == NULL) return;
+    for (i = 0; i < GFX_GLYPH_CACHE_SIZE; i++) {
+        s_glyph_cache[i].valid = 0;
+        s_glyph_cache[i].found = 0;
+        s_glyph_cache[i].tick = 0;
+    }
+    s_glyph_cache_tick = 0;
+}
+
 // 字体行高：同一套字体行高固定，与字符无关
 int32_t gfx_font_line_height(uint32_t font_id) {
-    switch (font_id) {
-        case GFX_FONT_ALPHA_12: return 15;   // 12px alpha 字模：行高15
-        case GFX_FONT_ALPHA_16: return 18;   // 16px alpha 字模：行高18
-        case GFX_FONT_ALPHA_24: return 30;   // MiSans 24px：行高30（= 字模头 MCU_FONT_LINE_HEIGHT）
-        case GFX_FONT_ALPHA_32: return 41;   // MiSans 32px：行高41（= 字模头 MCU_FONT_LINE_HEIGHT）
-        case GFX_FONT_ALPHA_18: return 23;   // MiSans 18px：行高23
-        case GFX_FONT_ALPHA_36: return 45;   // MiSans 36px：行高45
-        case GFX_FONT_BITMAP_12:
-        default:                return 13;   // 12px 二值点阵：字高12 + 行间距1
+    int32_t px = gfx_font_px_for_id(font_id);
+    if (px > 0) {
+#if LLOS_FONT_TTF
+        // 矢量字体：行高由「字符集墨盒范围」现算（与字模提取同口径），按 px 缓存
+        if (gfx_font_ttf_usable()) {
+            int32_t lh = gfx_font_ttf_line_height((uint32_t)px);
+            if (lh > 0) return lh;
+        }
+#endif
+        // 烧录字模回落：取最接近字号的常量（见各字模头 MCU_FONT_LINE_HEIGHT）
+        {
+            static const int32_t sizes[6] = { 12, 16, 18, 24, 32, 36 };
+            static const int32_t hs[6]    = { 15, 18, 23, 30, 41, 45 };
+            int32_t best = 0, k;
+            for (k = 1; k < 6; k++) {
+                int32_t d = sizes[k] - px, db = sizes[best] - px;
+                if (d < 0) d = -d;
+                if (db < 0) db = -db;
+                if (d < db) best = k;
+            }
+            return hs[best];
+        }
     }
+    // 二值点阵：字高12 + 行间距1
+    return 13;
 }
 
 // 基线：行顶到基线的距离
 int32_t gfx_font_baseline(uint32_t font_id) {
-    switch (font_id) {
-        case GFX_FONT_ALPHA_12: return 12;
-        case GFX_FONT_ALPHA_16: return 14;
-        case GFX_FONT_ALPHA_24: return 23;   // MiSans 24px 基线（= 字模头 MCU_FONT_BASELINE）
-        case GFX_FONT_ALPHA_32: return 32;   // MiSans 32px 基线（= 字模头 MCU_FONT_BASELINE）
-        case GFX_FONT_ALPHA_18: return 18;   // MiSans 18px 基线
-        case GFX_FONT_ALPHA_36: return 35;   // MiSans 36px 基线
-        case GFX_FONT_BITMAP_12:
-        default:                return 12;   // 二值点阵无基线概念，取字模底缘
+    int32_t px = gfx_font_px_for_id(font_id);
+    if (px > 0) {
+#if LLOS_FONT_TTF
+        if (gfx_font_ttf_usable()) {
+            int32_t bl = gfx_font_ttf_baseline((uint32_t)px);
+            if (bl > 0) return bl;
+        }
+#endif
+        {
+            static const int32_t sizes[6] = { 12, 16, 18, 24, 32, 36 };
+            static const int32_t bs[6]    = { 12, 14, 18, 23, 32, 35 };
+            int32_t best = 0, k;
+            for (k = 1; k < 6; k++) {
+                int32_t d = sizes[k] - px, db = sizes[best] - px;
+                if (d < 0) d = -d;
+                if (db < 0) db = -db;
+                if (d < db) best = k;
+            }
+            return bs[best];
+        }
     }
+    // 二值点阵：无基线概念，取字模底缘
+    return 12;
 }
 
 // 逐字符笔位步进宽度（'\n' 为 0；缺字时返回回退字符的宽度）
@@ -2156,13 +2268,8 @@ int32_t gfx_font_measure_text(uint32_t font_id, wchar_t *line) {
  * ========================================================================== */
 
 float gfx_font_native_size(uint32_t font_id) {
-    if (font_id == GFX_FONT_ALPHA_12) return 12.0f;
-    if (font_id == GFX_FONT_ALPHA_16) return 16.0f;
-    if (font_id == GFX_FONT_ALPHA_24) return 24.0f;
-    if (font_id == GFX_FONT_ALPHA_32) return 32.0f;
-    if (font_id == GFX_FONT_ALPHA_18) return 18.0f;
-    if (font_id == GFX_FONT_ALPHA_36) return 36.0f;
-    return 0.0f;
+    int32_t px = gfx_font_px_for_id(font_id);
+    return (px > 0) ? (float)px : 0.0f;
 }
 
 // 取字形元数据（走 alpha 字模缓存；缺字返回 0，adv 为 0）
@@ -2346,6 +2453,40 @@ void gfx_font_draw_text_centered(Nano_GFX *gfx, uint32_t font_id, wchar_t *line,
     gfx_font_draw_text(gfx, font_id, line, x_pos, y_pos, red, green, blue, mode);
 }
 
+
+// ============================================================================
+// 显式像素字号接口（GFX_FONT_PX(px) 的语法糖）
+// ============================================================================
+int32_t gfx_font_line_height_px(uint32_t px) {
+    return gfx_font_line_height(GFX_FONT_PX(px));
+}
+
+int32_t gfx_font_baseline_px(uint32_t px) {
+    return gfx_font_baseline(GFX_FONT_PX(px));
+}
+
+int32_t gfx_font_char_advance_px(uint32_t px, uint32_t codepoint) {
+    return gfx_font_char_advance(GFX_FONT_PX(px), codepoint);
+}
+
+int32_t gfx_font_measure_text_px(uint32_t px, wchar_t *line) {
+    return gfx_font_measure_text(GFX_FONT_PX(px), line);
+}
+
+int32_t gfx_font_draw_char_px(Nano_GFX *gfx, uint32_t px, uint32_t codepoint, int32_t x, int32_t y_top,
+                              uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
+    return gfx_font_draw_char(gfx, GFX_FONT_PX(px), codepoint, x, y_top, red, green, blue, mode);
+}
+
+void gfx_font_draw_text_px(Nano_GFX *gfx, uint32_t px, wchar_t *line, int32_t x, int32_t y_top,
+                           uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
+    gfx_font_draw_text(gfx, GFX_FONT_PX(px), line, x, y_top, red, green, blue, mode);
+}
+
+void gfx_font_draw_text_centered_px(Nano_GFX *gfx, uint32_t px, wchar_t *line, int32_t cx, int32_t cy,
+                                    uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
+    gfx_font_draw_text_centered(gfx, GFX_FONT_PX(px), line, cx, cy, red, green, blue, mode);
+}
 
 // ----------------------------------------------------------------------------
 // 兼容接口：16px alpha 字模（GFX_FONT_ALPHA_16）
