@@ -210,6 +210,9 @@ static int32_t native_push_number(am_process_t *proc, am_float_t result) {
     return 0;
 }
 
+// 布尔收尾（定义见本文件后部 sprite 绘制一节，供前面几个原生复用）。
+static int32_t native_push_bool(am_process_t *proc, bool v);
+
 // 压入一个 n 元数值列表并推进 PC（字形度量用）。
 static int32_t native_push_number_list(am_process_t *proc, const am_float_t *vals, int32_t n) {
     am_list_t *lst = am_list_create(proc->heap_alloc, (size_t)n, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
@@ -701,6 +704,42 @@ int32_t am_native_Gfx_rounded_rect(am_runtime_t *rt, am_process_t *proc) {
 // ===============================================================================
 // 显式像素字号 / 语义档位（见 graphics.h 与 font_scale.h）
 // ===============================================================================
+
+// (Gfx.font_role_px role) : Number
+// —— 语义档位当前对应的像素字号（role: 0=小 1=中 2=大；非法 role 返回 0）。
+//    与 (Gfx.font_px id) 的区别：这里传的是**档位**而不是字体 id，App 不必知道
+//    0x100|role 这种编码；配合 (Gfx.font_locked) 可判断字号是否被固定。
+int32_t am_native_Gfx_font_role_px(am_runtime_t *rt, am_process_t *proc) {
+    int32_t role = 0;
+    (void)rt;
+    if (!native_pop_int(proc, &role)) return -1;
+    if (role < 0 || role >= (int32_t)FONT_ROLE_COUNT) return native_push_number(proc, 0.0f);
+    return native_push_number(proc, (am_float_t)font_scale_px((font_role_t)role));
+}
+
+// (Gfx.line_height id) : Number —— 字体 id 的行高（id 同 Gfx.font_info / Gfx.set_font）
+int32_t am_native_Gfx_line_height(am_runtime_t *rt, am_process_t *proc) {
+    int32_t id = 0;
+    (void)rt;
+    if (!native_pop_int(proc, &id)) return -1;
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) return native_push_number(proc, 0.0f);
+    return native_push_number(proc, (am_float_t)gfx_font_line_height((uint32_t)id));
+}
+
+// (Gfx.baseline id) : Number —— 字体 id 的基线（行顶到基线的距离）
+int32_t am_native_Gfx_baseline(am_runtime_t *rt, am_process_t *proc) {
+    int32_t id = 0;
+    (void)rt;
+    if (!native_pop_int(proc, &id)) return -1;
+    if (id < 0 || !native_font_id_valid((uint32_t)id)) return native_push_number(proc, 0.0f);
+    return native_push_number(proc, (am_float_t)gfx_font_baseline((uint32_t)id));
+}
+
+// (Gfx.font_locked) : Boolean —— 字号是否被固定（选中「预置字库」时为 #t：三档固定 12/12/16）
+int32_t am_native_Gfx_font_locked(am_runtime_t *rt, am_process_t *proc) {
+    (void)rt;
+    return native_push_bool(proc, font_scale_locked());
+}
 
 // (Gfx.draw_text_px px text x y red green blue) : #undefined
 // —— 与 (Gfx.draw_text) 同语义（y = 墨迹顶），但字号作为参数传入，纯函数式。
@@ -1312,6 +1351,10 @@ static const am_native_func_entry_t am_native_Gfx_funcs[] = {
     { L"text_width_px", am_native_Gfx_text_width_px },
     { L"font_info_px", am_native_Gfx_font_info_px },
     { L"font_px",     am_native_Gfx_font_px },
+    { L"font_role_px", am_native_Gfx_font_role_px },
+    { L"line_height", am_native_Gfx_line_height },
+    { L"baseline",    am_native_Gfx_baseline },
+    { L"font_locked", am_native_Gfx_font_locked },
     { L"set_font_role", am_native_Gfx_set_font_role },
     { L"set_font",    am_native_Gfx_set_font },
     { L"get_font",    am_native_Gfx_get_font },
