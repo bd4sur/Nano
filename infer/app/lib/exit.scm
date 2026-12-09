@@ -140,16 +140,46 @@
 ;; 默认位置：屏幕**右上角**（btn_x < 0 表示按屏宽自动算）。少数布局把整屏都用满的
 ;; App（例如计算器：顶部整块是表达式/历史显示区）可用 (EX.draw_button_at x y)
 ;; 换到别的角落——例如左上角（右对齐的表达式很少顶到左边）。
+;;
+;; 分辨率自适应（2026-12-10）：下面四个数是 **320×240 设计基准值**，(scale_geom) 在
+;; (install) 时按 k = min(W/320, H/240) 把它们等比放大后再用。
+;; 为什么必须改：标签字模走语义档位（font 1 = 中号，px 随分辨率变：320×240 → 12px、
+;; 480×360 → 18px、640×480 → 24px、960×720 → 36px），而几何原来写死 46×16——
+;; 实测 640×480 上「退出」被 (BTN.clip_label) 裁成空串（可用 38px 放不下 2×24px 字），
+;; 按钮变成一块空白的圆角底。等比放大后按钮与标签的相对比例在任何分辨率下都等于
+;; 320×240（k = 1 时几何不变，逐像素输出与改动前完全一致）。
+;; 小屏（k < 1）不缩小：按钮要保持可点（宁可占多一点）。
 (define btn_w 46)
 (define btn_h 16)
 (define btn_x -1)
 (define btn_y 2)
+(define btn_margin 4)          ;; 距屏幕右缘 / 标签两侧内边距（设计 px）
+(define k_scale 1.0)
+
+(define scale_geom
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (set! sw (Gfx.width))
+    (if (< sw 1) (set! sw 320) #f)
+    (set! kx (/ sw 320.0))
+    (set! ky (/ (Gfx.height) 240.0))
+    (set! k_scale (if (< kx ky) kx ky))
+    (if (< k_scale 1.0) (set! k_scale 1.0) #f)
+    (set! btn_w (Math.round (* 46.0 k_scale)))
+    (set! btn_h (Math.round (* 16.0 k_scale)))
+    (set! btn_y (Math.round (* 2.0 k_scale)))
+    (set! btn_margin (Math.round (* 4.0 k_scale)))
+    (BTN.set_radius btn (Math.round (* 4.0 k_scale)))
+    (BTN.set_size btn btn_w btn_h)
+    (BTN.set_pos btn 0 btn_y)
+    #t))
 
 ;; 按钮左上角（自动位置时按当前屏宽算）
 (define bx
   (lambda ()
     (if (== sw 0) (set! sw (Gfx.width)) #f)
-    (if (< btn_x 0) (- sw (+ btn_w 4)) btn_x)))
+    (if (< btn_x 0) (- sw (+ btn_w btn_margin)) btn_x)))
 
 ;; 按钮控件（app/lib/button.scm 的描述表）：样式在文件末尾一次性配好，
 ;; 矩形每拍按 (bx) / btn_y / btn_w / btn_h 同步（见 sync_rect）。
@@ -288,7 +318,7 @@
 (define install
   (lambda ()
     {
-      (set! sw (Gfx.width))
+      (scale_geom)            ;; 按钮几何按逻辑分辨率等比放大（内含 sw = (Gfx.width)）
       (apply_label)
     }))
 

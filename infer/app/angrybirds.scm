@@ -1,6 +1,6 @@
 ;@id=angrybirds
 ;@title=愤怒的小鸟
-;@version=2026-12-01
+;@version=2026-12-10
 ;; ============================================================================
 ;; 愤怒的小鸟 —— 灵机（Animac）Scheme App（单文件）
 ;;
@@ -76,13 +76,92 @@
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 宿主全局退出确认框 + 右上角「退出」按钮
 
 ;; ============================================================================
-;; 画布与节奏
+;; 画布：**任意分辨率适配**（设计基准 320×240 = 世界坐标系）
+;; ----------------------------------------------------------------------------
+;; 全部物理量、关卡数据与 HUD 版面都写在 320×240 的「设计坐标系」（下称“世界”，DW×DH）
+;; 里；运行时按**等比**缩放 RS = min(W/320, H/240) 映射到实际逻辑分辨率，世界水平居中
+;; （OX），竖直顶部对齐（OY = 0：多出来的高度全部给地面，像“看得见更多地面”）。
+;; 于是：
+;;   · **物理引擎与关卡数据一字未改** —— 同一套弹道、同一套材质阈值，任何分辨率下手感
+;;     完全相同（自检口径：诊断行的 shoot vx/vy 与 320×240 上一字不差）；
+;;   · 只做等比缩放（不做 x/y 各自拉伸）：圆永远是圆，箱体不会被拉扁；
+;;   · 字号、线宽、圆角、粒子尺寸、眼睛/引信火花这类小细节一律跟 RS 走（12/16px 设计字号
+;;     → 18/24 → 24/32 → 36/48，正好落在字体系统 8..48px 的范围内）；
+;;   · 非 4:3 屏幕（如 480×480，RS = 1.5 → 世界 480×360）多出的竖直空间自然表现为更厚的
+;;     地面；比 4:3 更宽的屏幕则左右各留一段天空（世界仍居中）。
+;; 基准校验：RS = 1 时下面全部 sxf/sxi/ssz 都是恒等（取整）变换 ⇒ 320×240 上逐像素不变
+;;   （回归口径：与改动前的整帧 RGBA 转储逐字节 cmp 一致）。
 ;; ============================================================================
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define HUD_H 20)
-(define GROUND_Y 206)
+(define DW 320.0)               ; 设计基准宽（世界宽）
+(define DH 240.0)               ; 设计基准高（世界高）
+(define W (Gfx.width))          ; 实际逻辑画布宽
+(define H (Gfx.height))         ; 实际逻辑画布高
+(define RS 1.0)                 ; 世界 → 屏幕的等比缩放（layout_init 里算）
+(define OX 0.0)                 ; 世界原点在屏幕上的偏置（水平居中）
+(define OY 0.0)                 ; 竖直偏置（顶部对齐，恒 0）
+(define F12 12)                 ; 小号字：设计 12px 对应的屏幕 px
+(define F16 16)                 ; 大号字：设计 16px 对应的屏幕 px
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
+;; 世界 → 屏幕：浮点版（AA 图元的亚像素端点）与取整版（fill_rect/fill_circle 等整型图元）。
+;; 尺寸类（ssz/ssp）下限 1：否则被缩小的高分辨率 1px 细节会整条消失。
+(define sxf (lambda (x) (+ OX (* x RS))))
+(define syf (lambda (y) (+ OY (* y RS))))
+(define sxi (lambda (x) (Math.round (+ OX (* x RS)))))
+(define syi (lambda (y) (Math.round (+ OY (* y RS)))))
+(define ssz (lambda (v) (max2 1 (Math.round (* v RS)))))
+(define ssp (lambda (v) (max2 1.0 (* v RS))))
+
+;; 1 设计 px 的线：基准分辨率上仍走最快的整型 draw_line（逐像素不变）；高分辨率上改走
+;; 抗锯齿线并按 RS 加粗——否则 960×720 上箱体轮廓只剩一根发丝宽的线。
+(define dline
+  (lambda (x1 y1 x2 y2 r g b)
+    (if (< RS 1.5)
+        (Gfx.draw_line x1 y1 x2 y2 r g b)
+        (Gfx.draw_line_aa_mode x1 y1 x2 y2 (* 1.0 RS) r g b 1))))
+
+;; 1px 描边矩形（与 (Gfx.draw_rect) 同一几何，高分辨率上按 RS 加粗）
+(define drect
+  (lambda (x y w h r g b)
+    (if (< RS 1.5)
+        (Gfx.draw_rect x y w h r g b)
+        {
+          (dline x y (+ x (- w 1)) y r g b)
+          (dline x (+ y (- h 1)) (+ x (- w 1)) (+ y (- h 1)) r g b)
+          (dline x y x (+ y (- h 1)) r g b)
+          (dline (+ x (- w 1)) y (+ x (- w 1)) (+ y (- h 1)) r g b) })))
+
+(define HUD_H 20)               ; 顶栏高（设计 px）
+(define GROUND_Y 206)           ; 地面线（设计 px）
+
+;; 启动时算版面：缩放因子 / 偏置 / 两档字号
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+(define layout_init
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (set! kx (/ W DW))
+    (set! ky (/ H DH))
+    (set! RS (min2 kx ky))
+    (if (< RS 0.1) (set! RS 0.1) #f)          ; 防御：退化分辨率也能画
+    (set! OX (/ (- W (* DW RS)) 2.0))
+    (set! OY 0.0)
+    ;; 字号跟世界缩放走（设计 12/16px → 屏幕 px），钳到字体系统允许的 8..48px
+    (set! F12 (clampv (Math.round (* 12.0 RS)) 8 48))
+    (set! F16 (clampv (Math.round (* 16.0 RS)) 8 48))
+    (display "[angrybirds] screen=") (display W) (display "x") (display H)
+    (display " scale=") (display (Math.to_fixed RS 3))
+    (display " font=") (display F12) (display "/") (display F16) (newline)))
+
+;; 文本统一走 _px 系列（字号显式给出，x/y 仍按设计坐标给）：不依赖 (Gfx.set_font) 的
+;; 宿主单例字模状态，HUD/结算面板的字号严格 = 设计字号 × RS，跨分辨率排版一致。
+(define dtxt (lambda (s x y r g b) (Gfx.draw_text_px F12 s (sxi x) (syi y) r g b)))
+(define dtxtc (lambda (s x y r g b) (Gfx.draw_text_centered_px F12 s (sxi x) (syi y) r g b 1)))
+(define dtxtc16 (lambda (s x y r g b) (Gfx.draw_text_centered_px F16 s (sxi x) (syi y) r g b 1)))
 
 (define TICK_MS 16)             ; 节拍：尽量每帧一拍
 (define DT 0.008)               ; 物理子步（125Hz，最大速度下每步位移 < 7px，不穿模）
@@ -1136,10 +1215,12 @@
     (while (< i PN) {
       (set_item! p_life i 0.0)
       (set! i (+ i 1)) })
-    ;; 静态场景：地面与左右墙（质量 0 的矩形，走同一条碰撞路径）
-    (set_body FLOOR_I (/ W 2.0) (+ GROUND_Y 300.0) 1200.0 300.0 SH_BOX 0.0 TY_STATIC)
-    (set_body WALL_L -200.0 (/ H 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
-    (set_body WALL_R (+ W 200.0) (/ H 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
+    ;; 静态场景：地面与左右墙（质量 0 的矩形，走同一条碰撞路径）。
+    ;; 几何一律用**世界尺寸** DW/DH——物理世界恒为 320×240 设计坐标系，屏幕缩放只发生在
+    ;; 绘制/触摸映射处（见文件头的“任意分辨率适配”）。
+    (set_body FLOOR_I (/ DW 2.0) (+ GROUND_Y 300.0) 1200.0 300.0 SH_BOX 0.0 TY_STATIC)
+    (set_body WALL_L -200.0 (/ DH 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
+    (set_body WALL_R (+ DW 200.0) (/ DH 2.0) 200.0 600.0 SH_BOX 0.0 TY_STATIC)
     ;; 关卡物体（箱子 + 猪）与小鸟序列
     (add_from_list (get_item LV_BLOCKS lv) 5)
     (add_from_list (get_item LV_PIGS lv) 3)
@@ -1352,33 +1433,46 @@
   (lambda (x1 y1 x2 y2)
     (+ (* (- x2 x1) (- x2 x1)) (* (- y2 y1) (- y2 y1)))))
 
+;; 右上角「退出」按钮的排除区（**屏幕**坐标）：EX 的按钮几何是 46×16 @ (W−50k, 2k)，
+;; k = min(W/320, H/240)（= 本文件的 RS；见 app/lib/exit.scm 的 scale_geom），
+;; 故排除区取 56k × 24k（按钮 + 两侧各 4px + 下沿余量）。
+;; 为什么 App 自己还要判一次：按钮的按下/松开边沿正常会被 (EX.check) 吞掉，这里是
+;; “炸弹鸟空中任意点按即引爆”与“结算面板任意点按继续”两条兜底，避免误点退出按钮。
+(define in_exit_zone
+  (lambda (tx ty)
+    (and (> tx (- W (* 56.0 RS))) (< ty (* 24.0 RS)))))
+
 (define input_update
   (lambda ()
     (define pressed (if (Touch.is_pressed) 1 0))
-    (define tx (Touch.x))
+    (define tx (Touch.x))         ;; 屏幕坐标（只用于右上角「退出」按钮的排除区）
     (define ty (Touch.y))
+    (define wx 0.0)               ;; 世界坐标（游戏逻辑一律用它）
+    (define wy 0.0)
     (define dx 0.0)
     (define dy 0.0)
     (define d 0.0)
     (define k 1.0)
+    (set! wx (/ (- tx OX) RS))
+    (set! wy (/ (- ty OY) RS))
     ;; 结束态：点按重开（避开右上角「退出」按钮区域）
     (if (and (not (== mode 0)) (> overlay_t 0.5) (== pressed 1) (== prev_touch 0))
-        (if (or (< tx (- W 56)) (> ty 24))
+        (if (in_exit_zone tx ty)
+            #f
             (if (== mode 1)
                 (build_level (mod (+ level 1) LV_COUNT))
-                (build_level level))
-            #f)
+                (build_level level)))
         #f)
     (if (== mode 0)
         {
           ;; 炸弹鸟在空中：任意点按（右上角「退出」按钮区域除外）即引爆
           (if (and (== bird_state 1) (== bird_armed 1)
                    (== pressed 1) (== prev_touch 0))
-              (if (or (< tx (- W 56)) (> ty 24)) (detonate) #f)
+              (if (in_exit_zone tx ty) #f (detonate))
               #f)
           ;; 抓住小鸟：按下点落在弹弓附近
           (if (and (== bird_state 0) (== aim 0) (== pressed 1) (== prev_touch 0))
-              (if (< (dist2 tx ty bird_x bird_y) 1600.0)
+              (if (< (dist2 wx wy bird_x bird_y) 1600.0)   ; 40 设计 px 的抓取半径
                   (set! aim 1)
                   #f)
               #f)
@@ -1386,8 +1480,8 @@
               (if (== pressed 1)
                   {
                     ;; 只能向锚点左后方拉（dx > 0 的部分被截掉）
-                    (set! dx (- tx SLING_X))
-                    (set! dy (- ty SLING_Y))
+                    (set! dx (- wx SLING_X))
+                    (set! dy (- wy SLING_Y))
                     (if (> dx 0.0) (set! dx 0.0))
                     (set! d (Math.sqrt (+ (* dx dx) (* dy dy))))
                     (if (> d MAXPULL)
@@ -1447,9 +1541,9 @@
                 ;; 跑出画面（两侧有墙，实际只有"飞出屏幕上方又掉回来"之外的情形）
                 ;; 直接结算，别让慢速出界的鸟把节拍卡住
                 (if (or (> bs 45.0)
-                        (> (get_item b_x BIRD_I) (+ W 40.0))
+                        (> (get_item b_x BIRD_I) (+ DW 40.0))
                         (< (get_item b_x BIRD_I) -40.0)
-                        (> (get_item b_y BIRD_I) (+ H 60.0)))
+                        (> (get_item b_y BIRD_I) (+ DH 60.0)))
                     (set! calm_t 0.0)
                     (set! calm_t (+ calm_t dt)))
                 ;; 炸弹鸟：撞狠了（等效速度突变 > 150）或落地静下来 0.2s 就炸
@@ -1458,9 +1552,9 @@
                     #f)
                 (if (and (== bird_state 1)
                          (or (> calm_t 0.7) (> fly_t 6.0)
-                             (> (get_item b_x BIRD_I) (+ W 30.0))
+                             (> (get_item b_x BIRD_I) (+ DW 30.0))
                              (< (get_item b_x BIRD_I) -30.0)
-                             (> (get_item b_y BIRD_I) (+ H 50.0))))
+                             (> (get_item b_y BIRD_I) (+ DH 50.0))))
                     {
                       (set_item! b_ac BIRD_I 0)
                       (set! bird_state 2)
@@ -1517,29 +1611,33 @@
 (define draw_sky
   (lambda ()
     (define i 0)
-    (define bh (/ (+ GROUND_Y 6) SKY_N))
+    (define bh 0.0)
+    (set! bh (/ (* (+ GROUND_Y 6.0) RS) SKY_N))     ;; 屏幕 px（世界高度 × RS）
     (while (< i SKY_N) {
       (Gfx.fill_rect 0 (Math.round (* i bh)) W (+ (Math.round bh) 1)
                      (get_item sky_r i) (get_item sky_g i) (get_item sky_b i))
       (set! i (+ i 1)) })
-    ;; 太阳与云
-    (Gfx.fill_circle_aa 268 46 13 255 236 150 1)
-    (Gfx.fill_circle_aa 268 46 8 255 248 196 1)
-    (Gfx.fill_circle 56 48 10 250 252 255)
-    (Gfx.fill_circle 68 44 13 250 252 255)
-    (Gfx.fill_circle 82 49 9 250 252 255)
-    (Gfx.fill_circle 176 34 9 250 252 255)
-    (Gfx.fill_circle 188 30 12 250 252 255)
-    (Gfx.fill_circle 200 35 8 250 252 255)))
+    ;; 太阳与云（世界坐标 → 屏幕；半径同比例）
+    (Gfx.fill_circle_aa (sxi 268.0) (syi 46.0) (ssz 13.0) 255 236 150 1)
+    (Gfx.fill_circle_aa (sxi 268.0) (syi 46.0) (ssz 8.0) 255 248 196 1)
+    (Gfx.fill_circle (sxi 56.0) (syi 48.0) (ssz 10.0) 250 252 255)
+    (Gfx.fill_circle (sxi 68.0) (syi 44.0) (ssz 13.0) 250 252 255)
+    (Gfx.fill_circle (sxi 82.0) (syi 49.0) (ssz 9.0) 250 252 255)
+    (Gfx.fill_circle (sxi 176.0) (syi 34.0) (ssz 9.0) 250 252 255)
+    (Gfx.fill_circle (sxi 188.0) (syi 30.0) (ssz 12.0) 250 252 255)
+    (Gfx.fill_circle (sxi 200.0) (syi 35.0) (ssz 8.0) 250 252 255)))
 
+;; 地面：总是铺满屏幕底部（更高的屏幕上“看见更多地面”）
 (define draw_ground
   (lambda ()
-    (Gfx.fill_circle 46 (+ GROUND_Y 62) 86 108 176 92)
-    (Gfx.fill_circle 250 (+ GROUND_Y 74) 108 96 164 84)
-    (Gfx.fill_rect 0 GROUND_Y W (- H GROUND_Y) 126 92 54)
-    (Gfx.fill_rect 0 GROUND_Y W 6 104 172 74)
-    (Gfx.fill_rect 0 (+ GROUND_Y 6) W 2 86 150 60)
-    (Gfx.fill_rect 0 (+ GROUND_Y 22) W 1 146 106 62)))
+    (define gy 0)
+    (set! gy (syi GROUND_Y))
+    (Gfx.fill_circle (sxi 46.0) (syi (+ GROUND_Y 62.0)) (ssz 86.0) 108 176 92)
+    (Gfx.fill_circle (sxi 250.0) (syi (+ GROUND_Y 74.0)) (ssz 108.0) 96 164 84)
+    (Gfx.fill_rect 0 gy W (- H gy) 126 92 54)
+    (Gfx.fill_rect 0 gy W (ssz 6.0) 104 172 74)
+    (Gfx.fill_rect 0 (+ gy (ssz 6.0)) W (ssz 2.0) 86 150 60)
+    (Gfx.fill_rect 0 (+ gy (ssz 22.0)) W (ssz 1.0) 146 106 62)))
 
 ;; 旋转矩形（两枚三角形拼成；角度接近 0 时用更快的 fill_rect）
 ;; ---------------------------------------------------------------------------
@@ -1572,16 +1670,16 @@
 
 (define box_corners
   (lambda ()
-    (set! dk_x1 (+ (+ dk_x (* dk_cu dk_hx)) (- 0 (* dk_su dk_hy))))
-    (set! dk_y1 (+ (+ dk_y (* dk_su dk_hx)) (* dk_cu dk_hy)))
-    (set! dk_x2 (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (- 0 (* dk_su dk_hy))))
-    (set! dk_y2 (+ (+ dk_y (- 0 (* dk_su dk_hx))) (* dk_cu dk_hy)))
-    (set! dk_x3 (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (* dk_su dk_hy)))
-    (set! dk_y3 (+ (+ dk_y (- 0 (* dk_su dk_hx))) (- 0 (* dk_cu dk_hy))))
-    (set! dk_x4 (+ (+ dk_x (* dk_cu dk_hx)) (* dk_su dk_hy)))
-    (set! dk_y4 (+ (+ dk_y (* dk_su dk_hx)) (- 0 (* dk_cu dk_hy))))))
+    (set! dk_x1 (sxf (+ (+ dk_x (* dk_cu dk_hx)) (- 0 (* dk_su dk_hy)))))
+    (set! dk_y1 (syf (+ (+ dk_y (* dk_su dk_hx)) (* dk_cu dk_hy))))
+    (set! dk_x2 (sxf (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (- 0 (* dk_su dk_hy)))))
+    (set! dk_y2 (syf (+ (+ dk_y (- 0 (* dk_su dk_hx))) (* dk_cu dk_hy))))
+    (set! dk_x3 (sxf (+ (+ dk_x (- 0 (* dk_cu dk_hx))) (* dk_su dk_hy))))
+    (set! dk_y3 (syf (+ (+ dk_y (- 0 (* dk_su dk_hx))) (- 0 (* dk_cu dk_hy)))))
+    (set! dk_x4 (sxf (+ (+ dk_x (* dk_cu dk_hx)) (* dk_su dk_hy))))
+    (set! dk_y4 (syf (+ (+ dk_y (* dk_su dk_hx)) (- 0 (* dk_cu dk_hy)))))))
 
-;; 两枚三角形拼出四边形 + 四条描边
+;; 两枚三角形拼出四边形 + 四条描边（顶点已是**屏幕**坐标，见 box_corners）
 (define box_quad
   (lambda (mode r g b dr dg db)
     (Gfx.draw_triangle (Math.round dk_x1) (Math.round dk_y1)
@@ -1590,20 +1688,20 @@
     (Gfx.draw_triangle (Math.round dk_x1) (Math.round dk_y1)
                        (Math.round dk_x3) (Math.round dk_y3)
                        (Math.round dk_x4) (Math.round dk_y4) 0 r g b mode)
-    (Gfx.draw_line (Math.round dk_x1) (Math.round dk_y1) (Math.round dk_x2) (Math.round dk_y2) dr dg db)
-    (Gfx.draw_line (Math.round dk_x2) (Math.round dk_y2) (Math.round dk_x3) (Math.round dk_y3) dr dg db)
-    (Gfx.draw_line (Math.round dk_x3) (Math.round dk_y3) (Math.round dk_x4) (Math.round dk_y4) dr dg db)
-    (Gfx.draw_line (Math.round dk_x4) (Math.round dk_y4) (Math.round dk_x1) (Math.round dk_y1) dr dg db)))
+    (dline (Math.round dk_x1) (Math.round dk_y1) (Math.round dk_x2) (Math.round dk_y2) dr dg db)
+    (dline (Math.round dk_x2) (Math.round dk_y2) (Math.round dk_x3) (Math.round dk_y3) dr dg db)
+    (dline (Math.round dk_x3) (Math.round dk_y3) (Math.round dk_x4) (Math.round dk_y4) dr dg db)
+    (dline (Math.round dk_x4) (Math.round dk_y4) (Math.round dk_x1) (Math.round dk_y1) dr dg db)))
 
 ;; 玻璃高光：箱体局部坐标下的两点画一条亮线（左上角内侧的 L 形反光）
 (define glass_edge
   (lambda (lx1 ly1 lx2 ly2)
     (Gfx.draw_line_aa_mode
-       (+ (+ dk_x (* dk_cu lx1)) (- 0 (* dk_su ly1)))
-       (+ (+ dk_y (* dk_su lx1)) (* dk_cu ly1))
-       (+ (+ dk_x (* dk_cu lx2)) (- 0 (* dk_su ly2)))
-       (+ (+ dk_y (* dk_su lx2)) (* dk_cu ly2))
-       1.2 255 255 255 150)))
+       (sxf (+ (+ dk_x (* dk_cu lx1)) (- 0 (* dk_su ly1))))
+       (syf (+ (+ dk_y (* dk_su lx1)) (* dk_cu ly1)))
+       (sxf (+ (+ dk_x (* dk_cu lx2)) (- 0 (* dk_su ly2))))
+       (syf (+ (+ dk_y (* dk_su lx2)) (* dk_cu ly2)))
+       (ssp 1.2) 255 255 255 150)))
 
 (define glass_highlight
   (lambda ()
@@ -1638,12 +1736,12 @@
             {
               ;; 玻璃（轴对齐）：**真半透明**只能走 rounded_rect（填充类图元的 mode
               ;; >=4 在底层退化成加色，只有 rounded_rect / 直线的 mode>=4 才是 alpha），
-              ;; 再叠一层亮边与左上角反光。
-              (Gfx.rounded_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
-                                (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
-                                1 1 1 1 dk_r dk_g dk_b 168)
-              (Gfx.draw_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
-                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+              ;; 再叠一层亮边与左上角反光。圆角半径 1 设计 px（×RS）。
+              (Gfx.rounded_rect (sxi (- dk_x dk_hx)) (syi (- dk_y dk_hy))
+                                (ssz (* 2.0 dk_hx)) (ssz (* 2.0 dk_hy))
+                                (ssz 1.0) (ssz 1.0) (ssz 1.0) (ssz 1.0) dk_r dk_g dk_b 168)
+              (drect (sxi (- dk_x dk_hx)) (syi (- dk_y dk_hy))
+                             (ssz (* 2.0 dk_hx)) (ssz (* 2.0 dk_hy))
                              dk_dr dk_dg dk_db)
               (glass_highlight) }
             {
@@ -1653,38 +1751,43 @@
         (if (< (Math.abs dk_su) 0.02)
             {
               ;; 轴对齐（绝大多数静止箱体）：走更快的 fill_rect
-              (Gfx.fill_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
-                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+              (Gfx.fill_rect (sxi (- dk_x dk_hx)) (syi (- dk_y dk_hy))
+                             (ssz (* 2.0 dk_hx)) (ssz (* 2.0 dk_hy))
                              dk_r dk_g dk_b)
-              (Gfx.draw_rect (Math.round (- dk_x dk_hx)) (Math.round (- dk_y dk_hy))
-                             (Math.round (* 2.0 dk_hx)) (Math.round (* 2.0 dk_hy))
+              (drect (sxi (- dk_x dk_hx)) (syi (- dk_y dk_hy))
+                             (ssz (* 2.0 dk_hx)) (ssz (* 2.0 dk_hy))
                              dk_dr dk_dg dk_db)
-              (Gfx.fill_rect (Math.round (+ (- dk_x dk_hx) 2.0))
-                             (Math.round (+ (- dk_y dk_hy) 2.0))
-                             (Math.round (- (* 2.0 dk_hx) 4.0)) 1
+              (Gfx.fill_rect (sxi (+ (- dk_x dk_hx) 2.0))
+                             (syi (+ (- dk_y dk_hy) 2.0))
+                             (- (ssz (* 2.0 dk_hx)) (ssz 4.0)) (ssz 1.0)
                              (+ dk_r 26) (+ dk_g 26) (+ dk_b 24)) }
             (box_quad 1 dk_r dk_g dk_b dk_dr dk_dg dk_db)))))
 
 (define draw_pig
   (lambda (i)
-    (define x (Math.round (get_item b_x i)))
-    (define y (Math.round (get_item b_y i)))
-    (define r (get_item b_hx i))
-    (Gfx.fill_circle_aa x y (Math.round r) 112 198 66 1)
-    (Gfx.fill_circle (+ x 1) (+ y 2) (Math.round (* r 0.62)) 150 218 96)
-    (Gfx.fill_circle (- x 4) (- y 3) 3 255 255 255)
-    (Gfx.fill_circle (+ x 4) (- y 3) 3 255 255 255)
-    (Gfx.fill_circle (- x 4) (- y 3) 1 40 40 40)
-    (Gfx.fill_circle (+ x 4) (- y 3) 1 40 40 40)
-    (Gfx.fill_rect (- x 4) (+ y 2) 8 6 88 162 50)
-    (Gfx.fill_circle (- x 2) (+ y 5) 1 46 32 24)
-    (Gfx.fill_circle (+ x 2) (+ y 5) 1 46 32 24)))
+    (define wx (get_item b_x i))          ;; 世界坐标（位置与半径）
+    (define wy (get_item b_y i))
+    (define wr (get_item b_hx i))
+    (define x (sxi wx))                    ;; 屏幕坐标（只用于绘制）
+    (define y (syi wy))
+    (Gfx.fill_circle_aa x y (ssz wr) 112 198 66 1)
+    (Gfx.fill_circle (+ x (ssz 1.0)) (+ y (ssz 2.0)) (ssz (* wr 0.62)) 150 218 96)
+    (Gfx.fill_circle (- x (ssz 4.0)) (- y (ssz 3.0)) (ssz 3.0) 255 255 255)
+    (Gfx.fill_circle (+ x (ssz 4.0)) (- y (ssz 3.0)) (ssz 3.0) 255 255 255)
+    (Gfx.fill_circle (- x (ssz 4.0)) (- y (ssz 3.0)) (ssz 1.0) 40 40 40)
+    (Gfx.fill_circle (+ x (ssz 4.0)) (- y (ssz 3.0)) (ssz 1.0) 40 40 40)
+    (Gfx.fill_rect (- x (ssz 4.0)) (+ y (ssz 2.0)) (ssz 8.0) (ssz 6.0) 88 162 50)
+    (Gfx.fill_circle (- x (ssz 2.0)) (+ y (ssz 5.0)) (ssz 1.0) 46 32 24)
+    (Gfx.fill_circle (+ x (ssz 2.0)) (+ y (ssz 5.0)) (ssz 1.0) 46 32 24)))
 
 ;; 小鸟：身体圆 + 肚皮 + 眼睛 + 喙（沿朝向）
 (define draw_bird
-  (lambda (cx cy rr ang id)
+  (lambda (wx wy wr ang id)
     (define ca (Math.cos ang))
     (define sa (Math.sin ang))
+    (define cx (sxf wx))                   ;; 屏幕坐标（浮点，取整在每次绘制处）
+    (define cy (syf wy))
+    (define rr (* wr RS))                  ;; 屏幕半径（浮点）
     (define r 230)
     (define g 66)
     (define bl 60)
@@ -1698,9 +1801,9 @@
     (if (== id 2) { (set! r 62) (set! g 62) (set! bl 72) } #f)
     (if (== id 3) { (set! r 68) (set! g 64) (set! bl 78) } #f)
     (Gfx.fill_circle_aa (Math.round cx) (Math.round cy) (Math.round rr) r g bl 1)
-    (Gfx.fill_circle (Math.round (+ cx (* sa 2.0))) (Math.round (+ cy (* rr 0.35))) 
+    (Gfx.fill_circle (Math.round (+ cx (* sa (ssp 2.0)))) (Math.round (+ cy (* rr 0.35)))
                      (Math.round (* rr 0.55)) (+ r 12) (+ g 46) (+ bl 46))
-    (Gfx.fill_circle (Math.round (+ cx (* ca (* rr 0.32)))) (Math.round (- cy (* rr 0.42))) 
+    (Gfx.fill_circle (Math.round (+ cx (* ca (* rr 0.32)))) (Math.round (- cy (* rr 0.42)))
                      (Math.round (* rr 0.30)) 255 255 255)
     (Gfx.fill_circle (Math.round (+ cx (* ca (* rr 0.42)))) (Math.round (- cy (* rr 0.42)))
                      (Math.round (* rr 0.13)) 32 32 32)
@@ -1716,15 +1819,15 @@
     ;; 炸弹鸟：头上一根引信 + 闪烁的火花（点按即可引爆）
     (if (== id 3)
         {
-          (Gfx.draw_line (Math.round (+ cx (* rr 0.30))) (Math.round (- cy (* rr 0.92)))
-                         (Math.round (+ cx (* rr 0.52))) (Math.round (- cy (* rr 1.40)))
-                         150 140 120)
+          (dline (Math.round (+ cx (* rr 0.30))) (Math.round (- cy (* rr 0.92)))
+                 (Math.round (+ cx (* rr 0.52))) (Math.round (- cy (* rr 1.40)))
+                 150 140 120)
           (Gfx.fill_circle (Math.round (+ cx (* rr 0.52)))
                            (Math.round (- cy (* rr 1.42)))
-                           (Math.round (+ 2.0 (* 1.4 (Math.abs (Math.sin (* anim_t 18.0))))))
+                           (Math.round (ssp (+ 2.0 (* 1.4 (Math.abs (Math.sin (* anim_t 18.0)))))))
                            255 196 72)
           (Gfx.fill_circle (Math.round (+ cx (* rr 0.52)))
-                           (Math.round (- cy (* rr 1.42))) 1 255 250 220) }
+                           (Math.round (- cy (* rr 1.42))) (ssz 1.0) 255 250 220) }
         #f)))
 
 ;; 弹弓（后叉 + 皮筋 + 前叉）
@@ -1734,16 +1837,19 @@
     (define ly (- SLING_Y 8.0))
     (define rx (+ SLING_X 9.0))
     (define ry (- SLING_Y 6.0))
-    (define px bird_x)
-    (define py bird_y)
+    (define px (sxf bird_x))
+    (define py (syf bird_y))
     (if (== bird_state 0)
         {
-          (Gfx.draw_line_aa_mode (- SLING_X 10.0) (- SLING_Y 2.0) px py 3.0 74 44 30 1)
-          (Gfx.draw_line_aa_mode (+ SLING_X 10.0) (- SLING_Y 2.0) px py 3.0 74 44 30 1) }
+          (Gfx.draw_line_aa_mode (sxf (- SLING_X 10.0)) (syf (- SLING_Y 2.0)) px py (ssp 3.0) 74 44 30 1)
+          (Gfx.draw_line_aa_mode (sxf (+ SLING_X 10.0)) (syf (- SLING_Y 2.0)) px py (ssp 3.0) 74 44 30 1) }
         #f)
-    (Gfx.draw_line_aa_mode SLING_X GROUND_Y SLING_X (+ SLING_Y 4.0) 8.0 116 74 40 1)
-    (Gfx.draw_line_aa_mode SLING_X (+ SLING_Y 6.0) lx ly 6.0 132 86 46 1)
-    (Gfx.draw_line_aa_mode (+ SLING_X 3.0) (+ SLING_Y 6.0) rx ry 6.0 132 86 46 1)))
+    (Gfx.draw_line_aa_mode (sxf SLING_X) (syf GROUND_Y)
+                           (sxf SLING_X) (syf (+ SLING_Y 4.0)) (ssp 8.0) 116 74 40 1)
+    (Gfx.draw_line_aa_mode (sxf SLING_X) (syf (+ SLING_Y 6.0))
+                           (sxf lx) (syf ly) (ssp 6.0) 132 86 46 1)
+    (Gfx.draw_line_aa_mode (sxf (+ SLING_X 3.0)) (syf (+ SLING_Y 6.0))
+                           (sxf rx) (syf ry) (ssp 6.0) 132 86 46 1)))
 
 (define draw_sling_front
   (lambda ()
@@ -1751,8 +1857,8 @@
     (define ly (- SLING_Y 8.0))
     (define rx (+ SLING_X 9.0))
     (define ry (- SLING_Y 6.0))
-    (Gfx.fill_circle (Math.round lx) (Math.round ly) 3 96 60 34)
-    (Gfx.fill_circle (Math.round rx) (Math.round ry) 3 96 60 34)))
+    (Gfx.fill_circle (sxi lx) (syi ly) (ssz 3.0) 96 60 34)
+    (Gfx.fill_circle (sxi rx) (syi ry) (ssz 3.0) 96 60 34)))
 
 ;; 瞄准提示：按同样的抛物线公式预演（含重力与阻尼近似），画成一串小点
 (define draw_aim
@@ -1765,9 +1871,9 @@
     (set! vy (* (* (- SLING_Y bird_y) LAUNCH_K) bird_mult))
     (while (< i 20) {
       (set! t (* 0.055 (+ i 1)))
-      (Gfx.fill_circle (Math.round (+ bird_x (* vx t)))
-                       (Math.round (+ (+ bird_y (* vy t)) (* 0.5 (* GRAV (* t t)))))
-                       1 255 255 255)
+      (Gfx.fill_circle (sxi (+ bird_x (* vx t)))
+                       (syi (+ (+ bird_y (* vy t)) (* 0.5 (* GRAV (* t t)))))
+                       (ssz 1.0) 255 255 255)
       (set! i (+ i 1)) })))
 
 (define draw_particles
@@ -1787,8 +1893,8 @@
             (if (== c 3) { (set! r 240) (set! g 120) (set! bl 120) } #f)
             (if (== c 4) { (set! r 255) (set! g 186) (set! bl 70) } #f)
             (if (== c 5) { (set! r 170) (set! g 232) (set! bl 248) } #f)
-            (Gfx.fill_rect (Math.round (- (get_item p_x i) 1.5))
-                           (Math.round (- (get_item p_y i) 1.5)) 3 3 r g bl) })
+            (Gfx.fill_rect (sxi (- (get_item p_x i) 1.5))
+                           (syi (- (get_item p_y i) 1.5)) (ssz 3.0) (ssz 3.0) r g bl) })
       (set! i (+ i 1)) })))
 
 ;; 爆炸闪光：外圈迅速扩张的亮环 + 中心的橙色火球（0.35s 内淡出）
@@ -1800,13 +1906,13 @@
     (if (> boom_t 0.0)
         {
           (set! k (/ boom_t BOOM_T))
-          (set! rr (Math.round (* BLAST_R (- 1.0 k))))
-          (Gfx.fill_circle_aa (Math.round boom_x) (Math.round boom_y)
-                              (Math.round (+ 2.0 (* 26.0 k))) 255 232 150 1)
-          (if (> rr 2)
+          (set! rr (Math.round (* RS (* BLAST_R (- 1.0 k)))))
+          (Gfx.fill_circle_aa (sxi boom_x) (syi boom_y)
+                              (Math.round (* RS (+ 2.0 (* 26.0 k)))) 255 232 150 1)
+          (if (> rr (ssz 2.0))
               {
                 (set! g (Math.round (* 210.0 k)))
-                (Gfx.draw_circle (Math.round boom_x) (Math.round boom_y) rr 255 g 90) }
+                (Gfx.draw_circle (sxi boom_x) (syi boom_y) rr 255 g 90) }
               #f) }
         #f)))
 
@@ -1814,28 +1920,30 @@
   (lambda ()
     (define i 0)
     (define bx 0.0)
-    (Gfx.rounded_rect 0 0 W HUD_H 0 0 0 0 18 26 40 200)
+    (Gfx.rounded_rect 0 0 W (ssz HUD_H) 0 0 0 0 18 26 40 200)
     ;; 分数（字符串只在分数变化时重建，避免每帧制造短串垃圾）
     (if (not (== score score_shown))
         {
           (set! score_shown score)
           (set! score_str (String.atom_to_string score)) })
-    (Gfx.draw_text "分数" 6 4 170 190 214)
-    (Gfx.draw_text score_str 36 4 250 250 230)
-    (Gfx.draw_text level_str 108 4 170 190 214)
+    ;; 文字位置、字号都按设计坐标 × RS（与 12px 字模下的间距印象一致，高分辨率等比放大）
+    (dtxt "分数" 6.0 4.0 170 190 214)
+    (dtxt score_str 36.0 4.0 250 250 230)
+    (dtxt level_str 108.0 4.0 170 190 214)
     ;; 剩余小鸟（未发射的）
     (set! i birds_used)
     (set! bx 182.0)
     (while (< i birds_total) {
-      (Gfx.fill_circle_aa (Math.round bx) 10 5 230 72 64 1)
-      (Gfx.fill_circle (Math.round (+ bx 2.0)) 8 1 255 255 255)
+      (Gfx.fill_circle_aa (sxi bx) (syi 10.0) (ssz 5.0) 230 72 64 1)
+      (Gfx.fill_circle (+ (sxi bx) (ssz 2.0)) (syi 8.0) (ssz 1.0) 255 255 255)
       (set! bx (+ bx 14.0))
       (set! i (+ i 1)) })
     ;; 操作提示（深色胶囊底，压在白云上也看得清）
     (if (and (== mode 0) (== bird_state 0) (== aim 0) (== birds_used 0))
         {
-          (Gfx.rounded_rect 90 26 132 18 8 8 8 8 20 30 46 190)
-          (Gfx.draw_text_centered 1 "按住小鸟向后拉" 156 35 250 250 250 1) }
+          (Gfx.rounded_rect (sxi 90.0) (syi 26.0) (ssz 132.0) (ssz 18.0)
+                            (ssz 8.0) (ssz 8.0) (ssz 8.0) (ssz 8.0) 20 30 46 190)
+          (dtxtc "按住小鸟向后拉" 156.0 35.0 250 250 250) }
         #f)))
 
 (define draw_overlay
@@ -1844,12 +1952,13 @@
     (define sub "")
     (if (> overlay_t 0.5)
         {
-          (Gfx.rounded_rect 56 84 208 68 12 12 12 12 14 18 30 215)
+          (Gfx.rounded_rect (sxi 56.0) (syi 84.0) (ssz 208.0) (ssz 68.0)
+                            (ssz 12.0) (ssz 12.0) (ssz 12.0) (ssz 12.0) 14 18 30 215)
           (if (== mode 1) (set! txt "胜利！") (set! txt "失败了"))
           (if (== mode 1) (set! sub "点按进入下一关") (set! sub "点按重试"))
-          (Gfx.draw_text_centered 2 txt 160 104 255 236 130 1)
-          (Gfx.draw_text_centered 1 sub 160 126 220 232 246 1)
-          (Gfx.draw_text_centered 1 score_str 160 144 250 232 150 1) }
+          (dtxtc16 txt 160.0 104.0 255 236 130)
+          (dtxtc sub 160.0 126.0 220 232 246)
+          (dtxtc score_str 160.0 144.0 250 232 150) }
         #f)))
 
 (define draw_all
@@ -1943,6 +2052,7 @@
 
 (define main
   (lambda ()
+    (layout_init)              ;; 分辨率自适应：缩放/偏置/字号（必须在任何绘制之前）
     (init_bodies)
     (init_contacts)
     (init_particles)

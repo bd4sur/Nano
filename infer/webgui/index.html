@@ -391,7 +391,8 @@ setInterval(() => { wasmFps = Module._nano_frame_count || 0; Module._nano_frame_
 let p2Msg = "";   // p2（可选资源）下载进度/错误提示（updateStatus 里显示）
 function updateStatus() {
   if (!runtimeReady) return;
-  statusEl.innerHTML = '<span class="ok">● 运行中</span> · ' + wasmFps + " fps · 320×240"
+  statusEl.innerHTML = '<span class="ok">● 运行中</span> · ' + wasmFps + " fps · "
+    + canvas.width + "×" + canvas.height
     + (p2Msg ? " · " + p2Msg : "")
     + (nanoAudio.msg ? " · " + nanoAudio.msg : "");
 }
@@ -746,9 +747,20 @@ async function mountResourcesAndRun() {
         resText.textContent = "资源（启动必需）：就绪";
         mountCtx.FS = Module.FS;
         // 显示上屏为「refresh 即上屏」推模式（hal_display_wasm.c 的 EM_JS present）：
+        // 上屏尺寸**跟随 WASM 侧的逻辑分辨率**（platform.h 的 SCREEN_WIDTH/HEIGHT）：
+        // 画布尺寸与 ImageData 单例都按帧缓冲实际尺寸建，页面不写死 320×240。
+        // （本行之前的所有触屏/滚轮坐标换算都用 canvas.width/height，故自动跟着走。）
         // 向 JS 提供 canvas 上下文与 ImageData 单例（display_hal_refresh 同步 putImageData）
+        {
+          const fbW = (typeof Module._wasm_gui_get_fb_width === "function") ? Module._wasm_gui_get_fb_width() : 0;
+          const fbH = (typeof Module._wasm_gui_get_fb_height === "function") ? Module._wasm_gui_get_fb_height() : 0;
+          if (fbW > 0 && fbH > 0 && (fbW !== canvas.width || fbH !== canvas.height)) {
+            canvas.width = fbW;
+            canvas.height = fbH;
+          }
+        }
         Module._nano_canvas_ctx = ctx;
-        Module._nano_canvas_img = ctx.createImageData(320, 240);
+        Module._nano_canvas_img = ctx.createImageData(canvas.width, canvas.height);
         Module._nano_frame_count = 0;
         Module.callMain();
         runtimeReady = true;
