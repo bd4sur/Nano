@@ -22,6 +22,14 @@ int32_t ui_icon_draw_centered(Nano_GFX *gfx, const char *path, int32_t cx, int32
 int32_t ui_icon_draw_centered_clip(Nano_GFX *gfx, const char *path, int32_t cx, int32_t cy,
     int32_t clip_x, int32_t clip_y, int32_t clip_width, int32_t clip_height);
 
+// 缩放 + 圆角绘制：把图标缩放绘制到以 (cx, cy) 为中心、dst_width x dst_height 的矩形内，
+// 四角按 corner_radius（目标像素）做抗锯齿圆角遮罩。缩放采用预乘 alpha 双线性采样
+// （目标尺寸与源尺寸相同时走逐像素直取，无额外插值开销）。
+// clip 为可选的裁剪矩形 {x, y, w, h}（NULL = 只按屏幕边界裁剪）。
+// 返回值同 ui_icon_draw_centered。
+int32_t ui_icon_draw_centered_scaled_clip(Nano_GFX *gfx, const char *path, int32_t cx, int32_t cy,
+    int32_t dst_width, int32_t dst_height, int32_t corner_radius, const int32_t *clip);
+
 // 查询图标实际宽高（像素）：与绘制共用同一缓存，首次查询即触发读取/解码。
 // 返回值：0=成功（宽高写入 out_width/out_height，均可传NULL）；-1=读取/解码失败或缓存已满。
 int32_t ui_icon_get_size(const char *path, int32_t *out_width, int32_t *out_height);

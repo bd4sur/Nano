@@ -38,6 +38,7 @@
 #include "ui_ebook.h"        // ui_ebook_menu_init：电子书入口动作
 #include "ui_icon.h"
 #include "ui_llm.h"          // init_model_menu：鹦鹉笼入口的动作
+#include "font_scale.h"       // font_scale_px：相对布局的字号基准 a
 #include "ui_musicbox.h"     // ui_musicbox_menu_init：音乐盒入口动作
 #include "ui_ofdm.h"         // ui_ofdm_menu_init：寻呼机入口动作
 #include "ui_scheme_app.h"   // 灵机 App 目录扫描 / 启动 / 在途触摸余波抑制
@@ -52,8 +53,10 @@
 //   | 控制台 | 时光集 | BadApple |  自述  |     内容超过一屏可拖动/惯性滚动
 //   | …      |        |         |  关机   |  <- 右侧固定区：1 列 x 4 行（静态）
 //   +---------------------------+---------+     单格 = 屏宽/4 x 屏高/4
-// 单格内的图标/文字排版与旧十六宫格逐像素一致：图标（36x36）中心位于格子中心
-// 偏上 8px，文字（12px alpha，中心对齐）再往下 26px。
+// 单格内的图标/文字改用**相对布局**：以文字字号 a（名义 px）为基准，图标 3a x 3a、
+// 圆角 a/4，图标下方留 a/6 间距，再排文字行（行框顶按规格）；图标与文字水平居中，
+// 整块版心在按钮内水平/垂直居中。行框底部预留空白会让 CJK 文字视觉偏上，因此整块
+// 版心再向下平移“行框底边到文字墨迹底边距离”的一半（方案 A）。字号变化时自动跟随。
 //
 // 表驱动（2026-11）：每个图标的属性只有三个——**标题、图标路径、点击行为**——
 // 一律由表给出，绘制与点按分发都只认表，不再有「画一份、点一份」的重复分支：
@@ -128,7 +131,8 @@ typedef struct {
 } Ui_App_Menu_Builtin_Item;
 
 // ---------------- 点击行为实现 ----------------
-// 图标 36x36，经 ui_icon_draw_centered 绘制（首次读取解码后常驻缓存）。
+// 图标按相对布局缩放绘制（3a x 3a、圆角 a/4，见 ui_icon_draw_centered_scaled_clip），
+// 首次读取解码后常驻缓存。
 
 // 番茄表（电子沙漏）
 static int32_t menu_act_flip(Key_Event *ke, Global_State *gs, const Ui_App_Menu_Item *item) {
@@ -293,7 +297,38 @@ typedef struct Ui_App_Menu_Geometry {
     int32_t content_rows;  // 滚动内容总行数（含末行空位所在的整行）
     int32_t max_scroll_px; // 最大滚动位置（0 = 内容不足一屏，不可滚）
     int32_t item_num;      // 滚动区条目数
+
+    // 单格内容的相对布局基准（见文件头）：a = 文字字号（名义 px）
+    int32_t font_px;       // a
+    int32_t icon_px;       // 3a（图标高宽）
+    int32_t gap_px;        // a/6（图标与文字间距）
+    int32_t corner_px;     // a/4（图标圆角半径 / 运行角标内缩）
+    int32_t line_h;        // 文字行框高度（随字体，绘制文字仍用它）
+    int32_t text_ink_bottom; // 文字墨迹底边（相对行框顶，方案 A 的光学补偿基准）
+    int32_t cell_content_h; // 版心高度 = 3a + a/6 + 行高
 } Ui_App_Menu_Geometry;
+
+// 方案 A：行框高度由字体字符集的最大升部/降部决定（含拉丁字母重音与降部），
+// 普通 CJK 文字的墨迹通常到不了行框底部。取几个常用 CJK 字的最大“基线以下墨迹
+// 深度”，得到相对行框顶的墨迹底边，供绘制时把整块版心向下做半空白补偿。
+// 字体/字号变化时自动重算，无结果时回落到行框高度。
+static int32_t menu_text_ink_bottom(int32_t line_h) {
+    static const wchar_t sample[] = L"国永沙漏番茄钟书设机";
+    int32_t baseline = gfx_font_baseline(GFX_FONT_MEDIUM);
+    int32_t bottom = baseline;
+    int32_t n = (int32_t)(sizeof(sample) / sizeof(sample[0])) - 1;
+    for (int32_t i = 0; i < n; i++) {
+        float adv = 0.0f, asc = 0.0f, desc = 0.0f, w = 0.0f, lsb = 0.0f;
+        if (gfx_font_glyph_metrics(GFX_FONT_MEDIUM, (uint32_t)sample[i],
+                &adv, &asc, &desc, &w, &lsb)) {
+            int32_t b = baseline + (int32_t)ceilf(desc);
+            if (b > bottom) bottom = b;
+        }
+    }
+    if (bottom < 0) bottom = 0;
+    if (bottom > line_h) bottom = line_h;
+    return bottom;
+}
 
 static void menu_geometry(Nano_GFX *gfx, Ui_App_Menu_Geometry *g) {
     g->item_num = s_menu_item_num;   // 表驱动：条目数来自运行时条目表
@@ -318,6 +353,17 @@ static void menu_geometry(Nano_GFX *gfx, Ui_App_Menu_Geometry *g) {
     if (g->max_scroll_px < 0) {
         g->max_scroll_px = 0;
     }
+
+    // 相对布局：a = 当前文字字号（GFX_FONT_MEDIUM 的物理 px），图标/间距/版心全部由 a 推导
+    g->font_px  = font_scale_px(FONT_ROLE_MEDIUM);
+    if (g->font_px < 1) g->font_px = 12;              // 防御：字体系统未就绪时按 12px
+    g->icon_px  = 3 * g->font_px;                     // 图标高宽相等 = 3a
+    g->gap_px   = g->font_px / 6;                     // 图文间距 = a/6
+    g->corner_px = g->font_px / 4;                    // 图标圆角 = a/4
+    g->line_h   = gfx_font_line_height(GFX_FONT_MEDIUM);
+    if (g->line_h < 1) g->line_h = g->font_px;        // 防御：行高至少一个字身
+    g->text_ink_bottom = menu_text_ink_bottom(g->line_h); // 方案 A 的墨迹底边
+    g->cell_content_h = g->icon_px + g->gap_px + g->line_h; // 版心高 = 图标 + 间距 + 行高
 }
 
 typedef struct Ui_App_Menu_Palette {
@@ -518,14 +564,16 @@ void ui_main_menu_entry(Global_State *global_state) {
     }
 }
 
-// 绘制单格（底色矩形 + 图标 + 文字 + 后台运行角标）。几何与排版与旧十六宫格一致：
+// 绘制单格（底色矩形 + 图标 + 文字 + 后台运行角标），单格内容按相对布局排版：
 //   - 首列左缘、首行上缘各内缩 1px（旧宫格的 bx/by 规则，避免与屏幕边框粘连）；
-//   - 图标中心 = 格心偏上 8px；文字中心 = 图标中心再往下 26px（后画，覆盖在图标上）。
+//   - 版心 = [图标 3a 高] + [a/6 间距] + [文字行框高]，整块在按钮内水平/垂直居中；
+//     随后整块向下平移“行框底边到文字墨迹底边距离”的一半（方案 A），抵消底部空白；
+//   - 图标与文字各自水平居中于版心中线；版心宽 = max(3a, 文字宽)。
 // icon_path 为 NULL/空串 = 默认图标 icon/default.png；text 为 NULL = 空位（只铺底色）。
 // running = 1 时在图标右上角画一个绿色小圆点（“后台有这个 App 的活实例”）。
 // icon_clip 为图标的裁剪矩形 {x, y, w, h}（滚动区传视口，防止半格图标画出界）。
 static void ui_main_menu_draw_cell(
-    Global_State *global_state,
+    Global_State *global_state, const Ui_App_Menu_Geometry *g,
     int32_t x0, int32_t y0, int32_t w, int32_t h,
     int32_t is_first_col, int32_t is_first_row,
     const wchar_t *text, const char *icon_path, int32_t running,
@@ -542,30 +590,36 @@ static void ui_main_menu_draw_cell(
         return;
     }
 
-    int32_t cell_cx = x0 + w / 2;
-    int32_t cell_cy = y0 + h / 2;
     if (icon_path == NULL || icon_path[0] == '\0') {
         icon_path = UI_APP_MENU_DEFAULT_ICON;
     }
 
-    // 图标（36x36，带 PSRAM 缓存）
-    if (icon_clip != NULL) {
-        ui_icon_draw_centered_clip(global_state->gfx, icon_path, cell_cx, cell_cy - 8,
-            icon_clip[0], icon_clip[1], icon_clip[2], icon_clip[3]);
-    }
-    else {
-        ui_icon_draw_centered(global_state->gfx, icon_path, cell_cx, cell_cy - 8);
-    }
+    // 版心宽 = max(图标宽, 文字宽)；版心以按钮中心为中线左右居中
+    int32_t text_w = gfx_font_measure_text(GFX_FONT_MEDIUM, (wchar_t *)text);
+    int32_t content_w = (g->icon_px > text_w) ? g->icon_px : text_w;
+    int32_t content_cx = x0 + (w - content_w) / 2 + content_w / 2;
 
-    // 后台运行角标：图标（36x36，中心 = 格心偏上 8px）右上角内侧的一个 7x5 绿点。
+    // 版心高 = 3a + a/6 + 行高；先几何居中，再按方案 A 向下补偿半个底部空白
+    int32_t content_top = y0 + (h - g->cell_content_h) / 2
+        + (g->line_h - g->text_ink_bottom) / 2;
+    int32_t icon_cx = content_cx;
+    int32_t icon_cy = content_top + g->icon_px / 2;
+    int32_t text_cx = content_cx;
+    int32_t text_cy = content_top + g->icon_px + g->gap_px + g->line_h / 2;
+
+    // 图标：3a x 3a，四角圆角 a/4（带 PSRAM 缓存 + 预乘 alpha 缩放）
+    ui_icon_draw_centered_scaled_clip(global_state->gfx, icon_path, icon_cx, icon_cy,
+        g->icon_px, g->icon_px, g->corner_px, icon_clip);
+
+    // 后台运行角标：图标右上角内侧的一个 7x5 绿点（内缩 a/4）。
     // 用 5 条横线拼出一个近似圆点（比实心方块不抢眼），配色跟亮/暗主题。
     if (running) {
         uint8_t dot_r = 0x3d, dot_g = 0xdc, dot_b = 0x6e;
         if (global_state->ui_color_style == UI_COLOR_LIGHT) {
             dot_r = 0x17; dot_g = 0x8f; dot_b = 0x3a;
         }
-        int32_t dot_x = cell_cx + 15;
-        int32_t dot_y = cell_cy - 8 - 15;
+        int32_t dot_x = icon_cx + g->icon_px / 2 - g->corner_px;
+        int32_t dot_y = icon_cy - g->icon_px / 2 + g->corner_px;
         for (int32_t dy = -2; dy <= 2; dy++) {
             int32_t half = (dy == 0) ? 3 : ((dy == -2 || dy == 2) ? 1 : 2);
             gfx_draw_line(global_state->gfx, dot_x - half, dot_y + dy, dot_x + half, dot_y + dy,
@@ -573,9 +627,9 @@ static void ui_main_menu_draw_cell(
         }
     }
 
-    // 文字（12px alpha，中心对齐）
-    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_12, (wchar_t *)text,
-        cell_cx, cell_cy - 8 + 18 + 8, text_r, text_g, text_b, 1);
+    // 文字：与图标同一条垂直中线；cy 为文字行框中心（行高由字体决定）
+    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_MEDIUM, (wchar_t *)text,
+        text_cx, text_cy, text_r, text_g, text_b, 1);
 }
 
 // 滚动进度条：贴滚动区左缘的 2px 低饱和灰竖条。总高 = 屏高/8、垂直居中；
@@ -656,7 +710,7 @@ static void ui_main_menu_draw_scroll_area(
             if (item == NULL) {
                 // 内容末行的空位：只铺同色底格（不画图标/文字），避免右侧露出黑色空洞
                 if (row < g->content_rows) {
-                    ui_main_menu_draw_cell(global_state,
+                    ui_main_menu_draw_cell(global_state, g,
                         g->scroll_x0 + col * g->cell_w, y0, g->cell_w, g->scroll_cell_h,
                         (col == 0), (row == 0),
                         NULL, NULL, 0,
@@ -666,7 +720,7 @@ static void ui_main_menu_draw_scroll_area(
                 }
                 continue;
             }
-            ui_main_menu_draw_cell(global_state,
+            ui_main_menu_draw_cell(global_state, g,
                 g->scroll_x0 + col * g->cell_w, y0, g->cell_w, g->scroll_cell_h,
                 (col == 0), (row == 0),
                 item->title, item->icon_path, item->running,
@@ -707,7 +761,7 @@ void ui_main_menu_draw(Key_Event *key_event, Global_State *global_state, int32_t
     // 右侧固定区（静态 4 格，仅整屏重绘时绘制）
     if (is_full_redraw) {
         for (int32_t i = 0; i < UI_APP_MENU_FIXED_NUM; i++) {
-            ui_main_menu_draw_cell(global_state,
+            ui_main_menu_draw_cell(global_state, &g,
                 g.fixed_x0, g.fixed_y0 + i * g.fixed_cell_h, g.fixed_w, g.fixed_cell_h,
                 0, (i == 0),
                 s_app_menu_fixed_items[i].title, s_app_menu_fixed_items[i].icon_path, 0,

@@ -213,3 +213,179 @@ int32_t ui_icon_draw_centered(Nano_GFX *gfx, const char *path, int32_t cx, int32
     }
     return 0;
 }
+
+// -------------------------------------------------------------------------------
+// 缩放 + 圆角绘制（主菜单相对布局用）
+// -------------------------------------------------------------------------------
+#define UI_ICON_ROUNDED_AA (4) // 每个像素 4x4 超采样求圆角覆盖率
+
+// 点 (px, py) 是否落在 [0,w]x[0,h]、半径 r 的圆角矩形内（局部坐标）。
+static int32_t ui_icon_round_rect_contains(float px, float py, float w, float h, float r) {
+    if (px < 0.0f || py < 0.0f || px > w || py > h) {
+        return 0;
+    }
+    float ccx = px;
+    float ccy = py;
+    if (ccx < r) ccx = r;
+    else if (ccx > w - r) ccx = w - r;
+    if (ccy < r) ccy = r;
+    else if (ccy > h - r) ccy = h - r;
+    const float dx = px - ccx;
+    const float dy = py - ccy;
+    return (dx * dx + dy * dy <= r * r) ? 1 : 0;
+}
+
+// 像素 (lx, ly) 的圆角覆盖率（0..255，4x4 超采样）
+static uint8_t ui_icon_round_rect_coverage(int32_t lx, int32_t ly, int32_t w, int32_t h, int32_t r) {
+    if (r <= 0) {
+        return 255;
+    }
+    const float fw = (float)w;
+    const float fh = (float)h;
+    const float fr = (float)r;
+    const float inv = 1.0f / (float)UI_ICON_ROUNDED_AA;
+    int32_t hits = 0;
+    for (int32_t sy = 0; sy < UI_ICON_ROUNDED_AA; sy++) {
+        for (int32_t sx = 0; sx < UI_ICON_ROUNDED_AA; sx++) {
+            const float px = (float)lx + ((float)sx + 0.5f) * inv;
+            const float py = (float)ly + ((float)sy + 0.5f) * inv;
+            if (ui_icon_round_rect_contains(px, py, fw, fh, fr)) {
+                hits++;
+            }
+        }
+    }
+    return (uint8_t)((hits * 255 + (UI_ICON_ROUNDED_AA * UI_ICON_ROUNDED_AA) / 2)
+        / (UI_ICON_ROUNDED_AA * UI_ICON_ROUNDED_AA));
+}
+
+int32_t ui_icon_draw_centered_scaled_clip(Nano_GFX *gfx, const char *path, int32_t cx, int32_t cy,
+    int32_t dst_width, int32_t dst_height, int32_t corner_radius, const int32_t *clip) {
+    if (gfx == NULL || path == NULL || dst_width <= 0 || dst_height <= 0) {
+        return -1;
+    }
+
+    UI_Icon_Cache_Entry *entry = ui_icon_cache_load(path);
+    if (entry == NULL || entry->rgba == NULL) {
+        return -1;
+    }
+
+    int32_t x0 = cx - dst_width / 2;
+    int32_t y0 = cy - dst_height / 2;
+    int32_t x_begin = x0, y_begin = y0;
+    int32_t x_end = x0 + dst_width;
+    int32_t y_end = y0 + dst_height;
+
+    int32_t clip_x = 0, clip_y = 0;
+    int32_t clip_w = (int32_t)gfx->width, clip_h = (int32_t)gfx->height;
+    if (clip != NULL) {
+        clip_x = clip[0]; clip_y = clip[1]; clip_w = clip[2]; clip_h = clip[3];
+    }
+
+    // 与屏幕及调用方裁剪矩形求交（负坐标先夹到 0，避免 uint32 回绕）
+    if (x_begin < 0) x_begin = 0;
+    if (y_begin < 0) y_begin = 0;
+    if (x_begin < clip_x) x_begin = clip_x;
+    if (y_begin < clip_y) y_begin = clip_y;
+    if (x_end > (int32_t)gfx->width) x_end = (int32_t)gfx->width;
+    if (y_end > (int32_t)gfx->height) y_end = (int32_t)gfx->height;
+    if (x_end > clip_x + clip_w) x_end = clip_x + clip_w;
+    if (y_end > clip_y + clip_h) y_end = clip_y + clip_h;
+    if (x_begin >= x_end || y_begin >= y_end) {
+        return 0; // 完全在可视区外
+    }
+
+    int32_t radius = corner_radius;
+    if (radius < 0) radius = 0;
+    if (radius > dst_width / 2) radius = dst_width / 2;
+    if (radius > dst_height / 2) radius = dst_height / 2;
+
+    const int32_t exact = (entry->width == dst_width && entry->height == dst_height);
+    const float scale_x = (float)entry->width / (float)dst_width;
+    const float scale_y = (float)entry->height / (float)dst_height;
+    const int32_t src_w = entry->width;
+    const int32_t src_h = entry->height;
+
+    for (int32_t y = y_begin; y < y_end; y++) {
+        const int32_t ly = y - y0;
+        for (int32_t x = x_begin; x < x_end; x++) {
+            const int32_t lx = x - x0;
+
+            // 圆角遮罩：只对四角方块逐像素求覆盖率，直边/中部直接满覆盖
+            uint8_t cov = 255;
+            if (radius > 0 &&
+                ((lx < radius && ly < radius) || (lx >= dst_width - radius && ly < radius) ||
+                 (lx < radius && ly >= dst_height - radius) ||
+                 (lx >= dst_width - radius && ly >= dst_height - radius))) {
+                cov = ui_icon_round_rect_coverage(lx, ly, dst_width, dst_height, radius);
+                if (cov == 0) {
+                    continue;
+                }
+            }
+
+            uint8_t r, g, b, a;
+            if (exact) {
+                const uint32_t src_idx = ((uint32_t)ly * (uint32_t)src_w + (uint32_t)lx) * 4;
+                r = entry->rgba[src_idx];
+                g = entry->rgba[src_idx + 1];
+                b = entry->rgba[src_idx + 2];
+                a = entry->rgba[src_idx + 3];
+            }
+            else {
+                // 目标像素中心映射回源坐标（像素中心 -0.5）
+                const float sx = ((float)lx + 0.5f) * scale_x - 0.5f;
+                const float sy = ((float)ly + 0.5f) * scale_y - 0.5f;
+                int32_t ix0 = (int32_t)floorf(sx);
+                int32_t iy0 = (int32_t)floorf(sy);
+                const float fx = sx - (float)ix0;
+                const float fy = sy - (float)iy0;
+                int32_t ix1 = ix0 + 1;
+                int32_t iy1 = iy0 + 1;
+                if (ix0 < 0) ix0 = 0;
+                if (ix0 >= src_w) ix0 = src_w - 1;
+                if (ix1 < 0) ix1 = 0;
+                if (ix1 >= src_w) ix1 = src_w - 1;
+                if (iy0 < 0) iy0 = 0;
+                if (iy0 >= src_h) iy0 = src_h - 1;
+                if (iy1 < 0) iy1 = 0;
+                if (iy1 >= src_h) iy1 = src_h - 1;
+
+                const uint32_t i00 = ((uint32_t)iy0 * (uint32_t)src_w + (uint32_t)ix0) * 4;
+                const uint32_t i10 = ((uint32_t)iy0 * (uint32_t)src_w + (uint32_t)ix1) * 4;
+                const uint32_t i01 = ((uint32_t)iy1 * (uint32_t)src_w + (uint32_t)ix0) * 4;
+                const uint32_t i11 = ((uint32_t)iy1 * (uint32_t)src_w + (uint32_t)ix1) * 4;
+
+                // 预乘 alpha 双线性：避免透明像素的 RGB 渗到边缘形成黑边
+                const float w00 = (1.0f - fx) * (1.0f - fy);
+                const float w10 = fx * (1.0f - fy);
+                const float w01 = (1.0f - fx) * fy;
+                const float w11 = fx * fy;
+                const float a00 = (float)entry->rgba[i00 + 3] / 255.0f;
+                const float a10 = (float)entry->rgba[i10 + 3] / 255.0f;
+                const float a01 = (float)entry->rgba[i01 + 3] / 255.0f;
+                const float a11 = (float)entry->rgba[i11 + 3] / 255.0f;
+                const float af = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                if (af <= 0.0f) {
+                    continue;
+                }
+                const float rf = ((float)entry->rgba[i00] * a00 * w00 + (float)entry->rgba[i10] * a10 * w10 +
+                                  (float)entry->rgba[i01] * a01 * w01 + (float)entry->rgba[i11] * a11 * w11) / af;
+                const float gf = ((float)entry->rgba[i00 + 1] * a00 * w00 + (float)entry->rgba[i10 + 1] * a10 * w10 +
+                                  (float)entry->rgba[i01 + 1] * a01 * w01 + (float)entry->rgba[i11 + 1] * a11 * w11) / af;
+                const float bf = ((float)entry->rgba[i00 + 2] * a00 * w00 + (float)entry->rgba[i10 + 2] * a10 * w10 +
+                                  (float)entry->rgba[i01 + 2] * a01 * w01 + (float)entry->rgba[i11 + 2] * a11 * w11) / af;
+                r = (uint8_t)(rf + 0.5f);
+                g = (uint8_t)(gf + 0.5f);
+                b = (uint8_t)(bf + 0.5f);
+                a = (uint8_t)(af * 255.0f + 0.5f);
+            }
+
+            if (cov != 255) {
+                a = (uint8_t)(((uint32_t)a * (uint32_t)cov + 127u) / 255u);
+            }
+            if (a != 0) {
+                gfx_blend_pixel(gfx, (uint32_t)x, (uint32_t)y, r, g, b, a);
+            }
+        }
+    }
+    return 0;
+}
