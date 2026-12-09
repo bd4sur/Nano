@@ -1084,8 +1084,20 @@ uint8_t platform_get_master_volume(void);
     #define MODEL_ROOT_DIR PLATFORM_ROOT_DIR "/llm"
 
     // 屏幕（逻辑帧缓冲尺寸；页面 canvas 按此尺寸）
-    #define SCREEN_WIDTH  (320)
-    #define SCREEN_HEIGHT (240)
+    //
+    // 逻辑分辨率是**编译期常量**（帧缓冲尺寸、版面常量、字号档位都按它算），所以
+    // 「换分辨率」= 换一份 wasm 产物，不能在运行时改。build_wasm_gui.sh 每次按
+    // 320x240 / 480x360 / 480x480 / 640x480 / 960x720 五档各编一份到
+    // webgui/res/<W>x<H>/，页面（webgui/index.html）按 URL ?res=（工具栏下拉切换）加载。
+    // 未传 -D（直接手编 / 单测）时回落 320x240。
+    #ifndef LLOS_SCREEN_WIDTH
+        #define LLOS_SCREEN_WIDTH  (320)
+    #endif
+    #ifndef LLOS_SCREEN_HEIGHT
+        #define LLOS_SCREEN_HEIGHT (240)
+    #endif
+    #define SCREEN_WIDTH  (LLOS_SCREEN_WIDTH)
+    #define SCREEN_HEIGHT (LLOS_SCREEN_HEIGHT)
 
     // 姿态（IMU）：启用（番茄表重力/玲珑仪视角跟随）。数据由页面 JS 的
     // DeviceMotion/DeviceOrientation 事件经 ccall 注入（hal_imu_wasm.c）。

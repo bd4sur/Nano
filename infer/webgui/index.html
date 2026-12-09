@@ -24,10 +24,14 @@
     padding: 12px;
     box-sizing: border-box;
   }
-  /* 主显示区：PC 上最宽 480px（移动端仍占满可视宽度）
-     纵向预留 = 按钮行（可能折成两行）+ 状态行 + 提示行 + 边距（拆成三行后从 76px 增到 132px） */
+  /* 主显示区：PC 上最宽 480px（移动端仍占满可视宽度）。
+     画布的**内容**尺寸由构建产物决定（canvas.width/height 在 onP1Ready 里按 wasm 导出的
+     帧缓冲尺寸设定，见下方 mountResourcesAndRun）；**显示**尺寸按当前档位的逻辑宽高比
+     --fb-ar（由脚本按 RES_PRESETS 设定）等比缩放：宽度取可视区/480px 上限，高度随内在
+     比例走——所以 480×480、960×720 等档位不会被拉扁，也不会纵向溢出屏幕。 */
   #screen {
-    width: min(calc(100vw - 24px), calc((100vh - 132px) * 4 / 3), 480px);
+    width: min(calc(100vw - 24px), calc((100vh - 132px) * var(--fb-ar, 1.333333)), 480px);
+    height: auto;
     max-width: 480px;
     image-rendering: pixelated;
     image-rendering: crisp-edges;
@@ -53,6 +57,7 @@
   @media (max-width: 400px) {
     #bar { gap: 6px; }
     #bar button { padding-left: 9px; padding-right: 9px; font-size: 12.5px; }
+    #res-select { padding-left: 6px; padding-right: 6px; font-size: 12.5px; }
   }
   #att-btn {
     background: #ffffff; color: #4a4f57; border: 1px solid #d6dae1;
@@ -68,6 +73,7 @@
   @media (max-height: 520px) {
     #wrap { gap: 6px; padding: 6px; }
     #hint { display: none; }
+    #screen { width: min(calc(100vw - 24px), calc((100vh - 70px) * var(--fb-ar, 1.333333)), 480px); }
   }
   /* 屏幕区：画布 + 覆盖在画布上的加载进度（加载完由 onP1Ready 把 #load-panel 隐藏）
      盒子不写死宽高：跟着画布的响应式宽度走，只做绝对定位的基准 */
@@ -146,6 +152,15 @@
     letter-spacing: .5px;
   }
   #esc-btn:active { transform: scale(.96); background: #e2e6ec; }
+  /* 逻辑分辨率选择：选项由脚本按 RES_PRESETS 填；每档是一份独立的 wasm 产物
+     （res/<W>x<H>/llos_gui.js），切换会重载页面（见 nanoSwitchRes）。 */
+  #res-select {
+    background: #ffffff; color: #4a4f57; border: 1px solid #d6dae1;
+    border-radius: 6px; font-size: 13px; padding: 6px 8px; cursor: pointer;
+    user-select: none; -webkit-user-select: none; touch-action: manipulation;
+    box-shadow: 0 1px 2px rgba(30,40,60,.06);
+  }
+  #res-select:active { transform: scale(.96); }
   #res-panel {
     position: fixed; inset: 0;
     background: rgba(240,242,246,.92);
@@ -323,6 +338,7 @@
   <div id="bar">
     <button id="esc-btn" type="button" title="等同于实体键盘 Esc / 设备 A 键">ESC</button>
     <button id="att-btn" type="button">姿态：关</button>
+    <select id="res-select" title="逻辑分辨率（每档是一份独立的 wasm 产物，切换会重新加载页面）"></select>
     <button id="dl-btn" type="button" title="从服务器下载其余业务资源（电子书/词典/音乐/模型…），体积见按钮文字">资源：未下载</button>
     <button id="res-btn" type="button">资源</button>
   </div>
@@ -383,6 +399,53 @@ const ctx      = canvas.getContext("2d", { alpha: false });
 const statusEl = document.getElementById("status");
 const attBtn   = document.getElementById("att-btn");
 const dlBtn    = document.getElementById("dl-btn");
+
+// ---------------- 逻辑分辨率档位（构建产物 res/<W>x<H>/） ----------------
+// 逻辑分辨率是**编译期常量**（帧缓冲尺寸、版面常量、字号档位都在编译时定死，见
+// infer/platform.h 的 NANO_WASM_GUI 块），所以每一档是一份独立的 wasm 产物：
+// infer/build_wasm_gui.sh 每次构建 5 档（本表的顺序/名字必须与脚本一致）。
+// 切换档位 = 重新加载页面换一份产物（wasm 运行时无法在同一页面里换实例）；
+// 选择记在 URL 的 ?res= 与 localStorage：URL 优先（便于分享/刷新保持），
+// 其次 localStorage（上次手动选择），都没有就是默认 320x240。
+const RES_PRESETS = [
+  ["320x240", "320×240", 320, 240],
+  ["480x360", "480×360", 480, 360],
+  ["480x480", "480×480", 480, 480],
+  ["640x480", "640×480", 640, 480],
+  ["960x720", "960×720", 960, 720],
+];
+const RES_DEFAULT = "320x240";
+const RES_LS_KEY  = "llos.res";
+
+function resValid(id) { return RES_PRESETS.some((p) => p[0] === id); }
+
+const CURRENT_RES = (() => {
+  const q = new URLSearchParams(location.search).get("res");
+  if (resValid(q)) return q;
+  try {
+    const v = localStorage.getItem(RES_LS_KEY);
+    if (resValid(v)) return v;
+  } catch (e) { /* 隐私模式等：按默认档 */ }
+  return RES_DEFAULT;
+})();
+
+// 画布显示比例（CSS #screen 的 --fb-ar）：先按选中的档位设好，避免加载期尺寸跳动；
+// 产物就绪后 onP1Ready 再用 wasm 导出的真实帧缓冲尺寸校正一次。
+const RES_CUR = RES_PRESETS.find((p) => p[0] === CURRENT_RES) || RES_PRESETS[0];
+document.documentElement.style.setProperty("--fb-ar", (RES_CUR[2] / RES_CUR[3]).toFixed(6));
+
+function nanoSwitchRes(id) {
+  if (!resValid(id) || id === CURRENT_RES) return;
+  try { localStorage.setItem(RES_LS_KEY, id); } catch (e) { /* 记不住也不影响本次切换 */ }
+  const u = new URL(location.href);
+  u.searchParams.set("res", id);
+  // 重载前的可见反馈（用 location.replace：避免后退键在 5 档之间来回翻旧页面）
+  document.getElementById("load-panel").style.display = "";
+  resText.textContent = "切换到 " + id.replace("x", "×") + "…";
+  wasmText.textContent = "程序：正在切换逻辑分辨率…";
+  statusEl.textContent = "正在切换到 " + id.replace("x", "×") + "…";
+  location.replace(u.toString());
+}
 
 let runtimeReady = false;
 let wasmFps = 0;
@@ -716,6 +779,10 @@ var Module = {
   canvas: null, // 不使用 emscripten 内建 canvas 集成（自绘）
   noInitialRun: true, // main 由本页在阶段1资源就绪后手动 callMain
   instantiateWasm: wasmInstantiateWithProgress,
+  // 产物按分辨率分目录放（res/<W>x<H>/llos_gui.{js,wasm}），而 emscripten 默认按
+  // **页面 URL**（而不是脚本 URL）拼二进制路径，会把 .wasm 找到站点根上。这里显式
+  // 指到当前档位目录：脚本本身也从 res/<W>x<H>/ 加载，两者始终同目录。
+  locateFile: function (path) { return "res/" + CURRENT_RES + "/" + path; },
   setStatus: function (text) {
     if (text) statusEl.textContent = "加载中… " + text;
   },
@@ -754,9 +821,13 @@ async function mountResourcesAndRun() {
         {
           const fbW = (typeof Module._wasm_gui_get_fb_width === "function") ? Module._wasm_gui_get_fb_width() : 0;
           const fbH = (typeof Module._wasm_gui_get_fb_height === "function") ? Module._wasm_gui_get_fb_height() : 0;
-          if (fbW > 0 && fbH > 0 && (fbW !== canvas.width || fbH !== canvas.height)) {
-            canvas.width = fbW;
-            canvas.height = fbH;
+          if (fbW > 0 && fbH > 0) {
+            // 显示比例同步校正（页面顶部的 CURRENT_RES 预设与产物必须一致；以产物为准）
+            document.documentElement.style.setProperty("--fb-ar", (fbW / fbH).toFixed(6));
+            if (fbW !== canvas.width || fbH !== canvas.height) {
+              canvas.width = fbW;
+              canvas.height = fbH;
+            }
           }
         }
         Module._nano_canvas_ctx = ctx;
@@ -2133,6 +2204,20 @@ fmTreeEl.addEventListener("drop", (e) => {
 
 // ---------------- 工具栏 / 面板开关 ----------------
 
+// 分辨率下拉：选项按 RES_PRESETS 生成（静态 HTML 只有一个空 select），当前档即
+// CURRENT_RES；change 即 nanoSwitchRes（记住选择 + 带 ?res= 重载页面）。
+const resSelect = document.getElementById("res-select");
+if (resSelect) {
+  for (const [id, label] of RES_PRESETS) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = label + (id === RES_DEFAULT ? "（默认）" : "");
+    resSelect.appendChild(opt);
+  }
+  resSelect.value = CURRENT_RES;
+  resSelect.addEventListener("change", () => nanoSwitchRes(resSelect.value));
+}
+
 document.getElementById("fm-mkdir").addEventListener("click", fmOpenMkdir);
 document.getElementById("fm-upload").addEventListener("click", () => fmTriggerUpload(fmTargetDir()));
 document.getElementById("fm-collapse").addEventListener("click", () => {
@@ -2160,7 +2245,20 @@ window.addEventListener("resize", () => { if (fmTree && resPanel.classList.conta
 <script src="vfs.js"></script>
 <!-- 加载器（WASM 下载进度 + 资源挂载；node 可测） -->
 <script src="loader.js"></script>
-<!-- Emscripten 产物（build_wasm_gui.sh 生成）：llos_gui.js + llos_gui.wasm -->
-<script src="llos_gui.js"></script>
+<!-- Emscripten 产物（build_wasm_gui.sh 按 5 档逻辑分辨率各生成一份）：
+     res/<W>x<H>/llos_gui.js + 同目录的 llos_gui.wasm（二进制路径由 Module.locateFile 指到
+     该目录），默认 320x240（RES_PRESETS 第一项）。档位由上方脚本的 CURRENT_RES 决定；
+     这里动态插入而不是写死 <script src="...">，是为了同一份 index.html 能切 5 档。 -->
+<script>
+(function () {
+  var el = document.createElement("script");
+  el.src = "res/" + CURRENT_RES + "/llos_gui.js";
+  el.onerror = function () {
+    var t = document.getElementById("wasm-text");
+    if (t) t.textContent = "程序：加载失败 res/" + CURRENT_RES + "/llos_gui.js（先跑 build_wasm_gui.sh）";
+  };
+  document.body.appendChild(el);
+})();
+</script>
 </body>
 </html>

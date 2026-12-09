@@ -33,6 +33,7 @@ agent/
 infer/webgui/llos_gui.data
 infer/webgui/llos_gui.js
 infer/webgui/llos_gui.wasm
+infer/webgui/res/
 infer/webgui/manifest.json
 infer/webgui/files
 

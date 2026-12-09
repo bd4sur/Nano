@@ -2,8 +2,18 @@
 # build_wasm_gui.sh —— Nano-WASM-GUI 构建脚本（Emscripten）
 #
 # 把 infer/ 的完整 GUI 业务代码编译为浏览器内运行的 WebAssembly：
-#   产物：infer/webgui/{llos_gui.js, llos_gui.wasm, index.html, loader.js, manifest.json}
+#   产物：infer/webgui/res/<W>x<H>/{llos_gui.js, llos_gui.wasm}（每次构建全出 5 档逻辑分辨率：
+#         320x240 / 480x360 / 480x480 / 640x480 / 960x720）
+#         页面文件（index.html / loader.js / store.js / vfs.js）为手写、不分档；
+#         资源清单 infer/webgui/manifest.json 也只有一份（与分辨率无关）。
 #   运行：cd infer/webgui && python3 ../tools/https_static_server.py 9002 .（或任意静态 HTTP 服务）
+#
+# 为什么是「一份产物一档分辨率」：SCREEN_WIDTH/HEIGHT 是编译期常量（帧缓冲尺寸、版面
+# 常量、字号档位都按它算，见 platform.h 的 NANO_WASM_GUI 块），运行时改不了。所以这里
+# 对同一套源码用 -DLLOS_SCREEN_WIDTH/HEIGHT 编 5 次，各自放进 webgui/res/<W>x<H>/；
+# webgui/index.html 按 URL ?res= / localStorage 选一档加载（默认 320x240），切换即重载
+# 页面（换 wasm 实例）。产物目录名与页面里的预设表必须保持一致。
+# 只重建部分档位：WASM_RESOLUTIONS="320x240 960x720" bash build_wasm_gui.sh
 #
 # 与 build_wasm.sh（LLM-only 的 main_wasm.c/wasi-sdk 路线，产物在 infer/web/）互不相关。
 #
@@ -194,7 +204,18 @@ LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
 #                           这些字号由矢量字体按需栅格化，无需烧录
 # 想完全不要内置字模（纯矢量、无兜底）：LLOS_FONT_BAKED=0 ./build_wasm_gui.sh
 WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1} -DLLOS_ALPHA_BIG_FONTS=${LLOS_ALPHA_BIG_FONTS:-0}"
+# 单档逻辑分辨率的编译（$1 = "<W>x<H>"，如 480x360）。
+# 各档之间的差异**只有** -DLLOS_SCREEN_WIDTH/HEIGHT 与输出目录：源码、优化选项、
+# 字体开关、导出符号全部一致，保证「换档」只换版面，不换行为。
+build_one() {
+    RES=$1
+    W=${RES%x*}
+    H=${RES#*x}
+    DIR="$OUT_DIR/res/$RES"
+    mkdir -p "$DIR"
+    echo "[build] 逻辑分辨率 ${W}x${H} → $DIR/llos_gui.{js,wasm}"
 "$EMCC" $WASM_OPT $WASM_FONT_FLAGS -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
+    -DLLOS_SCREEN_WIDTH=$W -DLLOS_SCREEN_HEIGHT=$H \
     -I. -I$ANIMAC_DIR \
     $ANIMAC_SRCS \
     main_wasm_gui.c \
@@ -280,7 +301,7 @@ WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1} -DLLOS_ALPHA_BIG_FONTS=
     ui_softkbd.c \
     ui_water.c \
     ui_scheme_app.c \
-    -o "$OUT_DIR/llos_gui.js" \
+    -o "$DIR/llos_gui.js" \
     -s WASM=1 \
     -s ALLOW_MEMORY_GROWTH=1 \
     -s INITIAL_MEMORY=402653184 \
@@ -290,5 +311,17 @@ WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1} -DLLOS_ALPHA_BIG_FONTS=
     -s EXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,FS,callMain \
     -s EXPORTED_FUNCTIONS=_main,_wasm_gui_get_fb_rgba,_wasm_gui_get_fb_epoch,_wasm_gui_get_fb_width,_wasm_gui_get_fb_height,_wasm_gui_on_touch,_wasm_gui_on_key,_wasm_gui_on_key_event,_wasm_gui_on_orientation,_wasm_gui_input_tick,_wasm_gui_get_state
 
-echo "built: $OUT_DIR/llos_gui.js / llos_gui.wasm（资源外置：$OUT_DIR/files → $LINGLONG）"
-ls -lh "$OUT_DIR"/llos_gui.js "$OUT_DIR"/llos_gui.wasm "$OUT_DIR"/manifest.json | awk '{print " ", $5, $9}'
+    ls -lh "$DIR"/llos_gui.js "$DIR"/llos_gui.wasm | awk '{print "  ", $5, $9}'
+}
+
+# 5 档逻辑分辨率全建（可用 WASM_RESOLUTIONS="320x240 960x720" 只重建子集）；
+# 顺序与 webgui/index.html 的 RES_PRESETS 一致：第一档是页面默认档。
+RESOLUTIONS=${WASM_RESOLUTIONS:-"320x240 480x360 480x480 640x480 960x720"}
+echo "逻辑分辨率档位：$RESOLUTIONS"
+for RES in $RESOLUTIONS; do
+    build_one "$RES"
+done
+
+echo "built: $OUT_DIR/res/<W>x<H>/llos_gui.js / llos_gui.wasm（资源外置：$OUT_DIR/files → $LINGLONG）"
+du -sh "$OUT_DIR"/res/* 2>/dev/null
+ls -lh "$OUT_DIR"/manifest.json | awk '{print "  ", $5, $9}'

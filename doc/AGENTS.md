@@ -24581,3 +24581,59 @@ splash。用户看到的不是硬切，而是"星尘 LLOS 与壁纸/日期文字
   属 `ui_confirm_modal_*` / 宿主 UI 层，与 App 无关。
 - `menu_nav.js` 的主菜单格子常量仍是 320×240（`CELL_W=80, CELL_H=60`），高分辨率下用它导航
   会点到别的格子（本次探针自带换算绕开了它；如要复用需改成按画布现算）。
+
+# 2026-12-10（二十七）WASM-GUI 五档逻辑分辨率产物 + 页面随时切换
+
+需求：`infer/build_wasm_gui.sh` 每次构建同时产出 5 档逻辑分辨率
+（320×240 / 480×360 / 480×480 / 640×480 / 960×720），`infer/webgui/index.html`
+可在 5 份产物间随时切换（默认 320×240）。
+
+## 构建侧
+
+- **`infer/platform.h`（NANO_WASM_GUI 块）**：`SCREEN_WIDTH/HEIGHT` 改为由
+  `LLOS_SCREEN_WIDTH/HEIGHT` 推导（`#ifndef` 回落 320×240）。逻辑分辨率是编译期常量
+  （帧缓冲尺寸、版面常量、字号档位都按它算），运行时改不了，所以只能「一档一份产物」。
+- **`infer/build_wasm_gui.sh`**：把原来的单次 `emcc` 调用抽成 `build_one <W>x<H>`，
+  只差 `-DLLOS_SCREEN_WIDTH/HEIGHT` 与输出目录（源码/优化选项/字体开关/导出符号完全一致）。
+  循环构建 `WASM_RESOLUTIONS`（默认 5 档，可用环境变量只重建子集，如
+  `WASM_RESOLUTIONS="320x240 960x720" bash build_wasm_gui.sh`），输出到
+  `webgui/res/<W>x<H>/{llos_gui.js,llos_gui.wasm}`；资源软链 `webgui/files` 与
+  `manifest.json` 仍只有一份（与分辨率无关）。全量构建约 2.5 分钟（5×28s），每档 ~5.8MB。
+- **`.gitignore`**：新增 `infer/webgui/res/`（构建产物）。
+
+## 页面侧（`infer/webgui/index.html`）
+
+- **档位表 `RES_PRESETS`**（id、显示名、宽、高）与构建脚本的目录名一一对应；
+  `CURRENT_RES` 取值优先级：URL `?res=` > `localStorage["llos.res"]` > 默认 320×240。
+- 末尾的 `<script src="llos_gui.js">` 改为动态插入
+  `res/<CURRENT_RES>/llos_gui.js`（同一份 index.html 服务 5 档）。
+- **坑：`Module.locateFile` 必须显式实现**。emscripten 3.1.6 默认按**页面 URL**拼
+  `llos_gui.wasm`（不是按脚本 URL），产物挪进子目录后会去根目录找——实测加载了站点根上
+  残留的旧 320×240 产物，`fb_width` 恒为 320。改为
+  `locateFile: (path) => "res/" + CURRENT_RES + "/" + path`。
+- **切换 = 重载页面**（wasm 运行时无法同页换实例）：工具栏新增 `#res-select`，change 时
+  写 `localStorage` + `location.replace(<url>?res=<id>)`（用 replace 避免后退键在档位间翻旧页）。
+- **画布显示比例**：原来 `#screen` 的 `width` 公式写死 4:3，480×480 会显示错比例。
+  改为 `width: min(100vw−24px, (100vh−132px)·var(--fb-ar), 480px)`，`--fb-ar` 由脚本按
+  `RES_PRESETS` 先设、`onP1Ready` 再按 wasm 导出的真实帧缓冲尺寸校正（矮屏媒体查询里
+  预留高度 132→70px 同步改）。320×240 下显示尺寸与改动前一致（480×360 CSS px）。
+
+## 验证（真无头 Chromium + 本地 HTTPS 静态服务）
+
+- 5 档逐一 `?res=<W>x<H>` 加载：`wasm 导出 fb=canvas.width/height=W×H`、下拉选中值正确、
+  `state=80`（开机自启 App 运行）、无 pageerror、无 HTTP≥400。禁用根目录残留产物后再测
+  默认页 = 320×240（证明不再依赖根目录 wasm）。
+- 下拉切换 320×240 → 640×480：页面重载、`location.search=?res=640x480`、
+  `localStorage=640x480`、fb 变 640×480。
+- 既有回归：`regress_det.js`（E2E_STEPS=30，chromium）全绿；`regress.js` 抽查
+  calculator/tetris 状态 80、刷新持续推进。
+- 注：`infer/tools/e2e/` 在 `.gitignore` 里（不入库）；本地同步把
+  `run_browser_regress.sh` 的产物存在性检查从 `webgui/llos_gui.wasm` 改为
+  `webgui/res/320x240/llos_gui.wasm`。
+
+## 已知遗留
+
+- 切换档位会重载页面（App 运行状态不保留）——这是「逻辑分辨率是编译期常量」的直接后果；
+  若以后要无损切换，需把帧缓冲尺寸改成运行时可配（等于重做整个版面/字号体系）。
+- 页面显示区上限仍是 480px 宽（`#screen` 的 max-width），960×720 档只用于「逻辑分辨率
+  更高、画面更细腻」，不是放大到物理 960px 显示。
