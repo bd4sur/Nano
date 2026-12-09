@@ -66,6 +66,10 @@ $(BIN_DIR)/nano_pod: $(ANIMAC_SRCS) \
                         flip.c \
                         gfx_font_12.c \
                         gfx_font_16.c \
+                        gfx_font_24.c \
+                        gfx_font_32.c \
+                        gfx_font_18.c \
+                        gfx_font_36.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \
@@ -129,6 +133,10 @@ $(BIN_DIR)/nano_tty: $(ANIMAC_SRCS) \
                         graphics.c \
                         gfx_font_12.c \
                         gfx_font_16.c \
+                        gfx_font_24.c \
+                        gfx_font_32.c \
+                        gfx_font_18.c \
+                        gfx_font_36.c \
                         pinyin_ime.c \
                         ui_button.c \
                         ui.c \

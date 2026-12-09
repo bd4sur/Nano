@@ -64,10 +64,15 @@ static Nano_GFX *native_gfx(am_runtime_t *rt) {
 // ===============================================================================
 // 文字基线补偿：把 (Gfx.draw_text) 的 y 语义统一成「墨迹顶」
 // ===============================================================================
-// 三种字模的「行顶 → 墨迹上缘」并不一致（实测，以 CJK 字形为准）：
+// 各字模的「行顶 → 墨迹上缘」并不一致（实测，以 CJK 字形为准）：
 //   font 0  12px 点阵   : 墨迹 y_top+0 … y_top+10（行高 13 / 基线 12，字模本身就贴行顶）
 //   font 1  12px 抗锯齿 : 墨迹 y_top+2 … y_top+12（行高 15 / 基线 12，CJK 基线上高 10）
 //   font 2  16px 抗锯齿 : 墨迹 y_top+1 … y_top+15（行高 18 / 基线 14，CJK 基线上高 13）
+//   font 3  24px 抗锯齿 : 行高 30 / 基线 23（MiSans，CJK 基线上高 21）
+//   font 4  32px 抗锯齿 : 行高 41 / 基线 32（MiSans，CJK 基线上高 30）
+//   font 5  18px 抗锯齿 : 行高 23 / 基线 18（MiSans）
+//   font 6  36px 抗锯齿 : 行高 45 / 基线 35（MiSans）
+//   空隙一律由 (基线 − CJK 基线上高) 现算（gfx_font_glyph_metrics），不写死。
 // 而灵机 App 的版面坐标是**面向 12px 点阵形成的约定**：y 就是一行文字墨迹的顶边
 // （页眉 16px 里写 y=2、16px 按钮里写 y=+2、20px 输入框里写 y=+4…）。抗锯齿字模按同一个
 // y 绘制时，12px 低 2px、16px 低 1px：页眉、按钮、输入框、框图方框里的字整体贴着框底，
@@ -77,10 +82,10 @@ static Nano_GFX *native_gfx(am_runtime_t *rt) {
 // 墨迹本来就贴 y_top，空隙为 0（保持历史行为）。
 // 注：(Gfx.draw_text_centered) 的参数是**行框中心**、由图形层按行高居中，抗锯齿字模的
 // 墨迹本就落在 cy 上，不需要这层补偿（故只在 draw_text 上做）。
-static int32_t s_text_top_gap[3] = { -1, -1, -1 };   // 每种字模的空隙只算一次
+static int32_t s_text_top_gap[7] = { -1, -1, -1, -1, -1, -1, -1 };   // 每种字模的空隙只算一次
 
 static int32_t native_text_top_gap(uint32_t font_id) {
-    if (font_id > 2u) return 0;
+    if (font_id > 6u) return 0;
     if (s_text_top_gap[font_id] < 0) {
         int32_t gap = 0;
         float adv = 0.0f, asc = 0.0f, desc = 0.0f, gw = 0.0f, lsb = 0.0f;
@@ -987,14 +992,15 @@ int32_t am_native_Gfx_draw_sprite_rotated(am_runtime_t *rt, am_process_t *proc) 
 }
 
 // (Gfx.set_font id:Number) : Boolean
-// —— 选择 Gfx.draw_text 使用的字模：0 = 12px 二值点阵、1 = 12px 抗锯齿、2 = 16px 抗锯齿。
+// —— 选择 Gfx.draw_text 使用的字模：0 = 12px 二值点阵、1 = 12px 抗锯齿、2 = 16px 抗锯齿、
+//    3 = 24px、4 = 32px、5 = 18px、6 = 36px 抗锯齿（MiSans 备用字号）。
 //    非法 id 返回 #f（软失败，不报错）。字模影响**行高与步进**，调用方切换后应按
 //    (Gfx.font_info id) 重新排版（见 app/markdown.scm 的 apply_font）。
 int32_t am_native_Gfx_set_font(am_runtime_t *rt, am_process_t *proc) {
     int32_t id = 0;
     (void)rt;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 2) {
+    if (id < 0 || id > 6) {
         if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
         am_process_step(proc);
         return 0;
@@ -1024,7 +1030,7 @@ int32_t am_native_Gfx_font_info(am_runtime_t *rt, am_process_t *proc) {
     am_handle_t lhd;
     (void)rt;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 2) return native_push_null(proc);
+    if (id < 0 || id > 6) return native_push_null(proc);
 
     lst = am_list_create(proc->heap_alloc, 4, AM_LIST_TYPE_DEFAULT, AM_HANDLE_NULL);
     if (lst == NULL) return native_push_null(proc);
@@ -1070,7 +1076,7 @@ int32_t am_native_Gfx_glyph_metrics(am_runtime_t *rt, am_process_t *proc) {
     (void)rt;
     if (!native_pop_int(proc, &cp)) return -1;
     if (!native_pop_int(proc, &id)) return -1;
-    if (id < 0 || id > 2 || gfx_font_native_size((uint32_t)id) <= 0.0f) return native_push_null(proc);
+    if (id < 0 || id > 6 || gfx_font_native_size((uint32_t)id) <= 0.0f) return native_push_null(proc);
     gfx_font_glyph_metrics((uint32_t)id, (uint32_t)cp, &adv, &asc, &desc, &gw, &lsb);
     vals[0] = (am_float_t)adv;
     vals[1] = (am_float_t)asc;

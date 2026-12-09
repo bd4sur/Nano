@@ -1800,9 +1800,17 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
  * alpha 字模为 4bpp（0..15），映射到 8bit 覆盖率时 a8 = q * 17 = (q << 4) | q
  * ========================================================================== */
 
-// 单个 alpha 字模解码缓冲的最大尺寸（当前 12/16px 字体最大字模不超过 17x17，留有余量）
+// 缓存槽位能容纳的最大字模（12/16/18px 字体最大不过 24x20，留有余量）；
+// 超过此尺寸的字形（24/32/36px 备用字号：最大 48x38）**不进缓存**，走下面的
+// 静态 scratch 回退路径——保持槽位尺寸（与 PSRAM 占用）不变。
 #define GFX_ALPHA_GLYPH_MAX_W (24)
 #define GFX_ALPHA_GLYPH_MAX_H (24)
+
+// 回退路径的静态解码缓冲：需覆盖全部 alpha 字体（36px 最大字模 48x38，留余量）。
+// alpha 字体只在 Core0 渲染任务上使用（同缓存的无锁前提），故用静态单缓冲而非栈缓冲。
+#define GFX_ALPHA_BIG_MAX_W (64)
+#define GFX_ALPHA_BIG_MAX_H (56)
+static uint8_t s_alpha_big[GFX_ALPHA_BIG_MAX_W * GFX_ALPHA_BIG_MAX_H];
 
 // alpha 字模访问函数原型（与 gfx_font_12_get_glyph / gfx_font_16_get_glyph 一致）
 typedef uint8_t (*Gfx_Font_Get_Glyph_Fn)(uint32_t codepoint, uint8_t *alpha,
@@ -1813,6 +1821,10 @@ typedef uint8_t (*Gfx_Font_Get_Glyph_Fn)(uint32_t codepoint, uint8_t *alpha,
 static Gfx_Font_Get_Glyph_Fn gfx_font_alpha_accessor(uint32_t font_id) {
     if (font_id == GFX_FONT_ALPHA_12) return gfx_font_12_get_glyph;
     if (font_id == GFX_FONT_ALPHA_16) return gfx_font_16_get_glyph;
+    if (font_id == GFX_FONT_ALPHA_24) return gfx_font_24_get_glyph;
+    if (font_id == GFX_FONT_ALPHA_32) return gfx_font_32_get_glyph;
+    if (font_id == GFX_FONT_ALPHA_18) return gfx_font_18_get_glyph;
+    if (font_id == GFX_FONT_ALPHA_36) return gfx_font_36_get_glyph;
     return NULL;
 }
 
@@ -1900,6 +1912,10 @@ int32_t gfx_font_line_height(uint32_t font_id) {
     switch (font_id) {
         case GFX_FONT_ALPHA_12: return 15;   // 12px alpha 字模：行高15
         case GFX_FONT_ALPHA_16: return 18;   // 16px alpha 字模：行高18
+        case GFX_FONT_ALPHA_24: return 30;   // MiSans 24px：行高30（= 字模头 MCU_FONT_LINE_HEIGHT）
+        case GFX_FONT_ALPHA_32: return 41;   // MiSans 32px：行高41（= 字模头 MCU_FONT_LINE_HEIGHT）
+        case GFX_FONT_ALPHA_18: return 23;   // MiSans 18px：行高23
+        case GFX_FONT_ALPHA_36: return 45;   // MiSans 36px：行高45
         case GFX_FONT_BITMAP_12:
         default:                return 13;   // 12px 二值点阵：字高12 + 行间距1
     }
@@ -1910,6 +1926,10 @@ int32_t gfx_font_baseline(uint32_t font_id) {
     switch (font_id) {
         case GFX_FONT_ALPHA_12: return 12;
         case GFX_FONT_ALPHA_16: return 14;
+        case GFX_FONT_ALPHA_24: return 23;   // MiSans 24px 基线（= 字模头 MCU_FONT_BASELINE）
+        case GFX_FONT_ALPHA_32: return 32;   // MiSans 32px 基线（= 字模头 MCU_FONT_BASELINE）
+        case GFX_FONT_ALPHA_18: return 18;   // MiSans 18px 基线
+        case GFX_FONT_ALPHA_36: return 35;   // MiSans 36px 基线
         case GFX_FONT_BITMAP_12:
         default:                return 12;   // 二值点阵无基线概念，取字模底缘
     }
@@ -1959,8 +1979,8 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
     uint8_t w = 0, h = 0, x_advance = 0;
     int8_t x_offset = 0, y_offset = 0;
     const uint8_t *alpha = NULL;
-    // 缓存不可用时的回退解码缓冲（维持原栈上路径；渲染任务栈 12KB 可容纳）
-    uint8_t alpha_stack[GFX_ALPHA_GLYPH_MAX_W * GFX_ALPHA_GLYPH_MAX_H];
+    // 缓存不可用时的回退解码缓冲（超大字形 / 缓存分配失败）
+    uint8_t *alpha_stack = s_alpha_big;
 
     const Gfx_Glyph_Cache_Entry *ce = gfx_glyph_cache_get(get_glyph, codepoint);
     if (ce != NULL) {
@@ -1974,7 +1994,7 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
         if (!get_glyph(codepoint, NULL, &w, &h, &x_offset, &y_offset, &x_advance)) {
             return 0;
         }
-        if (w > GFX_ALPHA_GLYPH_MAX_W || h > GFX_ALPHA_GLYPH_MAX_H) {
+        if (w > GFX_ALPHA_BIG_MAX_W || h > GFX_ALPHA_BIG_MAX_H) {
             return 0; // 超出解码缓冲容量，安全起见跳过
         }
         if (w > 0 && h > 0) {
@@ -2138,6 +2158,10 @@ int32_t gfx_font_measure_text(uint32_t font_id, wchar_t *line) {
 float gfx_font_native_size(uint32_t font_id) {
     if (font_id == GFX_FONT_ALPHA_12) return 12.0f;
     if (font_id == GFX_FONT_ALPHA_16) return 16.0f;
+    if (font_id == GFX_FONT_ALPHA_24) return 24.0f;
+    if (font_id == GFX_FONT_ALPHA_32) return 32.0f;
+    if (font_id == GFX_FONT_ALPHA_18) return 18.0f;
+    if (font_id == GFX_FONT_ALPHA_36) return 36.0f;
     return 0.0f;
 }
 
@@ -2151,8 +2175,32 @@ static const Gfx_Glyph_Cache_Entry *gfx_scaled_glyph_entry(uint32_t font_id, uin
 
 int32_t gfx_font_glyph_metrics(uint32_t font_id, uint32_t codepoint,
                                float *adv, float *asc, float *desc, float *w, float *lsb) {
-    const Gfx_Glyph_Cache_Entry *ce = gfx_scaled_glyph_entry(font_id, codepoint);
-    if (ce == NULL) return 0;
+    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id);
+    const Gfx_Glyph_Cache_Entry *ce = (get_glyph != NULL) ? gfx_glyph_cache_get(get_glyph, codepoint) : NULL;
+    if (ce == NULL) {
+        // 缓存不可用（超大字形 / 缓存分配失败）：直接取元数据，不解码位图。
+        // 24/32px 备用大字号的字模全部超过缓存槽位，尺寸计算全靠这里。
+        uint8_t gw = 0, gh = 0, advb = 0;
+        int8_t xo = 0, yo = 0;
+        if (get_glyph == NULL) return 0;
+        if (!get_glyph(codepoint, NULL, &gw, &gh, &xo, &yo, &advb)) {
+            uint8_t qa = 0;
+            if (get_glyph((uint32_t)'?', NULL, NULL, NULL, NULL, NULL, &qa)) {
+                if (adv) *adv = (float)qa;
+            }
+            if (asc) *asc = 0.0f;
+            if (desc) *desc = 0.0f;
+            if (w) *w = 0.0f;
+            if (lsb) *lsb = 0.0f;
+            return 0;
+        }
+        if (adv) *adv = (float)advb;
+        if (asc) *asc = (float)yo;
+        if (desc) *desc = (float)((int32_t)gh - (int32_t)yo);
+        if (w) *w = (float)gw;
+        if (lsb) *lsb = (float)xo;
+        return 1;
+    }
     if (!ce->found) {
         // 缺字：给出回退字符（'?'）的步进，其余为 0，便于调用方兜底
         const Gfx_Glyph_Cache_Entry *cq = gfx_glyph_cache_get(gfx_font_alpha_accessor(font_id), (uint32_t)'?');

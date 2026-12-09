@@ -111,6 +111,10 @@ $(BIN): $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
                         flip.c \
                         gfx_font_12.c \
                         gfx_font_16.c \
+                        gfx_font_24.c \
+                        gfx_font_32.c \
+                        gfx_font_18.c \
+                        gfx_font_36.c \
                         graphics.c \
                         infer.c \
                         nano_fft.c \

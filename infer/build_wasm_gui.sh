@@ -198,6 +198,10 @@ LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
     flip.c \
     gfx_font_12.c \
     gfx_font_16.c \
+    gfx_font_24.c \
+    gfx_font_32.c \
+    gfx_font_18.c \
+    gfx_font_36.c \
     graphics.c \
     am_native_Gfx.c \
     am_native_Time.c \
