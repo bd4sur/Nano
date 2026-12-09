@@ -582,17 +582,26 @@ void ui_draw_footer_softkeys(
 
 
 
+// 标准文本区的垂直几何（页眉下沿 → 页脚上沿）：字号/字体/键盘高度变化后必须重算。
+// 页眉高度为 1.5 倍字体行高（与菜单控件一致），页脚为行高 + 1px；再为触屏软键盘与
+// 16 键虚拟键盘让出空间。x/width 不在这里改：LLM 观测模式等会把文本区收窄到右半屏。
+static void ui_widget_textarea_std_vertical_geometry(Global_State *global_state,
+    Widget_Textarea_State *textarea_state) {
+    int32_t line_height = gfx_font_line_height(global_state->ui_font);
+    int32_t header_height = ui_std_header_height(global_state->ui_font);
+    textarea_state->y = header_height;
+    textarea_state->height = global_state->gfx->height - ui_softkbd_height()
+        - ui_grid16kbd_height() - header_height - (line_height + 1);
+}
+
 void ui_widget_textarea_init(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state,
     uint32_t max_len
 ) {
     // 文本区位于页眉与页脚之间：页眉高度为 1.5 倍字体行高（与菜单控件一致），页脚为行高 + 1px
-    int32_t line_height = gfx_font_line_height(global_state->ui_font);
-    int32_t header_height = ui_std_header_height(global_state->ui_font);
     textarea_state->state = 0;
     textarea_state->x = 0;
-    textarea_state->y = header_height;
     textarea_state->width = global_state->gfx->width;
-    textarea_state->height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - (line_height + 1); // 减去header和footer，并为触屏软键盘与16键虚拟键盘让出空间
+    ui_widget_textarea_std_vertical_geometry(global_state, textarea_state);
     textarea_state->length = 0;
     textarea_state->line_num = 0;
     textarea_state->view_lines = 0;
@@ -638,18 +647,29 @@ void ui_widget_textarea_set(Key_Event *key_event, Global_State *global_state, Wi
 // 复位为标准布局几何与滚动位置（公式同 ui_widget_textarea_init；内容缓冲不动）
 void ui_widget_textarea_reset_geometry(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state) {
     (void)key_event;
-    int32_t line_height = gfx_font_line_height(global_state->ui_font);
-    int32_t header_height = ui_std_header_height(global_state->ui_font);
     textarea_state->x = 0;
-    textarea_state->y = header_height;
     textarea_state->width = global_state->gfx->width;
-    textarea_state->height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - (line_height + 1); // 减去header和footer，并为触屏软键盘与16键虚拟键盘让出空间
+    ui_widget_textarea_std_vertical_geometry(global_state, textarea_state);
     textarea_state->current_line = 0;
     textarea_state->scroll_sub_offset = 0;
     textarea_state->is_modified = 1;
 }
 
 void ui_widget_textarea_draw(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state) {
+    // 字体/字号在设置里变化后，全局状态里的 ui_font 会变；标准文本区的高度必须跟着
+    // 当前行高/页眉/页脚重算，否则会留下旧几何覆盖不到的区域（实机表现为中间区域上下
+    // 露出前一个画面的残留）。嵌入（bare）模式的自定义几何由宿主负责，不在此改动。
+    int32_t geometry_changed = 0;
+    if (!textarea_state->is_bare) {
+        int32_t old_y = textarea_state->y;
+        int32_t old_h = textarea_state->height;
+        ui_widget_textarea_std_vertical_geometry(global_state, textarea_state);
+        if (old_y != textarea_state->y || old_h != textarea_state->height) {
+            geometry_changed = 1;
+            textarea_state->is_modified = 1; // 行宽/行高变了，必须重新断行
+        }
+    }
+
     // “返回”标签的生命周期与页眉一致：仅在内容重排（is_modified，即宿主整体重绘、页眉同步重绘）
     // 时随页眉绘制一次；滚动重绘（事件处理器以 is_modified==0 包裹的本函数调用）不触碰页眉带，
     // 避免抗锯齿文字边缘被反复混合而模糊（页眉标签现作为页眉右侧文本经 ui_draw_header_full 固有绘制）
@@ -667,7 +687,7 @@ void ui_widget_textarea_draw(Key_Event *key_event, Global_State *global_state, W
         textarea_bg_R = 6; textarea_bg_G = 6; textarea_bg_B = 6;
     }
 
-    if (global_state->is_full_refresh) {
+    if (global_state->is_full_refresh || geometry_changed) {
         // gfx_soft_clear(global_state->gfx);
         gfx_draw_rectangle(global_state->gfx, textarea_state->x, textarea_state->y, textarea_state->width, textarea_state->height, textarea_bg_R, textarea_bg_G, textarea_bg_B, 1);
     }
