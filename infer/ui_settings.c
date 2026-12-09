@@ -692,6 +692,10 @@ static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L
         if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
             id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
             int32_t minus_x, val_x, plus_x, btn_y;
+            if ((id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) && font_scale_locked()) {
+                out->kind = ST_HIT_NONE;      // 预置字库：字号不可调
+                return;
+            }
             settings_stepper_geom(gs, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
             (void)val_x;
             if (settings_button_hit(minus_x, btn_y, ST_STEP_BTN_W, ST_STEP_H, 8, x, y)) {
@@ -979,7 +983,17 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
     }
     else if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
              id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
-        settings_draw_stepper(gs, p, id, sy, sh, press);
+        int32_t is_size_row = (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L);
+        if (is_size_row && font_scale_locked()) {
+            // 「预置字库」模式：字号固定（12/12/16），不画步进按钮，只显示数值
+            wchar_t value[16];
+            settings_menu_row_value(gs, id, value, sizeof(value) / sizeof(value[0]));
+            settings_text_right(gfx, GFX_FONT_ALPHA_12, value,
+                                (int32_t)gfx->width - 28, label_y, p->dim, 1);
+        }
+        else {
+            settings_draw_stepper(gs, p, id, sy, sh, press);
+        }
     }
     else if (id == ROW_FONT_RESET) {
         // 恢复默认：整行可点（走 ST_HIT_ROW → settings_menu_activate）

@@ -40,6 +40,22 @@ static int32_t         s_state = 0;        // 0 = 未加载，1 = 就绪，-1 = 
 static int32_t         s_offset = 0;
 static char            s_loaded_path[160];   // 已加载的字体路径（避免重复读盘）
 
+#define TTF_MAX_FONTS  (8)
+#define TTF_PATH_MAX   (160)
+#define TTF_NAME_MAX   (48)
+#define TTF_SEL_FILE   PLATFORM_ROOT_DIR "/data/font_ttf.txt"
+
+// ---- 字体选择状态（下标 0 = 预置字库，i>0 = font/ 下第 i 个文件）----
+static char    s_font_file[TTF_MAX_FONTS][TTF_NAME_MAX];   // 原始文件名（排序/持久化的键）
+static char    s_font_name[TTF_MAX_FONTS][TTF_NAME_MAX];   // 显示名（去后缀）
+static wchar_t s_font_wname[TTF_MAX_FONTS][TTF_NAME_MAX];
+static char    s_font_path[TTF_MAX_FONTS][TTF_PATH_MAX];
+static int32_t s_font_count = 0;        // font/ 目录下的 *.ttf 个数（不含预置项）
+static int32_t s_font_selected = -1;    // 展示下标：0 = 预置字库，i>0 = s_font_file[i-1]
+static int32_t s_preset_selected = 0;   // 1 = 当前用固件内置的 12/16px 等宽字模
+
+#define TTF_PRESET_NAME "preset"        // 持久化里代表「预置字库」的键
+
 static struct {
     uint32_t px;
     int32_t  line_height;
@@ -116,6 +132,7 @@ int32_t gfx_font_ttf_load(const char *path) {
 }
 
 int32_t gfx_font_ttf_ensure_loaded(void) {
+    if (s_preset_selected) return -1;     // 预置字库：图形层走烧录字模，不碰 TTF
     if (s_state != 0) return s_state == 1 ? 0 : -1;
     // 懒加载也走"扫描目录 + 按持久化选择"，这样开机早期（fs 尚未 init 完成时）
     // 触发的首次取字不会白读一遍默认字体，之后 ui_app 再调 init_saved() 也不会重复读。
@@ -123,7 +140,12 @@ int32_t gfx_font_ttf_ensure_loaded(void) {
 }
 
 int32_t gfx_font_ttf_usable(void) {
+    if (s_preset_selected) return 0;      // 预置字库 = 用固件内置字模
     return gfx_font_ttf_ensure_loaded() == 0 ? 1 : 0;
+}
+
+int32_t gfx_font_ttf_is_preset(void) {
+    return s_preset_selected;
 }
 
 // ---------------------------------------------------------------------------
@@ -247,18 +269,6 @@ uint8_t gfx_font_ttf_get_glyph(uint32_t px, uint32_t codepoint, uint8_t *alpha,
 // graphics.c 提供：切换字体后必须作废字形缓存（缓存键是取字函数指针，不含文件路径）
 void gfx_glyph_cache_flush(void);
 
-#define TTF_MAX_FONTS  (8)
-#define TTF_PATH_MAX   (160)
-#define TTF_NAME_MAX   (48)
-#define TTF_SEL_FILE   PLATFORM_ROOT_DIR "/data/font_ttf.txt"
-
-static char    s_font_file[TTF_MAX_FONTS][TTF_NAME_MAX];   // 原始文件名（排序/持久化的键）
-static char    s_font_name[TTF_MAX_FONTS][TTF_NAME_MAX];   // 显示名（去后缀）
-static wchar_t s_font_wname[TTF_MAX_FONTS][TTF_NAME_MAX];
-static char    s_font_path[TTF_MAX_FONTS][TTF_PATH_MAX];
-static int32_t s_font_count = 0;
-static int32_t s_font_selected = -1;
-
 static int name_ends_with_ttf(const char *n) {
     size_t len = strlen(n);
     if (len < 5) return 0;
@@ -318,27 +328,28 @@ int32_t gfx_font_ttf_scan(void) {
 }
 
 int32_t gfx_font_ttf_count(void) {
-    if (s_font_count == 0) (void)gfx_font_ttf_scan();
-    return s_font_count;
+    (void)gfx_font_ttf_scan();
+    return s_font_count + 1;              // +1 = 永远存在的「预置字库」项
 }
 
 const wchar_t *gfx_font_ttf_display_name(int32_t idx) {
-    if (idx < 0 || idx >= s_font_count) return L"";
-    return s_font_wname[idx];
+    if (idx == 0) return L"预置字库";
+    if (idx < 1 || idx > s_font_count) return L"";
+    return s_font_wname[idx - 1];
 }
 
 int32_t gfx_font_ttf_selected(void) {
     return s_font_selected;
 }
 
-// 持久化：一行文件全名（改名/显示名变化不影响）
-static void font_select_save(int32_t idx) {
+// 持久化：一行键名（文件全名，或 "preset" 表示预置字库）
+static void font_select_save_name(const char *key) {
     char text[TTF_NAME_MAX + 8];
     int32_t n;
     extern void am_native_fs_on_write(const char *path, const uint8_t *data, size_t size)
         __attribute__((weak));
-    if (idx < 0 || idx >= s_font_count) return;
-    n = snprintf(text, sizeof(text), "%s\n", s_font_file[idx]);
+    if (key == NULL || key[0] == '\0') return;
+    n = snprintf(text, sizeof(text), "%s\n", key);
     if (n <= 0) return;
     (void)platform_mkdir(PLATFORM_ROOT_DIR "/data");
     if (platform_write_buffer_to_file(TTF_SEL_FILE, (const uint8_t *)text, (size_t)n) != 0) return;
@@ -362,13 +373,33 @@ static int32_t font_select_load_name(char *out, size_t n) {
 }
 
 int32_t gfx_font_ttf_select(int32_t idx) {
-    if (idx < 0 || idx >= s_font_count) return -1;
-    // 已经是这个字体且已加载：不重复读盘/清缓存/写盘（开机时 init_saved 会被调用两次）
-    if (idx == s_font_selected && s_state == 1) return 0;
-    if (gfx_font_ttf_load(s_font_path[idx]) != 0) return -1;
-    gfx_glyph_cache_flush();      // 换了字体文件：缓存里的字形全部作废
-    s_font_selected = idx;
-    font_select_save(idx);
+    if (idx < 0 || idx > s_font_count) return -1;
+
+    // ---- 预置字库（固件内置 12px/16px 等宽字模）：不加载任何文件 ----
+    if (idx == 0) {
+        if (s_preset_selected) return 0;
+        gfx_font_ttf_unload();            // 释放 TTF 缓冲
+        s_preset_selected = 1;
+        s_font_selected = 0;
+        font_scale_lock(1);               // 三档固定 12/12/16，且不响应用户调节
+        gfx_glyph_cache_flush();          // 字形来源变了：缓存作废
+        font_select_save_name(TTF_PRESET_NAME);
+        printf("[font] 使用预置字库（内置 12/16px 等宽字模）\n");
+        return 0;
+    }
+
+    // ---- 文件字体 ----
+    {
+        int32_t fi = idx - 1;
+        // 已经是这个字体且已加载：不重复读盘/清缓存/写盘（开机时 init_saved 会被调用两次）
+        if (!s_preset_selected && idx == s_font_selected && s_state == 1) return 0;
+        if (gfx_font_ttf_load(s_font_path[fi]) != 0) return -1;
+        s_preset_selected = 0;
+        s_font_selected = idx;
+        font_scale_lock(0);               // 回到"按分辨率预置 + 用户可调"
+        gfx_glyph_cache_flush();          // 换了字体/字号来源：缓存里的字形全部作废
+        font_select_save_name(s_font_file[fi]);
+    }
     return 0;
 }
 
@@ -377,16 +408,25 @@ int32_t gfx_font_ttf_init_saved(void) {
     int32_t i, idx = -1;
 
     (void)gfx_font_ttf_scan();
-    if (s_font_count > 0) {
-        if (font_select_load_name(saved, sizeof(saved)) == 0) {
-            for (i = 0; i < s_font_count; i++) {
-                if (strcmp(s_font_file[i], saved) == 0) { idx = i; break; }
-            }
+
+    // 1) 有持久化的选择：按键名还原（"preset" = 预置字库，否则按文件名匹配）
+    if (font_select_load_name(saved, sizeof(saved)) == 0) {
+        if (strcmp(saved, TTF_PRESET_NAME) == 0) return gfx_font_ttf_select(0);
+        for (i = 0; i < s_font_count; i++) {
+            if (strcmp(s_font_file[i], saved) == 0) { idx = i + 1; break; }
         }
-        if (idx < 0) idx = 0;
-        return gfx_font_ttf_select(idx);
+        if (idx > 0) return gfx_font_ttf_select(idx);
     }
-    // 目录不可用（没有 font/ 或里面没有 ttf）：退回内置默认路径，失败则回落烧录字模
+
+    // 2) 没有持久化（首次开机/存档丢失）：
+    //    320x240 基本分辨率 → 默认用预置字库（这是该分辨率下的标准字体）；
+    //    其它分辨率 → 用目录里第一个矢量字体（小字号在高 DPI 屏上太糊）。
+    if (SCREEN_WIDTH == 320 && SCREEN_HEIGHT == 240) {
+        return gfx_font_ttf_select(0);
+    }
+    if (s_font_count > 0) return gfx_font_ttf_select(1);
+
+    // 3) 目录不可用：退回内置默认路径，失败则回落烧录字模
     return gfx_font_ttf_load(GFX_FONT_TTF_DEFAULT_PATH);
 }
 

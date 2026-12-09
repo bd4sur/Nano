@@ -72,13 +72,16 @@ typedef uint8_t (*Gfx_Font_Fetch_Fn)(uint32_t codepoint, uint8_t *alpha,
                                      int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
 
 // ---- 字体选择（设置页用）--------------------------------------------------
-// 扫描字体目录下的 *.ttf（按文件名升序，最多 GFX_FONT_TTF_MAX 个），返回可用数量。
+// 扫描字体目录下的 *.ttf（按文件名升序，最多 GFX_FONT_TTF_MAX 个），返回文件个数。
 int32_t gfx_font_ttf_scan(void);
+// 可选字体总数 = 文件个数 + 1（下标 0 恒为「预置字库」）
 int32_t gfx_font_ttf_count(void);
 // 第 idx 个字体的显示名（去 ".ttf" 与 "-subset" 后缀；越界返回空串）
 const wchar_t *gfx_font_ttf_display_name(int32_t idx);
-// 当前生效的字体索引（-1 = 未选定/无字体）
+// 当前生效的字体下标：0 = 预置字库（固件内置 12/16px 等宽字模），i>0 = font/ 下第 i 个文件
 int32_t gfx_font_ttf_selected(void);
+// 1 = 当前用的是预置字库（此时不加载 TTF，图形层走烧录字模）
+int32_t gfx_font_ttf_is_preset(void);
 // 切换字体（重新加载 + 作废字形缓存 + 落盘）。0 = 成功
 int32_t gfx_font_ttf_select(int32_t idx);
 // 开机：扫描目录并按持久化的选择加载（无选择则取第一个；目录不可用则退默认路径）

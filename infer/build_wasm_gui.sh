@@ -187,10 +187,13 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
 LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
 
 # -DAM_NATIVE_MAX_LIBS=32：宿主本地库数量上限（默认 16 已用满，第 17 个是 am_native_Audio.c）
-# -DLLOS_FONT_BAKED=0：字形全部来自资源目录里的矢量字体（font/MiSans-Regular-subset.ttf），
-# 固件里不再编入任何烧录字模（省掉 12/16/18/24/32/36 共约 8.4MB 的位图数据）。
-# 想恢复烧录字模做对照：LLOS_FONT_BAKED=1 ./build_wasm_gui.sh
-WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-0}"
+# 字体相关编译开关：
+#   -DLLOS_FONT_BAKED=1     编入「预置字库」（12px/16px 等宽烧录字模，约 1.5MB）：
+#                           它是兜底字体，也是 320x240 基本分辨率下的标准字体
+#   -DLLOS_ALPHA_BIG_FONTS=0 不编入 18/24/32/36px 烧录字模（约 8.2MB）——
+#                           这些字号由矢量字体按需栅格化，无需烧录
+# 想完全不要内置字模（纯矢量、无兜底）：LLOS_FONT_BAKED=0 ./build_wasm_gui.sh
+WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1} -DLLOS_ALPHA_BIG_FONTS=${LLOS_ALPHA_BIG_FONTS:-0}"
 "$EMCC" $WASM_OPT $WASM_FONT_FLAGS -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
     -I. -I$ANIMAC_DIR \
     $ANIMAC_SRCS \

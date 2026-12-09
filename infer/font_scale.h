@@ -43,6 +43,12 @@ typedef enum {
 #define FONT_SCALE_MIN_PX   (8)
 #define FONT_SCALE_MAX_PX   (48)
 
+// 「预置字库」模式（内置于固件的 12px/16px 等宽字模）下的固定字号：
+// 小 = 中 = 12px、大 = 16px，与逻辑分辨率无关，且不受用户调节。
+#define FONT_SCALE_PRESET_SMALL  (12)
+#define FONT_SCALE_PRESET_MEDIUM (12)
+#define FONT_SCALE_PRESET_LARGE  (16)
+
 // 初始化：按当前逻辑分辨率取预置值，再叠加用户持久化的覆盖值。幂等，可重复调用。
 void font_scale_init(void);
 
@@ -66,6 +72,11 @@ void font_scale_reset(void);
 
 // 变更计数：字号或分辨率变化时 +1，供上层（字形缓存/布局）判定是否需要重排
 uint32_t font_scale_generation(void);
+
+// 锁定/解锁「预置字库」模式：锁定后三档固定为 12/12/16（与分辨率无关），
+// set_px/step 一律无效（返回当前生效值）。由字体选择（gfx_font_ttf_select）驱动。
+void font_scale_lock(int32_t on);
+int32_t font_scale_locked(void);
 
 // 持久化（0 = 成功）
 int32_t font_scale_load(void);

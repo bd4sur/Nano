@@ -25,7 +25,29 @@ static const FontScalePreset PRESETS[] = {
 static int32_t  s_px[FONT_ROLE_COUNT];
 static int32_t  s_custom[FONT_ROLE_COUNT];      // 1 = 用户改过
 static int32_t  s_inited = 0;
+static int32_t  s_locked = 0;          // 1 = 预置字库模式（三档固定 12/12/16）
 static uint32_t s_generation = 1;
+
+// 预置字库模式下的固定三档
+static const int32_t PRESET_PX[FONT_ROLE_COUNT] = {
+    FONT_SCALE_PRESET_SMALL, FONT_SCALE_PRESET_MEDIUM, FONT_SCALE_PRESET_LARGE
+};
+
+void font_scale_lock(int32_t on) {
+    int32_t i;
+    on = (on != 0) ? 1 : 0;
+    if (s_locked == on) return;
+    s_locked = on;
+    for (i = 0; i < FONT_ROLE_COUNT; i++) {
+        s_px[i] = font_scale_default_px((font_role_t)i);
+        s_custom[i] = 0;
+    }
+    s_generation++;
+}
+
+int32_t font_scale_locked(void) {
+    return s_locked;
+}
 
 #define FONT_SCALE_FILE PLATFORM_ROOT_DIR "/data/font_scale.txt"
 
@@ -50,6 +72,7 @@ static int32_t screen_k2(void) {
 int32_t font_scale_default_px(font_role_t role) {
     int32_t k2, i;
     if (role < 0 || role >= FONT_ROLE_COUNT) return 16;
+    if (s_locked) return PRESET_PX[role];   // 预置字库：与分辨率无关
     k2 = screen_k2();
 
     // 表内：命中直接取；表外：按 k2 在相邻两项间线性插值（钳位到首尾）
@@ -77,6 +100,7 @@ int32_t font_scale_px(font_role_t role) {
 int32_t font_scale_set_px(font_role_t role, int32_t px) {
     if (role < 0 || role >= FONT_ROLE_COUNT) return 0;
     if (!s_inited) font_scale_init();
+    if (s_locked) return s_px[role];        // 预置字库模式不响应用户调节
     px = clamp_px(px);
     if (s_px[role] != px) {
         s_px[role] = px;
@@ -162,6 +186,7 @@ int32_t font_scale_save(void) {
 void font_scale_init(void) {
     int32_t i;
     s_inited = 1;
+    s_locked = 0;
     for (i = 0; i < FONT_ROLE_COUNT; i++) {
         s_px[i] = font_scale_default_px((font_role_t)i);
         s_custom[i] = 0;
