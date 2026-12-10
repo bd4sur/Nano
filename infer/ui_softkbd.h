@@ -27,10 +27,11 @@ extern "C" {
 //     ui_softkbd_take_dirty() 用于查询键盘自身状态（粘滞键/按下高亮）是否变化。
 // ===============================================================================
 
-// 布局：4行x12列，与 hal_key.h 头部注释的48键物理键盘布局一致
+// 布局：4行x12列，与 hal_key.h 头部注释的48键物理键盘布局一致。
+// 键盘高度不再写死：单行按钮可见高 = 1.6 倍中号字体行高，行距再加 1px 键间边界，
+// 总高 = 4 个行距，随分辨率/字号变化。
 #define UI_SOFTKBD_ROWS    (4)
 #define UI_SOFTKBD_COLS    (12)
-#define UI_SOFTKBD_HEIGHT  (128) // 键盘总高度（px），靠屏幕下沿
 
 void    ui_softkbd_init();
 
@@ -38,7 +39,7 @@ uint8_t ui_softkbd_is_visible();
 void    ui_softkbd_show();
 void    ui_softkbd_hide();
 
-// 键盘当前占用的屏幕高度：隐藏时为0，显示时为 UI_SOFTKBD_HEIGHT。
+// 键盘当前占用的屏幕高度：隐藏时为0，显示时为 4 × 单行按钮高（动态计算）。
 // UI布局（页脚、文本区高度等）统一调用本函数为键盘让出空间。
 int32_t ui_softkbd_height();
 

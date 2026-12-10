@@ -40,6 +40,23 @@
 #define UI_SOFTKBD_COLOR_PRESSED   96, 96, 104   // 按下瞬间高亮底色
 #define UI_SOFTKBD_COLOR_LABEL     240, 240, 240 // 键名文字颜色
 
+// 单行按钮可见高度 = 1.6 倍中号字体行高（四舍五入；随分辨率/用户字号变化）。
+// 绘制时每行再向内缩 1px 形成键间边界，故行距 = 按钮高 + 1px；其余几何规则
+// （4x12、1px 边界、命中阈值等）不变。键盘总高 = 4 个行距。
+static int32_t ui_softkbd_button_height(void) {
+    int32_t line_h = gfx_font_line_height(GFX_FONT_MEDIUM);
+    int32_t h = (line_h * 8 + 2) / 5; // round(1.6 * line_h)
+    return (h > 0) ? h : 1;
+}
+
+static int32_t ui_softkbd_row_height(void) {
+    return ui_softkbd_button_height() + 1; // +1px 键间边界
+}
+
+static int32_t ui_softkbd_total_height(void) {
+    return UI_SOFTKBD_ROWS * ui_softkbd_row_height();
+}
+
 typedef struct UI_Softkbd_Key {
     wchar_t label[5]; // 键名（如 L"!1"、L"ESC"）
     uint8_t base;     // 默认层键码（NANO_KEY_*）
@@ -156,7 +173,7 @@ void ui_softkbd_hide() {
 }
 
 int32_t ui_softkbd_height() {
-    return (s_visible) ? UI_SOFTKBD_HEIGHT : 0;
+    return (s_visible) ? ui_softkbd_total_height() : 0;
 }
 
 uint8_t ui_softkbd_touch_claimed() {
@@ -175,9 +192,9 @@ uint8_t ui_softkbd_take_dirty() {
 //     UI_SOFTKBD_EDGE_BIAS_X 向外扩（补偿电容屏边缘效应，见宏定义处注释）；
 //   - 最后按所判定键的几何中心做阈值判定（分轴归一化欧氏距离），保持外轮廓容忍带语义。
 static int32_t ui_softkbd_hit_test(int32_t x, int32_t y, int32_t *out_row, int32_t *out_col) {
-    int32_t kbd_y = SCREEN_HEIGHT - UI_SOFTKBD_HEIGHT;
+    int32_t kbd_y = SCREEN_HEIGHT - ui_softkbd_total_height();
     float key_w = (float)SCREEN_WIDTH / UI_SOFTKBD_COLS;
-    float key_h = (float)UI_SOFTKBD_HEIGHT / UI_SOFTKBD_ROWS;
+    float key_h = (float)ui_softkbd_row_height();
 
     // 行判定：最近行几何中心
     int32_t best_r = -1;
@@ -240,8 +257,8 @@ uint8_t ui_softkbd_poll(int32_t x, int32_t y, int32_t is_pressed) {
     }
 
     // 键盘区域：键盘上沿之外再预留一段容忍带（同 main.cpp-ref），带内触点交给命中判定
-    int32_t kbd_y = SCREEN_HEIGHT - UI_SOFTKBD_HEIGHT;
-    int32_t band = (int32_t)(UI_SOFTKBD_HIT_THRESHOLD * UI_SOFTKBD_HEIGHT / UI_SOFTKBD_ROWS);
+    int32_t kbd_y = SCREEN_HEIGHT - ui_softkbd_total_height();
+    int32_t band = (int32_t)(UI_SOFTKBD_HIT_THRESHOLD * ui_softkbd_row_height());
     if (y < kbd_y - band) {
         s_prev_pressed = 0; // 键盘区域外：不接管，允许滑入键盘时重新触发按下沿
         s_held_code = NANO_KEY_IDLE; // 滑出键盘：取消按住（停止重复触发）
@@ -302,8 +319,6 @@ uint8_t ui_softkbd_poll(int32_t x, int32_t y, int32_t is_pressed) {
 
 typedef struct {
     const wchar_t *label;
-    int32_t cx;
-    int32_t cy;
 } Softkbd_Content;
 
 static void softkbd_key_content(Nano_GFX *gfx, const Ui_Button *b,
@@ -312,20 +327,23 @@ static void softkbd_key_content(Nano_GFX *gfx, const Ui_Button *b,
     (void)base_cx;
     (void)base_cy;
     const Softkbd_Content *c = (const Softkbd_Content *)user;
-    int32_t pressed = (vis == UI_BTN_VIS_PRESSED || vis == UI_BTN_VIS_SELECTED_PRESSED);
-    int32_t cy = c->cy + (pressed ? b->press_text_dy : 0);
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, (wchar_t *)c->label,
-                                c->cx, cy, UI_SOFTKBD_COLOR_LABEL, 1);
+    // 以按钮实际矩形为准做水平/垂直居中（含按下态的位移），垂直方向按文字墨迹盒
+    // 做光学补偿——与通用按钮控件同一口径。
+    int32_t cx = ui_button_label_cx(b, vis);
+    int32_t cy = ui_button_label_cy(b, vis);
+    gfx_font_draw_text_centered(gfx, GFX_FONT_MEDIUM, (wchar_t *)c->label,
+                                cx, cy, UI_SOFTKBD_COLOR_LABEL, 1);
 }
 
 void ui_softkbd_draw(Nano_GFX *gfx, uint8_t is_ctrl_active) {
     if (!s_visible) return;
 
-    int32_t kbd_y = SCREEN_HEIGHT - UI_SOFTKBD_HEIGHT;
-    int32_t key_h = UI_SOFTKBD_HEIGHT / UI_SOFTKBD_ROWS;
+    int32_t key_h = ui_softkbd_row_height();
+    int32_t kbd_h = ui_softkbd_total_height();
+    int32_t kbd_y = SCREEN_HEIGHT - kbd_h;
 
     // 先以边界色填充整个键盘区域，各键向内缩1px绘制，形成1px边界（同 main.cpp-ref）
-    gfx_draw_rectangle(gfx, 0, kbd_y, SCREEN_WIDTH, UI_SOFTKBD_HEIGHT, UI_SOFTKBD_COLOR_BORDER, 1);
+    gfx_draw_rectangle(gfx, 0, kbd_y, SCREEN_WIDTH, kbd_h, UI_SOFTKBD_COLOR_BORDER, 1);
 
     Ui_Button_Theme theme;
     memset(&theme, 0, sizeof(theme));
@@ -354,13 +372,11 @@ void ui_softkbd_draw(Nano_GFX *gfx, uint8_t is_ctrl_active) {
                            x0, y0, x1 - x0 - 1, key_h - 1);
             b.style = UI_BTN_STYLE_RECT;
             b.flags = UI_BTN_FLAG_DRAW_BG;
-            b.font_id = GFX_FONT_ALPHA_12;
+            b.font_id = GFX_FONT_MEDIUM;
             ui_button_set_text(&b, k->label, NULL);
 
             Softkbd_Content content;
             content.label = k->label;
-            content.cx = (x0 + x1) / 2; // 保持旧版逐列中心（含 1px 边界时的取整）
-            content.cy = y0 + key_h / 2;
             b.content_draw = softkbd_key_content;
             b.content_user = &content;
 
