@@ -1,6 +1,6 @@
 ;@id=benchmark
 ;@title=基准测试
-;@version=2026-12-06
+;@version=2026-12-10
 ;; ============================================================================
 ;; 灵机跑分（Benchmark）—— 灵机应用程序 / Scheme App
 ;;
@@ -72,12 +72,49 @@
 ;;   · 32 位宿主（wasm32）浮点有效尾数只有约 19 位：参与比较/累加的量都控制在 2^19
 ;;     以下（LCG 的乘积、校验和都按这个上限设计）。
 ;;
+;; ---- 版面基准（任意分辨率 / 任意字号）--------------------------------------
+;;   本文件原来写死 320×240 + 12px/16px 字模。现在版面由三个量现算：
+;;     ① 屏宽屏高 (Gfx.width)/(Gfx.height)；
+;;     ② 宿主字号档位——小/中/大号 (Gfx.font_role_px 0/1/2)：宿主按逻辑分辨率预置
+;;        （320×240 → 12/16，480×360 → 18/24，640×480 → 24/32，960×720 → 36/48），
+;;        用户还能在设置页改，切「预置字库」则固定 12/12/16；
+;;     ③ min(W/320, H/240) —— 只用于边距/线宽这类"厚度"量。
+;;   下面每一行是 320×240 基准量到的比例，右列是新公式在基准分辨率下的现值
+;;   （字模行高 15px 时；换矢量字体行高 16px，各带会按比例微增）：
+;;
+;;     元素（基准 px）            相对度量                          基准现值
+;;     左右边距 8                 = 屏宽 × 1/40                      8
+;;     顶栏高 19                  = 1.6 × 表体行高（需求；下限
+;;                                  20 × sc 保证「退出」按钮放得下）   24
+;;     顶栏文字墨迹顶 3           = 栏内 (栏高−行高)/2 + 墨迹空隙      6
+;;     副标题 x 64                = 8 + 标题宽 + 0.55 × 行高           64
+;;     总分区 20..42（高 22）     = 1.35 × 行高（≥ 大号行高+2）         20
+;;     表头带 42..59（高 17）     = 1.15 × 行高（≥ 行高+1）              17
+;;     九行 59..194（每行 15）    = 表体行高；竖向余量全部均分给九行
+;;     页脚 196..240（高 44）     = 2.65 × 行高（= 线 + 两行 + 下边距）   40
+;;     名字列 x=8 / 速率右缘 212 / 得分右缘 312
+;;                                = 8 / 距右缘 100（屏宽 × 5/16）/ 右边距
+;;     行高亮 x=4、高=15          = 边距/2、行距
+;;     总分数字左缘 46            = 8 + 「总分」宽 + 1 × 行高           47
+;;     退出按钮命中区 56×22       = × min(W/320, H/240)（与 EX 按钮同比例）
+;;
+;;   · 顶栏按需求取 1.6 倍行高（比原来的 19 高 5px），挤压出来的空间从总分区与
+;;     页脚带里扣回来（比例见上）；剩下的高度均分给九行，所以屏幕比基准高时
+;;     行距自然变大（480×480 那种非 4:3 屏多出来的高度全给九行）。
+;;   · 字号一律走**语义档位**（表体中号 / 总分数字大号），不写死 12/16：分辨率变、
+;;     用户在设置里改字号、从别的 App 切回来，版面都跟着重排（见 layout_apply /
+;;     layout_init / EX.on_resume）。
+;;   · 极端情形（小屏 + 用户把中号调到很大）：九行会挤到叠字时，整屏文字降一档
+;;     小号重算（顶栏/标签/页脚/九行同一字号，所以"顶栏 = 1.6 × 行高"仍成立）；
+;;     连小号也放不下（如 320×240 上三档全调 48px）就只画放得下的行，不叠字。
+;;
 ;; ---- 交互 ------------------------------------------------------------------
 ;;   进入即自动跑一遍（本机实测约 5 秒；慢设备按计算量线性增长）；跑完显示总分 + 九项明细。
 ;;   结果页：点屏幕任意处（右上角「退出」按钮除外）→ 重跑一遍（同机重跑分数稳定在 ±1%）。
 ;;   退出走 (import EX "app/lib/exit.scm") 的统一流程（右上角按钮 / 硬 A=ESC）。
 ;;
 ;;   诊断行（每项一条 + 结束时一条，console 可见，e2e 脚本据此断言）：
+;;     [bench] layout=WxH role=… pxm=… lh=… head=… rows=… pitch=… …（启动/恢复时一次）
 ;;     [bench] item=i name=... blk=... kept_n=... kept_ms=... tot_n=... rate=... score=... ck=...
 ;;     [bench] total=... grade=... scores=.../... rates=...
 ;; ============================================================================
@@ -101,15 +138,188 @@
 (define BLKT_MAX 6000)     ;; 单项块次上限（死循环兜底）
 (define WALL_CAP 5000)     ;; 单项墙钟上限：慢设备缩短采样，口径不变
 
-;; ---- 画布与字模 -----------------------------------------------------------
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-(define F12 (Gfx.font_info 1))     ;; 12px 抗锯齿：(半角步进 全角步进 行高 基线)
-(define F16 (Gfx.font_info 2))     ;; 16px 抗锯齿
-(define HW (get_item F12 0))       ;; 半角步进（12px）
-(define FW (get_item F12 1))       ;; 全角步进（12px）
-(define HW16 (get_item F16 0))     ;; 半角步进（16px）
-(define LH 15)                     ;; 12px 行高（gfx_font_line_height(1)）
+;; ---- 画布 / 字号 / 版面寄存器 ---------------------------------------------
+;; 下面这些量全部由 layout_init 现算（启动时一次、从别的 App 恢复时再一次）；
+;; draw_* 只读它们。等号右侧是 320×240 + 中号 12px 基准下的值，便于对照。
+;; 「表体」= 顶栏/标签/九行/页脚共用的那个字号档位（正常 = 中号，见 ROLE）。
+(define SW 320)        ;; 屏宽（px）
+(define SH 240)        ;; 屏高（px）
+(define SC 1.0)        ;; 厚度比例 = min(W/320, H/240)：边距 / 线宽 / 命中区
+(define PXM 12)        ;; 表体字体 px（正常 = 中号）
+(define PXL 16)        ;; 大号字体 px（总分数字）
+(define ROLE 1)         ;; 表体字号档位：0 = 小号、1 = 中号（小屏 + 超大字号时自动降档）
+(define F_L (+ 256 2)) ;; 语义档位 id = 0x100|2「大号」= 旧 16px 抗锯齿（见 graphics.h）
+(define LH 15)         ;; 表体行高
+(define LHL 18)        ;; 大号行高
+(define GAP 2)         ;; 表体：行框顶 → 墨迹顶（Gfx.draw_text 的 y 是墨迹顶）
+(define RULE 1)        ;; 分隔线粗细
+(define PAD 8)         ;; 左右边距
+(define XL 8)          ;; 左边界
+(define XR 312)        ;; 右边界（右对齐的基准）
+(define XRATE 212)     ;; 「千单位/秒」列的右边界
+(define XBIG 46)       ;; 总分数字的左边界
+(define HEAD_H 24)     ;; 顶栏高 = 1.6 × 表体行高（下限 20 × SC）
+(define HEAD_Y 6)      ;; 顶栏文字的墨迹顶
+(define SUB_X 64)      ;; 顶栏副标题 x
+(define Y_TOT 25)      ;; 总分带顶
+(define TOT_H 20)      ;; 总分带高
+(define TOT_Y 27)      ;; 「总分」「评级」的墨迹顶
+(define TOTCY 35)      ;; 总分数字的行框中心
+(define Y_TH 46)       ;; 表头带顶
+(define TH_H 17)       ;; 表头带高
+(define TH_Y 47)       ;; 表头文字的墨迹顶
+(define Y_ROWS 63)     ;; 九行区顶（= 第一行的行框顶）
+(define PITCH 15.0)    ;; 行距（九行均分 "表头带底 ~ 页脚线" 之间的高度）
+(define ROW_DY 2)      ;; 行内文字的墨迹顶 − 行框顶
+(define Y_RULE3 198)   ;; 页脚分隔线 y
+(define F1Y 199)       ;; 页脚第一行的墨迹顶
+(define F2Y 213)       ;; 页脚第二行的墨迹顶
+(define TAPW 56)       ;; 右上角「退出」按钮命中区宽（EX 的按钮 46+4 边距，按 SC 放大）
+(define TAPH 22)       ;; 命中区高
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
+;; 行框顶 → 墨迹顶的偏移 = 字模基线 − CJK「中」的基线上高（与 am_native_Gfx.c 的
+;; native_text_top_gap 完全同口径）。取不到度量时退化为 0。
+(define ink_gap
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (define gm (Gfx.glyph_metrics fid 20013))   ;; 20013 = U+4E2D「中」
+    (define g 0.0)
+    {
+      (if (if (list? fi) (list? gm) #f)
+          (set! g (- (get_item fi 3) (get_item gm 1)))
+          #f)
+      (if (< g 0.0) (set! g 0.0) #f)
+      (Math.round g)
+    }))
+
+;; 文本像素宽（宿主字体度量，精确）：表体 / 标签一律中号，总分数字用大号。
+(define text_w (lambda (s) (Gfx.text_width_px PXM s)))
+(define text_w16 (lambda (s) (Gfx.text_width_px PXL s)))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda ()
+    {
+      (display "[bench] layout=") (display SW) (display "x") (display SH)
+      (display " role=") (display ROLE)
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " pxm=") (display PXM) (display " pxl=") (display PXL)
+      (display " lh=") (display LH) (display " lhl=") (display LHL)
+      (display " gap=") (display GAP)
+      (display " rule=") (display RULE) (display " pad=") (display PAD)
+      (display " head=") (display HEAD_H) (display " head_y=") (display HEAD_Y)
+      (display " tot=") (display TOT_H) (display " th=") (display TH_H)
+      (display " rows=") (display Y_ROWS) (display " pitch=") (display (Math.to_fixed PITCH 2))
+      (display " rule3=") (display Y_RULE3)
+      (display " f1=") (display F1Y) (display " f2=") (display F2Y)
+      (display " xrate=") (display XRATE) (display " xbig=") (display XBIG)
+      (display " sub_x=") (display SUB_X) (display " tap=") (display TAPW)
+      (display "x") (display TAPH)
+      (newline)
+    }))
+
+;; 用给定字号档位算一遍版面（写好全部寄存器），返回行距。
+;; 字号一律走宿主语义档位（0=小号 1=中号 2=大号），不自己算 px。
+(define layout_apply
+  (lambda (role)
+    (define fi 0)
+    (define fl 0)
+    (define fh 0)
+    (define nw 0.0)
+    (define cw 0.0)
+    (define lo 0.0)
+    (define hi 0.0)
+    (define i 0)
+    {
+      (set! ROLE role)
+      (Gfx.set_font_role role)                   ;; 表体 / 标签用这个档位
+      (set! PXM (max2 (Gfx.font_role_px role) 1))
+      (set! PXL (max2 (Gfx.font_role_px 2) 1))
+      (set! fi (Gfx.font_info (+ 256 role)))
+      (set! fl (Gfx.font_info F_L))
+      (set! LH (if (list? fi) (max2 (get_item fi 2) 1) 15))
+      (set! LHL (if (list? fl) (max2 (get_item fl 2) 1) 18))
+      (set! GAP (ink_gap (+ 256 role)))
+      ;; ---- 厚度量：基准值 × SC ----
+      (set! RULE (max2 (Math.round SC) 1))
+      (set! PAD (Math.round (* 8.0 SC)))
+      (set! XL PAD)
+      (set! XR (- SW PAD))
+      (set! TAPW (Math.round (* 56.0 SC)))
+      (set! TAPH (Math.round (* 22.0 SC)))
+      ;; ---- 竖向：全部由表体行高推出来 ----
+      ;; 顶栏 = 1.6 × 表体行高（需求）。另给一个下限 20 × sc：右上角「退出」按钮
+      ;; 的几何由 EX 按 min(W/320,H/240) 缩放（底边 = 18 × sc），字号很小（表体降档）
+      ;; 时 1.6 × 行高可能比它还矮，此时抬高顶栏让按钮完整落在栏内。
+      (set! HEAD_H (max2 (Math.round (* 1.6 LH)) (Math.round (* 20.0 SC))))
+      (set! TOT_H (max2 (Math.round (* 1.35 LH)) (+ LHL 2)))  ;; 总分带（基准 22/15）
+      (set! TH_H (max2 (Math.round (* 1.15 LH)) (+ LH 1)))    ;; 表头带（基准 17/15）
+      (set! Y_TOT (+ HEAD_H RULE))
+      (set! Y_TH (+ (+ Y_TOT TOT_H) RULE))
+      (set! Y_ROWS (+ Y_TH TH_H))
+      ;; 页脚带 = 分隔线 + 两行文字 + 下边距（基准 44/15）
+      (set! fh (max2 (Math.round (* 2.65 LH)) (+ (+ RULE (* 2 LH)) (Math.round (* 0.35 LH)))))
+      (set! Y_RULE3 (- SH fh))
+      ;; 兜底：字号大到连一块地方都不剩时，页脚线不许压到九行区上头（宁可把页脚挤出屏外）
+      (if (< Y_RULE3 (+ Y_ROWS RULE)) (set! Y_RULE3 (+ Y_ROWS RULE)) #f)
+      ;; 行距 = 剩下的高度均分给九行（屏幕比基准高时行距自然变大，行内文字居中）
+      (set! PITCH (max2 (/ (- Y_RULE3 Y_ROWS) (* 1.0 NT)) 1.0))
+      ;; ---- 文字的纵向位置：行框在带内居中，再补墨迹空隙 ----
+      (set! HEAD_Y (+ (Math.floor (/ (- HEAD_H LH) 2)) GAP))
+      (set! TOT_Y (+ (+ Y_TOT (Math.floor (/ (- TOT_H LH) 2))) GAP))
+      (set! TOTCY (+ Y_TOT (Math.floor (/ TOT_H 2))))
+      (set! TH_Y (+ (+ Y_TH (Math.floor (/ (- TH_H LH) 2))) GAP))
+      (set! ROW_DY (+ (Math.floor (/ (- PITCH LH) 2)) GAP))
+      (set! F1Y (+ (+ Y_RULE3 RULE) GAP))
+      (set! F2Y (+ F1Y LH))
+      ;; ---- 顶栏：标题 + 副标题（副标题右侧让开「退出」按钮）----
+      (set! SUB_X (+ (+ XL (text_w "灵机跑分")) (Math.round (* 0.55 LH))))
+      ;; ---- 中列右边界：基准 212/320（= 距右缘 100 = 屏宽 × 5/16），再按实测文本宽夹紧 ----
+      (set! XRATE (- XR (Math.round (* 100.0 SC))))
+      (set! i 0)
+      (set! nw 0.0)
+      (while (< i NT)
+        {
+          (set! cw (text_w (get_item T_NAME i)))
+          (set! nw (max2 nw cw))
+          (set! i (+ i 1))
+        })
+      (set! nw (max2 nw (text_w "千单位/秒")))
+      (set! lo (+ (+ XL nw) (Math.round (* 8.0 SC))))
+      (set! hi (- XR (+ (text_w "88888") (Math.round (* 8.0 SC)))))
+      (set! XRATE (min2 (max2 XRATE lo) (max2 hi lo)))
+      (set! XBIG (+ (+ XL (text_w "总分")) (Math.round LH)))
+      PITCH }))
+
+;; 版面重算：屏尺寸 / 字号档位 / 全部几何量
+;;
+;; 档位选择（"任意字号"也不能把九行挤成乱码）：先用中号（宿主标准正文字号）算，
+;; 若行距小到会让相邻行叠字（< 0.8 × 行高），且小号确实更小，就整屏降为小号重算。
+;; 正常情况下（各分辨率预设字号）永远停在第一档，顶栏恒为 1.6 × 中号行高。
+(define layout_init
+  (lambda ()
+    (define p1 0.0)
+    (define lh1 15)
+    (define lh0 0)
+    {
+      (set! SW (max2 (Gfx.width) 1))
+      (set! SH (max2 (Gfx.height) 1))
+      (set! SC (max2 (min2 (/ SW 320.0) (/ SH 240.0)) 0.05))
+      (set! p1 (layout_apply 1))
+      (set! lh1 LH)
+      (set! lh0 (Math.round (Gfx.font_role_px 0)))
+      (if (< p1 (* 0.8 lh1))
+          (if (> lh1 lh0)
+              (if (>= (layout_apply 0) (* 0.8 LH))
+                  #t
+                  (layout_apply 1))
+              #f)
+          #f)
+      (layout_log)
+      #t }))
 
 ;; ---- 配色（写死的深色单色系，便于端到端像素断言；不依赖主题模块）----------
 (define C_BG '(10 13 18))
@@ -505,27 +715,10 @@
   (lambda (s x y c)
     (Gfx.draw_text s x y (get_item c 0) (get_item c 1) (get_item c 2))))
 
-;; 文本像素宽：ASCII 按半角步进、其余（CJK 等）按全角步进。
-;; 本 App 的文案是中英混排（"评级 A"、"千单位/秒"），一律按半角算会把中文串
-;; 估窄一半 → 右对齐后右端跑出屏幕（实测「得分」两个字被切掉）。
-(define str_w
-  (lambda (s)
-    (define i 0)
-    (define n (String.length s))
-    (define w 0.0)
-    (define c 0)
-    (while (< i n)
-      {
-        (set! c (String.charCodeAt i s))
-        (if (< c 128.0) (set! w (+ w HW)) (set! w (+ w FW)))
-        (set! i (+ i 1))
-      })
-    w))
-
-;; 右对齐（以 xr 为右边界）
+;; 右对齐（以 xr 为右边界）。宽度直接问宿主字模（text_w），中英混排、字号变化都准。
 (define text_r
   (lambda (s xr y c)
-    (Gfx.draw_text s (- xr (str_w s)) y
+    (Gfx.draw_text s (- xr (text_w s)) y
                    (get_item c 0) (get_item c 1) (get_item c 2))))
 
 ;; 整数 n → 至少 w 位的零填充十进制串（拼小数位用）
@@ -611,94 +804,117 @@
       })
     (Math.floor (/ acc wsum))))
 
-;; 表格一行：i 分项下标，y 行顶
+;; 第 i 行的行框顶 / 行内文字的墨迹顶（行距由版面现算，屏幕高时行距自动变大）
+(define row_top
+  (lambda (i) (Math.round (+ Y_ROWS (* (* 1.0 i) PITCH)))))
+(define row_ty
+  (lambda (i) (+ (row_top i) ROW_DY)))
+
+;; 表格一行：i 分项下标（纵向位置由版面推出来，不再接受写死的 y）
 (define draw_row
-  (lambda (i y)
+  (lambda (i)
+    (define ty 0)
+    (define hl 0)
     {
+      (set! ty (row_ty i))
       (if (and (== MODE 1) (== i CUR))
-          (Gfx.fill_rect 4 (- y 2) (- SW 8) 15
-                         (get_item C_HL 0) (get_item C_HL 1) (get_item C_HL 2))
+          {
+            (set! hl (Math.floor (/ PAD 2)))
+            (Gfx.fill_rect hl (row_top i) (- SW (* hl 2)) (Math.round PITCH)
+                           (get_item C_HL 0) (get_item C_HL 1) (get_item C_HL 2))
+          }
           #f)
-      (text (get_item T_NAME i) 8 y C_BODY)
+      (text (get_item T_NAME i) XL ty C_BODY)
       (if (< i CUR)
           {
-            (text_r (fmt_rate (get_item RATES i)) 212 y C_BODY)
-            (text_r (fmt0 (get_item SCORES i)) 312 y (score_color (get_item SCORES i)))
+            (text_r (fmt_rate (get_item RATES i)) XRATE ty C_BODY)
+            (text_r (fmt0 (get_item SCORES i)) XR ty (score_color (get_item SCORES i)))
           }
           (if (and (== MODE 1) (== i CUR))
               {
-                (text_r "测量中" 212 y C_TITLE)
-                (text_r "…" 312 y C_DIM)
+                (text_r "测量中" XRATE ty C_TITLE)
+                (text_r "…" XR ty C_DIM)
               }
               {
-                (text_r "--" 212 y C_DIM)
-                (text_r "--" 312 y C_DIM)
+                (text_r "--" XRATE ty C_DIM)
+                (text_r "--" XR ty C_DIM)
               }))
     }))
 
 (define draw_screen
   (lambda ()
     (define i 0)
-    (define y 0)
     (define big "0")
     (define tot 0.0)
     (define gr "?")
+    (define st "")
     {
+      ;; 表体 / 标签用当前档位（全局字模是进程级状态，别的 App / 按钮可能改过它）
+      (Gfx.set_font_role ROLE)
       (Gfx.fill_rect 0 0 SW SH (get_item C_BG 0) (get_item C_BG 1) (get_item C_BG 2))
 
-      ;; 页眉
-      (text "灵机跑分" 8 3 C_TITLE)
-      (text HDR 64 3 C_DIM)
-      (Gfx.fill_rect 0 19 SW 1 (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
+      ;; 页眉（高 = 1.6 × 表体行高）：标题 + 副标题，右侧让开「退出」按钮
+      (Gfx.set_clip 0 0 (max2 (- XR TAPW) 1) HEAD_H)
+      (text "灵机跑分" XL HEAD_Y C_TITLE)
+      (text HDR SUB_X HEAD_Y C_DIM)
+      (Gfx.reset_clip)
+      (Gfx.fill_rect 0 HEAD_H SW RULE
+                     (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
 
       ;; 总分区
       (set! tot (if (== MODE 2) TOTAL (partial_score)))
       (set! big (if (== MODE 0) "--" (if (and (== MODE 1) (== CUR 0)) "--" (fmt0 tot))))
-      (text "总分" 8 23 C_DIM)
-      (Gfx.draw_text_centered 2 big (+ 46 (* (String.length big) (* HW16 0.5))) 31
+      (text "总分" XL TOT_Y C_DIM)
+      (Gfx.draw_text_centered F_L big (+ XBIG (/ (text_w16 big) 2.0)) TOTCY
                               (get_item C_TOTAL 0) (get_item C_TOTAL 1) (get_item C_TOTAL 2) 1)
       ;; 还没有任何分项出分时（刚重跑）不显示评级，避免一上来就"评级 E"
       (if (if (== MODE 2) 1 (> CUR 0))
           {
             (set! gr (grade tot))
-            (text_r (String.concat "评级 " gr) 312 23 (grade_color tot))
+            (text_r (String.concat "评级 " gr) XR TOT_Y (grade_color tot))
           }
-          (text_r "评级 --" 312 23 C_DIM))
-      (Gfx.fill_rect 0 42 SW 1 (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
+          (text_r "评级 --" XR TOT_Y C_DIM))
+      (Gfx.fill_rect 0 (+ Y_TOT TOT_H) SW RULE
+                     (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
 
       ;; 表头
-      (text "项目" 8 44 C_DIM)
-      (text_r "千单位/秒" 212 44 C_DIM)
-      (text_r "得分" 312 44 C_DIM)
+      (text "项目" XL TH_Y C_DIM)
+      (text_r "千单位/秒" XRATE TH_Y C_DIM)
+      (text_r "得分" XR TH_Y C_DIM)
 
-      ;; 九行
+      ;; 九行（极端小屏 + 超大字号时可能连一行都放不下：只画落在页脚线以上的行，
+      ;; 宁可不画也不要叠字/画到屏外）
       (set! i 0)
       (while (< i NT)
         {
-          (set! y (+ 59 (* i LH)))
-          (draw_row i y)
+          (if (< (row_top i) Y_RULE3) (draw_row i) #f)
           (set! i (+ i 1))
         })
 
-      ;; 页脚
-      (Gfx.fill_rect 0 196 SW 1 (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
+      ;; 页脚（贴屏底，高 = 2.65 × 行高）：状态行 + 基准说明行
+      (Gfx.fill_rect 0 Y_RULE3 SW RULE
+                     (get_item C_RULE 0) (get_item C_RULE 1) (get_item C_RULE 2))
       (if (== MODE 1)
           {
-            (text (String.concat (String.concat "测量中 " (fmt0 (+ CUR 1))) "/9") 8 199 C_TITLE)
-            (text (get_item T_NAME CUR) 84 199 C_BODY)
-            (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") 312 199 C_DIM)
-            (text "基准 1000 = 参考机 WASM（加权平均）" 8 213 C_DIM)
+            (set! st (String.concat (String.concat "测量中 " (fmt0 (+ CUR 1))) "/9"))
+            (text st XL F1Y C_TITLE)
+            (text (get_item T_NAME CUR)
+                  (max2 (Math.round (* 0.2625 SW))
+                        (+ (+ XL (text_w st)) (Math.round (* 0.5 LH))))
+                  F1Y C_BODY)
+            (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") XR F1Y C_DIM)
+            (text "基准 1000 = 参考机 WASM（加权平均）" XL F2Y C_DIM)
           }
           (if (== MODE 2)
               {
-                (text "点屏幕任意处 重新跑分" 8 199 C_DIM)
-                (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") 312 199 C_DIM)
-                (text "基准 1000 = 参考机 WASM（加权平均）" 8 213 C_DIM)
+                (text "点屏幕任意处 重新跑分" XL F1Y C_DIM)
+                (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") XR F1Y C_DIM)
+                (text "基准 1000 = 参考机 WASM（加权平均）" XL F2Y C_DIM)
               }
               {
-                (text "准备中…" 8 199 C_DIM)
-                (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") 312 199 C_DIM)
-                (text "基准 1000 = 参考机 WASM（加权平均）" 8 213 C_DIM)
+                (text "准备中…" XL F1Y C_DIM)
+                (text_r (String.concat (fmt_dec (/ (- (Diag.ms) T_SUITE) 1000.0) 1) " 秒") XR F1Y C_DIM)
+                (text "基准 1000 = 参考机 WASM（加权平均）" XL F2Y C_DIM)
               }))
     }))
 
@@ -803,10 +1019,20 @@
       (redraw)                     ;; 出分 / 下一项
     }))
 
-;; 结果页上的点按是否落在右上角「退出」按钮里（那种点按归 EX，不重跑）
+;; 结果页上的点按是否落在右上角「退出」按钮里（那种点按归 EX，不重跑）。
+;; 命中区与 EX 的按钮同比例放大（EX 的按钮几何 = 46×16 @ 距右缘 4，基数 min(W/320,H/240)）。
 (define exit_tap
   (lambda ()
-    (and (>= (Touch.x) (- SW 56)) (< (Touch.y) 22))))
+    (and (>= (Touch.x) (- SW TAPW)) (< (Touch.y) TAPH))))
+
+;; 从后台/别的 App 回来：字号可能被设置页改过、宿主的逻辑分辨率也可能换过，
+;; 所以先重算版面再重绘（与 filemgr 的 on_resume 同一套口径）。
+(define resume_redraw
+  (lambda ()
+    {
+      (layout_init)
+      (redraw)
+    }))
 
 (define tick
   (lambda ()
@@ -827,11 +1053,13 @@
 (set! HDR (String.concat "灵机解释器 · " PLAT))
 (set! RATES (new_zeros NT))
 (set! SCORES (new_zeros NT))
+(layout_init)                ;; 版面一次算好（屏尺寸 + 字号档位 → 全部几何量）
 (init_data)
 ;; 每帧时间片拉到上限（1.25M 指令）：测量期间尽量连续占用 CPU，帧边界越少、
 ;; 有效样本越多；代价是测量时界面刷新变慢（本 App 测量期间本来也不重绘）。
 (App.set_timeslice 1250000)
 (EX.install_with redraw)
+(EX.on_resume resume_redraw)  ;; 字号/分辨率变了要重排（EX.check 每拍自动调一次）
 (redraw)
 ;; 整个 App 只在启动时注册**一个**周期定时器，之后不再重排/重注册。
 ;; 为什么不能用 (System.set_timeout …) 自链：实测每注册一次新定时器（哪怕旧的已触发），
