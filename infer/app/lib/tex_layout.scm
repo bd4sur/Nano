@@ -461,8 +461,15 @@
   (set! bd (get_item bx 2))
   (set! ic (italic_corr base st))
   (set! sx (+ x (+ bw ic)))
-  (set! supsh (B.mx (* 0.42 em) (- bh (* 0.06 em))))
-  (set! subdr (B.mx (* 0.2 em) 0.0))
+  ;; 侧置上下标的垂直位置按 TeX 规则 18（非 limits 情形）：
+  ;;   上标基线抬 u = 基数高 h − 0.4·x-height（且有下限 ≈0.42em）
+  ;;   下标基线降 v = 基数深 d + 0.2·x-height（且有下限 ≈0.2em）
+  ;; 早期写成「u = h − 0.06em、v = 固定 0.2em」：基数换成 TeX 字库后 ∑/∫ 的墨迹
+  ;; 又高又深（h≈0.96em、d≈0.44em），u 直接顶到墨迹顶端、v 又完全没算深度 ——
+  ;; 于是积分/求和的侧置上下限整体偏高（用户报的正是这个）。x-height 取 MathJax
+  ;; 字库的 0.442em（Main: 442/1000）。
+  (set! supsh (B.mx (* 0.42 em) (- bh (* 0.4 (* 0.442 em)))))
+  (set! subdr (B.mx (* 0.2 em) (+ bd (* 0.2 (* 0.442 em)))))
   ;; 上标
   (if sup
       {
@@ -647,8 +654,12 @@
   (set! bh (get_item obx 1))
   (set! bd (get_item obx 2))
   (set! sx (+ x (+ bw (* 0.16 em))))
-  (set! supsh (B.mx (* 0.42 em) (- bh (* 0.12 em))))
-  (set! subdr (B.mx (* 0.2 em) (* 0.35 bd)))
+  ;; 同侧上下标的位置同样按 TeX 规则 18（见 lay_ord_scripts 处的说明）：
+  ;; 上标抬高 h − 0.4·x-height，下标降低 d + 0.2·x-height（x-height = 0.442em）。
+  ;; 早期是「h − 0.12em」与「0.35·d（下限 0.2em）」：∫ 的深度只有 0.31em，0.35·d
+  ;; 算出来 0.11em 低于下限，下标就固定贴在 0.2em —— 积分上下限因此悬在积分号中段。
+  (set! supsh (B.mx (* 0.42 em) (- bh (* 0.4 (* 0.442 em)))))
+  (set! subdr (B.mx (* 0.2 em) (+ bd (* 0.2 (* 0.442 em)))))
   (if sup
       {
         (set! ubx (lay sup sst sx (- y supsh)))

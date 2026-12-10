@@ -25604,6 +25604,42 @@ Size1(fid=10)、display 级取 Size2(fid=11)」两条。
 `regress_markdown_math` 26/26、`probe_markdown_res` 18/18（640×480）、
 宿主 `test_app.py` 114/114、引擎单测 95/95。
 
+## 修正（同日，三）：侧置上下标（积分上下限）位置偏高
+
+现象：`\int_{-\infty}^{\infty}`、`\oint_{\partial S}`、`\sum\nolimits_{i=1}^{n}` 这类
+**侧置**上下标整体偏高——积分号的上下限悬在积分号中段，而不是贴住它的上下缘。
+
+根因：两处「侧置上下标」的垂直位移都用了拍脑袋常数，且**没有把基数墨迹算进去**：
+
+| 位置 | 原式 | 换成 TeX 字库后的后果 |
+|---|---|---|
+| `lay_ord_scripts`（普通原子，如 `x^2`、`A^T`） | `u = h − 0.06em`，`v = 固定 0.2em` | ∑/∫ 的墨迹高 h≈0.96em、深 d≈0.44em，u 直接顶到墨迹顶端；v 完全忽略深度 |
+| `lay_side_scripts`（大运算符同侧上下限，即积分/求和侧置限） | `u = h − 0.12em`，`v = max(0.2em, 0.35·d)` | ∫ 的 d 只有 0.31em → `0.35·d < 0.2em` 被下限吃掉，下标恒为 0.2em，于是悬在积分号中段 |
+
+（宿主字模时代 ∑/∫ 的墨迹矮而浅，这些常数碰巧看着还行；换字体后暴露。）
+
+修法：按 TeX 规则 18（非 limits 情形）：
+
+```
+u（上标抬高） = max(0.42em, h − 0.4·x-height)
+v（下标降低） = max(0.2em, d + 0.2·x-height)     x-height = 0.442em（MathJax Main: 442/1000）
+```
+
+普通字母的上下标不变（`x^2` 仍是 0.42em、`x_1` 仍是 0.2em），只有墨迹很高/很深的
+基数（∑ ∏ ∫ ⋃ 分式 定界符）才随 h/d 变——这正是 TeX 的行为。
+
+回归（`tools/e2e/tex/test_tex.scm`，95 → **97/97**）：用 `\\sum\\nolimits` 分别测
+「上标不顶到基数墨迹顶端（≈ h − 0.4·x-height）」「下标把基数深度算进去
+（≈ d + 0.2·x-height）」（从操作流里最后一个 `"v"` 的 y 读侧置位移；修复前是
+`h−0.06em`/`0.2em`，两条都必挂）。
+
+验证：真 WASM 浏览器逐屏核对 `\int_{-\infty}^{\infty}e^{-x^2}dx=\sqrt{\pi}`、
+`\int_0^{\infty}x^ne^{-x}dx=n!`、`\oint_{\partial S}\vec B\cdot d\vec l=\mu_0I`、
+`\iiint_V\nabla\cdot\vec E\,dV=\iint_{\partial V}\vec E\cdot d\vec S`、
+`\sum\nolimits_{i=1}^{n}i`：上下限贴住符号上下缘；`x^2/x_1/A^T` 等普通上下标不变。
+`regress_markdown` 123/123、`regress_markdown_math` 26/26、`probe_markdown_res` 18/18
+（480×360）、宿主 `test_app.py` 114/114、引擎单测 97/97。
+
 ## 已知遗留
 
 - **首次出现的公式**有 50~80ms 的解析+光栅停顿（x86；每字形一次性）。滚动/翻页不受影响。
