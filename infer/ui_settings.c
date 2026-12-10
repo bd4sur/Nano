@@ -141,6 +141,85 @@ static void settings_text_right(Nano_GFX *gfx, uint32_t font, const wchar_t *s,
     gfx_font_draw_text(gfx, font, (wchar_t *)s, right_x - tw, y_top, c[0], c[1], c[2], mode);
 }
 
+// 超宽文字截断（大字号 / 窄屏兜底；正常版面下文字本来就放得下）。
+//   prefix 版：保留结尾，前缀加省略号（右对齐的值：数字/单位/时区末位更重要）；
+//   head 版： 保留开头，尾部加省略号（左对齐的行标签）。
+// 汉字不可断字节，逐字符收缩即可。返回实际绘制宽度。
+static int32_t settings_text_fit_prefix(uint32_t font, const wchar_t *s, int32_t max_w,
+                                        wchar_t *out, size_t n) {
+    int32_t len = (int32_t)wcslen(s);
+    int32_t ell = gfx_font_measure_text(font, L"\u2026");
+    int32_t keep = len;
+    while (keep > 0) {
+        int32_t w = gfx_font_measure_text(font, (wchar_t *)s + (len - keep));
+        if (ell + w <= max_w) break;
+        keep--;
+    }
+    if (keep <= 0) {
+        out[0] = L'\u2026';
+        out[1] = L'\0';
+        return ell;
+    }
+    if (keep > (int32_t)n - 2) keep = (int32_t)n - 2;
+    out[0] = L'\u2026';
+    wmemcpy(out + 1, s + (len - keep), (size_t)keep);
+    out[1 + keep] = L'\0';
+    return ell + gfx_font_measure_text(font, (wchar_t *)s + (len - keep));
+}
+
+static int32_t settings_text_fit_head(uint32_t font, const wchar_t *s, int32_t max_w,
+                                      wchar_t *out, size_t n) {
+    int32_t len = (int32_t)wcslen(s);
+    int32_t ell = gfx_font_measure_text(font, L"\u2026");
+    int32_t keep = len;
+    while (keep > 0) {
+        wchar_t tmp[80];
+        int32_t k = (keep < (int32_t)n - 1) ? keep : (int32_t)n - 1;
+        wmemcpy(tmp, s, (size_t)k);
+        tmp[k] = L'\0';
+        if (gfx_font_measure_text(font, tmp) + ell <= max_w) break;
+        keep--;
+    }
+    if (keep <= 0) {
+        out[0] = L'\u2026';
+        out[1] = L'\0';
+        return ell;
+    }
+    if (keep > (int32_t)n - 2) keep = (int32_t)n - 2;
+    wmemcpy(out, s, (size_t)keep);
+    out[keep] = L'\u2026';
+    out[keep + 1] = L'\0';
+    return gfx_font_measure_text(font, out);
+}
+
+// 左对齐、超宽截尾
+static void settings_text_left_max(Nano_GFX *gfx, uint32_t font, const wchar_t *s,
+                                   int32_t x, int32_t y_top, int32_t max_w,
+                                   const uint8_t c[3], uint8_t mode) {
+    if (max_w <= 0) return;
+    if (gfx_font_measure_text(font, (wchar_t *)s) <= max_w) {
+        settings_text(gfx, font, s, x, y_top, c, mode);
+        return;
+    }
+    wchar_t buf[80];
+    settings_text_fit_head(font, s, max_w, buf, sizeof(buf) / sizeof(buf[0]));
+    settings_text(gfx, font, buf, x, y_top, c, mode);
+}
+
+// 右对齐、超宽截头（保留结尾：数字/单位/时区）
+static void settings_text_right_max(Nano_GFX *gfx, uint32_t font, const wchar_t *s,
+                                    int32_t right_x, int32_t y_top, int32_t max_w,
+                                    const uint8_t c[3], uint8_t mode) {
+    if (max_w <= 0) return;
+    if (gfx_font_measure_text(font, (wchar_t *)s) <= max_w) {
+        settings_text_right(gfx, font, s, right_x, y_top, c, mode);
+        return;
+    }
+    wchar_t buf[80];
+    int32_t w = settings_text_fit_prefix(font, s, max_w, buf, sizeof(buf) / sizeof(buf[0]));
+    settings_text(gfx, font, buf, right_x - w, y_top, c, mode);
+}
+
 static void settings_bg(Nano_GFX *gfx, const UiSettingsPalette *p) {
     int32_t H = (int32_t)gfx->height;
     for (int32_t y = 0; y < H; y += 8) {
@@ -154,50 +233,176 @@ static void settings_bg(Nano_GFX *gfx, const UiSettingsPalette *p) {
     }
 }
 
-// 2px 粗线段：这里刻意用两条**普通**线段（置色）而不是 gfx_draw_line_anti_aliasing——
+// ===============================================================================
+// 相对尺寸基准（任意分辨率 / 字号适配）
+// ===============================================================================
+//
+// 设计基准 = **320x240 + 中号 12px / 大号 16px**。本文件所有几何常量都按该基准书写
+// （值本身保持原 320x240 版面不变），运行时按基准单位 a 等比换算：
+//
+//     像素 = round(设计值 × a / 12)
+//
+// a 取三者最大（见 settings_metrics）：
+//   1) 分辨率基准 min(W/320, H/240) × 12（与 font_scale.c 的预置表同一口径）；
+//   2) 当前中号字实际 px（正文、行高、控件里的文字要放得下）；
+//   3) 当前大号字 × 3/4（标题按 16px = 4a/3 排）。
+// 于是默认字体下 a 恰为 12/18/24/36；用户改字号时控件随文字一起放大/缩小；即使用户
+// 切到「预置字库」（三档锁在 12/16），高分辨率下版面仍按屏幕等比放大。
+// 行高/文字落点一律用字体系统的实际行高（gfx_font_line_height），不再写死。
+#define ST_BASE_PX (12)
+
+typedef struct {
+    int32_t w, h;
+    int32_t a;              // 基准单位（320x240 默认字体下 = 12）
+    uint32_t font_body;     // 语义中号（= 旧 GFX_FONT_ALPHA_12）
+    uint32_t font_title;    // 语义大号（= 旧 GFX_FONT_ALPHA_16）
+    int32_t px_body;        // 中号实际 px
+    int32_t px_title;       // 大号实际 px
+    int32_t lh_body;        // 中号实际行高
+    int32_t lh_title;       // 大号实际行高
+} SettingsMetrics;
+
+// 在 [FONT_SCALE_MIN_PX, max_px] 内找最大的像素字号，使其行高 + pad 能放进 box_h。
+// 正常版面下直接返回 max_px（绘制与改造前逐像素一致）；只有当字号远大于控件（编辑器
+// 被 max_a 收缩、或小屏配大字）时才逐级缩小，保证文字不会溢出框/压到相邻行。
+static uint32_t settings_fit_font(int32_t box_h, int32_t pad, int32_t max_px, int32_t *out_lh) {
+    if (max_px > FONT_SCALE_MAX_PX) max_px = FONT_SCALE_MAX_PX;
+    for (int32_t px = max_px; px >= FONT_SCALE_MIN_PX; px--) {
+        uint32_t id = GFX_FONT_PX(px);
+        int32_t lh = gfx_font_line_height(id);
+        if (lh + pad <= box_h) {
+            if (out_lh != NULL) *out_lh = lh;
+            return id;
+        }
+    }
+    uint32_t id = GFX_FONT_PX(FONT_SCALE_MIN_PX);
+    if (out_lh != NULL) *out_lh = gfx_font_line_height(id);
+    return id;
+}
+
+// 设计值 → 当前基准下的像素值（四舍五入；负值对称处理，C 的整除是向零截断）
+static inline int32_t st_da(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + ST_BASE_PX / 2) / ST_BASE_PX;
+    return -(((-design) * a + ST_BASE_PX / 2) / ST_BASE_PX);
+}
+
+// 至少 1px（线宽/圆角/小间距用，避免高分辨率下出现 0）
+static inline int32_t st_da_min1(int32_t design, int32_t a) {
+    int32_t v = st_da(design, a);
+    return (v < 1) ? 1 : v;
+}
+
+static inline int32_t st_px(const SettingsMetrics *m, int32_t design) {
+    return st_da(design, m->a);
+}
+
+static inline int32_t st_min1(const SettingsMetrics *m, int32_t design) {
+    return st_da_min1(design, m->a);
+}
+
+// 分辨率基准字号：k2 = 2 × min(W/320, H/240)，a = round(12 × k2 / 2)
+// 与 font_scale.c 的 screen_k2 / 预置表同一口径（320→12、480x360→18、640x480→24、
+// 960x720→36；非 4:3 取短边）。
+static int32_t settings_screen_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (ST_BASE_PX * k2 + 1) / 2;
+    return (a < 1) ? 1 : a;
+}
+
+static void settings_metrics(Global_State *gs, SettingsMetrics *m) {
+    Nano_GFX *gfx = gs->gfx;
+    memset(m, 0, sizeof(*m));
+    m->w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    m->h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    m->font_body = GFX_FONT_MEDIUM;
+    m->font_title = GFX_FONT_LARGE;
+    m->px_body = font_scale_px(FONT_ROLE_MEDIUM);
+    m->px_title = font_scale_px(FONT_ROLE_LARGE);
+    m->lh_body = gfx_font_line_height(m->font_body);
+    m->lh_title = gfx_font_line_height(m->font_title);
+
+    int32_t a = settings_screen_unit(gfx);
+    int32_t medium = m->px_body;
+    int32_t large = m->px_title;
+    int32_t large_a = (large * 3 + 2) / 4;   // 标题 16px = 4a/3 → a = 3/4 大号字
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    m->a = a;
+}
+
+// 2px（设计值）粗线段：这里刻意用多条**普通**线段（置色）而不是 gfx_draw_line_anti_aliasing——
 // 后者在 mode 3（加色）下会把青色在浅底上加成近白色（GUI 设置页本身支持亮/暗两套底），
-// 而 2px 抗锯齿粗线的接缝还会冒亮点；两条普通线段厚度一致、颜色精确。
+// 而抗锯齿粗线的接缝还会冒亮点；普通线段厚度一致、颜色精确。
 static void settings_thick_line(Nano_GFX *gfx, int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                                const uint8_t c[3]) {
-    gfx_draw_line(gfx, (uint32_t)x1, (uint32_t)y1, (uint32_t)x2, (uint32_t)y2, c[0], c[1], c[2], 1);
-    gfx_draw_line(gfx, (uint32_t)x1, (uint32_t)(y1 + 1), (uint32_t)x2, (uint32_t)(y2 + 1),
-                  c[0], c[1], c[2], 1);
+                                int32_t t, const uint8_t c[3]) {
+    if (t < 1) t = 1;
+    for (int32_t i = 0; i < t; i++) {
+        gfx_draw_line(gfx, (uint32_t)x1, (uint32_t)(y1 + i), (uint32_t)x2,
+                      (uint32_t)(y2 + i), c[0], c[1], c[2], 1);
+    }
 }
 
 // 右向 chevron（列表行尾的「进入」提示，矢量绘制避免依赖字库码点）
-static void settings_chevron_right(Nano_GFX *gfx, int32_t cx, int32_t cy, const uint8_t c[3]) {
-    settings_thick_line(gfx, cx - 2, cy - 5, cx + 3, cy, c);
-    settings_thick_line(gfx, cx + 3, cy, cx - 2, cy + 5, c);
+static void settings_chevron_right(Nano_GFX *gfx, int32_t cx, int32_t cy, int32_t a,
+                                   const uint8_t c[3]) {
+    int32_t t = st_da_min1(2, a);
+    settings_thick_line(gfx, cx + st_da(-2, a), cy + st_da(-5, a),
+                        cx + st_da(3, a), cy, t, c);
+    settings_thick_line(gfx, cx + st_da(3, a), cy,
+                        cx + st_da(-2, a), cy + st_da(5, a), t, c);
 }
 
-static void settings_chevron_up(Nano_GFX *gfx, int32_t cx, int32_t cy, const uint8_t c[3]) {
-    settings_thick_line(gfx, cx - 6, cy + 3, cx, cy - 3, c);
-    settings_thick_line(gfx, cx, cy - 3, cx + 6, cy + 3, c);
+static void settings_chevron_up(Nano_GFX *gfx, int32_t cx, int32_t cy, int32_t a,
+                                const uint8_t c[3]) {
+    int32_t t = st_da_min1(2, a);
+    settings_thick_line(gfx, cx + st_da(-6, a), cy + st_da(3, a),
+                        cx, cy + st_da(-3, a), t, c);
+    settings_thick_line(gfx, cx, cy + st_da(-3, a),
+                        cx + st_da(6, a), cy + st_da(3, a), t, c);
 }
 
-static void settings_chevron_down(Nano_GFX *gfx, int32_t cx, int32_t cy, const uint8_t c[3]) {
-    settings_thick_line(gfx, cx - 6, cy - 3, cx, cy + 3, c);
-    settings_thick_line(gfx, cx, cy + 3, cx + 6, cy - 3, c);
+static void settings_chevron_down(Nano_GFX *gfx, int32_t cx, int32_t cy, int32_t a,
+                                  const uint8_t c[3]) {
+    int32_t t = st_da_min1(2, a);
+    settings_thick_line(gfx, cx + st_da(-6, a), cy + st_da(-3, a),
+                        cx, cy + st_da(3, a), t, c);
+    settings_thick_line(gfx, cx, cy + st_da(3, a),
+                        cx + st_da(6, a), cy + st_da(-3, a), t, c);
 }
 
 // 矢量加/减号（步进器按钮）
-static void settings_minus(Nano_GFX *gfx, int32_t cx, int32_t cy, const uint8_t c[3]) {
-    settings_round_rect(gfx, cx - 6, cy - 1, 12, 2, 1, c, 1);
+static void settings_minus(Nano_GFX *gfx, int32_t cx, int32_t cy, int32_t a,
+                           const uint8_t c[3]) {
+    int32_t half = st_da_min1(6, a);
+    settings_round_rect(gfx, cx - half, cy - st_da(1, a), half * 2, st_da_min1(2, a),
+                        st_da_min1(1, a), c, 1);
 }
 
-static void settings_plus(Nano_GFX *gfx, int32_t cx, int32_t cy, const uint8_t c[3]) {
-    settings_round_rect(gfx, cx - 6, cy - 1, 12, 2, 1, c, 1);
-    settings_round_rect(gfx, cx - 1, cy - 6, 2, 12, 1, c, 1);
+static void settings_plus(Nano_GFX *gfx, int32_t cx, int32_t cy, int32_t a,
+                          const uint8_t c[3]) {
+    int32_t half = st_da_min1(6, a);
+    int32_t t = st_da_min1(2, a);
+    settings_round_rect(gfx, cx - half, cy - st_da(1, a), half * 2, t, st_da_min1(1, a), c, 1);
+    settings_round_rect(gfx, cx - st_da(1, a), cy - half, t, half * 2, st_da_min1(1, a), c, 1);
 }
 
 // 开关：开=绿、关=红；白色圆钮
 static void settings_switch(Nano_GFX *gfx, int32_t x, int32_t y, int32_t on,
-                            const UiSettingsPalette *p) {
-    const int32_t w = 42, h = 22, r = 11;
+                            const SettingsMetrics *m, const UiSettingsPalette *p) {
+    const int32_t w = st_px(m, 42), h = st_px(m, 22);
+    const int32_t inset = st_px(m, 11);
     const uint8_t *bg = on ? p->on : p->off;
-    settings_round_rect(gfx, x, y, w, h, r, bg, 1);
-    int32_t knob_cx = on ? (x + w - 11) : (x + 11);
-    settings_circle(gfx, knob_cx, y + h / 2, 8, p->knob, 1);
+    settings_round_rect(gfx, x, y, w, h, h / 2, bg, 1);
+    int32_t knob_cx = on ? (x + w - inset) : (x + inset);
+    settings_circle(gfx, knob_cx, y + h / 2, st_px(m, 8), p->knob, 1);
 }
 
 // ===============================================================================
@@ -277,7 +482,7 @@ static const wchar_t *SETTINGS_SECTION_TITLES[SEC_COUNT] = {
 };
 
 typedef struct {
-    int32_t w, h;
+    SettingsMetrics m;
     int32_t content_y0, content_y1, content_h;
     int32_t row_y[ROW_COUNT];
     int32_t row_h[ROW_COUNT];
@@ -289,50 +494,52 @@ typedef struct {
     int32_t scroll;
 } SettingsMenuLayout;
 
-static int32_t settings_row_height(int32_t id) {
-    if (id == ROW_BRIGHT || id == ROW_VOLUME) return 44;
+// 行高（设计值 34 / 38 / 44，按基准单位等比换算）
+static int32_t settings_row_height(const SettingsMetrics *m, int32_t id) {
+    if (id == ROW_BRIGHT || id == ROW_VOLUME) return st_px(m, 44);
     // 字号三档是步进行（-/+），比普通行略高一点便于触控
-    if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) return 38;
-    return 34;
+    if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) return st_px(m, 38);
+    return st_px(m, 34);
 }
 
 // 设置菜单当前滚动位置（内容区局部坐标的负偏移）
 static int32_t s_menu_scroll = 0;
 
-static int32_t settings_card_width(Global_State *gs) {
-    int32_t w = (int32_t)gs->gfx->width - ST_CARD_X * 2;
-    if (w < 40) w = 40;
+static int32_t settings_card_width(const SettingsMetrics *m) {
+    int32_t w = m->w - st_px(m, ST_CARD_X) * 2;
+    if (w < st_px(m, 40)) w = st_px(m, 40);
     return w;
 }
 
 static void settings_menu_layout(Global_State *gs, SettingsMenuLayout *L) {
     memset(L, 0, sizeof(*L));
-    L->w = (int32_t)gs->gfx->width;
-    L->h = (int32_t)gs->gfx->height;
-    L->content_y0 = ST_HEADER_H + 2;
-    L->content_y1 = L->h - 2;
-    if (L->content_y1 - L->content_y0 < 20) L->content_y1 = L->content_y0 + 20;
+    settings_metrics(gs, &L->m);
+    L->content_y0 = st_px(&L->m, ST_HEADER_H) + st_px(&L->m, 2);
+    L->content_y1 = L->m.h - st_px(&L->m, 2);
+    if (L->content_y1 - L->content_y0 < st_px(&L->m, 20)) {
+        L->content_y1 = L->content_y0 + st_px(&L->m, 20);
+    }
     L->content_h = L->content_y1 - L->content_y0;
 
-    int32_t y = 4; // 内容区局部坐标
+    int32_t y = st_px(&L->m, 4); // 内容区局部坐标
     for (int32_t s = 0; s < SEC_COUNT; s++) {
         L->section_title_y[s] = y;
-        y += ST_TITLE_H;
+        y += st_px(&L->m, ST_TITLE_H);
         L->section_card_y[s] = y;
         int32_t card_start = y;
         for (int32_t i = 0; i < ROW_COUNT; i++) {
             if (SETTINGS_ROWS[i].section != s) continue;
             int32_t id = SETTINGS_ROWS[i].id;
             L->row_y[id] = y;
-            L->row_h[id] = settings_row_height(id);
+            L->row_h[id] = settings_row_height(&L->m, id);
             y += L->row_h[id];
         }
         L->section_card_h[s] = y - card_start;
-        y += ST_SECTION_GAP;
+        y += st_px(&L->m, ST_SECTION_GAP);
     }
     L->total_h = y;
 
-    L->max_scroll = L->total_h - L->content_h + 4;
+    L->max_scroll = L->total_h - L->content_h + st_px(&L->m, 4);
     if (L->max_scroll < 0) L->max_scroll = 0;
 
     s_menu_scroll = settings_clamp(s_menu_scroll, 0, L->max_scroll);
@@ -366,16 +573,25 @@ typedef struct {
 #define ST_STEP_VAL_W (46)
 #define ST_STEP_GAP   (6)
 #define ST_STEP_H     (22)
+#define ST_STEP_R     (8)
 
-static void settings_stepper_geom(Global_State *gs, int32_t *minus_x, int32_t *val_x,
+// 行尾右边界：设计 24（卡片右缘 10 + 内边距 14）
+static int32_t settings_row_right(const SettingsMetrics *m) {
+    return m->w - st_px(m, 24);
+}
+
+static void settings_stepper_geom(const SettingsMetrics *m, int32_t *minus_x, int32_t *val_x,
                                   int32_t *plus_x, int32_t *btn_y, int32_t row_sy, int32_t row_h) {
-    int32_t right = (int32_t)gs->gfx->width - 24;
-    int32_t total = ST_STEP_BTN_W + ST_STEP_GAP + ST_STEP_VAL_W + ST_STEP_GAP + ST_STEP_BTN_W;
+    int32_t btn_w = st_px(m, ST_STEP_BTN_W);
+    int32_t val_w = st_px(m, ST_STEP_VAL_W);
+    int32_t gap = st_px(m, ST_STEP_GAP);
+    int32_t right = settings_row_right(m);
+    int32_t total = btn_w + gap + val_w + gap + btn_w;
     int32_t x0 = right - total;
-    int32_t by = row_sy + ((row_h >= 44) ? 4 : 6);
+    int32_t by = row_sy + st_px(m, (row_h >= st_px(m, 44)) ? 4 : 6);
     *minus_x = x0;
-    *val_x = x0 + ST_STEP_BTN_W + ST_STEP_GAP;
-    *plus_x = *val_x + ST_STEP_VAL_W + ST_STEP_GAP;
+    *val_x = x0 + btn_w + gap;
+    *plus_x = *val_x + val_w + gap;
     *btn_y = by;
 }
 
@@ -418,24 +634,29 @@ static int32_t settings_chip_selected(Global_State *gs, int32_t id) {
     }
 }
 
+// 分段控件高度（设计 22）
+static int32_t settings_chip_h(const SettingsMetrics *m) {
+    return st_px(m, 22);
+}
+
 // 分段控件：右对齐，返回总宽度；out_x/out_w 可为 NULL
-static int32_t settings_chip_geom(Global_State *gs, int32_t id, int32_t *out_x, int32_t *out_w) {
+static int32_t settings_chip_geom(const SettingsMetrics *m, int32_t id,
+                                  int32_t *out_x, int32_t *out_w) {
     int32_t n = settings_chip_count(id);
     int32_t widths[8];
     int32_t total = 0;
-    const int32_t gap = 4;
+    const int32_t gap = st_px(m, 4);
     for (int32_t i = 0; i < n; i++) {
         const wchar_t *t = NULL;
         settings_chip_text(id, i, &t);
-        int32_t tw = gfx_font_measure_text(GFX_FONT_ALPHA_12, (wchar_t *)t);
-        int32_t w = tw + 16;
-        if (w < 30) w = 30;
+        int32_t tw = gfx_font_measure_text(m->font_body, (wchar_t *)t);
+        int32_t w = tw + st_px(m, 16);
+        if (w < st_px(m, 30)) w = st_px(m, 30);
         widths[i] = w;
         total += w;
         if (i > 0) total += gap;
     }
-    int32_t right = (int32_t)gs->gfx->width - 24;
-    int32_t x = right - total;
+    int32_t x = settings_row_right(m) - total;
     for (int32_t i = 0; i < n; i++) {
         out_x[i] = x;
         out_w[i] = widths[i];
@@ -559,56 +780,81 @@ static const uint8_t *settings_icon_fg(const UiSettingsPalette *p, Ui_Button_Vis
         ? p->on_accent : p->accent_ink;
 }
 
+// 矢量图标绘制上下文：调色板 + 当前基准单位（用作 content_draw 的 user 指针）
+typedef struct {
+    const UiSettingsPalette *p;
+    int32_t a;
+} SettingsIconCtx;
+
 static void settings_minus_content(Nano_GFX *g, const Ui_Button *b,
                                    int32_t base_cx, int32_t base_cy,
                                    Ui_Button_Visual vis, void *user) {
     (void)base_cx; (void)base_cy;
-    const UiSettingsPalette *p = (const UiSettingsPalette *)user;
-    settings_minus(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), settings_icon_fg(p, vis));
+    const SettingsIconCtx *ctx = (const SettingsIconCtx *)user;
+    settings_minus(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), ctx->a,
+                   settings_icon_fg(ctx->p, vis));
 }
 
 static void settings_plus_content(Nano_GFX *g, const Ui_Button *b,
                                   int32_t base_cx, int32_t base_cy,
                                   Ui_Button_Visual vis, void *user) {
     (void)base_cx; (void)base_cy;
-    const UiSettingsPalette *p = (const UiSettingsPalette *)user;
-    settings_plus(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), settings_icon_fg(p, vis));
+    const SettingsIconCtx *ctx = (const SettingsIconCtx *)user;
+    settings_plus(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), ctx->a,
+                  settings_icon_fg(ctx->p, vis));
 }
 
 static void settings_up_content(Nano_GFX *g, const Ui_Button *b,
                                 int32_t base_cx, int32_t base_cy,
                                 Ui_Button_Visual vis, void *user) {
     (void)base_cx; (void)base_cy;
-    const UiSettingsPalette *p = (const UiSettingsPalette *)user;
-    settings_chevron_up(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), settings_icon_fg(p, vis));
+    const SettingsIconCtx *ctx = (const SettingsIconCtx *)user;
+    settings_chevron_up(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), ctx->a,
+                        settings_icon_fg(ctx->p, vis));
 }
 
 static void settings_down_content(Nano_GFX *g, const Ui_Button *b,
                                   int32_t base_cx, int32_t base_cy,
                                   Ui_Button_Visual vis, void *user) {
     (void)base_cx; (void)base_cy;
-    const UiSettingsPalette *p = (const UiSettingsPalette *)user;
-    settings_chevron_down(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), settings_icon_fg(p, vis));
+    const SettingsIconCtx *ctx = (const SettingsIconCtx *)user;
+    settings_chevron_down(g, b->x + b->w / 2, ui_button_icon_cy(b, vis), ctx->a,
+                          settings_icon_fg(ctx->p, vis));
 }
 
-static void settings_draw_header(Global_State *gs, const UiSettingsPalette *p,
+// 页眉右侧动作胶囊（设置=返回；编辑器=取消/保存）的矩形；绘制与命中共用
+static void settings_header_action_rect(const SettingsMetrics *m,
+                                        int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    *w = st_px(m, 58);
+    *h = st_px(m, 24);
+    *x = m->w - st_px(m, 10) - *w;
+    *y = st_px(m, 4);
+}
+
+static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
+                                 const UiSettingsPalette *p,
                                  const wchar_t *title, const wchar_t *action,
                                  int32_t action_kind, int32_t center_title) {
     Nano_GFX *gfx = gs->gfx;
-    int32_t W = (int32_t)gfx->width;
+    int32_t W = m->w;
+    int32_t header_h = st_px(m, ST_HEADER_H);
+    // 标题字号：页眉装不下大号字时逐级缩小（正常版面下就是大号字，与改造前一致）
+    uint32_t title_font = settings_fit_font(header_h, st_px(m, 3), m->px_title, NULL);
 
     if (center_title) {
         // 编辑器：标题居中，左右两侧分别留给「取消」「保存」
-        settings_text_centered(gfx, GFX_FONT_ALPHA_16, title, W / 2, 16, p->text, 1);
+        settings_text_centered(gfx, title_font, title, W / 2, header_h / 2, p->text, 1);
     }
     else {
         // 菜单：标题左侧强调色竖条
-        settings_round_rect(gfx, 14, 11, 3, 14, 1, p->accent, 1);
-        settings_text(gfx, GFX_FONT_ALPHA_16, title, 24, 7, p->text, 1);
+        settings_round_rect(gfx, st_px(m, 14), st_px(m, 11), st_px(m, 3), st_px(m, 14),
+                            st_min1(m, 1), p->accent, 1);
+        settings_text(gfx, title_font, title, st_px(m, 24), st_px(m, 7), p->text, 1);
     }
 
     // 右侧动作胶囊（设置=返回；编辑器=取消/保存，由调用方用 action_kind 区分配色）
-    int32_t bw = 58, bh = 24, bx = W - 10 - bw, by = 4;
+    int32_t bw, bh, bx, by;
+    settings_header_action_rect(m, &bx, &by, &bw, &bh);
     const uint8_t *bg = p->surface;
     const uint8_t *fg = p->text;
     if (action_kind == 1) { bg = p->accent; fg = p->on_accent; }
@@ -617,9 +863,9 @@ static void settings_draw_header(Global_State *gs, const UiSettingsPalette *p,
     Ui_Button b;
     ui_button_init(&b, 0, bx, by, bw, bh);
     b.style = UI_BTN_STYLE_PILL;
-    b.radius = 12;
+    b.radius = (int16_t)(bh / 2);
     b.flags = UI_BTN_FLAG_DRAW_BG;
-    b.font_id = GFX_FONT_ALPHA_12;
+    b.font_id = settings_fit_font(bh, st_px(m, 2), m->px_body, NULL);
     ui_button_set_text(&b, action, NULL);
 
     Ui_Button_Theme t;
@@ -627,11 +873,12 @@ static void settings_draw_header(Global_State *gs, const UiSettingsPalette *p,
     ui_button_draw(gfx, &b, &t, UI_BTN_VIS_NORMAL);
 
     // 页眉分隔线
-    gfx_draw_rectangle(gfx, 0, ST_HEADER_H - 1, (uint32_t)W, 1,
+    gfx_draw_rectangle(gfx, 0, (uint32_t)(header_h - 1), (uint32_t)W, 1,
                        p->card_edge[0], p->card_edge[1], p->card_edge[2], 1);
 }
 
-static void settings_draw_chip(Nano_GFX *gfx, int32_t x, int32_t y, int32_t w, int32_t h,
+static void settings_draw_chip(Nano_GFX *gfx, const SettingsMetrics *m,
+                               int32_t x, int32_t y, int32_t w, int32_t h,
                                const wchar_t *text, int32_t selected, int32_t pressed,
                                const UiSettingsPalette *p) {
     Ui_Button b;
@@ -639,7 +886,7 @@ static void settings_draw_chip(Nano_GFX *gfx, int32_t x, int32_t y, int32_t w, i
     b.style = UI_BTN_STYLE_PILL;
     b.radius = (int16_t)(h / 2);
     b.flags = UI_BTN_FLAG_DRAW_BG;
-    b.font_id = GFX_FONT_ALPHA_12;
+    b.font_id = m->font_body;
     b.selected = selected ? 1 : 0;
     ui_button_set_text(&b, text, NULL);
 
@@ -669,14 +916,17 @@ static uint64_t s_menu_repeat_next_ms = 0;
 
 static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L,
                                    int32_t x, int32_t y, SettingsHit *out) {
+    (void)gs;
     memset(out, 0, sizeof(*out));
     out->kind = ST_HIT_NONE;
     out->row = -1;
     out->chip = -1;
 
-    int32_t W = (int32_t)gs->gfx->width;
+    const SettingsMetrics *m = &L->m;
     // 页眉返回
-    if (settings_button_hit(W - 68, 4, 58, 24, 12, x, y)) {
+    int32_t bx, by, bw, bh;
+    settings_header_action_rect(m, &bx, &by, &bw, &bh);
+    if (settings_button_hit(bx, by, bw, bh, bh / 2, x, y)) {
         out->kind = ST_HIT_BACK;
         return;
     }
@@ -696,13 +946,16 @@ static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L
                 out->kind = ST_HIT_NONE;      // 预置字库：字号不可调
                 return;
             }
-            settings_stepper_geom(gs, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
+            settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
             (void)val_x;
-            if (settings_button_hit(minus_x, btn_y, ST_STEP_BTN_W, ST_STEP_H, 8, x, y)) {
+            int32_t sbw = st_px(m, ST_STEP_BTN_W);
+            int32_t sbh = st_px(m, ST_STEP_H);
+            int32_t sbr = st_px(m, ST_STEP_R);
+            if (settings_button_hit(minus_x, btn_y, sbw, sbh, sbr, x, y)) {
                 out->kind = ST_HIT_MINUS;
                 return;
             }
-            if (settings_button_hit(plus_x, btn_y, ST_STEP_BTN_W, ST_STEP_H, 8, x, y)) {
+            if (settings_button_hit(plus_x, btn_y, sbw, sbh, sbr, x, y)) {
                 out->kind = ST_HIT_PLUS;
                 return;
             }
@@ -712,10 +965,11 @@ static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L
         if (settings_chip_count(id) > 0) {
             int32_t cx[8], cw[8];
             int32_t n = settings_chip_count(id);
-            settings_chip_geom(gs, id, cx, cw);
-            int32_t chip_y = sy + (sh - 22) / 2;
+            settings_chip_geom(m, id, cx, cw);
+            int32_t ch = settings_chip_h(m);
+            int32_t chip_y = sy + (sh - ch) / 2;
             for (int32_t c = 0; c < n; c++) {
-                if (settings_button_hit(cx[c], chip_y, cw[c], 22, 11, x, y)) {
+                if (settings_button_hit(cx[c], chip_y, cw[c], ch, ch / 2, x, y)) {
                     out->kind = ST_HIT_CHIP;
                     out->chip = c;
                     return;
@@ -890,12 +1144,13 @@ static int32_t settings_menu_activate(Global_State *gs, const SettingsHit *hit) 
 // 设置菜单：绘制
 // ===============================================================================
 
-static void settings_draw_stepper(Global_State *gs, const UiSettingsPalette *p,
+static void settings_draw_stepper(Global_State *gs, const SettingsMetrics *m,
+                                  const UiSettingsPalette *p,
                                   int32_t id, int32_t sy, int32_t sh,
                                   const SettingsHit *press) {
     Nano_GFX *gfx = gs->gfx;
     int32_t minus_x, val_x, plus_x, btn_y;
-    settings_stepper_geom(gs, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
+    settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
 
     int32_t press_minus = (press != NULL && press->kind == ST_HIT_MINUS && press->row == id);
     int32_t press_plus = (press != NULL && press->kind == ST_HIT_PLUS && press->row == id);
@@ -905,56 +1160,95 @@ static void settings_draw_stepper(Global_State *gs, const UiSettingsPalette *p,
         p->surface, p->accent, p->accent_ink, p->on_accent,
         NULL, NULL, NULL, NULL);
 
+    SettingsIconCtx icon = { p, m->a };
+    int32_t btn_w = st_px(m, ST_STEP_BTN_W);
+    int32_t btn_h = st_px(m, ST_STEP_H);
+    int32_t btn_r = st_px(m, ST_STEP_R);
+
     Ui_Button b;
-    ui_button_init(&b, 0, minus_x, btn_y, ST_STEP_BTN_W, ST_STEP_H);
+    ui_button_init(&b, 0, minus_x, btn_y, btn_w, btn_h);
     b.style = UI_BTN_STYLE_ROUNDED;
-    b.radius = 8;
+    b.radius = (int16_t)btn_r;
     b.flags = UI_BTN_FLAG_DRAW_BG;
     b.content_draw = settings_minus_content;
-    b.content_user = (void *)p;
-    b.press_icon_dy = 1;
+    b.content_user = (void *)&icon;
+    b.press_icon_dy = (int8_t)st_min1(m, 1);
     ui_button_draw(gfx, &b, &step_theme, press_minus ? UI_BTN_VIS_PRESSED : UI_BTN_VIS_NORMAL);
 
-    ui_button_init(&b, 1, plus_x, btn_y, ST_STEP_BTN_W, ST_STEP_H);
+    ui_button_init(&b, 1, plus_x, btn_y, btn_w, btn_h);
     b.style = UI_BTN_STYLE_ROUNDED;
-    b.radius = 8;
+    b.radius = (int16_t)btn_r;
     b.flags = UI_BTN_FLAG_DRAW_BG;
     b.content_draw = settings_plus_content;
-    b.content_user = (void *)p;
-    b.press_icon_dy = 1;
+    b.content_user = (void *)&icon;
+    b.press_icon_dy = (int8_t)st_min1(m, 1);
     ui_button_draw(gfx, &b, &step_theme, press_plus ? UI_BTN_VIS_PRESSED : UI_BTN_VIS_NORMAL);
 
     wchar_t value[32];
     settings_menu_row_value(gs, id, value, sizeof(value) / sizeof(value[0]));
-    settings_text_centered(gfx, GFX_FONT_ALPHA_12, value,
-                           val_x + ST_STEP_VAL_W / 2, btn_y + ST_STEP_H / 2, p->text, 1);
+    settings_text_centered(gfx, m->font_body, value,
+                           val_x + st_px(m, ST_STEP_VAL_W) / 2, btn_y + btn_h / 2, p->text, 1);
 
     // 亮度/音量：底部进度条（纯展示，触控用步进按钮）
     if (id == ROW_BRIGHT || id == ROW_VOLUME) {
-        int32_t meter_x = ST_CARD_X + 14;
-        int32_t meter_w = (int32_t)gfx->width - 24 - meter_x;
-        int32_t meter_y = sy + 30;
-        if (meter_w < 20) meter_w = 20;
-        settings_round_rect(gfx, meter_x, meter_y, meter_w, 6, 3, p->track, 1);
+        int32_t mh = st_px(m, 6);
+        int32_t meter_x = st_px(m, ST_CARD_X) + st_px(m, 14);
+        int32_t meter_w = settings_row_right(m) - meter_x;
+        int32_t meter_y = sy + st_px(m, 30);
+        if (meter_w < st_px(m, 20)) meter_w = st_px(m, 20);
+        if (mh < 1) mh = 1;
+        settings_round_rect(gfx, meter_x, meter_y, meter_w, mh, mh / 2, p->track, 1);
         int32_t v = (id == ROW_BRIGHT) ? gs->brightness : gs->volume;
         int32_t fill_w = meter_w * settings_clamp(v, 0, 255) / 255;
         if (fill_w > 0) {
-            settings_round_rect(gfx, meter_x, meter_y, fill_w, 6, 3, p->accent, 1);
+            settings_round_rect(gfx, meter_x, meter_y, fill_w, mh, mh / 2, p->accent, 1);
         }
-        int32_t knob_x = meter_x + settings_clamp(fill_w, 4, meter_w - 4);
-        settings_circle(gfx, knob_x, meter_y + 3, 5, p->knob, 1);
-        settings_circle(gfx, knob_x, meter_y + 3, 3, p->accent, 1);
+        int32_t kr = st_min1(m, 5);
+        int32_t kmin = st_min1(m, 4);
+        int32_t kcx = meter_x + settings_clamp(fill_w, kmin, meter_w - kmin);
+        settings_circle(gfx, kcx, meter_y + mh / 2, kr, p->knob, 1);
+        settings_circle(gfx, kcx, meter_y + mh / 2, st_min1(m, 3), p->accent, 1);
     }
+}
+
+// 行标签可用宽度：控件左缘 - 标签左内边距 - 间隙（值行单独处理）
+static int32_t settings_row_label_max(const SettingsMetrics *m, int32_t id,
+                                      int32_t card_x, int32_t card_w) {
+    int32_t label_x = card_x + st_px(m, 14);
+    int32_t limit = card_x + card_w - st_px(m, 8);
+    if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
+        id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
+        int32_t minus_x, val_x, plus_x, btn_y;
+        settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y,
+                              0, st_px(m, 34));
+        limit = minus_x - st_px(m, 6);
+    }
+    else if (id == ROW_FONT_RESET) {
+        limit = settings_row_right(m) - st_px(m, 56) - st_px(m, 6);
+    }
+    else if (settings_chip_count(id) > 0) {
+        int32_t cx[8], cw[8];
+        settings_chip_geom(m, id, cx, cw);
+        limit = cx[0] - st_px(m, 6);
+    }
+    else if (id == ROW_IMU) {
+        limit = settings_row_right(m) - st_px(m, 68) - st_px(m, 6);
+    }
+    else if (id == ROW_LLM) {
+        limit = settings_row_right(m) - st_px(m, 42) - st_px(m, 30);
+    }
+    return limit - label_x;
 }
 
 static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
                               const SettingsMenuLayout *L, int32_t id,
                               const SettingsHit *press) {
     Nano_GFX *gfx = gs->gfx;
+    const SettingsMetrics *m = &L->m;
     int32_t sy = settings_row_screen_y(L, id);
     int32_t sh = L->row_h[id];
-    int32_t card_w = settings_card_width(gs);
-    int32_t card_x = ST_CARD_X;
+    int32_t card_w = settings_card_width(m);
+    int32_t card_x = st_px(m, ST_CARD_X);
 
     // 只绘制与内容区相交的行
     if (sy + sh <= L->content_y0 || sy >= L->content_y1) return;
@@ -967,56 +1261,70 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
 
     // 整行按下高亮（开关/进入类）
     if (press != NULL && press->kind == ST_HIT_ROW && press->row == id) {
-        settings_round_rect(gfx, card_x + 2, sy + 1, card_w - 4, sh - 2, 8, p->surface_press, 1);
+        settings_round_rect(gfx, card_x + st_px(m, 2), sy + st_px(m, 1),
+                            card_w - st_px(m, 4), sh - st_px(m, 2),
+                            st_px(m, 8), p->surface_press, 1);
     }
 
-    int32_t label_h = gfx_font_line_height(GFX_FONT_ALPHA_12);
+    int32_t label_h = m->lh_body;
     int32_t label_y = sy + (sh - label_h) / 2;
-    settings_text(gfx, GFX_FONT_ALPHA_12, def->label, card_x + 14, label_y, p->text, 1);
+    int32_t label_x = card_x + st_px(m, 14);
+    int32_t label_w = gfx_font_measure_text(m->font_body, (wchar_t *)def->label);
 
     if (id == ROW_DATE || id == ROW_TIME || id == ROW_LON || id == ROW_LAT || id == ROW_FONT) {
         wchar_t value[48];
         settings_menu_row_value(gs, id, value, sizeof(value) / sizeof(value[0]));
-        int32_t right = (int32_t)gfx->width - 24;
-        settings_text_right(gfx, GFX_FONT_ALPHA_12, value, right - 16, label_y, p->text, 1);
-        settings_chevron_right(gfx, right - 4, sy + sh / 2, p->dim);
+        int32_t right = settings_row_right(m);
+        // 标签与右对齐的值分栏：标签最多占 45%，值占剩下的（大字号时各自截断而不是压字）
+        int32_t lab_max = (card_w * 45) / 100;
+        settings_text_left_max(gfx, m->font_body, def->label, label_x, label_y, lab_max, p->text, 1);
+        int32_t used = (label_w < lab_max) ? label_w : lab_max;
+        int32_t value_right = right - st_px(m, 16);
+        int32_t value_max = value_right - (label_x + used + st_px(m, 6));
+        settings_text_right_max(gfx, m->font_body, value, value_right, label_y, value_max, p->text, 1);
+        settings_chevron_right(gfx, right - st_px(m, 4), sy + sh / 2, m->a, p->dim);
+        return;
     }
-    else if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
+    settings_text_left_max(gfx, m->font_body, def->label, label_x, label_y,
+                           settings_row_label_max(m, id, card_x, card_w), p->text, 1);
+    if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
              id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
         int32_t is_size_row = (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L);
         if (is_size_row && font_scale_locked()) {
             // 「预置字库」模式：字号固定（12/12/16），不画步进按钮，只显示数值
             wchar_t value[16];
             settings_menu_row_value(gs, id, value, sizeof(value) / sizeof(value[0]));
-            settings_text_right(gfx, GFX_FONT_ALPHA_12, value,
-                                (int32_t)gfx->width - 28, label_y, p->dim, 1);
+            int32_t vr = m->w - st_px(m, 28);
+            settings_text_right_max(gfx, m->font_body, value, vr, label_y,
+                                    vr - (label_x + st_px(m, 6)), p->dim, 1);
         }
         else {
-            settings_draw_stepper(gs, p, id, sy, sh, press);
+            settings_draw_stepper(gs, m, p, id, sy, sh, press);
         }
     }
     else if (id == ROW_FONT_RESET) {
         // 恢复默认：整行可点（走 ST_HIT_ROW → settings_menu_activate）
         const wchar_t *txt = L"恢复";
-        int32_t pw = 56, ph = 22;
-        int32_t px = (int32_t)gfx->width - 24 - pw;
+        int32_t pw = st_px(m, 56), ph = st_px(m, 22);
+        int32_t px = settings_row_right(m) - pw;
         int32_t py = sy + (sh - ph) / 2;
         int32_t pressed = (press != NULL && press->kind == ST_HIT_ROW && press->row == id);
         settings_round_rect(gfx, px, py, pw, ph, ph / 2, pressed ? p->surface_press : p->track, 1);
-        settings_text_centered(gfx, GFX_FONT_ALPHA_12, txt, px + pw / 2, py + ph / 2, p->text, 1);
+        settings_text_centered(gfx, m->font_body, txt, px + pw / 2, py + ph / 2, p->text, 1);
     }
     else if (settings_chip_count(id) > 0) {
         int32_t n = settings_chip_count(id);
         int32_t cx[8], cw[8];
-        settings_chip_geom(gs, id, cx, cw);
-        int32_t chip_y = sy + (sh - 22) / 2;
+        settings_chip_geom(m, id, cx, cw);
+        int32_t ch = settings_chip_h(m);
+        int32_t chip_y = sy + (sh - ch) / 2;
         int32_t sel = settings_chip_selected(gs, id);
         for (int32_t c = 0; c < n; c++) {
             const wchar_t *t = NULL;
             settings_chip_text(id, c, &t);
             int32_t pressed = (press != NULL && press->kind == ST_HIT_CHIP &&
                                press->row == id && press->chip == c);
-            settings_draw_chip(gfx, cx[c], chip_y, cw[c], 22, t, c == sel, pressed, p);
+            settings_draw_chip(gfx, m, cx[c], chip_y, cw[c], ch, t, c == sel, pressed, p);
         }
     }
     else if (id == ROW_IMU) {
@@ -1029,19 +1337,22 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
 #else
         txt = L"不可用"; bg = p->off_soft; fg = p->off;
 #endif
-        int32_t pw = 68, ph = 22;
-        int32_t px = (int32_t)gfx->width - 24 - pw;
+        int32_t pw = st_px(m, 68), ph = st_px(m, 22);
+        int32_t px = settings_row_right(m) - pw;
         int32_t py = sy + (sh - ph) / 2;
         settings_round_rect(gfx, px, py, pw, ph, ph / 2, bg, 1);
-        settings_text_centered(gfx, GFX_FONT_ALPHA_12, txt, px + pw / 2, py + ph / 2, fg, 1);
+        settings_text_centered(gfx, m->font_body, txt, px + pw / 2, py + ph / 2, fg, 1);
     }
     else if (id == ROW_LLM) {
         int32_t on = (gs->llm_enable_observation != 0);
-        int32_t sx = (int32_t)gfx->width - 24 - 42;
-        int32_t syy = sy + (sh - 22) / 2;
-        settings_switch(gfx, sx, syy, on, p);
-        settings_text_right(gfx, GFX_FONT_ALPHA_12, on ? L"开" : L"关", sx - 10,
-                            sy + (sh - label_h) / 2, on ? p->on : p->off, 1);
+        int32_t sw = st_px(m, 42);
+        int32_t sx = settings_row_right(m) - sw;
+        int32_t syy = sy + (sh - st_px(m, 22)) / 2;
+        settings_switch(gfx, sx, syy, on, m, p);
+        int32_t vr = sx - st_px(m, 10);
+        settings_text_right_max(gfx, m->font_body, on ? L"开" : L"关", vr,
+                                sy + (sh - label_h) / 2,
+                                vr - (label_x + st_px(m, 6)), on ? p->on : p->off, 1);
     }
 }
 
@@ -1049,17 +1360,20 @@ static void settings_draw_scrollbar(Global_State *gs, const UiSettingsPalette *p
                                     const SettingsMenuLayout *L) {
     if (L->max_scroll <= 0) return;
     Nano_GFX *gfx = gs->gfx;
-    int32_t x = (int32_t)gfx->width - 7;
-    int32_t y = L->content_y0 + 3;
-    int32_t h = L->content_h - 6;
-    if (h < 20) return;
-    settings_round_rect(gfx, x, y, 3, h, 1, p->track, 1);
+    const SettingsMetrics *m = &L->m;
+    int32_t sw = st_min1(m, 3);
+    int32_t x = m->w - st_px(m, 7);
+    int32_t y = L->content_y0 + st_px(m, 3);
+    int32_t h = L->content_h - st_px(m, 6);
+    int32_t min_thumb = st_px(m, 20);
+    if (h < min_thumb) return;
+    settings_round_rect(gfx, x, y, sw, h, sw / 2, p->track, 1);
     int32_t thumb_h = h * L->content_h / L->total_h;
-    if (thumb_h < 20) thumb_h = 20;
+    if (thumb_h < min_thumb) thumb_h = min_thumb;
     if (thumb_h > h) thumb_h = h;
     int32_t travel = h - thumb_h;
     int32_t thumb_y = y + (L->max_scroll > 0 ? travel * L->scroll / L->max_scroll : 0);
-    settings_round_rect(gfx, x, thumb_y, 3, thumb_h, 1, p->accent, 150);
+    settings_round_rect(gfx, x, thumb_y, sw, thumb_h, sw / 2, p->accent, 150);
 }
 
 void ui_settings_menu_draw(Global_State *gs) {
@@ -1073,7 +1387,10 @@ void ui_settings_menu_draw(Global_State *gs) {
 
     // 内容裁剪区：行/卡片/文字都限制在页眉与屏底之间
     gfx_set_clip(gfx, 0, L.content_y0, (int32_t)gfx->width, L.content_h);
-    int32_t card_w = settings_card_width(gs);
+    const SettingsMetrics *m = &L.m;
+    int32_t card_w = settings_card_width(m);
+    int32_t card_x = st_px(m, ST_CARD_X);
+    int32_t card_r = st_px(m, ST_CARD_R);
 
     for (int32_t s = 0; s < SEC_COUNT; s++) {
         // 整组都在视口外（含「标题已露出但一行都没有」的情况）：跳过，
@@ -1092,18 +1409,18 @@ void ui_settings_menu_draw(Global_State *gs) {
 
         // 分组标题
         int32_t ty = L.content_y0 + L.section_title_y[s] - L.scroll;
-        if (ty + ST_TITLE_H > L.content_y0 && ty < L.content_y1) {
-            settings_text(gfx, GFX_FONT_ALPHA_12, SETTINGS_SECTION_TITLES[s],
-                          ST_CARD_X + 8, ty + 4, p.dim, 1);
+        if (ty + st_px(m, ST_TITLE_H) > L.content_y0 && ty < L.content_y1) {
+            settings_text(gfx, m->font_body, SETTINGS_SECTION_TITLES[s],
+                          card_x + st_px(m, 8), ty + st_px(m, 4), p.dim, 1);
         }
 
         // 分组卡片
         int32_t cy = L.content_y0 + L.section_card_y[s] - L.scroll;
         int32_t ch = L.section_card_h[s];
         if (cy + ch > L.content_y0 && cy < L.content_y1) {
-            settings_round_rect(gfx, ST_CARD_X, cy, card_w, ch, ST_CARD_R, p.card_edge, 1);
-            settings_round_rect(gfx, ST_CARD_X + 1, cy + 1, card_w - 2, ch - 2,
-                                ST_CARD_R - 1, p.card, 1);
+            settings_round_rect(gfx, card_x, cy, card_w, ch, card_r, p.card_edge, 1);
+            settings_round_rect(gfx, card_x + 1, cy + 1, card_w - 2, ch - 2,
+                                card_r - 1, p.card, 1);
         }
 
         // 行间分隔线 + 行内容
@@ -1120,8 +1437,8 @@ void ui_settings_menu_draw(Global_State *gs) {
             if (id != last_id) {
                 int32_t sep_y = sy + sh - 1;
                 if (sep_y > L.content_y0 && sep_y < L.content_y1) {
-                    gfx_draw_rectangle(gfx, (uint32_t)(ST_CARD_X + 14), (uint32_t)sep_y,
-                                       (uint32_t)(card_w - 28), 1,
+                    gfx_draw_rectangle(gfx, (uint32_t)(card_x + st_px(m, 14)), (uint32_t)sep_y,
+                                       (uint32_t)(card_w - st_px(m, 28)), 1,
                                        p.card_edge[0], p.card_edge[1], p.card_edge[2], 1);
                 }
             }
@@ -1132,7 +1449,7 @@ void ui_settings_menu_draw(Global_State *gs) {
     gfx_reset_clip(gfx);
 
     // 页眉（裁剪区外，最后绘制，避免被列表内容覆盖）
-    settings_draw_header(gs, &p, L"系统设置", L"返回", 0, 0);
+    settings_draw_header(gs, m, &p, L"系统设置", L"返回", 0, 0);
     settings_draw_scrollbar(gs, &p, &L);
 
     gfx_refresh(gfx);
@@ -1154,6 +1471,11 @@ void ui_settings_menu_enter(Global_State *gs, int32_t reset) {
 }
 
 void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
+    SettingsMetrics em;
+    settings_metrics(gs, &em);
+    int32_t drag_dx = st_px(&em, 8);
+    int32_t drag_dy = st_px(&em, 6);
+
     // 实体键盘（下降沿 -1 短按 / -2 长按重复）
     if (ke->key_code != NANO_KEY_IDLE && (ke->key_edge == -1 || ke->key_edge == -2)) {
         int32_t key = ke->key_code;
@@ -1186,10 +1508,10 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
             settings_menu_adjust_stepper(gs, ROW_VOLUME, +1);
         }
         else if (key == NANO_KEY_up) {
-            s_menu_scroll = settings_clamp(s_menu_scroll - 30, 0, 100000);
+            s_menu_scroll = settings_clamp(s_menu_scroll - st_px(&em, 30), 0, 100000);
         }
         else if (key == NANO_KEY_down) {
-            s_menu_scroll += 30;
+            s_menu_scroll += st_px(&em, 30);
         }
         else {
             // 数字/0/Ctrl/左右键的循环切换已在 settings_menu_cycle_key 中完成
@@ -1223,7 +1545,7 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
     if (ke->is_touching && s_menu_touch_active) {
         int32_t dx = settings_abs(ke->touch_x - s_menu_touch_down_x);
         int32_t dy = settings_abs(ke->touch_y - s_menu_touch_down_y);
-        if (!s_menu_dragging && (dy > 6 || dx > 8)) {
+        if (!s_menu_dragging && (dy > drag_dy || dx > drag_dx)) {
             s_menu_dragging = 1;
             memset(&s_menu_press, 0, sizeof(s_menu_press));
             s_menu_press.kind = ST_HIT_NONE;
@@ -1261,6 +1583,8 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
         if (!s_menu_touch_active) {
             SettingsMenuLayout L;
             settings_menu_layout(gs, &L);
+            // 滚轮增量是帧缓冲像素，按基准单位换算成版面 px
+            wdy = wdy * L.m.a / ST_BASE_PX;
             int32_t next = ui_wheel_scroll_clamp(s_menu_scroll, wdy, L.max_scroll);
             if (next != s_menu_scroll) {
                 s_menu_scroll = next;
@@ -1277,7 +1601,7 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
         if (s_menu_touch_active && !s_menu_dragging) {
             int32_t dx = settings_abs(ke->touch_x - s_menu_touch_down_x);
             int32_t dy = settings_abs(ke->touch_y - s_menu_touch_down_y);
-            if (dx > 8 || dy > 6) {
+            if (dx > drag_dx || dy > drag_dy) {
                 s_menu_dragging = 1;
                 SettingsMenuLayout L;
                 settings_menu_layout(gs, &L);
@@ -1564,26 +1888,85 @@ static void settings_edit_save(Global_State *gs) {
     gs->STATE = STATE_SETTING_MENU;
 }
 
-static void settings_editor_layout(Global_State *gs, int32_t *col_x, int32_t *col_w,
-                                   int32_t *preview_y, int32_t *label_y, int32_t *up_y,
-                                   int32_t *val_y, int32_t *down_y, int32_t *quick_y,
-                                   int32_t *hint_y) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
-    int32_t margin = 12;
-    int32_t gap = 7;
+// 编辑器版面（全部为屏幕像素）。设计基准（320x240、12/16px）：
+//   预览卡 y=36 h=40；三列边距 12 / 间隔 7；
+//   标签 y=78、上箭头 y=94、值框 y=124（h=38）、下箭头 y=166（h=24）；
+//   快捷行 y=H-44（h=24）、底部提示 y=H-18。
+// 纵向的「标签→下箭头」四段在预览下沿与快捷行上沿之间按设计比例插值：4:3 屏上与原
+// 版面逐像素一致，更高的屏（480x480）把多出来的高度均摊给各间隙。
+typedef struct {
+    SettingsMetrics m;
+    int32_t col_x[3], col_w[3];
+    int32_t preview_y, preview_h, preview_r;
+    int32_t label_y, label_lh;
+    int32_t up_y, up_h, up_r;
+    int32_t val_y, val_h, val_r;
+    int32_t down_y;
+    int32_t quick_y, quick_h;
+    int32_t hint_y, hint_lh;
+    // 文字字号：按各自可用高度现算（正常版面下恰好是大/中号，与改造前一致）
+    uint32_t preview_font, val_font, label_font, quick_font, hint_font;
+} SettingsEditorLayout;
+
+static void settings_editor_layout(Global_State *gs, SettingsEditorLayout *E) {
+    memset(E, 0, sizeof(*E));
+    SettingsMetrics m;
+    settings_metrics(gs, &m);
+
+    // 编辑器需要「设计 240」的整高才放得下。字号被用户调得过大（或屏幕特别矮）时，
+    // 只收缩几何基准 a（a ≤ H/20），文字大小不变——与全局确认框 ui_confirm_fit_unit
+    // 同一取舍：控件变拘束，但不会叠版/越界。默认字体下五档分辨率 a 不受影响。
+    int32_t max_a = (m.h * ST_BASE_PX) / 240;
+    if (max_a < ST_BASE_PX) max_a = ST_BASE_PX;
+    if (m.a > max_a) m.a = max_a;
+    E->m = m;
+
+    int32_t W = m.w, H = m.h;
+    int32_t margin = st_px(&m, 12);
+    int32_t gap = st_px(&m, 7);
     int32_t cw = (W - margin * 2 - gap * 2) / 3;
+    if (cw < 1) cw = 1;
     for (int32_t i = 0; i < 3; i++) {
-        col_x[i] = margin + i * (cw + gap);
-        col_w[i] = cw;
+        E->col_x[i] = margin + i * (cw + gap);
+        E->col_w[i] = cw;
     }
-    *preview_y = 36;
-    *quick_y = H - 44;
-    *hint_y = H - 18;
-    *down_y = *quick_y - 30;
-    *val_y = *down_y - 42;
-    *up_y = *val_y - 30;
-    *label_y = *up_y - 16;
+
+    E->preview_y = st_px(&m, 36);
+    E->preview_h = st_px(&m, 40);
+    E->preview_r = st_px(&m, 12);
+    E->quick_y = H - st_px(&m, 44);
+    E->quick_h = st_px(&m, 24);
+    E->hint_y = H - st_px(&m, 18);
+    E->up_h = st_px(&m, 24);
+    E->up_r = st_px(&m, 8);
+    E->val_h = st_px(&m, 38);
+    E->val_r = st_px(&m, 10);
+
+    int32_t down_y = E->quick_y - st_px(&m, 30);
+    int32_t top_anchor = E->preview_y + E->preview_h + st_px(&m, 2);
+    int32_t bottom_anchor = down_y + E->up_h;               // 设计 190
+    int32_t design_top = st_px(&m, 78);                     // 设计 label 顶
+    int32_t design_span = st_px(&m, 190) - design_top;       // 设计 112
+    if (design_span < 1) design_span = 1;
+    int32_t span = bottom_anchor - top_anchor;
+    if (span < design_span) span = design_span;              // 已按 max_a 收缩，正常不触发
+
+#define ST_ED_Y(design) (top_anchor + ((st_px(&m, (design)) - design_top) * span) / design_span)
+    E->label_y = ST_ED_Y(78);
+    E->up_y    = ST_ED_Y(94);
+    E->val_y   = ST_ED_Y(124);
+    E->down_y  = ST_ED_Y(166);
+#undef ST_ED_Y
+
+    // 文字字号：在「设计上该用的大/中号」与「框高放得下」之间取小。
+    // 默认字体下三个 fit 都返回原语义字号 → 版面与改造前逐像素一致；
+    // 用户把字号调大、几何又被 max_a 收缩时，文字自动降一级而不是溢出框外。
+    E->preview_font = settings_fit_font(E->preview_h, st_px(&m, 3), m.px_title, NULL);
+    E->val_font     = settings_fit_font(E->val_h, st_px(&m, 3), m.px_title, NULL);
+    E->quick_font   = settings_fit_font(E->quick_h, st_px(&m, 2), m.px_body, NULL);
+    E->label_font   = settings_fit_font(E->up_y - E->label_y, st_px(&m, 1),
+                                        m.px_body, &E->label_lh);
+    E->hint_font    = settings_fit_font(H - E->hint_y, 0, m.px_body, &E->hint_lh);
 }
 
 static void settings_edit_preview_text(Global_State *gs, wchar_t *out, size_t n) {
@@ -1669,21 +2052,16 @@ static int32_t settings_edit_quick_count(void) {
     return (s_edit_type == UI_SETTINGS_EDIT_DATE || s_edit_type == UI_SETTINGS_EDIT_TIME) ? 2 : 3;
 }
 
-static void settings_edit_quick_geom(Global_State *gs, int32_t idx, int32_t *x, int32_t *w) {
-    int32_t W = (int32_t)gs->gfx->width;
+static void settings_edit_quick_geom(const SettingsEditorLayout *E, int32_t idx,
+                                     int32_t *x, int32_t *w) {
+    const SettingsMetrics *m = &E->m;
+    int32_t margin = st_px(m, 12);
     int32_t n = settings_edit_quick_count();
-    if (n == 2) {
-        int32_t gap = 12;
-        int32_t cw = (W - 24 - gap) / 2;
-        *x = 12 + idx * (cw + gap);
-        *w = cw;
-    }
-    else {
-        int32_t gap = 10;
-        int32_t cw = (W - 24 - gap * 2) / 3;
-        *x = 12 + idx * (cw + gap);
-        *w = cw;
-    }
+    int32_t gap = st_px(m, (n == 2) ? 12 : 10);
+    int32_t cw = (m->w - margin * 2 - gap * (n - 1)) / n;
+    if (cw < 1) cw = 1;
+    *x = margin + idx * (cw + gap);
+    *w = cw;
 }
 
 void ui_settings_editor_enter(Global_State *gs, int32_t edit_type) {
@@ -1705,48 +2083,54 @@ void ui_settings_editor_draw(Global_State *gs) {
     UiSettingsPalette p;
     settings_palette(gs, &p);
 
-    int32_t col_x[3], col_w[3];
-    int32_t preview_y, label_y, up_y, val_y, down_y, quick_y, hint_y;
-    settings_editor_layout(gs, col_x, col_w, &preview_y, &label_y, &up_y,
-                           &val_y, &down_y, &quick_y, &hint_y);
-
-    int32_t W = (int32_t)gfx->width;
+    SettingsEditorLayout E;
+    settings_editor_layout(gs, &E);
+    const SettingsMetrics *m = &E.m;
+    int32_t W = m->w;
 
     settings_bg(gfx, &p);
 
     // 页眉：取消 / 标题 / 保存
-    settings_draw_header(gs, &p, settings_edit_title(s_edit_type), L"保存", 1, 1);
+    settings_draw_header(gs, m, &p, settings_edit_title(s_edit_type), L"保存", 1, 1);
     // 左侧“取消”胶囊（覆盖在页眉左侧）
     {
         Ui_Button b;
         Ui_Button_Theme t;
-        ui_button_init(&b, 0, 10, 4, 58, 24);
+        int32_t bw = st_px(m, 58), bh = st_px(m, 24);
+        ui_button_init(&b, 0, st_px(m, 10), st_px(m, 4), bw, bh);
         b.style = UI_BTN_STYLE_PILL;
-        b.radius = 12;
+        b.radius = (int16_t)(bh / 2);
         b.flags = UI_BTN_FLAG_DRAW_BG;
-        b.font_id = GFX_FONT_ALPHA_12;
+        b.font_id = settings_fit_font(bh, st_px(m, 2), m->px_body, NULL);
         ui_button_set_text(&b, L"取消", NULL);
         settings_button_theme(&t, p.off_soft, p.off_soft, p.off, p.off, NULL, NULL, NULL, NULL);
         ui_button_draw(gfx, &b, &t, UI_BTN_VIS_NORMAL);
     }
 
     // 预览卡片
-    int32_t card_x = 12, card_w = W - 24;
-    settings_round_rect(gfx, card_x, preview_y, card_w, 40, 12, p.card_edge, 1);
-    settings_round_rect(gfx, card_x + 1, preview_y + 1, card_w - 2, 38, 11, p.card, 1);
-    settings_round_rect(gfx, card_x + 12, preview_y + 11, 3, 18, 1, p.accent, 1);
+    int32_t card_x = st_px(m, 12), card_w = W - st_px(m, 24);
+    settings_round_rect(gfx, card_x, E.preview_y, card_w, E.preview_h, E.preview_r,
+                        p.card_edge, 1);
+    settings_round_rect(gfx, card_x + 1, E.preview_y + 1, card_w - 2, E.preview_h - 2,
+                        E.preview_r - 1, p.card, 1);
+    settings_round_rect(gfx, card_x + st_px(m, 12), E.preview_y + st_px(m, 11),
+                        st_px(m, 3), st_px(m, 18), st_min1(m, 1), p.accent, 1);
     wchar_t preview[64];
     settings_edit_preview_text(gs, preview, sizeof(preview) / sizeof(preview[0]));
-    settings_text_centered(gfx, GFX_FONT_ALPHA_16, preview, W / 2, preview_y + 20, p.text, 1);
+    settings_text_centered(gfx, E.preview_font, preview, W / 2,
+                           E.preview_y + E.preview_h / 2, p.text, 1);
+
+    SettingsIconCtx icon = { &p, m->a };
 
     // 三列步进器
     for (int32_t c = 0; c < 3; c++) {
-        int32_t x = col_x[c];
-        int32_t w = col_w[c];
+        int32_t x = E.col_x[c];
+        int32_t w = E.col_w[c];
 
         const wchar_t *lab;
         settings_edit_col_label(c, &lab);
-        settings_text_centered(gfx, GFX_FONT_ALPHA_12, lab, x + w / 2, label_y + 7, p.dim, 1);
+        settings_text_centered(gfx, E.label_font, lab, x + w / 2,
+                               E.label_y + E.label_lh / 2, p.dim, 1);
 
         int32_t pressed_up = (s_edit_press.kind == ED_HIT_UP && s_edit_press.col == c);
         int32_t pressed_down = (s_edit_press.kind == ED_HIT_DOWN && s_edit_press.col == c);
@@ -1757,41 +2141,42 @@ void ui_settings_editor_draw(Global_State *gs) {
             NULL, NULL, NULL, NULL);
 
         Ui_Button b;
-        ui_button_init(&b, 0, x, up_y, w, 24);
+        ui_button_init(&b, 0, x, E.up_y, w, E.up_h);
         b.style = UI_BTN_STYLE_ROUNDED;
-        b.radius = 8;
+        b.radius = (int16_t)E.up_r;
         b.flags = UI_BTN_FLAG_DRAW_BG;
         b.content_draw = settings_up_content;
-        b.content_user = (void *)&p;
-        b.press_icon_dy = 1;
+        b.content_user = (void *)&icon;
+        b.press_icon_dy = (int8_t)st_min1(m, 1);
         ui_button_draw(gfx, &b, &arrow_theme, pressed_up ? UI_BTN_VIS_PRESSED : UI_BTN_VIS_NORMAL);
 
-        ui_button_init(&b, 1, x, down_y, w, 24);
+        ui_button_init(&b, 1, x, E.down_y, w, E.up_h);
         b.style = UI_BTN_STYLE_ROUNDED;
-        b.radius = 8;
+        b.radius = (int16_t)E.up_r;
         b.flags = UI_BTN_FLAG_DRAW_BG;
         b.content_draw = settings_down_content;
-        b.content_user = (void *)&p;
-        b.press_icon_dy = 1;
+        b.content_user = (void *)&icon;
+        b.press_icon_dy = (int8_t)st_min1(m, 1);
         ui_button_draw(gfx, &b, &arrow_theme, pressed_down ? UI_BTN_VIS_PRESSED : UI_BTN_VIS_NORMAL);
 
         // 值框：聚焦列用强调色描边
         int32_t focused = (s_edit_focus == c);
         const uint8_t *edge = focused ? p.accent : p.card_edge;
-        settings_round_rect(gfx, x, val_y, w, 38, 10, edge, 1);
-        settings_round_rect(gfx, x + 1, val_y + 1, w - 2, 36, 9,
+        settings_round_rect(gfx, x, E.val_y, w, E.val_h, E.val_r, edge, 1);
+        settings_round_rect(gfx, x + 1, E.val_y + 1, w - 2, E.val_h - 2, E.val_r - 1,
                             (s_edit_press.kind == ED_HIT_VALUE && s_edit_press.col == c)
                                 ? p.surface_press : p.card, 1);
         wchar_t val[32];
         settings_edit_col_text(c, val, sizeof(val) / sizeof(val[0]));
-        settings_text_centered(gfx, GFX_FONT_ALPHA_16, val, x + w / 2, val_y + 19, p.text, 1);
+        settings_text_centered(gfx, E.val_font, val, x + w / 2,
+                               E.val_y + E.val_h / 2, p.text, 1);
     }
 
     // 快捷操作行
     int32_t qn = settings_edit_quick_count();
     for (int32_t i = 0; i < qn; i++) {
         int32_t qx, qw;
-        settings_edit_quick_geom(gs, i, &qx, &qw);
+        settings_edit_quick_geom(&E, i, &qx, &qw);
         const wchar_t *t = NULL;
         int32_t selected = 0;
         settings_edit_quick_text(i, &t, &selected);
@@ -1822,11 +2207,11 @@ void ui_settings_editor_draw(Global_State *gs) {
         }
 
         Ui_Button b;
-        ui_button_init(&b, 0, qx, quick_y, qw, 24);
+        ui_button_init(&b, 0, qx, E.quick_y, qw, E.quick_h);
         b.style = UI_BTN_STYLE_PILL;
-        b.radius = 12;
+        b.radius = (int16_t)(E.quick_h / 2);
         b.flags = UI_BTN_FLAG_DRAW_BG;
-        b.font_id = GFX_FONT_ALPHA_12;
+        b.font_id = E.quick_font;
         b.selected = selected ? 1 : 0;
         ui_button_set_text(&b, t, NULL);
 
@@ -1838,7 +2223,8 @@ void ui_settings_editor_draw(Global_State *gs) {
     // 底部提示
     const wchar_t *hint = L"长按箭头可连续调整";
     if (s_edit_type == UI_SETTINGS_EDIT_TIME) hint = L"时区每次调整 15 分钟";
-    settings_text_centered(gfx, GFX_FONT_ALPHA_12, hint, W / 2, hint_y + 7, p.dim, 1);
+    settings_text_centered(gfx, E.hint_font, hint, W / 2,
+                           E.hint_y + E.hint_lh / 2, p.dim, 1);
 
     gfx_refresh(gfx);
 }
@@ -1849,33 +2235,34 @@ static void settings_edit_hit_test(Global_State *gs, int32_t x, int32_t y, Edito
     out->col = -1;
     out->idx = -1;
 
-    int32_t col_x[3], col_w[3];
-    int32_t preview_y, label_y, up_y, val_y, down_y, quick_y, hint_y;
-    settings_editor_layout(gs, col_x, col_w, &preview_y, &label_y, &up_y,
-                           &val_y, &down_y, &quick_y, &hint_y);
-    (void)preview_y; (void)label_y; (void)hint_y;
+    SettingsEditorLayout E;
+    settings_editor_layout(gs, &E);
+    const SettingsMetrics *m = &E.m;
 
-    int32_t W = (int32_t)gs->gfx->width;
-    if (settings_button_hit(10, 4, 58, 24, 12, x, y)) {
+    int32_t bw = st_px(m, 58), bh = st_px(m, 24);
+    int32_t br = bh / 2;
+    int32_t bx, by, hbw, hbh;
+    if (settings_button_hit(st_px(m, 10), st_px(m, 4), bw, bh, br, x, y)) {
         out->kind = ED_HIT_CANCEL;
         return;
     }
-    if (settings_button_hit(W - 68, 4, 58, 24, 12, x, y)) {
+    settings_header_action_rect(m, &bx, &by, &hbw, &hbh);
+    if (settings_button_hit(bx, by, hbw, hbh, hbh / 2, x, y)) {
         out->kind = ED_HIT_SAVE;
         return;
     }
     for (int32_t c = 0; c < 3; c++) {
-        if (settings_button_hit(col_x[c], up_y, col_w[c], 24, 8, x, y)) {
+        if (settings_button_hit(E.col_x[c], E.up_y, E.col_w[c], E.up_h, E.up_r, x, y)) {
             out->kind = ED_HIT_UP;
             out->col = c;
             return;
         }
-        if (settings_button_hit(col_x[c], down_y, col_w[c], 24, 8, x, y)) {
+        if (settings_button_hit(E.col_x[c], E.down_y, E.col_w[c], E.up_h, E.up_r, x, y)) {
             out->kind = ED_HIT_DOWN;
             out->col = c;
             return;
         }
-        if (settings_button_hit(col_x[c], val_y, col_w[c], 38, 10, x, y)) {
+        if (settings_button_hit(E.col_x[c], E.val_y, E.col_w[c], E.val_h, E.val_r, x, y)) {
             out->kind = ED_HIT_VALUE;
             out->col = c;
             return;
@@ -1884,8 +2271,8 @@ static void settings_edit_hit_test(Global_State *gs, int32_t x, int32_t y, Edito
     int32_t qn = settings_edit_quick_count();
     for (int32_t i = 0; i < qn; i++) {
         int32_t qx, qw;
-        settings_edit_quick_geom(gs, i, &qx, &qw);
-        if (settings_button_hit(qx, quick_y, qw, 24, 12, x, y)) {
+        settings_edit_quick_geom(&E, i, &qx, &qw);
+        if (settings_button_hit(qx, E.quick_y, qw, E.quick_h, E.quick_h / 2, x, y)) {
             out->kind = ED_HIT_QUICK0 + i;
             out->idx = i;
             return;
@@ -1894,6 +2281,11 @@ static void settings_edit_hit_test(Global_State *gs, int32_t x, int32_t y, Edito
 }
 
 void ui_settings_editor_event(Key_Event *ke, Global_State *gs) {
+    SettingsEditorLayout el;
+    settings_editor_layout(gs, &el);
+    int32_t drag_dx = st_px(&el.m, 8);
+    int32_t drag_dy = st_px(&el.m, 6);
+
     // 实体键盘
     if (ke->key_code != NANO_KEY_IDLE && (ke->key_edge == -1 || ke->key_edge == -2)) {
         int32_t key = ke->key_code;
@@ -1955,8 +2347,8 @@ void ui_settings_editor_event(Key_Event *ke, Global_State *gs) {
     // 按住：连续调整
     if (ke->is_touching && s_edit_touch_active) {
         if (!s_edit_moved &&
-            (settings_abs(ke->touch_x - s_edit_down_x) > 8 ||
-             settings_abs(ke->touch_y - s_edit_down_y) > 6)) {
+            (settings_abs(ke->touch_x - s_edit_down_x) > drag_dx ||
+             settings_abs(ke->touch_y - s_edit_down_y) > drag_dy)) {
             s_edit_moved = 1;
             memset(&s_edit_press, 0, sizeof(s_edit_press));
             s_edit_press.kind = ED_HIT_NONE;
@@ -1981,8 +2373,8 @@ void ui_settings_editor_event(Key_Event *ke, Global_State *gs) {
         // 同一帧 DOWN+UP 的补判（见设置菜单同名注释）：位移超过阈值即视为拖动，
         // 编辑器不滚动，只需取消本次点按。
         if (s_edit_touch_active && !s_edit_moved) {
-            if (settings_abs(ke->touch_x - s_edit_down_x) > 8 ||
-                settings_abs(ke->touch_y - s_edit_down_y) > 6) {
+            if (settings_abs(ke->touch_x - s_edit_down_x) > drag_dx ||
+                settings_abs(ke->touch_y - s_edit_down_y) > drag_dy) {
                 s_edit_moved = 1;
             }
         }
