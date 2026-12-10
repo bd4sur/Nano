@@ -1,8 +1,16 @@
 ;@id=filemgr
 ;@title=文件管理
-;@version=2026-12-05
+;@version=2026-12-10
 ;; ============================================================================
 ;; filemgr.scm —— 文件管理器（灵机应用程序 · 完全权限版）
+;;
+;; 分辨率（2026-12-10）：**任意逻辑分辨率自适应**（不再是固定 320×240 / 固定 12px 字号）。
+;;   版面写在 320×240 设计坐标系里，启动时按 RS = min(W/320, H/240) 等比映射到屏幕、
+;;   SW/SH = W/RS、H/RS（设计坐标下的屏宽/屏高，4:3 上恒为 320×240）；底栏贴屏底、
+;;   顶栏贴屏顶（**顶栏高 = 字体行高 × 1.6**，12px 字模下 24；路径行与列表首行随之下移），
+;;   中间全部给列表（480×480 一屏多显示几行）；操作按钮按现宽铺满一行。
+;;   字号仍走宿主字模（语义中号，其 px 随逻辑分辨率变），行高 = 字体行高 × 1.6 现算。
+;;   详情见“布局”段。验证分辨率：320×240（基准）/ 480×360 / 480×480 / 640×480 / 960×720。
 ;;
 ;; 能力（全部经 (native Fs) 真文件链路，桌面 / 浏览器 MEMFS / 掌机 SD 行为一致）：
 ;;   · 列表查看：当前目录下的**文件与目录**——**目录永远排在文件前面，同类内按名字升序**
@@ -68,45 +76,110 @@
 (import EX "app/lib/exit.scm")
 (import FSX "app/lib/fsx.scm")
 
-;; ---- 布局 ----------------------------------------------------------------
+;; ---- 布局（320×240 设计坐标系 + 等比缩放） --------------------------------
+;;
+;; 全部版面数值都写在 **320×240 设计坐标系**里；启动时（layout_init）算一次映射：
+;;
+;;     PW/PH = (Gfx.width)/(Gfx.height)   实际逻辑画布像素
+;;     RS    = min(PW/320, PH/240)        设计 px → 屏幕 px 的等比缩放
+;;     SW/SH = PW/RS、PH/RS               **设计坐标**下的屏宽 / 屏高
+;;
+;; 于是：4:3 屏（320×240 / 480×360 / 640×480 / 960×720）上 SW/SH 恒为 320/240，
+;; 每个设计值都乘了 RS ⇒ 版面比例与 320×240 完全一致；更高的屏（480×480，RS=1.5 →
+;; SH=320）多出来的 80 设计 px **全部给列表**（一屏多显示几行），顶栏与底栏按钮
+;; 仍分别贴屏幕上/下沿；更宽的屏（如 400×240）SW 变大，操作按钮按现宽铺满一行
+;; （BTN_W 现算），右侧多出一段列表宽度。
+;;
+;; 绘制**一律**走下面的助手（吃设计坐标，内部换算屏幕像素），触摸坐标一律先除以 RS
+;; （tdx/tdy）。字号不写死：继续用宿主字模（(Gfx.draw_text) 的语义中号，其 px 本身
+;; 随逻辑分辨率变：320×240 → 12、480×360 → 18、640×480 → 24、960×720 → 36），
+;; 行高 = 字体行高 × ROW_K、一屏行数按可用高度现算（见 relayout）；文字宽度按
+;; 「当前字号 px / 12 / RS」缩放后走 FSX.text_w / FSX.clip_text（见 TXT_K）。
+;; 基准校验：RS = 1 时 sxi/syi 是恒等（取整）变换、ssz 在 v ≥ 1 时也是恒等
+;; ⇒ 320×240 上版面与「固定 320×240」的旧实现逐像素一致。
+(define PW (Gfx.width))     ;; 实际逻辑画布宽（像素）
+(define PH (Gfx.height))    ;; 实际逻辑画布高（像素）
+(define RS 1.0)             ;; 设计 px → 屏幕 px 的等比缩放（layout_init 里算）
+(define SW 320)             ;; **设计坐标**下的屏宽（= PW/RS；4:3 上恒为 320）
+(define SH 240)             ;; **设计坐标**下的屏高（= PH/RS；4:3 上恒为 240）
 
-(define SW 320)
-(define SH 240)
-(define HEAD_H 18)      ;; 页眉（标题 + 右上角退出按钮）
-(define PATH_Y 20)      ;; 当前路径行（12px）
-(define LIST_Y 34)      ;; 列表首行 y
-(define INFO_Y 182)     ;; 选中项信息 / 操作反馈，一行 12px
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
+;; 设计坐标 → 屏幕像素：整型图元取整；长度下限 1（1 设计 px 的细线在放大后不能整条
+;; 消失），v = 0 保持 0（fill_rect 的 0 宽/高语义是"不画"）。
+(define sxi (lambda (x) (Math.round (* x RS))))
+(define syi (lambda (y) (Math.round (* y RS))))
+(define ssz (lambda (v) (if (<= v 0) 0 (max2 1 (Math.round (* v RS))))))
+
+;; 触摸（屏幕像素）→ 设计坐标
+(define tdx (lambda () (/ (Touch.x) RS)))
+(define tdy (lambda () (/ (Touch.y) RS)))
+
+;; ---- 绘制助手（一律吃设计坐标） ------------------------------------------
+(define frect (lambda (x y w h r g b)
+  (Gfx.fill_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)))
+(define dtxt (lambda (s x y r g b)
+  (Gfx.draw_text s (sxi x) (syi y) r g b)))
+;; 1 设计 px 描边：基准分辨率走整型 draw_rect（逐像素不变）；高分辨率按 RS 加粗成
+;; 四根细条——否则 960×720 上按钮边框只剩一根发丝宽（同 app/bridge.scm 的 drect）。
+(define drect
+  (lambda (x y w h r g b)
+    (if (< RS 1.5)
+        (Gfx.draw_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)
+        { (frect x y w 1 r g b)
+          (frect x (+ y (- h 1)) w 1 r g b)
+          (frect x y 1 h r g b)
+          (frect (+ x (- w 1)) y 1 h r g b) })))
+
+;; ---- 竖向分区（设计 px；顶栏贴顶、底栏贴底、中间全给列表） ----------------
+;; 顶栏高 = **字体行高 × HEAD_K**（= 1.6，与列表行高 ROW_K 同一比例，见 relayout）：
+;; 12px 字模（行高 15）下 = 24px。下面的其余项全是 relayout 现算的初值，仅供模块
+;; 载入期间引用；真正生效的值在 relayout 里按字际/分辨率算一次。
+(define HEAD_K 1.6)     ;; 顶栏高 / 字体行高（与 ROW_K 同比例）
+(define HEAD_H 24)      ;; 顶栏高（relayout 现算 = 行高 × 1.6）
+(define HEAD_TXT_Y 6)   ;; 顶栏文字（标题）的墨迹顶（relayout 现算：行框在顶栏居中）
+(define PATH_Y 25)      ;; 路径行**行框**顶（relayout 现算 = 顶栏底 + 1）
+(define LIST_Y 40)      ;; 列表首行 y（relayout 现算 = 路径行行框底）
+(define BOT_PAD 6)      ;; 第二排按钮与屏幕下沿的间距
+(define BTN_H 16)       ;; 操作按钮高
+(define BTN_GAP 4)      ;; 操作按钮间距
+(define BTN_W 60)       ;; 操作按钮宽（layout_init 按 SW 现算：5 枚铺满一行）
+(define BAR1_Y 198)     ;; 第一排按钮顶（layout_init 贴底现算）
+(define BAR2_Y 218)     ;; 第二排按钮顶（layout_init 贴底现算）
+(define INFO_Y 182)     ;; 选中项信息 / 操作反馈，一行 12px（layout_init 贴底现算）
+(define LIST_AREA_H 139)  ;; 「页眉下 / 信息行上」的列表可用高（relayout 现算）
 
 ;; 列表行高 = **字体行高 × 1.6**（触屏点按舒适：18px 行高时一行只剩 3px 行距，手指
 ;; 容易压到相邻行；1.6 倍是触屏点按的舒适下限，与 app/markdown.scm 菜单项的
-;; MENU_ROW_K 同一比例）。12px 抗锯齿字模（宿主默认）的行高是 15 → 行高 24。
-;; 三个量都按**当前字模**现算（见下面的 relayout）：本 App 不切换字模，但字模是宿主
+;; MENU_ROW_K 同一比例）。12px 抗锯齿字模（320×240 的默认）行高是 15 → 行高 24。
+;; LINE_H/ROW_H 都按**当前字模 + 当前分辨率**现算（见下面的 relayout）：字模是宿主
 ;; 进程级静态量（am_native_Gfx.c 的 s_font_id），从别的 App（例如把字模切到 16px 的
 ;; Markdown 阅读器）返回时会被继承，那时行高必须跟着字体走，否则「字体高度的 1.6 倍」
 ;; 就名不副实，16px 字还会被 24px 行框挤成贴顶。
 (define ROW_K 1.6)      ;; 行高 / 字体行高（见 relayout 里为何用 round 而不是 floor）
-(define LINE_H 15)      ;; 字体行高（(Gfx.font_info) 第 3 项；12px 抗锯齿 = 15）
-(define ROW_H 24)       ;; 列表行高 = LINE_H × ROW_K
-(define LIST_ROWS 6)    ;; 一屏行数（按可用高度现算；24px 行高下 6 行，34 + 6*24 = 178）
-;; 「页眉下 / 信息行上」的列表可用高度：relayout 按它算一屏几行，换字模后也不会压到
-;; 信息行与底栏按钮（(= 182 - 3) - 34 = 145）。
-(define LIST_AREA_H (- (- INFO_Y 3) LIST_Y))
+(define LINE_H 15)      ;; 字体行高（**设计 px**；relayout 按 (Gfx.font_info) 现算：15）
+(define ROW_H 24)       ;; 列表行高 = LINE_H × ROW_K（设计 px）
+(define LIST_ROWS 6)    ;; 一屏行数（按可用高度现算；24px 行高下 6 行 = 144px）
 ;; 行文字的墨迹顶 = 行框顶 + (行高 − 字体行高)/2 + 墨迹上缘空隙。
 ;; 空隙的来历：本地库把 (Gfx.draw_text) 的 y 当「墨迹顶」绘制（见 am_native_Gfx.c 的
 ;; native_text_top_gap：12px 抗锯齿字模的行顶→墨迹上缘 2px），而这一行要摆的是**行框**
 ;; 在行高里居中，故先按行高差居中（floor((24−15)/2) = 4），再加回这段空隙（= 6）。
-(define TEXT_GAP 2)
-(define ROW_TXT_DY (+ (Math.floor (/ (- ROW_H LINE_H) 2)) TEXT_GAP))
-(define BAR1_Y 198)     ;; 第一排按钮
-(define BAR2_Y 218)     ;; 第二排按钮
-(define BTN_H 16)
-(define BTN_W 60)
-(define BTN_GAP 4)
-(define BOT_H 8)        ;; 底边留白（EX 的退出按钮在**顶部**，这里不冲突）
+(define TEXT_GAP 2)     ;; 墨迹上缘空隙（设计 px；relayout 随字号缩放）
+(define ROW_TXT_DY 6)   ;; 行内文字墨迹顶相对行框顶的偏移（relayout 现算）
+(define TXT_K 1.0)      ;; 文字宽度缩放：当前字号相对设计 12px，再除掉 RS（见 relayout）
+(define VIEW_H 139)     ;; 列表视口高（relayout 现算：铺满列表可用高，底部可露半行）
+
+;; 列表与各行的列位置（设计 px；layout_init 按 SW 现算，宽屏下名字列自动变长）
+(define NAME_W 232)     ;; 行内名字的最大宽度（10 左缘 + 名字 + 16 间隙 + 尺寸列）
+(define SIZE_X 258)     ;; 行内尺寸列的 x（右列，贴右缘往左 62）
+(define DIR_CLIP 236)   ;; 路径行文字最大宽度（右上角留给 EX 的退出按钮）
+(define FLASH_W 292)    ;; 反馈文案最大宽度
+(define INFO_PATH_W 180);; 信息行路径的最大宽度（右边留出「目录/文件」列）
+(define COUNT_X 266)    ;; 路径行「N 项」的 x
 
 ;; ---- 滚动手感参数（列表的触屏拖动） --------------------------------------
 
-(define VIEW_H (* LIST_ROWS ROW_H))  ;; 列表视口高（24px 行高下 6 行 = 144px；relayout 现算）
 ;; 节拍 16ms = 60Hz。拖动跟手的**上限就是节拍频率**：App 每拍只能采一次触屏电平，
 ;; 原来 60ms（16fps）的拍子再准也只能一格一格跳；改成 60Hz 后与屏幕刷新同频。
 ;; 空闲帧不再重绘（见 dirty 标记），所以 60Hz 空转只是几次 native 取值，代价可忽。
@@ -174,21 +247,82 @@
 
 ;; ---- 小工具 --------------------------------------------------------------
 
-;; 按**当前字模**重算列表的行高、一屏行数与视口高（见布局段的说明）。
+;; 分辨率映射 + 竖向分区（boot 里一次）。SW/SH 是**设计坐标**下的屏宽/屏高：
+;; 4:3 上恒为 320×240（= 旧版面的每个数值乘 RS），非 4:3 上沿“贴边”的方向变长
+;; （高度多出来的部分全给列表，宽度多出来的部分全给按钮与列表）。
+(define layout_init
+  (lambda ()
+    (set! PW (Gfx.width))
+    (set! PH (Gfx.height))
+    (if (< PW 1) (set! PW 320) #f)
+    (if (< PH 1) (set! PH 240) #f)
+    (set! RS (min2 (/ PW 320.0) (/ PH 240.0)))
+    (if (< RS 0.1) (set! RS 0.1) #f)          ; 防御：退化分辨率也能画
+    (set! SW (/ PW RS))
+    (set! SH (/ PH RS))
+    ;; 底栏自下而上贴底（320×240 上 = 218 / 198 / 182，与旧版面一字不差）
+    (set! BAR2_Y (- (- SH BOT_PAD) BTN_H))
+    (set! BAR1_Y (- BAR2_Y (+ BTN_H BTN_GAP)))
+    (set! INFO_Y (- BAR1_Y BTN_H))
+    ;; 5 枚按钮铺满一行：左右各 2px 边距 + 4 个 BTN_GAP（320 宽 → 恰好 60px）
+    (set! BTN_W (Math.floor (/ (- SW 20) 5.0)))
+    (if (< BTN_W 24) (set! BTN_W 24) #f)
+    ;; 列表各列（宽屏时名字列变长，尺寸列与「N 项」贴右缘）
+    (set! SIZE_X (- SW 62))
+    (set! NAME_W (- SW 88))
+    (set! DIR_CLIP (- SW 84))
+    (set! FLASH_W (- SW 28))
+    (set! INFO_PATH_W (- SW 140))
+    (set! COUNT_X (- SW 54))
+    #t))
+
+;; 按**当前字模 + 当前逻辑分辨率**重算字号相关的版面量。
 ;; 调用点：boot（冷启动）、on_resume（从别的 App 返回——它可能把字模换成了 16px）。
 (define relayout
   (lambda ()
     (define fi (Gfx.font_info (Gfx.get_font)))
-    (set! LINE_H (if (list? fi) (get_item fi 2) 15))
-    ;; 用 round 而不是 floor：32 位宿主（wasm32/MCU）上浮点是**截断低 5 位尾数**的
-    ;; 表示（am_make_value_of_float），1.6 实际是 1.5999999…，15 × 1.6 = 23.99999…，
-    ;; floor 会得到 23（行高少 1px）。round 得 24。
+    (define fp (Gfx.font_px (Gfx.get_font)))
+    (define lh 15)
+    (if (list? fi) (set! lh (get_item fi 2)) #f)
+    (if (< lh 1) (set! lh 15) #f)
+    ;; 字体行高换算到**设计坐标**（宿主的中号字模 px 本身已随逻辑分辨率变，故 ÷RS 后
+    ;; 设计坐标下的行高仍 ≈ 15 → 行高 ≈ 24，与 320×240 的版面比例一致）
+    (set! LINE_H (/ lh RS))
+    ;; 文字宽度缩放：当前字号 px 相对设计 12px 的倍率，再除掉分辨率缩放 ⇒
+    ;; FSX.text_w / FSX.clip_text 吃的是「设计 px」的宽度。字体 id 0（点阵字模）时
+    ;; (Gfx.font_px) 返回 0，退化为按行高比推算（只影响裁剪的保守程度）。
+    (if (> fp 0)
+        (set! TXT_K (/ (/ fp 12.0) RS))
+        (set! TXT_K (/ (/ lh 15.0) RS)))
+    (if (< TXT_K 0.2) (set! TXT_K 0.2) #f)
+    (FSX.set_wscale TXT_K)
+    (set! TEXT_GAP (Math.round (* 2.0 TXT_K)))
+    ;; 列表行高 = 行高 × ROW_K。用 round 而不是 floor：32 位宿主（wasm32/MCU）上浮点是
+    ;; **截断低 5 位尾数**的表示（am_make_value_of_float），1.6 实际是 1.5999999…，
+    ;; 15 × 1.6 = 23.99999…，floor 会得到 23（行高少 1px）。round 得 24。
     (set! ROW_H (Math.round (* LINE_H ROW_K)))
     (set! ROW_TXT_DY (+ (Math.floor (/ (- ROW_H LINE_H) 2)) TEXT_GAP))
+    ;; ---- 顶栏与列表的竖向位置（全部随字体行高走）--------------------------
+    ;; 顶栏高 = 字体行高 × HEAD_K（= 1.6，与列表行高同一比例；12px 字模下 = 15×1.6 = 24，
+    ;; 旧版面是 18）。标题/路径行文字按「行框居中 + 墨迹上缘空隙」定位（同 ROW_TXT_DY 口径）。
+    (set! HEAD_H (Math.round (* LINE_H HEAD_K)))
+    (set! HEAD_TXT_Y (+ (Math.floor (/ (- HEAD_H LINE_H) 2)) TEXT_GAP))
+    (set! PATH_Y (+ HEAD_H 1))            ;; 路径行行框顶：顶栏下 1px
+    (set! LIST_Y (+ PATH_Y LINE_H))       ;; 列表首行：紧跟路径行行框
+    ;; 列表可用高 = 列表首行到信息带上缘 3px 处（至少一行，防退化分辨率）
+    (set! LIST_AREA_H (- (- INFO_Y 3) LIST_Y))
+    (if (< LIST_AREA_H ROW_H) (set! LIST_AREA_H ROW_H) #f)
     (set! LIST_ROWS (Math.floor (/ LIST_AREA_H ROW_H)))
     (if (< LIST_ROWS 1) (set! LIST_ROWS 1) #f)
-    (set! VIEW_H (* LIST_ROWS ROW_H))
-    (display "FMLAYOUT line_h=") (display LINE_H)
+    ;; 视口高 = 整个列表可用高（不死卡在整行倍数上）：底部允许露半行，
+    ;; 这样滚动条与列表底色一直铺到信息带上沿，不会在两者之间留一条空档。
+    (set! VIEW_H LIST_AREA_H)
+    (display "FMLAYOUT screen=") (display PW) (display "x") (display PH)
+    (display " rs=") (display (Math.to_fixed RS 3))
+    (display " design=") (display (Math.round SW)) (display "x") (display (Math.round SH))
+    (display " head_h=") (display HEAD_H)
+    (display " list_y=") (display (Math.round LIST_Y))
+    (display " line_h=") (display (Math.round LINE_H))
     (display " row_h=") (display ROW_H)
     (display " rows=") (display LIST_ROWS) (newline)
     #t))
@@ -756,12 +890,12 @@
 (define draw_button
   (lambda (label x y enabled)
     (if (== enabled 1)
-        { (Gfx.fill_rect x y BTN_W BTN_H 48 56 74)
-          (Gfx.draw_rect x y BTN_W BTN_H 92 104 130)
-          (Gfx.draw_text label (+ x (Math.floor (/ (- BTN_W (FSX.text_w label)) 2))) (+ y 2) 226 232 244) }
-        { (Gfx.fill_rect x y BTN_W BTN_H 32 34 40)
-          (Gfx.draw_rect x y BTN_W BTN_H 60 64 74)
-          (Gfx.draw_text label (+ x (Math.floor (/ (- BTN_W (FSX.text_w label)) 2))) (+ y 2) 96 100 110) })
+        { (frect x y BTN_W BTN_H 48 56 74)
+          (drect x y BTN_W BTN_H 92 104 130)
+          (dtxt label (+ x (Math.floor (/ (- BTN_W (FSX.text_w label)) 2))) (+ y 2) 226 232 244) }
+        { (frect x y BTN_W BTN_H 32 34 40)
+          (drect x y BTN_W BTN_H 60 64 74)
+          (dtxt label (+ x (Math.floor (/ (- BTN_W (FSX.text_w label)) 2))) (+ y 2) 96 100 110) })
     #t))
 
 (define draw_ops
@@ -778,7 +912,7 @@
             #f)
         (set! i (+ i 1)) })
     ;; 第二排右侧的提示（说明两枚灰按钮的来历）
-    (Gfx.draw_text "灰=预留" (- SW 52) (+ BAR2_Y 2) 70 76 90)
+    (dtxt "灰=预留" (- SW 52) (+ BAR2_Y 2) 70 76 90)
     #t))
 
 ;; 顶部的 ".." 行（返回上级目录）：根目录下变灰（按下只提示，不跳转）
@@ -788,11 +922,11 @@
     (define cg 100)
     (define cb 110)
     (if (== sel 0)
-        { (Gfx.fill_rect 2 (+ y 1) (- SW 8) (- ROW_H 2) 40 50 68)
-          (Gfx.fill_rect 2 (+ y 1) 3 (- ROW_H 2) 120 180 250) }
+        { (frect 2 (+ y 1) (- SW 8) (- ROW_H 2) 40 50 68)
+          (frect 2 (+ y 1) 3 (- ROW_H 2) 120 180 250) }
         #f)
     (if (not (at_root)) { (set! cr 138) (set! cg 190) (set! cb 255) } #f)
-    (Gfx.draw_text (if (at_root) "..   （已在资源根）" "..   上级目录") 10 (+ y ROW_TXT_DY) cr cg cb)
+    (dtxt (if (at_root) "..   （已在资源根）" "..   上级目录") 10 (+ y ROW_TXT_DY) cr cg cb)
     #t))
 
 (define draw_row
@@ -805,18 +939,18 @@
     (define sz 0)
     ;; idx 是**条目**下标，显示行 = idx+1（0 是 ".."），高亮判定要用显示行
     (if (== (+ idx 1) sel)
-        { (Gfx.fill_rect 2 (+ y 1) (- SW 8) (- ROW_H 2) 40 50 68)
-          (Gfx.fill_rect 2 (+ y 1) 3 (- ROW_H 2) 120 180 250) }
+        { (frect 2 (+ y 1) (- SW 8) (- ROW_H 2) 40 50 68)
+          (frect 2 (+ y 1) 3 (- ROW_H 2) 120 180 250) }
         #f)
     (if (== isd 1)
         { (set! txt (String.concat nm "/"))
           (set! cr 138) (set! cg 190) (set! cb 255) }
         (set! txt nm))
-    (Gfx.draw_text (FSX.clip_text txt 232) 10 (+ y ROW_TXT_DY) cr cg cb)
+    (dtxt (FSX.clip_text txt NAME_W) 10 (+ y ROW_TXT_DY) cr cg cb)
     (if (== isd 0)
         { (set! sz (get_item row 2))
           (if (> sz 0)
-              (Gfx.draw_text (FSX.human_size sz) (- SW 62) (+ y ROW_TXT_DY) 104 116 138)
+              (dtxt (FSX.human_size sz) SIZE_X (+ y ROW_TXT_DY) 104 116 138)
               #f) }
         #f)
     #t))
@@ -832,25 +966,25 @@
         { (set! bar (Math.floor (/ (* VIEW_H VIEW_H) (+ ms VIEW_H))))
           (if (< bar 14) (set! bar 14) #f)
           (set! by (+ LIST_Y (Math.floor (/ (* scroll (- VIEW_H bar)) ms))))
-          (Gfx.fill_rect (- SW 4) LIST_Y 3 VIEW_H 32 38 50)
-          (Gfx.fill_rect (- SW 4) by 3 bar 96 116 148) }
+          (frect (- SW 4) LIST_Y 3 VIEW_H 32 38 50)
+          (frect (- SW 4) by 3 bar 96 116 148) }
         #f)
     #t))
 
 (define draw_info
   (lambda ()
     (define row (sel_row))
-    (Gfx.fill_rect 0 (- INFO_Y 3) SW 16 26 30 38)
+    (frect 0 (- INFO_Y 3) SW 16 26 30 38)
     (if (> flash_ttl 0)
-        (Gfx.draw_text (FSX.clip_text flash_text 292) 10 INFO_Y flash_r flash_g flash_b)
+        (dtxt (FSX.clip_text flash_text FLASH_W) 10 INFO_Y flash_r flash_g flash_b)
         (if row
-            { (Gfx.draw_text (FSX.clip_text
-                               (String.concat "/" (FSX.join cur (get_item row 0))) 180)
+            { (dtxt (FSX.clip_text
+                               (String.concat "/" (FSX.join cur (get_item row 0))) INFO_PATH_W)
                              10 INFO_Y 150 172 200)
-              (Gfx.draw_text (if (== (get_item row 1) 1) "目录" "文件")
+              (dtxt (if (== (get_item row 1) 1) "目录" "文件")
                              (- SW 54) INFO_Y 120 136 158) }
             ;; 选中 ".." 行时描述它（空目录/读不出来也一样——列表区另有专门提示）
-            (Gfx.draw_text (if (at_root) "..   资源根（没有更上级目录）"
+            (dtxt (if (at_root) "..   资源根（没有更上级目录）"
                                           "..   点按返回上级目录")
                            10 INFO_Y 120 140 165)))
     #t))
@@ -865,8 +999,8 @@
     (define i 0)
     (define last 0)
     (define y 0)
-    (Gfx.set_clip 0 LIST_Y SW VIEW_H)
-    (Gfx.fill_rect 0 LIST_Y SW VIEW_H 14 17 22)
+    (Gfx.set_clip (sxi 0) (syi LIST_Y) (ssz SW) (ssz VIEW_H))
+    (frect 0 LIST_Y SW VIEW_H 14 17 22)
     ;; 从“视口顶那一行”开始画，多画两行（上下各一行半截，其余交给裁剪）
     (set! i (Math.floor (/ scroll ROW_H)))
     (set! last (+ i (+ LIST_ROWS 2)))
@@ -877,26 +1011,33 @@
         (set! i (+ i 1)) })
     ;; 空目录/读不出来时，在 ".." 行下面给一句提示
     (if (== (n_rows) 0)
-        (Gfx.draw_text (if (== err 1) "（目录无法读取）" "（空目录 · 用「新建文件/新建目录」开始）")
+        (dtxt (if (== err 1) "（目录无法读取）" "（空目录 · 用「新建文件/新建目录」开始）")
                        10 (+ (- (+ LIST_Y ROW_H) scroll) ROW_TXT_DY) 110 118 134)
         #f)
     (Gfx.reset_clip)
     #t))
 
+;; 退出按钮（EX，屏幕像素口径）在**顶栏内垂直居中**：顶栏高 = 行高 × 1.6 随字际变，
+;; 而 EX 的按钮几何是固定的 16 设计 px（真高 = round(16×RS) 屏幕 px）+ 默认贴顶 y=2，
+;; 在更高的顶栏里会明显偏上。x 仍交给 EX 自己算（(EX.bx) 就是它的自动位置）。
+(define draw_exit
+  (lambda ()
+    (EX.draw_button_at (EX.bx) (Math.round (/ (- (* HEAD_H RS) EX.btn_h) 2.0)))))
+
 (define draw_all
   (lambda ()
-    (Gfx.fill_rect 0 0 SW SH 14 17 22)
-    (Gfx.fill_rect 0 0 SW HEAD_H 30 38 52)
-    (Gfx.draw_text "文件管理" 6 3 236 242 250)
+    (frect 0 0 SW SH 14 17 22)
+    (frect 0 0 SW HEAD_H 30 38 52)
+    (dtxt "文件管理" 6 HEAD_TXT_Y 236 242 250)
     ;; 路径行 + 条目数（右上角留给 EX 的「退出」按钮）
-    (Gfx.draw_text (FSX.clip_text (dir_label) 236) 6 (+ PATH_Y 1) 150 172 200)
-    (Gfx.draw_text (String.concat (String.atom_to_string (n_rows)) " 项")
-                   (- SW 54) (+ PATH_Y 1) 120 136 158)
+    (dtxt (FSX.clip_text (dir_label) DIR_CLIP) 6 (+ PATH_Y TEXT_GAP) 150 172 200)
+    (dtxt (String.concat (String.atom_to_string (n_rows)) " 项")
+                   COUNT_X (+ PATH_Y TEXT_GAP) 120 136 158)
     (draw_list)
     (draw_scrollbar)
     (draw_info)
     (draw_ops)
-    (EX.draw_button)
+    (draw_exit)
     (Gfx.refresh)
     #t))
 
@@ -949,17 +1090,17 @@
                 (set! sum_dy 0)
                 (set! press_ms (Diag.ms))
                 (set! drag_max 0)
-                (set! drag_last (Touch.y))
-                (set! press_x (Touch.x))
-                (set! press_y (Touch.y))
+                (set! drag_last (tdy))
+                (set! press_x (tdx))
+                (set! press_y (tdy))
                 (set! press_in_list
                       (if (and (>= press_y LIST_Y) (< press_y (+ LIST_Y VIEW_H))) 1 0)) }
               #f)
-          (set! dy (- (Touch.y) drag_last))
-          (set! drag_last (Touch.y))
-          (set! dx (- (Touch.x) press_x))
+          (set! dy (- (tdy) drag_last))
+          (set! drag_last (tdy))
+          (set! dx (- (tdx) press_x))
           (if (> (Math.abs dx) drag_max) (set! drag_max (Math.abs dx)) #f)
-          (set! ady (Math.abs (- (Touch.y) press_y)))
+          (set! ady (Math.abs (- (tdy) press_y)))
           (if (> ady drag_max) (set! drag_max ady) #f)
           (if (and (== press_in_list 1) (not (== dy 0)))
               { (set! sum_dy (+ sum_dy dy))
@@ -973,10 +1114,10 @@
                 ;; 电平（60Hz），一次快速划动的末段 10~20px 很容易落在两次采样之间；
                 ;; 不在松手时补，手指移了 30px 内容却只走 20px——观感就是“没跟上”。
                 (if (== press_in_list 1)
-                    { (set! dy (- (Touch.y) drag_last))
-                      (set! dx (- (Touch.x) press_x))
+                    { (set! dy (- (tdy) drag_last))
+                      (set! dx (- (tdx) press_x))
                       (if (> (Math.abs dx) drag_max) (set! drag_max (Math.abs dx)) #f)
-                      (set! ady (Math.abs (- (Touch.y) press_y)))
+                      (set! ady (Math.abs (- (tdy) press_y)))
                       (if (> ady drag_max) (set! drag_max ady) #f)
                       (if (not (== dy 0))
                           { (set! sum_dy (+ sum_dy dy))
@@ -1037,10 +1178,11 @@
       (handle_keys)
       (handle_touch)
       ;; 滚轮（见「滚轮」段）：每拍先幂等重新声明认领（宿主在新实例冷启动 / 恢复时
-      ;; 会清掉认领，重复声明无副作用），再把本拍到达的增量交给 handle_wheel 缓动落位
+      ;; 会清掉认领，重复声明无副作用），再把本拍到达的增量交给 handle_wheel 缓动落位。
+      ;; 通道里的增量是**帧缓冲像素**，÷RS 换算成设计坐标（滚动量都在设计单位里算）。
       (if (== WHEEL_OK 1)
           { (Touch.wheel_enable)
-            (set! wheel_total (Touch.wheel)) }
+            (set! wheel_total (Math.round (/ (Touch.wheel) RS))) }
           (set! wheel_total 0))
       (handle_wheel)
       (step_fling)
@@ -1063,9 +1205,8 @@
 
 (define boot
   (lambda ()
-    { (set! SW (Gfx.width))
-      (set! SH (Gfx.height))
-      (relayout)     ;; 行高 = 字体行高 × 1.6（见布局段）
+    { (layout_init)   ;; 等比缩放 + 竖向分区（任意逻辑分辨率；见布局段）
+      (relayout)      ;; 行高 = 字体行高 × 1.6（见布局段）
       ;; 滚轮原生通道（见「滚轮」段）：WASM GUI 有，掌机/桌面/串口键盘没有
       ;; （返回 #f → WHEEL_OK 保持 0，滚轮全走页面合成的老路，行为不变）。
       ;; 必须在装定时器之前认领：页面收到第一个 wheel 事件时就要知道该走哪条通路。

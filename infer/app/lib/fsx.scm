@@ -191,14 +191,29 @@
           r })))
 
 ;; ---- 文本宽度（12px 字模：半角 7px / 全角 12px，与 md_layout.scm 同口径） ----
-
+;;
+;; 分辨率适配：W_HALF / W_FULL 是 **12px 设计字模**的步进。宿主在更高逻辑分辨率下会用
+;; 更大的字号（语义中号：320×240 → 12px、480×360 → 18px、640×480 → 24px、
+;; 960×720 → 36px），也可能被用户改过字号。需要跟随分辨率/字号的调用方按
+;;     (FSX.set_wscale (/ 当前字号px (* 12.0 分辨率缩放)))
+;; 设一次，text_w 返回的就是**设计坐标**下的宽度（= 屏幕宽度 ÷ 缩放），于是
+;; clip_text 的最大宽度也可以直接用设计单位给。默认 1.0（其余 App 行为不变）。
+;; 宽度按 ceil 放大：宁可提前一个字符裁掉，也不要让文字渗出到右边那一列。
 (define W_HALF 7)
 (define W_FULL 12)
 (define CJK_BASE 11904)   ;; 0x2E80
+(define W_K 1.0)          ;; 字宽缩放（1.0 = 12px 设计字模，见上）
+
+(define set_wscale
+  (lambda (k)
+    (if (< k 0.1) (set! W_K 0.1) (set! W_K k))
+    #t))
+
+(define get_wscale (lambda () W_K))
 
 (define char_w
   (lambda (cp)
-    (if (>= cp CJK_BASE) W_FULL W_HALF)))
+    (Math.ceil (* W_K (if (>= cp CJK_BASE) W_FULL W_HALF)))))
 
 (define text_w
   (lambda (s)
