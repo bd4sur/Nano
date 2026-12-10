@@ -266,11 +266,7 @@ typedef struct Widget_Input_State {
     uint32_t alphabet_index;
     uint8_t alphabet_current_key;      // 当前选中的字母按键
     // 杂项
-    wchar_t *title_text;  // 顶部标题
-    // 页眉右侧标签（**借用指针**，不复制）：NULL 时用控件默认的「返回 」。
-    // 灵机 App 的全屏编辑器把这一处换成「完成 」——点按热区仍是页眉最右 1/4，
-    // 但由宿主（ui_scheme_app.c 的 EDIT 模态框）解释成“提交”而不是“取消”。
-    const wchar_t *header_right_text;
+    wchar_t *title_text;  // 顶部标题（页眉右标签固定为「返回 」，由控件自绘）
     // 触屏交互（见 AGENTS.md 第九节）：
     // 页眉左上角输入法状态标签 [汉]/[En]/[数]：点按循环切换输入模式（拖出标签不触发）。
     // 十六键虚拟键盘（ui_grid16kbd 模块，显隐为模块全局状态 ui_grid16kbd_is_visible）：

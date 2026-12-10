@@ -25,18 +25,17 @@ extern "C" {
 //    (Ui.confirm 标题 正文)        : Boolean         —— 弹出两按钮确认框，阻塞到用户选择
 //                                                       #t=确认，#f=留下/取消
 //                                                       正文可为空串（只显示标题）
-//    (Ui.edit 标题 初值)           : String | #null  —— 全屏多行文本编辑器（同一套
-//                                                       C 文本控件），Enter 换行、
-//                                                       点按页眉右侧「完成 」提交；
-//                                                       长按 A/Esc 取消返回 #null。
-//    (Ui.input_ascii 标题 初值)    : String | #null  —— 单行输入，但**物理键盘可打印
-//                                                       字符直接上屏**（input_with 的
-//                                                       GUI 电平槽只映射数字/方向/
-//                                                       Enter/Esc，浏览器里字母打不进去；
-//                                                       本变体走 (native Key) 的旁路边沿，
-//                                                       适合路径/文件名等 ASCII 输入）。
+//    (Ui.input_ascii 标题 初值)    : String | #null  —— 同一套 input 控件的
+//                                                      物理键盘 ASCII 直通变体：
+//                                                       可打印字符走 (native Key)
+//                                                       旁路边沿直接上屏，适合路径/
+//                                                       文件名等 ASCII 输入。
 //
-//    · 提交（短按 Enter）= 返回输入框里的文本（String，UTF-8/宽字符原样）；
+//    · **只有一套文本输入路径**：input / input_with / input_ascii 都是
+//      AM_NATIVE_UI_KIND_INPUT，界面、状态机、九键/全键盘、候选字、光标与滚动完全
+//      相同；区别仅是 input_ascii 额外把物理键盘可打印 ASCII 直接送进文本缓冲区。
+//    · 输入框天然支持多行：短按 Enter = 提交；Ctrl+Enter = 插入换行。
+//      九键组字时 Enter = 进入选字；全键盘拼音组字时 Enter 由拼音输入法消费。
 //    · 取消（长按 A/Esc，或触屏点按页眉右侧「返回」热区）= 返回 #null；
 //      注意：**短按 Esc 是控件自身的退格键**（平台惯例，见 ui_widget_input_event_handler），
 //      故取消取长按——这样打字时不会误退出。
@@ -68,18 +67,16 @@ extern const am_native_lib_entry_t am_native_Ui_lib;
 
 // 请求种类（宿主据此选择控件与关闭方式）
 #define AM_NATIVE_UI_KIND_NONE    (0)
-#define AM_NATIVE_UI_KIND_INPUT   (1) // 文本输入框（ui_widget_input_*）
+#define AM_NATIVE_UI_KIND_INPUT   (1) // 文本输入框（ui_widget_input_*，唯一输入路径）
 #define AM_NATIVE_UI_KIND_MESSAGE (2) // 只读文本视图（ui_widget_textarea_*）
 #define AM_NATIVE_UI_KIND_CONFIRM (3) // 两按钮确认框（ui_confirm_modal_* 绘制/命中）
-#define AM_NATIVE_UI_KIND_EDIT    (4) // 全屏多行文本编辑器（ui_widget_input_*，Enter 换行）
-#define AM_NATIVE_UI_KIND_INPUT_ASCII (5) // 单行输入 + 物理键盘 ASCII 直通（旁路边沿）
 
 // 文案缓冲区上限（码点数；超出截断）
 #define AM_NATIVE_UI_TITLE_MAX (128)
 #define AM_NATIVE_UI_BODY_MAX  (4096)
-// 编辑器初值/返回值的码点上限。须不超过控件文本缓冲区 UI_STR_BUF_MAX_LENGTH
+// 输入框初值/返回值的码点上限。须不超过控件文本缓冲区 UI_STR_BUF_MAX_LENGTH
 // （桌面/WASM 为 16384；更小的平台由 insert_char 的容量检查自动截断）。
-#define AM_NATIVE_UI_EDIT_MAX  (16384)
+#define AM_NATIVE_UI_INPUT_MAX (16384)
 
 // ---------------------------------------------------------------------------
 // Scheme 可见过程
@@ -91,13 +88,8 @@ int32_t am_native_Ui_input(am_runtime_t *rt, am_process_t *proc);
 // (Ui.input_with 标题:String 初值:String) : String | #null —— 带初值的阻塞式文本输入
 int32_t am_native_Ui_input_with(am_runtime_t *rt, am_process_t *proc);
 
-// (Ui.edit 标题:String 初值:String) : String | #null —— 全屏多行文本编辑器
-//   与 input_with 共用同一套 C 文本控件；区别：Enter 插入换行，页眉右侧标签显示
-//   「完成 」（宿主把它解释成提交），Ctrl+Enter 也可提交，长按 A/Esc 取消。
-int32_t am_native_Ui_edit(am_runtime_t *rt, am_process_t *proc);
-
-// (Ui.input_ascii 标题:String 初值:String) : String | #null —— 单行输入（物理键盘
-// 可打印 ASCII 直通）；触屏软键盘/九宫格与 input_with 相同。Enter 提交，Esc 取消。
+// (Ui.input_ascii 标题:String 初值:String) : String | #null —— 物理键盘可打印 ASCII
+// 直通变体；与 input_with 是**同一种 INPUT 模态框**（Enter 提交，Ctrl+Enter 换行）。
 int32_t am_native_Ui_input_ascii(am_runtime_t *rt, am_process_t *proc);
 
 // (Ui.message 正文:String) : #undefined —— 阻塞式只读文本视图
@@ -125,11 +117,12 @@ int32_t am_native_ui_kind(void);
 // 页眉标题（不会为 NULL；无标题时为空串）
 const wchar_t *am_native_ui_title(void);
 
-// (Ui.input_with) 的初值（不会为 NULL；无初值时为空串）
+// (Ui.input_with / Ui.input_ascii) 的初值（不会为 NULL；无初值时为空串；
+// 容量 AM_NATIVE_UI_INPUT_MAX）
 const wchar_t *am_native_ui_initial(void);
 
-// (Ui.edit) 的初值（不会为 NULL；无初值时为空串；容量 AM_NATIVE_UI_EDIT_MAX）
-const wchar_t *am_native_ui_edit_initial(void);
+// 当前 INPUT 请求是否为 input_ascii 变体（物理键盘可打印 ASCII 直通）
+int32_t am_native_ui_input_ascii_mode(void);
 
 // (Ui.message*) 的正文（不会为 NULL）
 const wchar_t *am_native_ui_body(void);

@@ -25010,3 +25010,41 @@ splash。用户看到的不是硬切，而是"星尘 LLOS 与壁纸/日期文字
 - 真浏览器（chrome-headless-shell）经 `app/qrcode.scm` 的 `Ui.input` 打开宿主输入框，
   点「九键」后用帧缓冲实测：底栏按钮选中色块高 = 30/46/46/60/90，
   键盘顶边 = 屏高 − (4×行高 + 5×间距)，与上述公式逐档一致；无 pageerror。
+
+# 2026-12-10（三十三）移除 (Ui.edit)：文本输入统一为单一 INPUT 路径
+
+需求：`(Ui.edit ...)` 与 `(Ui.input_with ...)` 共用同一套 C 文本控件，却在宿主
+`ui_scheme_app.c` 外层被单独改写成「Enter 换行 / Ctrl+Enter 提交」，导致：
+notepad 的九键「确认」只换行、进不了选字状态；全键盘回车也只换行。
+输入控件本身天然支持多行，单行/多行的 API 区分不合理，故彻底删除 EDIT 路径。
+
+## C / 宿主改动
+
+- `am_native_Ui.h`：删除 `AM_NATIVE_UI_KIND_EDIT`、`AM_NATIVE_UI_EDIT_MAX`、
+  `am_native_Ui_edit`、`am_native_ui_edit_initial`；只保留
+  `KIND_INPUT / MESSAGE / CONFIRM`。输入初值/结果容量统一为
+  `AM_NATIVE_UI_INPUT_MAX=16384`（`BODY_MAX=4096` 仅用于 message/confirm 正文）。
+- `am_native_Ui.c`：移除 edit 注册与静态缓冲区；`input_ascii` 不再是独立 kind，
+  它只是**同一种 KIND_INPUT** 的物理键盘 ASCII 直通变体，由
+  `am_native_ui_input_ascii_mode()` 告知宿主。
+- `ui_scheme_app.c`：删除 EDIT 分支、页眉「完成」、EDIT 专用 Enter/Ctrl+Enter 拦截；
+  删除 `Widget_Input_State.header_right_text` 字段及绘制/初始化支持。
+  - 普通 `input/input_with`：物理事件仍走 GUI 电平槽（数字继续驱动九键）。
+  - `input_ascii`：旁路队列只负责可打印 ASCII / Backspace / Tab / 方向键 / Esc；
+    **Enter 不再在旁路里转成换行**，而是交给统一输入控件状态机：普通 Enter 提交
+    （九键组字时进入选字、全键盘拼音组字时由拼音输入法消费），Ctrl+Enter 换行。
+- `MB_ILCACHE_ABI` 10 → 11（本地库注册表删除了 `edit`，旧缓存必须失效）。
+
+## 下游替换
+
+- `infer/app/notepad.scm`：主编辑从 `(Ui.edit title text)` 改为
+  `(Ui.input_ascii title text)`（仍是同一 INPUT 路径，额外保留物理键盘 ASCII 直通）；
+  「另存为」继续用 `(Ui.input_ascii ...)`。App 不再显示「完成」，统一为页眉「返回」、
+  长按 A/Esc 取消。`;@version=2026-12-10`。
+
+## 验证
+
+- WASM-GUI 320x240 / 480x360 构建通过。
+- 真浏览器 + 320x240：notepad 主编辑物理键入后按 Enter **直接提交**；
+  九键输 `64` + 确认进入选字（候选条显示 1你 2呢 …）而不是换行，按 1 选中「你」；
+  九键 Ctrl+确认插入换行且不关闭模态框，再按确认才提交；保存文件实测 `A\n`。

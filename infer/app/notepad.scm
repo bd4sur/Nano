@@ -1,20 +1,22 @@
 ;@id=notepad
 ;@title=记事本
-;@version=2026-12-07
+;@version=2026-12-10
 ;; ============================================================================
 ;; 记事本（Notepad）——灵机应用程序 · 基于宿主 C 文本编辑控件的纯文本编辑工具
 ;;
 ;; 定位：一个能真的打开、修改、保存任意文本文件的轻量便签/记事本。编辑动作不是
-;; 在 Scheme 里重画光标与输入法，而是调用宿主现成的 C 文本编辑控件：
+;; 在 Scheme 里重画光标与输入法，而是调用宿主现成的 C 文本输入控件：
 ;;
-;;     (Ui.edit 标题 初值)  : String | #null
+;;     (Ui.input_ascii 标题 初值)  : String | #null
 ;;
-;; 它和鹦鹉笼/文件管理器用的 (Ui.input_with ...) 是同一套控件（全键盘拼音、
-;; 16 键九宫格、触屏软键盘、候选字、光标移动、滚动全部免费），区别只有两处：
-;;   · Enter 插入换行（input_with 的 Enter 是提交），Ctrl+Enter 才提交；
-;;   · 页眉右侧标签是「完成 」，点它就是提交（长按 A/Esc 仍是取消）。
+;; 它与鹦鹉笼/文件管理器用的 (Ui.input_with ...) 是同一种 INPUT 模态框（全键盘拼音、
+;; 16 键九宫格、触屏软键盘、候选字、光标移动、滚动全部免费），额外把物理键盘的
+;; 可打印 ASCII 直接送进缓冲区。输入框天然支持多行：
+;;   · 短按 Enter 提交（九键组字时进入选字、全键盘组字时由拼音输入法消费）；
+;;   · Ctrl+Enter 插入换行；
+;;   · 长按 A/Esc 取消，页眉右侧「返回」放弃编辑。
 ;; 控件以阻塞方式借给 Scheme：编辑期间 App 的定时器暂停，宿主事件循环照常，
-;; 提交/取消后 (Ui.edit) 返回，App 的下一拍重绘自己的阅读页。
+;; 提交/取消后 (Ui.input_ascii) 返回，App 的下一拍重绘自己的阅读页。
 ;;
 ;; 文件链路全部走 (native Fs)：
 ;;   · 「打开」= app/lib/filepicker.scm（不限扩展名；目录排前、点按进入/选取）；
@@ -246,13 +248,13 @@
                           (display " ok=1") (newline)
                           (draw_all) }) })) })))
 
-;; 宿主 C 文本编辑控件：Enter 换行、页眉「完成」提交、长按 Esc 取消。
+;; 宿主 C 文本输入控件：Enter 提交、Ctrl+Enter 换行、长按 Esc 取消。
 (define do_edit
   (lambda ()
     (define title (if (String.equals cur_path "")
                       "编辑新文本"
                       (String.concat "编辑 " (FSX.leaf cur_path))))
-    (define r (Ui.edit title text))
+    (define r (Ui.input_ascii title text))
     (if (null? r)
         { (set! status "已取消编辑")
           (display "[notepad] edit cancel") (newline) }

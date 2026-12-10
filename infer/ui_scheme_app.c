@@ -609,13 +609,15 @@ int32_t ui_scheme_app_list_event_handler(Key_Event *key_event, Global_State *glo
 #define MB_ILCACHE_DIR            "data/ilcache"
 #define MB_ILCACHE_MAGIC          "AMILCH01"   // 8 字节
 #define MB_ILCACHE_FORMAT         1u
-#define MB_ILCACHE_ABI            10u  // 手工维护：同步 vendor / 改本地库注册表后 +1（10：vendor 同步至 Animac 4b11b25——
+#define MB_ILCACHE_ABI            11u  // 手工维护：同步 vendor / 改本地库注册表后 +1（11：文本输入统一为单一路径 KIND_INPUT，
+                                       //     本地库只保留 input / input_with / input_ascii；
+                                       //     10：vendor 同步至 Animac 4b11b25——
                                        //     前端正确性修复（macro 把 WString 误当 List 的越界读、String.parseNumber 的 UAF）
                                        //     + 核心分配依赖倒置（parser/macro/ast 改用注入 allocator）+ heap 元数据惰性化
                                        //     + heap 深转储重写；旧缓存里的 IL 可能由带缺陷的前端产出，故统一失效重编
                                        //     （实测：ABI 9 的旧缓存仍能装载，bump 属于预防性措施，代价只是大 App 重编一次）；
-                                       //     9：(native Ui) 新增
-                                       //     edit / input_ascii——C 文本编辑控件的多行/ASCII 直通封装；
+                                       //     9：(native Ui) 新增 input_ascii——
+                                       //     物理键盘 ASCII 直通输入；
                                        //     8：新增 (native Flip)——
                                        //     沙漏番茄钟的 Scheme 版中介层，注册表末尾追加；
                                        //     7：vendor 同步至 Animac 4d03dae——
@@ -1608,7 +1610,7 @@ static Widget_Input_State *s_modal_in = NULL;       // 借用 w_input_main
 static Widget_Textarea_State *s_modal_ta = NULL;    // 借用 w_textarea_main（只读消息）
 static Ui_Confirm_Modal s_modal_confirm;            // 确认框实例（全局组件，见 ui.h；标题/正文借用下方缓冲）
 static wchar_t s_modal_title[AM_NATIVE_UI_TITLE_MAX];   // 页眉文案（控件长期持有指针）
-static wchar_t s_modal_result[AM_NATIVE_UI_EDIT_MAX];   // 提交时的文本快照（INPUT 只用前 BODY_MAX）
+static wchar_t s_modal_result[AM_NATIVE_UI_INPUT_MAX];  // 提交时的文本快照（与输入框初值同一容量）
 
 static void scheme_modal_finish(Global_State *global_state, int32_t submit, Key_Event *key_event);
 
@@ -1624,19 +1626,17 @@ static void scheme_modal_snapshot_result(int32_t cap) {
     s_modal_result[n] = L'\0';
 }
 
-// 全屏编辑器：消费物理键盘的**旁路边沿队列**（nano_key_events）。
+// input_ascii 变体：消费物理键盘的**旁路边沿队列**（nano_key_events）。
 //
-// 为什么编辑器需要这一条而不是直接读 GUI Key_Event：浏览器物理键盘的可打印字符
-// 只走 (native Key) 的旁路（页面 RAW_KEY_MAP），GUI 电平槽的 KEY_MAP 只映射
-// 数字/方向/Enter/Esc/空格（见 webgui/index.html 的 reportKey 注释）。而 C 文本
-// 控件的事件处理器只把 is_softkbd==1（触屏软键盘）的可打印键直接插入缓冲区，
-// 16 键输入法又按九宫格键码解释数字。若不做这一层，桌面浏览器里字母/标点根本
-// 打不进编辑器（实测：page.keyboard.type("append") 一个字符都不上屏）。
+// 普通 input/input_with 不经过这一层：物理键盘的数字/方向/Enter/Esc 仍走 GUI 电平槽，
+// 数字继续驱动九键拼音。input_ascii 则把可打印 ASCII 直接插入文本缓冲区（浏览器物理
+// 键盘的字母/标点只出现在旁路队列里），适合路径/文件名等输入。
 //
-// 语义：只处理按下沿；可打印 ASCII 直接插入，Backspace/Delete 退格，Enter 换行，
-// Tab 当一个空格，Esc 取消；方向键合成一个 GUI Key_Event 交给控件原生光标移动。
-// 触屏软键盘/16 键仍走下面的 ui_widget_input_event_handler（is_soft_key==1）。
-static void scheme_modal_edit_raw_keys(Global_State *global_state, Key_Event *base, int32_t single_line)
+// 语义：只处理按下沿；可打印 ASCII 直接插入，Backspace/Delete 退格，Tab 当一个空格，
+// Esc 取消；方向键合成一个 GUI Key_Event 交给控件原生光标移动。**Enter 不在这里处理**，
+// 留给统一输入控件的状态机：普通 Enter 提交（九键组字时进入选字、全键盘组字时由拼音
+// 输入法消费），Ctrl+Enter 插入换行。
+static void scheme_modal_ascii_raw_keys(Global_State *global_state, Key_Event *base)
 {
     uint8_t code = 0, down = 0;
     while (nano_key_events_pop(&code, &down)) {
@@ -1646,15 +1646,7 @@ static void scheme_modal_edit_raw_keys(Global_State *global_state, Key_Event *ba
             return;
         }
         if (code == NANO_KEY_enter) {
-            if (single_line) {
-                scheme_modal_snapshot_result(AM_NATIVE_UI_BODY_MAX);
-                scheme_modal_finish(global_state, 1, base);
-                return;
-            }
-            insert_char(s_modal_in, L'\n');
-            s_modal_in->desired_x = -1;
-            ui_draw_input_buffer(base, global_state, s_modal_in);
-            continue;
+            continue; // 统一输入控件按状态机处理（提交/选字/换行）
         }
         if (code == NANO_KEY_backspace || code == 127) {
             delete_char(s_modal_in);
@@ -1724,11 +1716,8 @@ static void scheme_modal_finish(Global_State *global_state, int32_t submit, Key_
     am_native_ui_resolve(s_app->rt, submit ? s_modal_result : NULL);
     am_native_app_notify_modal_closed();
 
-    if ((s_modal_kind == AM_NATIVE_UI_KIND_INPUT || s_modal_kind == AM_NATIVE_UI_KIND_EDIT
-         || s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII) && s_modal_in != NULL) {
+    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT && s_modal_in != NULL) {
         // 输入法全状态复位 + 双键盘收起 + 布局恢复（不动文本缓冲区）。
-        // 页眉标签是借用的临时指针，必须在控件下次复用前恢复默认值。
-        s_modal_in->header_right_text = NULL;
         ui_widget_input_back_cleanup(global_state, s_modal_in);
     }
     if (key_event != NULL && global_state->gfx != NULL) {
@@ -1751,7 +1740,6 @@ static void scheme_modal_open(Key_Event *key_event, Global_State *global_state) 
     }
     else {
         if (s_modal_kind == AM_NATIVE_UI_KIND_CONFIRM) wcscpy(s_modal_title, L"是否退出？");
-        else if (s_modal_kind == AM_NATIVE_UI_KIND_EDIT) wcscpy(s_modal_title, L"编辑文本");
         else                                            wcscpy(s_modal_title, L"消息");
     }
 
@@ -1796,10 +1784,8 @@ static void scheme_modal_open(Key_Event *key_event, Global_State *global_state) 
         return;
     }
 
-    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT || s_modal_kind == AM_NATIVE_UI_KIND_EDIT
-        || s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII) {
-        const wchar_t *init = (s_modal_kind == AM_NATIVE_UI_KIND_EDIT)
-                              ? am_native_ui_edit_initial() : am_native_ui_initial();
+    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT) {
+        const wchar_t *init = am_native_ui_initial();
         s_modal_in = global_state->w_input_main;
         s_modal_ta = NULL;
         if (s_modal_in == NULL) {
@@ -1810,19 +1796,11 @@ static void scheme_modal_open(Key_Event *key_event, Global_State *global_state) 
         }
         // 控件自绘（页眉标题 + 文本区 + 页脚 + 软键盘状态），预算好标题指针长期有效
         ui_widget_input_init(key_event, global_state, s_modal_in, s_modal_title);
-        if (s_modal_kind == AM_NATIVE_UI_KIND_EDIT) {
-            // 全屏编辑器：页眉右侧从「返回」换成「完成」（点按热区不变，事件含义
-            // 由本文件的 EDIT 分支解释成“提交”而不是“取消”）。
-            s_modal_in->header_right_text = L"完成 ";
-        }
         if (init != NULL && init[0] != L'\0') {
             for (size_t i = 0; init[i] != L'\0'; i++) insert_char(s_modal_in, init[i]);
             s_modal_in->cursor_pos = s_modal_in->textarea.length - 1;
             s_modal_in->desired_x = -1;
             ui_draw_input_buffer(key_event, global_state, s_modal_in);
-        }
-        else if (s_modal_kind == AM_NATIVE_UI_KIND_EDIT) {
-            ui_draw_input_buffer(key_event, global_state, s_modal_in); // 显示「完成 」
         }
     }
     else {
@@ -1845,11 +1823,10 @@ static void scheme_modal_open(Key_Event *key_event, Global_State *global_state) 
 static void scheme_modal_event(Key_Event *key_event, Global_State *global_state) {
     if (!s_modal_active) return;
 
-    // 全屏编辑器：物理键盘可打印字符只走 (native Key) 的旁路队列（GUI 电平槽
-    // 的 KEY_MAP 不映射字母），所以每帧先把旁路按下沿消化成文本/光标动作。
-    if (s_modal_kind == AM_NATIVE_UI_KIND_EDIT || s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII) {
-        scheme_modal_edit_raw_keys(global_state, key_event,
-                                   s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII);
+    // input_ascii 变体：物理键盘可打印字符只走 (native Key) 的旁路队列（GUI
+    // 电平槽的 KEY_MAP 不映射字母），所以每帧先把旁路按下沿消化成文本/光标动作。
+    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT && am_native_ui_input_ascii_mode()) {
+        scheme_modal_ascii_raw_keys(global_state, key_event);
         if (!s_modal_active) return;
     }
 
@@ -1908,52 +1885,21 @@ static void scheme_modal_event(Key_Event *key_event, Global_State *global_state)
         return;
     }
 
-    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT || s_modal_kind == AM_NATIVE_UI_KIND_EDIT
-        || s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII) {
+    if (s_modal_kind == AM_NATIVE_UI_KIND_INPUT) {
         // 取消：长按 A/Esc（短按 Esc 是控件自己的退格键，平台惯例）
         if (key_event->key_edge == -2 && key_event->key_code == NANO_KEY_esc) {
             scheme_modal_finish(global_state, 0, key_event);
             return;
         }
 
-        // 物理键盘事件全部由上面的旁路队列处理（GUI 电平槽只映射了数字/方向/
-        // Enter/Esc/空格，照常交给控件会与旁路重复插入或把数字解释成九宫格键）。
-        if ((s_modal_kind == AM_NATIVE_UI_KIND_EDIT
-             || s_modal_kind == AM_NATIVE_UI_KIND_INPUT_ASCII)
-            && key_event->is_soft_key == 0 && key_event->key_code != NANO_KEY_IDLE) {
+        // input_ascii：物理键盘的字符/退格/Tab/方向键已由上面的旁路队列处理；
+        // 这里只放 Enter 过去，让统一输入控件按状态机处理提交/选字/换行，
+        // 其余物理 GUI 事件丢弃以免重复插入或把数字解释成九宫格键。
+        // 普通 input/input_with 不走旁路，全部事件照常交给控件。
+        if (am_native_ui_input_ascii_mode()
+            && key_event->is_soft_key == 0 && key_event->key_code != NANO_KEY_IDLE
+            && key_event->key_code != NANO_KEY_enter) {
             return;
-        }
-        if (s_modal_kind == AM_NATIVE_UI_KIND_EDIT) {
-            // 页眉右侧「完成 」：与控件自己的「返回」热区同一位置/同一命中口径
-            //（按下点与松开点都在页眉最右 1/4 内），但这里解释成**提交**。
-            int32_t header_h = ui_std_header_height(global_state->ui_font);
-            int32_t hx0 = UI_BACK_HOTSPOT_X0((int32_t)global_state->gfx->width);
-            if (key_event->touch_edge & TOUCH_EDGE_UP)
-            {
-                if (key_event->touch_down_y >= 0 && key_event->touch_down_y < header_h
-                    && key_event->touch_down_x >= hx0
-                    && key_event->touch_y >= 0 && key_event->touch_y < header_h
-                    && key_event->touch_x >= hx0) {
-                    scheme_modal_snapshot_result(AM_NATIVE_UI_EDIT_MAX);
-                    scheme_modal_finish(global_state, 1, key_event);
-                    return;
-                }
-            }
-            // 编辑器语义：Enter = 换行（不是提交），Ctrl+Enter = 提交。
-            // 必须在控件处理之前拦截——控件默认把 Enter 当成“下一焦点”（提交）。
-            if ((key_event->key_edge == -1 || key_event->key_edge == -2)
-                && key_event->key_code == NANO_KEY_enter) {
-                if (global_state->is_ctrl_enabled == 1) {
-                    scheme_modal_snapshot_result(AM_NATIVE_UI_EDIT_MAX);
-                    scheme_modal_finish(global_state, 1, key_event);
-                }
-                else {
-                    insert_char(s_modal_in, L'\n');
-                    s_modal_in->desired_x = -1;
-                    ui_draw_input_buffer(key_event, global_state, s_modal_in);
-                }
-                return;
-            }
         }
 
         int32_t next = ui_widget_input_event_handler(
@@ -1961,8 +1907,7 @@ static void scheme_modal_event(Key_Event *key_event, Global_State *global_state)
             UI_MODAL_STATE_CANCEL, global_state->STATE, UI_MODAL_STATE_SUBMIT);
 
         if (next == UI_MODAL_STATE_SUBMIT) {
-            scheme_modal_snapshot_result((s_modal_kind == AM_NATIVE_UI_KIND_EDIT)
-                                         ? AM_NATIVE_UI_EDIT_MAX : AM_NATIVE_UI_BODY_MAX);
+            scheme_modal_snapshot_result(AM_NATIVE_UI_INPUT_MAX);
             scheme_modal_finish(global_state, 1, key_event);
         }
         else if (next == UI_MODAL_STATE_CANCEL) {

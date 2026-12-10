@@ -1083,7 +1083,6 @@ void ui_widget_input_init(
     input_state->alphabet_current_key = 255;
     input_state->alphabet_index = 0;
     input_state->title_text = title_text;
-    input_state->header_right_text = NULL; // 默认页眉右标签「返回 」
     // 触屏交互（见 AGENTS.md 第九节）
     input_state->softkey_swallow_until = 0;
     input_state->footer_btn_armed = 0;
@@ -2723,8 +2722,7 @@ void ui_draw_input_buffer(Key_Event *key_event, Global_State *global_state, Widg
     // 顶部：标题居中；右侧“返回”标签作为页眉固有部分经 ui_draw_header_full 随页眉同时机绘制
     //（与菜单控件同范式——避免抗锯齿标签被冗余重绘；点按命中见事件处理器页眉右 1/4 热区）
     ui_draw_header_full(key_event, global_state, input_state->title_text, 1,
-        ui_std_header_height(global_state->ui_font), NULL,
-        (input_state->header_right_text != NULL) ? (wchar_t *)input_state->header_right_text : L"返回 ");
+        ui_std_header_height(global_state->ui_font), NULL, L"返回 ");
     uint32_t font_id = global_state->ui_font;
     int32_t line_height = gfx_font_line_height(font_id);
     int32_t header_text_y = (ui_std_header_height(global_state->ui_font) - line_height) / 2; // 状态图标在页眉内垂直居中
