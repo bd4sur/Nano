@@ -1,6 +1,6 @@
 ;@id=album
 ;@title=时光集
-;@version=2026-11-17
+;@version=2026-12-10
 ;; ============================================================================
 ;; 时光集（Album）—— 灵机应用程序：图片浏览 / 相册
 ;;
@@ -32,6 +32,9 @@
 ;;      静默比对一次条目数，后台挂载陆续到位时列表自增。
 ;;   ⑤ **像素不进解释器堆**：解码/缩放/缓存全在宿主侧（Gfx.draw_image 的 LRU，
 ;;      键 = 路径 + 目标尺寸）；Scheme 只拿到 image_size 的两个整数做排版。
+;;   ⑥ **任意逻辑分辨率**：版面数值全部写在 320×240 设计坐标系里，运行时按
+;;      RS = min(W/320, H/240) 等比映射到实际画布（详见下方「画布」注释）。
+;;      320×240 上 RS = 1，版面与改动前逐像素一致。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数；`/` 与 `mod` 恒返回浮点
 ;; （下标一律 Math.floor）；无 let/list/map/append；cond 每子句只接受单个表达式；
@@ -53,16 +56,52 @@
 (define IMG_DIR "image")     ; 图片目录（相对业务资源根）
 (define TICK_MS 33)          ; 33ms 一拍（≈30Hz，触屏点按不漏）
 (define AUTO_MS 6000)        ; 自动放映间隔（与 C 版一致）
-(define TOP_H 18)            ; 顶栏高（12px 字模行高 15 + 上下留白）
-(define BAR_H 22)            ; 底栏高（按钮 16 + 进度条 2 + 留白）
-(define BTN_H 16)            ; 按钮高
-(define SW 320)              ; 画布宽（boot 时按 Gfx.width 覆盖）
-(define SH 240)              ; 画布高（boot 时按 Gfx.height 覆盖）
 
-;; 文字下移补偿：本地库现在把 (Gfx.draw_text) 的 y 当「墨迹顶」（见 am_native_Gfx.c 的
+;; ---- 画布：**任意逻辑分辨率适配**（320×240 设计坐标系 + 单一半等比缩放）------
+;; 全部版面数值（工具条高度、按钮矩形、文字落点、手势阈值）都写在 **320×240 设计
+;; 坐标系**里；启动时 (layout_init) 算一次映射并缓存在模块变量：
+;;     PW/PH = 屏幕像素 = (Gfx.width)/(Gfx.height)
+;;     RS    = min(PW/320, PH/240)
+;;     SW/SH = 设计坐标下的屏宽/屏高 = PW/RS、PH/RS（4:3 上恒为 320×240）
+;; 绘制一律走 sxi/syi/ssz/frect/dtxt 这些助手（吃设计坐标，内部换算屏幕像素），触摸
+;; 坐标一律先除以 RS。于是：
+;;   · **只做等比缩放**：按钮/圆点不会被拉扁；宽高比不是 4:3 的屏多出来的空间变成
+;;     更宽（SW 变大）或更高（SH 变大）的照片区，上下工具条仍贴屏幕上/下沿；
+;;   · 字号显式给 px（F12 = 12×RS，钳到字体系统的 8..48），不依赖宿主 (Gfx.set_font)
+;;     的单例状态，也不跟随用户在设置里改的字号——照片版面必须跟缩放严格一致；
+;;   · RS = 1 时所有助手都是恒等（取整）变换 ⇒ 320×240 上版面与改动前逐像素一致。
+(define DW 320.0)            ; 设计基准宽
+(define DH 240.0)            ; 设计基准高
+(define PW (Gfx.width))      ; 屏幕像素宽
+(define PH (Gfx.height))     ; 屏幕像素高
+(define RS 1.0)              ; 设计 → 屏幕 等比缩放（layout_init 里算）
+(define SW DW)               ; 设计坐标下的屏宽（4:3 上 = 320）
+(define SH DH)               ; 设计坐标下的屏高（4:3 上 = 240）
+(define F12 12)              ; 正文字号 = 设计 12px × RS
+(define F16 16)              ; 大号字 = 设计 16px × RS（空态页大标题）
+;; 顶栏 / 底栏高 = 正文字模**行高 × 1.6**（与文件管理器「顶栏 = 1.6 行高」同一口径）。
+;; 行高由 (Gfx.font_info_px F12) 现算，再换算成设计 px（见 layout_init）：12px 字模行高
+;; 15 → 24 设计 px；高分辨率下行高按 RS 放大、换算回来仍是 ~15 → 25（取整差异）。
+;; 内部元素一律在栏内**垂直居中**：顶栏文字行顶 = floor((TOP_H − LH)/2)、心跳点圆心 =
+;; 文字行中心、右上角「退出」按钮按 (TOP_H − 按钮高)/2 现算；底栏按钮在「底栏减进度条」
+;; 的区域里居中，自动放映进度条仍贴屏底。
+(define HEAD_K 1.6)          ; 顶栏/底栏高 = 行高 × HEAD_K
+(define LH 15)               ; 正文字模行高（设计 px；layout_init 里按字体现算）
+(define TOP_H 24)            ; 顶栏高（设计 px；= round(LH × 1.6)）
+(define BAR_H 24)            ; 底栏高（设计 px；同上）
+(define BTN_H 16)            ; 按钮高（设计 px）
+(define PROG_H 2)            ; 自动放映进度条高（贴屏底）
+(define BTN_Y 219)           ; 底栏按钮上沿（栏内垂直居中；layout_init 里算）
+(define HEAD_TXT_Y 4)        ; 顶栏文字行顶 = floor((TOP_H − LH)/2)（layout_init 里算）
+(define HB_Y 11)             ; 心跳点圆心 y = 顶栏文字行中心（layout_init 里算）
+
+;; 文字下移补偿：本地库把 (Gfx.draw_text_px) 的 y 当「墨迹顶」（见 am_native_Gfx.c 的
 ;; native_text_top_gap，绘制端已扣掉字模的行顶空隙），而本 App 的标题/提示/按钮文字
 ;; 是按旧口径（y = 行顶）调的；不补回去，文字会比顶栏/按钮的中线高出一截。
-;; 12px 抗锯齿（本 App 界面与按钮统一用它）补 2px，16px 抗锯齿（空态页大标题）补 1px。
+;; 行顶空隙与字号成正比，而字号 ∝ RS，因此换算成**设计 px** 后是常数（12px 补 2、
+;; 16px 补 1）。TXT_K = 当前正文字号 ÷ (12 × RS)：基准分辨率上为 1，仅在字号被钳在
+;; 48px（RS > 4）时小于 1，此时文字相对版面变窄，字宽估算随之收紧。
+(define TXT_K 1.0)
 (define TXT_GAP 2)
 (define TXT_GAP_L 1)
 
@@ -80,10 +119,12 @@
 (define cur_ok 0)            ; 当前图片头是否可读（0 = 坏图/非图片）
 (define img_w 0)             ; 当前图片原始宽（Gfx.image_size 只读文件头）
 (define img_h 0)             ; 当前图片原始高
-(define dx 0) (define dy 0)  ; 当前图片在屏幕上的落点/尺寸（等比缩放后）
+(define dx 0) (define dy 0)  ; 当前图片在屏幕上的落点/尺寸（等比缩放后，设计 px）
 (define dw 0) (define dh 0)
 (define p_top 0)             ; 照片区上沿
 (define p_h SH)              ; 照片区高度
+(define eoff 0)              ; 居中版式（坏图占位/空态页）的竖直偏移（见 layout_photo）
+(define MID_BASE 118)        ; 旧版面照片区中线（320×240 设计基准）：eoff 的参考点
 (define chrome 1)            ; 1 = 显示上下工具条；0 = 沉浸模式（照片满屏）
 (define auto_on 0)           ; 自动放映（C 版初值也是关）
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
@@ -108,6 +149,79 @@
 
 (define min2 (lambda (a b) (if (< a b) a b)))
 (define max2 (lambda (a b) (if (> a b) a b)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; ---- 设计 → 屏幕 映射 ------------------------------------------------------
+;; sxi/syi：取整版（fill_rect/fill_circle 等整型图元）；ssz：长度版，>0 时下限 1
+;; 设计 px（否则缩放后 1px 的细节会整条消失），0 保持 0（fill_rect 的 w/h = 0
+;; 语义是「不画」）。
+(define sxi (lambda (x) (Math.round (* x RS))))
+(define syi (lambda (y) (Math.round (* y RS))))
+(define ssz (lambda (v) (if (<= v 0.0) 0 (max2 1 (Math.round (* v RS))))))
+
+;; 触摸（屏幕像素）→ 设计坐标
+(define tdx (lambda () (/ (+ 0.0 (Touch.x)) RS)))
+(define tdy (lambda () (/ (+ 0.0 (Touch.y)) RS)))
+
+;; ---- 绘制助手（一律吃设计坐标）--------------------------------------------
+(define frect (lambda (x y w h r g b)
+  (Gfx.fill_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)))
+(define dcircle (lambda (x y rad r g b)
+  (Gfx.fill_circle (sxi x) (syi y) (ssz rad) r g b)))
+;; 1 设计 px 描边：基准分辨率走整型 draw_rect（逐像素不变）；高分辨率上按 RS 加粗成
+;; 四根细条，否则 960×720 上按钮边框只剩一根发丝宽
+(define drect
+  (lambda (x y w h r g b)
+    (if (< RS 1.5)
+        (Gfx.draw_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)
+        {
+          (frect x y w 1 r g b)
+          (frect x (- (+ y h) 1) w 1 r g b)
+          (frect x y 1 h r g b)
+          (frect (- (+ x w) 1) y 1 h r g b)
+        })))
+;; 文本：字号显式给 px（不吃 (Gfx.set_font) 的单例状态；px 系列还会自动做上面那条
+;; 「墨迹顶」补偿，所以调用方仍按「y = 行顶」给坐标、另加 TXT_GAP）
+(define dtxt (lambda (s x y r g b) (Gfx.draw_text_px F12 s (sxi x) (syi y) r g b)))
+(define dtxt16 (lambda (s x y r g b) (Gfx.draw_text_px F16 s (sxi x) (syi y) r g b)))
+
+;; 启动时算一次版面（RS / 设计屏尺寸 / 两档字号 / 文字补偿量 / 工具条高度）
+(define layout_init
+  (lambda ()
+    (define fi #null)
+    (set! RS (min2 (/ (+ 0.0 PW) DW) (/ (+ 0.0 PH) DH)))
+    (if (< RS 0.1) (set! RS 0.1) #f)             ; 防御：退化分辨率也能画
+    (set! SW (/ (+ 0.0 PW) RS))
+    (set! SH (/ (+ 0.0 PH) RS))
+    (set! F12 (clampv (Math.round (* 12.0 RS)) 8 48))
+    (set! F16 (clampv (Math.round (* 16.0 RS)) 8 48))
+    (set! TXT_K (/ (/ (+ 0.0 F12) 12.0) RS))
+    (set! TXT_GAP (Math.round (* 2.0 TXT_K)))
+    (set! TXT_GAP_L (Math.round (* 1.0 TXT_K)))
+    ;; 行高 → 工具条高度（正文字模的行高，font_info_px 给的是屏幕 px，除以 RS 变设计 px）
+    (set! fi (Gfx.font_info_px F12))
+    (if (null? fi)
+        (set! LH 15.0)                           ; 兜底：字体系统未就绪（12px 字模行高 15）
+        (set! LH (/ (+ 0.0 (get_item fi 2)) RS)))
+    (if (< LH 1.0) (set! LH 15.0) #f)
+    (set! TOP_H (Math.round (* LH HEAD_K)))
+    (set! BAR_H TOP_H)
+    ;; 防御：底栏至少要装得下按钮 + 进度条 + 上下留白
+    (if (< BAR_H (+ BTN_H (+ PROG_H 4))) (set! BAR_H (+ BTN_H (+ PROG_H 4))) #f)
+    ;; 按钮在「底栏减去进度条」的区域里**垂直居中**（与顶栏对称；进度条仍贴屏底）
+    (set! BTN_Y (- (- (- SH PROG_H) BTN_H)
+                   (Math.floor (/ (- (- BAR_H PROG_H) BTN_H) 2))))
+    (set! HEAD_TXT_Y (Math.floor (/ (- TOP_H LH) 2)))
+    (if (< HEAD_TXT_Y 0) (set! HEAD_TXT_Y 0) #f)
+    (set! HB_Y (+ HEAD_TXT_Y (Math.floor (/ LH 2))))
+    (display "[album] layout screen=") (display PW) (display "x") (display PH)
+    (display " rs=") (display (Math.to_fixed RS 3))
+    (display " design=") (display (Math.round SW)) (display "x") (display (Math.round SH))
+    (display " font=") (display F12) (display "/") (display F16)
+    (display " line_h=") (display (Math.to_fixed LH 2))
+    (display " top_h=") (display TOP_H)
+    (display " bar_h=") (display BAR_H)
+    (display " btn_h=") (display BTN_H) (newline)))
 
 ;; ---- 路径小工具（拉起参数是**宿主绝对路径**，不能用 fsx 的相对根口径）------
 
@@ -145,8 +259,11 @@
             nm
             (String.concat d (String.concat "/" nm))))))
 
-;; 字符步进（12px 抗锯齿字模：半角 7px、全角 12px；与 app/lib/menu_list.scm 同口径）
-(define char_w (lambda (cp) (if (>= cp 11904) 12 7)))   ; 11904 = 0x2E80
+;; 字符步进（12px 设计字模：半角 7px、全角 12px；与 app/lib/menu_list.scm 同口径）。
+;; 高分辨率下字号 ∝ RS、1 设计 px = RS 屏幕 px，两者相抵 ⇒ 步进在设计坐标下不变；
+;; 只有字号被钳在 48px 上限时才按 TXT_K 收缩（见「画布」注释）。
+;; 取 ceil：宁可提前一个字符裁掉，也不让文字渗到右边那一列。
+(define char_w (lambda (cp) (Math.ceil (* TXT_K (if (>= cp 11904) 12 7)))))  ; 11904 = 0x2E80
 
 ;; 一行文本的像素宽
 (define text_w
@@ -304,7 +421,9 @@
             (set! dirty 1))
         { (set! cur_ok 0)
           (set! cur_name "")
-          (set! cur_path "") })
+          (set! cur_path "")
+          ;; 空目录也要算一次版面：eoff（空态页提示块的竖直偏移）与照片区都从它来
+          (layout_photo) })
     #t))
 
 ;; 重新枚举并把当前图片的落点算一遍（坏图占位页也走这里，保证 chrome 切换正常）
@@ -341,6 +460,10 @@
     (if (== chrome 1)
         { (set! p_top TOP_H) (set! p_h (- (- SH TOP_H) BAR_H)) }
         { (set! p_top 0) (set! p_h SH) })
+    ;; 坏图占位页与空态页的几行文字是按「照片区竖直中线」排的（旧版面中线 = 118）：
+    ;; 更高的屏（如 480×480 → 设计 320×320）与更高的工具条（1.6 行高）都会挪动这条中线，
+    ;; eoff 就是这段位移。
+    (set! eoff (- (Math.floor (+ p_top (/ p_h 2))) MID_BASE))
     (if (and (== cur_ok 1) (> img_w 0) (> img_h 0))
         { (set! s (/ SW img_w))
           (if (< (/ p_h img_h) s) (set! s (/ p_h img_h)) #f)
@@ -411,9 +534,15 @@
 (define paint_hb
   (lambda ()
     (if (== hb_on 1)
-        (Gfx.fill_circle 47 9 2 0 170 255)
-        (Gfx.fill_circle 47 9 2 0 66 100))
+        (dcircle 47 HB_Y 2 0 170 255)
+        (dcircle 47 HB_Y 2 0 66 100))
     #t))
+
+;; 右上角「退出」按钮：在顶栏内垂直居中（(EX.draw_button) 默认贴顶 y=2，顶栏长高后会偏上）。
+;; EX 的几何是屏幕像素（46×16 设计基准 × k），所以这里按屏幕像素算中心。
+(define draw_exit_btn
+  (lambda ()
+    (EX.draw_button_at (EX.bx) (Math.round (/ (- (* TOP_H RS) EX.btn_h) 2)))))
 
 ;; 一枚底部按钮（按下态换亮色；arm_btn 命中同一按钮才高亮）
 (define draw_btn
@@ -421,13 +550,13 @@
     (define pressed 0)
     (if (and (== t_down 1) (== arm_btn id)) (set! pressed 1) #f)
     (if (== pressed 1)
-        (Gfx.fill_rect x y w h 62 100 148)
-        (Gfx.fill_rect x y w h 46 55 74))
-    (Gfx.draw_rect x y w h 92 104 130)
-    (Gfx.draw_text label
-                   (+ x (Math.floor (/ (- w (text_w label)) 2)))
-                   (+ (+ y 1) TXT_GAP)
-                   226 232 242)
+        (frect x y w h 62 100 148)
+        (frect x y w h 46 55 74))
+    (drect x y w h 92 104 130)
+    (dtxt label
+          (+ x (Math.floor (/ (- w (text_w label)) 2)))
+          (+ (+ y 1) TXT_GAP)
+          226 232 242)
     #t))
 
 ;; 顶栏：标题 / 心跳点 / 当前文件名 / 原始分辨率（退出按钮由 draw_all 统一画）
@@ -436,21 +565,25 @@
     (define dt "")
     (define dt_l 0)
     (define dt_x 0)
-    (define name_max 210)
-    (Gfx.fill_rect 0 0 SW TOP_H 30 36 46)
-    (Gfx.draw_text "时光集" 6 (+ 2 TXT_GAP) 150 210 255)
+    (define name_max 0)              ; 文件名可用宽（设计 px；下面的公式在 320×240 上 = 210）
+    (define ex_bw 0)
+    (frect 0 0 SW TOP_H 30 36 46)
+    (dtxt "时光集" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
     (paint_hb)
+    ;; 「退出」按钮的几何由 app/lib/exit.scm 按屏幕像素算（46×16 设计基准 × k），
+    ;; 这里换算回设计 px 参与右对齐（别写死 40，按钮加宽过——见 doc/AGENTS.md
+    ;; 2026-11-15（五））
+    (set! ex_bw (/ (+ 0.0 EX.btn_w) RS))
+    (set! name_max (- (- (- SW ex_bw) 58) 6))
     (if (== cur_ok 1)
         { (set! dt (dims_text))
           (set! dt_l (text_w dt))
-          ;; 右端留 6px 给「退出」按钮：按钮矩形是 [SW-(EX.btn_w+4), SW-4]（别写死 40，
-          ;; 按钮加宽过——见 doc/AGENTS.md 2026-11-15（五））
-          (set! dt_x (- (- (- SW (+ EX.btn_w 4)) dt_l) 6))
-          (Gfx.draw_text dt dt_x (+ 2 TXT_GAP) 118 136 158)
+          (set! dt_x (- (- (- SW (+ ex_bw 4)) dt_l) 6))
+          (dtxt dt dt_x (+ HEAD_TXT_Y TXT_GAP) 118 136 158)
           (set! name_max (- (- dt_x 58) 8)) }
         #f)
     (if (> name_max 30)
-        (Gfx.draw_text (clip_text cur_name name_max) 58 (+ 2 TXT_GAP) 176 192 212)
+        (dtxt (clip_text cur_name name_max) 58 (+ HEAD_TXT_Y TXT_GAP) 176 192 212)
         #f)
     #t))
 
@@ -458,14 +591,15 @@
 (define draw_bottom
   (lambda ()
     (define bt "")
-    (Gfx.fill_rect 0 (- SH BAR_H) SW BAR_H 24 28 38)
-    (draw_btn 6 (- SH 18) 56 BTN_H "上一张" 0)
+    (frect 0 (- SH BAR_H) SW BAR_H 24 28 38)
+    (draw_btn 6 BTN_Y 56 BTN_H "上一张" 0)
     (if (== auto_on 1)
-        (draw_btn 70 (- SH 18) 72 BTN_H "自动 开" 1)
-        (draw_btn 70 (- SH 18) 72 BTN_H "自动 关" 1))
-    (draw_btn 150 (- SH 18) 56 BTN_H "下一张" 2)
+        (draw_btn 70 BTN_Y 72 BTN_H "自动 开" 1)
+        (draw_btn 70 BTN_Y 72 BTN_H "自动 关" 1))
+    (draw_btn 150 BTN_Y 56 BTN_H "下一张" 2)
     (set! bt (idx_text))
-    (Gfx.draw_text bt (- (- 274 (text_w bt)) 6) (+ 222 TXT_GAP) 150 165 185)
+    ;; 序号文本右对齐到「屏宽 − 52」（320 宽时右缘 = 268，与旧版面一致）
+    (dtxt bt (- (- SW 52) (text_w bt)) (+ BTN_Y TXT_GAP) 150 165 185)
     (if (== auto_on 1) (draw_progress_bar) #f)
     #t))
 
@@ -473,8 +607,8 @@
 (define draw_progress_bar
   (lambda ()
     (define pw (progress_w))
-    (Gfx.fill_rect 0 (- SH 2) SW 2 20 24 32)
-    (if (> pw 0) (Gfx.fill_rect 0 (- SH 2) pw 2 0 170 255) #f)
+    (frect 0 (- SH PROG_H) SW PROG_H 20 24 32)
+    (if (> pw 0) (frect 0 (- SH PROG_H) pw PROG_H 0 170 255) #f)
     (set! last_pw pw)
     #t))
 
@@ -483,8 +617,8 @@
   (lambda ()
     (define pw (progress_w))
     (if (not (== pw last_pw))
-        { (Gfx.fill_rect 0 (- SH 2) SW 2 20 24 32)
-          (if (> pw 0) (Gfx.fill_rect 0 (- SH 2) pw 2 0 170 255) #f)
+        { (frect 0 (- SH PROG_H) SW PROG_H 20 24 32)
+          (if (> pw 0) (frect 0 (- SH PROG_H) pw PROG_H 0 170 255) #f)
           (set! last_pw pw)
           (Gfx.refresh) }
         #f)))
@@ -494,26 +628,25 @@
   (lambda ()
     (define t1 "无法显示此图片")
     (define t2 "")
-    (Gfx.draw_text t1 (center_x t1) (+ 98 TXT_GAP) 255 140 120)
-    (set! t2 (clip_text cur_name 280))
-    (Gfx.draw_text t2 (center_x t2) (+ 118 TXT_GAP) 190 190 190)
+    (dtxt t1 (center_x t1) (+ (+ 98 eoff) TXT_GAP) 255 140 120)
+    (set! t2 (clip_text cur_name (- SW 40)))
+    (dtxt t2 (center_x t2) (+ (+ 118 eoff) TXT_GAP) 190 190 190)
     (set! t2 "用「上一张 / 下一张」跳过")
-    (Gfx.draw_text t2 (center_x t2) (+ 148 TXT_GAP) 150 160 175)
+    (dtxt t2 (center_x t2) (+ (+ 148 eoff) TXT_GAP) 150 160 175)
     #t))
 
 ;; 整屏重绘（照片 + 工具条）；沉浸模式下顺带撤掉宿主的退出按钮热区
 (define draw_all
   (lambda ()
-    (Gfx.set_font 1)
     ;; 纯黑打底：照片的黑边、工具条、坏图提示都从这块底色上重画
-    (Gfx.fill_rect 0 0 SW SH 0 0 0)
+    (frect 0 0 SW SH 0 0 0)
     (if (== cur_ok 1)
-        (if (not (Gfx.draw_image cur_path dx dy dw dh))
+        (if (not (Gfx.draw_image cur_path (sxi dx) (syi dy) (ssz dw) (ssz dh)))
             (draw_broken)
             #f)
         (draw_broken))
     (if (== chrome 1)
-        { (draw_top) (draw_bottom) (EX.draw_button) }
+        { (draw_top) (draw_bottom) (draw_exit_btn) }
         (App.set_exit_button 0 0 0 0))
     (Gfx.refresh)
     (set! dirty 0)
@@ -525,22 +658,19 @@
     (define l1 "")
     (define l2 "")
     (define l3 "正在自动检测…（会自动重试，按 R 立即重扫）")
-    (Gfx.set_font 1)
-    (Gfx.fill_rect 0 0 SW SH 14 17 22)
-    (Gfx.fill_rect 0 0 SW TOP_H 30 36 46)
-    (Gfx.draw_text "时光集" 6 (+ 2 TXT_GAP) 150 210 255)
-    (EX.draw_button)
-    (Gfx.set_font 2)
-    (Gfx.draw_text "时光集" (center_x "时光集") (+ 62 TXT_GAP_L) 235 240 245)
-    (Gfx.set_font 1)
+    (frect 0 0 SW SH 14 17 22)
+    (frect 0 0 SW TOP_H 30 36 46)
+    (dtxt "时光集" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
+    (draw_exit_btn)
+    (dtxt16 "时光集" (center_x "时光集") (+ (+ 62 eoff) TXT_GAP_L) 235 240 245)
     (if (== dir_ok 1)
         (set! l1 "图片目录为空")
         (set! l1 "读不到图片目录（资源可能仍在载入）"))
     ;; 目录名随拉起参数变（默认 image/，被拉起时是图片所在目录）
-    (set! l2 (clip_text (String.concat "当前目录：" cur_dir) 300))
-    (Gfx.draw_text l1 (center_x l1) (+ 110 TXT_GAP) 220 226 236)
-    (Gfx.draw_text l2 (center_x l2) (+ 132 TXT_GAP) 170 182 200)
-    (Gfx.draw_text l3 (center_x l3) (+ 158 TXT_GAP) 130 144 164)
+    (set! l2 (clip_text (String.concat "当前目录：" cur_dir) (- SW 20)))
+    (dtxt l1 (center_x l1) (+ (+ 110 eoff) TXT_GAP) 220 226 236)
+    (dtxt l2 (center_x l2) (+ (+ 132 eoff) TXT_GAP) 170 182 200)
+    (dtxt l3 (center_x l3) (+ (+ 158 eoff) TXT_GAP) 130 144 164)
     (Gfx.refresh)
     #t))
 
@@ -590,7 +720,7 @@
 (define hit_btn
   (lambda (px py)
     (if (== chrome 0) -1
-        (if (and (>= py (- SH 18)) (< py (- SH 2)))
+        (if (and (>= py BTN_Y) (< py (+ BTN_Y BTN_H)))
             (if (and (>= px 6) (< px 62)) 0
                 (if (and (>= px 70) (< px 142)) 1
                     (if (and (>= px 150) (< px 206)) 2 -1)))
@@ -613,8 +743,9 @@
     (define ddy 0)
     (define b -1)
     (set! p (if (Touch.is_pressed) 1 0))
-    (set! x (Touch.x))
-    (set! y (Touch.y))
+    ;; 触点先换算到设计坐标：下面所有落点/按钮/手势判定都用设计 px，与版面同一套
+    (set! x (Math.round (tdx)))
+    (set! y (Math.round (tdy)))
     ;; 按下沿
     (if (and (== p 1) (== t_down 0))
         { (set! t_x0 x)
@@ -649,8 +780,9 @@
                             (if (in_photo t_x0 t_y0)
                                 (if (== chrome 0)
                                     (set_chrome 1)
-                                    (if (< t_x0 80) (go -1)
-                                        (if (> t_x0 240) (go 1)
+                                    ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
+                                    (if (< t_x0 (/ SW 4)) (go -1)
+                                        (if (> t_x0 (/ (* SW 3) 4)) (go 1)
                                             (set_chrome 0))))
                                 #f)
                             #f)) }
@@ -775,9 +907,7 @@
 
 (define boot
   (lambda ()
-    { (set! SW (Gfx.width))
-      (set! SH (Gfx.height))
-      (Gfx.set_font 1)
+    { (layout_init)
       (set! boot_ms (System.timestamp))
       (EX.install_with draw_all)
       (EX.on_exit cleanup)
