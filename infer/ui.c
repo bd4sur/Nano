@@ -13,6 +13,7 @@
 
 #include "ui_color.h"
 #include "ui_pinyin_lut.h"
+#include "font_scale.h"   // font_scale_px：确认框相对布局的字号基准
 
 // 全局色彩变量（用于调节UI配色风格）
 
@@ -3021,14 +3022,123 @@ void ui_draw_input_symbol(Key_Event *key_event, Global_State *global_state, Widg
 // 几何只在本文件算一次，绘制与命中判定共用同一份几何函数，不会各自跑偏。
 // ===============================================================================
 
-#define UI_CONFIRM_DIALOG_W      (200)
-#define UI_CONFIRM_DIALOG_H      (96)
-#define UI_CONFIRM_DIALOG_H_MSG  (110)  // 带正文时加高一行（12px 字模）
-#define UI_CONFIRM_BTN_W         (84)   // 两按钮（控制台等 C 场景）
-#define UI_CONFIRM_BTN_W3        (54)   // 三按钮（灵机 App：确认/后台/留下）
-#define UI_CONFIRM_BTN_H         (30)
-#define UI_CONFIRM_BTN_GAP       (12)
-#define UI_CONFIRM_BTN_GAP3      (8)
+// -------------------------------------------------------------------------------
+// 相对布局：设计基准 = 320x240 + 正文 12px / 标题 16px
+//
+// 下面所有 DESIGN_* 都是 320x240 基准下的像素值；运行时统一按基准单位 a 等比换算：
+//
+//     几何值 = round(DESIGN_* × a / 12)
+//
+// a 本身取三者最大（见 ui_confirm_base_unit）：
+//   1) 分辨率基准：min(W/320, H/240) × 12（与 font_scale 预置表同一口径）；
+//   2) 当前中号字实际 px（正文 / 三按钮标签 / 按钮宽度都要放得下）；
+//   3) 当前大号字的 3/4（标题行按 16px = 4a/3 排）。
+// 于是默认字体下 a 恰为 12/18/24/36；用户改字号时框随文字一起变大；即使用户切到
+// 「预置字库」（三档被锁在 12/16），高分辨率下框仍按屏幕等比放大，不会缩成一小坨。
+// 最后 ui_confirm_fit_unit 再按屏幕留边收缩，保证小屏 / 超大字号下对话框不越界。
+// 绘制、命中、按下反馈全部走同一个几何函数，不存在“画一份、点一份”。
+// -------------------------------------------------------------------------------
+
+#define UI_CONFIRM_BASE_PX          (12)   // 基准正文/中号字号（320x240）
+#define UI_CONFIRM_DESIGN_DIALOG_W  (200)
+#define UI_CONFIRM_DESIGN_DIALOG_H  (96)
+#define UI_CONFIRM_DESIGN_DIALOG_H_MSG (110) // 带正文时加高一行（12px 字模 + 行距）
+#define UI_CONFIRM_DESIGN_BTN_W     (84)   // 两按钮（控制台等 C 场景）
+#define UI_CONFIRM_DESIGN_BTN_W3    (54)   // 三按钮（灵机 App：确认/后台/留下）
+#define UI_CONFIRM_DESIGN_BTN_H     (30)
+#define UI_CONFIRM_DESIGN_BTN_GAP   (12)
+#define UI_CONFIRM_DESIGN_BTN_GAP3  (8)
+#define UI_CONFIRM_DESIGN_RADIUS_OUTER (8) // 对话框外圈描边圆角
+#define UI_CONFIRM_DESIGN_RADIUS_INNER (6) // 对话框本体内圆角
+#define UI_CONFIRM_DESIGN_RADIUS_BTN   (6) // 按钮圆角
+#define UI_CONFIRM_DESIGN_BORDER    (2)    // 对话框外圈描边宽度
+#define UI_CONFIRM_DESIGN_MARGIN    (4)    // 屏幕留边（fit 判定用）
+#define UI_CONFIRM_DESIGN_TITLE_DY  (26)   // 标题行框中心（相对对话框顶）
+#define UI_CONFIRM_DESIGN_BODY_DY   (46)   // 正文行框中心（相对对话框顶）
+#define UI_CONFIRM_DESIGN_BTN_DY    (54)   // 按钮行顶（无正文）
+#define UI_CONFIRM_DESIGN_BTN_DY_MSG (66)  // 按钮行顶（有正文）
+#define UI_CONFIRM_DESIGN_TITLE_PAD (16)   // 标题左右留白（合计）
+#define UI_CONFIRM_DESIGN_BODY_PAD  (12)   // 正文左右留白（合计）
+
+// 一份完整的确认框几何（绘制与命中共用）
+typedef struct {
+    int32_t a;             // 基准单位（320x240 下 = 12）
+    int32_t dx, dy;        // 对话框本体左上角
+    int32_t dlg_w, dlg_h;  // 对话框本体尺寸
+    int32_t btn_y;         // 按钮行顶
+    int32_t btn_w;         // 单枚按钮宽
+    int32_t btn_h;         // 单枚按钮高
+    int32_t btn_gap;       // 按钮间距
+    int32_t confirm_x;     // 「确认」x
+    int32_t bg_x;          // 「后台」x（仅 with_bg 有效）
+    int32_t stay_x;        // 「留下」x
+    int32_t radius_outer;  // 外圈描边圆角
+    int32_t radius_inner;  // 对话框内圆角
+    int32_t radius_btn;    // 按钮圆角
+    int32_t border_w;      // 描边宽度
+    int32_t title_cy;      // 标题行框中心 y
+    int32_t body_cy;       // 正文行框中心 y
+    int32_t title_max_w;   // 标题可用宽度
+    int32_t body_max_w;    // 正文可用宽度
+    int32_t label_dy;      // 按钮标签垂直微调（三按钮历史排版 -1px 的等比版）
+    uint32_t title_font;   // 语义字号 id
+    uint32_t body_font;
+    uint32_t btn_font;
+} Ui_Confirm_Geom;
+
+// 设计值 → 当前基准单位下的像素值（四舍五入）
+static int32_t ui_confirm_scale(int32_t design, int32_t a) {
+    return (design * a + UI_CONFIRM_BASE_PX / 2) / UI_CONFIRM_BASE_PX;
+}
+
+// 分辨率基准字号：k2 = 2 * min(W/320, H/240)，a = round(12 * k2 / 2)
+// 与 font_scale.c 的 screen_k2 / 预置表同一口径（320→12、480x360→18、640x480→24、
+// 960x720→36；非 4:3 取短边）。
+static int32_t ui_confirm_screen_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+
+    int32_t a = (UI_CONFIRM_BASE_PX * k2 + 1) / 2;
+    return (a < 1) ? 1 : a;
+}
+
+// 布局基准 a：分辨率、中号字、大号字的 3/4，三者取最大
+static int32_t ui_confirm_base_unit(Global_State *global_state) {
+    int32_t a = ui_confirm_screen_unit(global_state->gfx);
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    int32_t large_a = (large * 3 + 2) / 4; // 标题 16px = 4a/3 → a = 3/4 大号字
+
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    return a;
+}
+
+// 按屏幕留边收缩基准 a：保证对话框（含描边）不越界。正常分辨率/默认字号下 a 不变；
+// 仅在小屏或用户把字号调得过大时逐级收缩，代价是框内文字相对更挤，但至少能用。
+static int32_t ui_confirm_fit_unit(int32_t a, Nano_GFX *gfx, int32_t with_body) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    int32_t design_h = with_body ? UI_CONFIRM_DESIGN_DIALOG_H_MSG : UI_CONFIRM_DESIGN_DIALOG_H;
+
+    while (a > 1) {
+        int32_t dlg_w = ui_confirm_scale(UI_CONFIRM_DESIGN_DIALOG_W, a);
+        int32_t dlg_h = ui_confirm_scale(design_h, a);
+        int32_t margin = ui_confirm_scale(UI_CONFIRM_DESIGN_MARGIN, a);
+        if (margin < 2) margin = 2;
+        if (dlg_w <= w - 2 * margin && dlg_h <= h - 2 * margin) break;
+        a--;
+    }
+    return a;
+}
 
 // 是否绘制正文（正文非空时对话框加高一行）——几何、绘制、命中三处必须同一口径
 static int32_t ui_confirm_modal_has_body(const Ui_Confirm_Modal *modal) {
@@ -3037,27 +3147,75 @@ static int32_t ui_confirm_modal_has_body(const Ui_Confirm_Modal *modal) {
 
 // 几何计算（内部共用；with_body 决定对话框高度，with_bg 决定按钮行是两枚还是三枚）
 static void ui_confirm_modal_geom(Global_State *global_state, int32_t with_body, int32_t with_bg,
-    int32_t *out_dx, int32_t *out_dy, int32_t *out_h, int32_t *out_btn_y,
-    int32_t *out_btn_w, int32_t *out_btn_gap,
-    int32_t *out_confirm_x, int32_t *out_bg_x, int32_t *out_stay_x
-) {
-    int32_t h  = with_body ? UI_CONFIRM_DIALOG_H_MSG : UI_CONFIRM_DIALOG_H;
-    int32_t dx = ((int32_t)global_state->gfx->width - UI_CONFIRM_DIALOG_W) / 2;
-    int32_t dy = ((int32_t)global_state->gfx->height - h) / 2;
-    int32_t bw  = with_bg ? UI_CONFIRM_BTN_W3 : UI_CONFIRM_BTN_W;
-    int32_t gap = with_bg ? UI_CONFIRM_BTN_GAP3 : UI_CONFIRM_BTN_GAP;
-    int32_t n   = with_bg ? 3 : 2;
-    int32_t confirm_x = dx + (UI_CONFIRM_DIALOG_W - (bw * n + gap * (n - 1))) / 2;
+                                  Ui_Confirm_Geom *g) {
+    memset(g, 0, sizeof(*g));
 
-    *out_dx = dx;
-    *out_dy = dy;
-    *out_h = h;
-    *out_btn_y = dy + (with_body ? 66 : 54);
-    *out_btn_w = bw;
-    *out_btn_gap = gap;
-    *out_confirm_x = confirm_x;
-    *out_bg_x = confirm_x + (bw + gap);          // 仅 with_bg 有效
-    *out_stay_x = confirm_x + (bw + gap) * (n - 1);
+    int32_t a = ui_confirm_base_unit(global_state);
+    a = ui_confirm_fit_unit(a, global_state->gfx, with_body);
+    g->a = a;
+
+    g->dlg_w = ui_confirm_scale(UI_CONFIRM_DESIGN_DIALOG_W, a);
+    g->dlg_h = ui_confirm_scale(with_body ? UI_CONFIRM_DESIGN_DIALOG_H_MSG
+                                         : UI_CONFIRM_DESIGN_DIALOG_H, a);
+    g->dx = ((int32_t)global_state->gfx->width - g->dlg_w) / 2;
+    g->dy = ((int32_t)global_state->gfx->height - g->dlg_h) / 2;
+
+    g->btn_w = ui_confirm_scale(with_bg ? UI_CONFIRM_DESIGN_BTN_W3 : UI_CONFIRM_DESIGN_BTN_W, a);
+    g->btn_h = ui_confirm_scale(UI_CONFIRM_DESIGN_BTN_H, a);
+    g->btn_gap = ui_confirm_scale(with_bg ? UI_CONFIRM_DESIGN_BTN_GAP3 : UI_CONFIRM_DESIGN_BTN_GAP, a);
+    if (g->btn_w < 1) g->btn_w = 1;
+    if (g->btn_h < 1) g->btn_h = 1;
+
+    int32_t n = with_bg ? 3 : 2;
+    int32_t row_w = g->btn_w * n + g->btn_gap * (n - 1);
+
+    // 极端小屏（a=1 等）兜底：按钮行宽度不能超过对话框内可用宽度
+    int32_t inner_w = g->dlg_w - 2 * ui_confirm_scale(UI_CONFIRM_DESIGN_RADIUS_INNER, a);
+    if (inner_w < n) inner_w = n;
+    if (row_w > inner_w) {
+        g->btn_gap = (g->btn_gap * inner_w) / (row_w > 0 ? row_w : 1);
+        g->btn_w = (g->btn_w * inner_w) / (row_w > 0 ? row_w : 1);
+        if (g->btn_w < 1) g->btn_w = 1;
+        row_w = g->btn_w * n + g->btn_gap * (n - 1);
+        if (row_w > inner_w && n > 1) {
+            // 逐像素收掉溢出的部分（只可能差 1~2px）
+            int32_t over = row_w - inner_w;
+            int32_t cut = (over + n - 1) / n;
+            if (g->btn_w - cut < 1) cut = g->btn_w - 1;
+            g->btn_w -= cut;
+            if (g->btn_w < 1) g->btn_w = 1;
+            row_w = g->btn_w * n + g->btn_gap * (n - 1);
+        }
+    }
+
+    g->confirm_x = g->dx + (g->dlg_w - row_w) / 2;
+    g->bg_x      = g->confirm_x + g->btn_w + g->btn_gap;          // 仅 with_bg 有效
+    g->stay_x    = g->confirm_x + (g->btn_w + g->btn_gap) * (n - 1);
+    g->btn_y     = g->dy + ui_confirm_scale(with_body ? UI_CONFIRM_DESIGN_BTN_DY_MSG
+                                                       : UI_CONFIRM_DESIGN_BTN_DY, a);
+
+    g->radius_outer = ui_confirm_scale(UI_CONFIRM_DESIGN_RADIUS_OUTER, a);
+    g->radius_inner = ui_confirm_scale(UI_CONFIRM_DESIGN_RADIUS_INNER, a);
+    g->radius_btn   = ui_confirm_scale(UI_CONFIRM_DESIGN_RADIUS_BTN, a);
+    g->border_w     = ui_confirm_scale(UI_CONFIRM_DESIGN_BORDER, a);
+    if (g->border_w < 1) g->border_w = 1;
+
+    g->title_cy = g->dy + ui_confirm_scale(UI_CONFIRM_DESIGN_TITLE_DY, a);
+    g->body_cy  = g->dy + ui_confirm_scale(UI_CONFIRM_DESIGN_BODY_DY, a);
+
+    g->title_max_w = g->dlg_w - ui_confirm_scale(UI_CONFIRM_DESIGN_TITLE_PAD, a);
+    g->body_max_w  = g->dlg_w - ui_confirm_scale(UI_CONFIRM_DESIGN_BODY_PAD, a);
+    if (g->title_max_w < 1) g->title_max_w = 1;
+    if (g->body_max_w < 1) g->body_max_w = 1;
+
+    // 三按钮行历史上比两按钮行整体上移 1px（12px 字号时），这里按同一比例缩放
+    g->label_dy = with_bg ? -ui_confirm_scale(1, a) : 0;
+
+    // 字号走语义档位：标题/两按钮 = 大号（旧 16px），正文/三按钮 = 中号（旧 12px）。
+    // 这样用户改字号时文本跟随，几何则由 a（含字号）保证放得下。
+    g->title_font = GFX_FONT_LARGE;
+    g->body_font  = GFX_FONT_MEDIUM;
+    g->btn_font   = with_bg ? GFX_FONT_MEDIUM : GFX_FONT_LARGE;
 }
 
 // 按可用宽度截断一行文本（超出时以省略号结尾；从尾部逐字删，不改动前述码点）
@@ -3109,39 +3267,33 @@ static void ui_confirm_modal_button_theme(Ui_Button_Theme *t, Global_State *gs, 
 // with_bg=1：确认 / 后台 / 留下；with_bg=0：确认 / 留下。
 static void ui_confirm_modal_build_buttons(Global_State *gs, int32_t with_body, int32_t with_bg,
                                           Ui_Button out[3], Ui_Button_Group *group) {
-    int32_t dx = 0, dy = 0, h = 0, btn_y = 0, confirm_x = 0, bg_x = 0, stay_x = 0;
-    int32_t btn_w = 0, btn_gap = 0;
-    ui_confirm_modal_geom(gs, with_body, with_bg, &dx, &dy, &h, &btn_y, &btn_w, &btn_gap,
-                          &confirm_x, &bg_x, &stay_x);
-    (void)dx; (void)dy; (void)h; (void)btn_gap;
-
-    uint32_t font_id = with_bg ? GFX_FONT_ALPHA_12 : GFX_FONT_ALPHA_16;
-    int16_t label_dy = with_bg ? -1 : 0; // 三按钮行比两按钮行整体上移 1px（历史排版）
+    Ui_Confirm_Geom geo;
+    ui_confirm_modal_geom(gs, with_body, with_bg, &geo);
 
     int32_t n = 0;
-    ui_button_init(&out[n], UI_CONFIRM_BTN_CONFIRM, confirm_x, btn_y, btn_w, UI_CONFIRM_BTN_H);
+    ui_button_init(&out[n], UI_CONFIRM_BTN_CONFIRM, geo.confirm_x, geo.btn_y, geo.btn_w, geo.btn_h);
     out[n].style = UI_BTN_STYLE_ROUNDED;
-    out[n].radius = 6;
-    out[n].font_id = font_id;
-    out[n].label_dy = label_dy;
+    out[n].radius = (int16_t)geo.radius_btn;
+    out[n].font_id = geo.btn_font;
+    out[n].label_dy = (int16_t)geo.label_dy;
     ui_button_set_text(&out[n], L"确认", NULL);
     n++;
 
     if (with_bg) {
-        ui_button_init(&out[n], UI_CONFIRM_BTN_BG, bg_x, btn_y, btn_w, UI_CONFIRM_BTN_H);
+        ui_button_init(&out[n], UI_CONFIRM_BTN_BG, geo.bg_x, geo.btn_y, geo.btn_w, geo.btn_h);
         out[n].style = UI_BTN_STYLE_ROUNDED;
-        out[n].radius = 6;
-        out[n].font_id = font_id;
-        out[n].label_dy = label_dy;
+        out[n].radius = (int16_t)geo.radius_btn;
+        out[n].font_id = geo.btn_font;
+        out[n].label_dy = (int16_t)geo.label_dy;
         ui_button_set_text(&out[n], L"后台", NULL);
         n++;
     }
 
-    ui_button_init(&out[n], UI_CONFIRM_BTN_STAY, stay_x, btn_y, btn_w, UI_CONFIRM_BTN_H);
+    ui_button_init(&out[n], UI_CONFIRM_BTN_STAY, geo.stay_x, geo.btn_y, geo.btn_w, geo.btn_h);
     out[n].style = UI_BTN_STYLE_ROUNDED;
-    out[n].radius = 6;
-    out[n].font_id = font_id;
-    out[n].label_dy = label_dy;
+    out[n].radius = (int16_t)geo.radius_btn;
+    out[n].font_id = geo.btn_font;
+    out[n].label_dy = (int16_t)geo.label_dy;
     ui_button_set_text(&out[n], L"留下", NULL);
     n++;
 
@@ -3154,23 +3306,14 @@ static void ui_confirm_modal_build_buttons(Global_State *gs, int32_t with_body, 
     group->clip_y1 = 0;
 }
 
-// 只取对话框本体几何（标题/正文/描边用；按钮几何由 ui_confirm_modal_build_buttons 负责）
-static void ui_confirm_modal_dialog_geom(Global_State *gs, int32_t with_body,
-                                        int32_t *out_dx, int32_t *out_dy, int32_t *out_h) {
-    int32_t btn_y = 0, btn_w = 0, btn_gap = 0;
-    int32_t confirm_x = 0, bg_x = 0, stay_x = 0;
-    ui_confirm_modal_geom(gs, with_body, 0, out_dx, out_dy, out_h,
-                          &btn_y, &btn_w, &btn_gap, &confirm_x, &bg_x, &stay_x);
-}
-
 // 绘制确认模态框（叠加在当前画面之上；全部元素圆角矩形）
 void ui_confirm_modal_draw(Global_State *global_state, const Ui_Confirm_Modal *modal) {
     Nano_GFX *gfx = global_state->gfx;
-    int32_t dx = 0, dy = 0, h = 0;
     int32_t has_body = ui_confirm_modal_has_body(modal);
     const wchar_t *title = modal->title;
+    Ui_Confirm_Geom geo;
 
-    ui_confirm_modal_dialog_geom(global_state, has_body, &dx, &dy, &h);
+    ui_confirm_modal_geom(global_state, has_body, modal->with_bg, &geo);
 
     // 配色随全局色彩风格
     uint8_t border_R = 70,  border_G = 70,  border_B = 78;    // 对话框描边
@@ -3184,11 +3327,14 @@ void ui_confirm_modal_draw(Global_State *global_state, const Ui_Confirm_Modal *m
     // 按下的是哪一枚（0 = 没有；1 确认 / 2 留下 / 3 后台）
     int32_t armed = modal->armed;
 
-    // 描边 + 底色两层圆角矩形（外圈 2px 描边效果）
-    gfx_draw_rounded_rectangle(gfx, dx - 2, dy - 2, UI_CONFIRM_DIALOG_W + 4, h + 4,
-        8, 8, 8, 8, border_R, border_G, border_B, 1);
-    gfx_draw_rounded_rectangle(gfx, dx, dy, UI_CONFIRM_DIALOG_W, h,
-        6, 6, 6, 6, dlg_R, dlg_G, dlg_B, 1);
+    // 描边 + 底色两层圆角矩形（外圈 border_w 宽描边效果）
+    gfx_draw_rounded_rectangle(gfx, geo.dx - geo.border_w, geo.dy - geo.border_w,
+        geo.dlg_w + 2 * geo.border_w, geo.dlg_h + 2 * geo.border_w,
+        geo.radius_outer, geo.radius_outer, geo.radius_outer, geo.radius_outer,
+        border_R, border_G, border_B, 1);
+    gfx_draw_rounded_rectangle(gfx, geo.dx, geo.dy, geo.dlg_w, geo.dlg_h,
+        geo.radius_inner, geo.radius_inner, geo.radius_inner, geo.radius_inner,
+        dlg_R, dlg_G, dlg_B, 1);
 
     // 标题（调用方未给标题时退回历史文案）
     {
@@ -3196,21 +3342,21 @@ void ui_confirm_modal_draw(Global_State *global_state, const Ui_Confirm_Modal *m
         const wchar_t *t = (title != NULL && title[0] != L'\0') ? title : L"是否退出？";
         wcsncpy(title_buf, t, sizeof(title_buf) / sizeof(title_buf[0]) - 1);
         title_buf[sizeof(title_buf) / sizeof(title_buf[0]) - 1] = L'\0';
-        ui_confirm_modal_truncate(GFX_FONT_ALPHA_16, title_buf, sizeof(title_buf) / sizeof(title_buf[0]),
-                                  UI_CONFIRM_DIALOG_W - 16);
-        gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16, title_buf,
-            (int32_t)gfx->width / 2, dy + 26, text_R, text_G, text_B, 1);
+        ui_confirm_modal_truncate(geo.title_font, title_buf, sizeof(title_buf) / sizeof(title_buf[0]),
+                                  geo.title_max_w);
+        gfx_font_draw_text_centered(gfx, geo.title_font, title_buf,
+            geo.dx + geo.dlg_w / 2, geo.title_cy, text_R, text_G, text_B, 1);
     }
 
-    // 正文（可选；12px 字模，单行居中，超宽截断）
+    // 正文（可选；中号字模，单行居中，超宽截断）
     if (has_body) {
         wchar_t body_buf[64];
         wcsncpy(body_buf, modal->body, sizeof(body_buf) / sizeof(body_buf[0]) - 1);
         body_buf[sizeof(body_buf) / sizeof(body_buf[0]) - 1] = L'\0';
-        ui_confirm_modal_truncate(GFX_FONT_ALPHA_12, body_buf, sizeof(body_buf) / sizeof(body_buf[0]),
-                                  UI_CONFIRM_DIALOG_W - 12);
-        gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, body_buf,
-            (int32_t)gfx->width / 2, dy + 46, text_R, text_G, text_B, 1);
+        ui_confirm_modal_truncate(geo.body_font, body_buf, sizeof(body_buf) / sizeof(body_buf[0]),
+                                  geo.body_max_w);
+        gfx_font_draw_text_centered(gfx, geo.body_font, body_buf,
+            geo.dx + geo.dlg_w / 2, geo.body_cy, text_R, text_G, text_B, 1);
     }
 
     // 按钮：确认（强调色） / [后台] / 留下（中性色）。
