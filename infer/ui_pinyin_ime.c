@@ -229,8 +229,8 @@ uint8_t ui_pinyin_ime_handle_key(Key_Event *key_event, Global_State *global_stat
 void ui_pinyin_ime_draw_bar(Global_State *global_state) {
     Nano_GFX *gfx = global_state->gfx;
     uint32_t font_id = global_state->ui_font;
-    int32_t line_height = gfx_font_line_height(font_id);
-    int32_t bar_height = line_height + 1; // 与页脚同高
+    // 与输入控件底栏同高：2 倍中号字体行高（见 ui_input_footer_height）
+    int32_t bar_height = ui_input_footer_height();
     int32_t bar_y = (int32_t)gfx->height - ui_softkbd_height() - bar_height;
 
     uint8_t bg_R, bg_G, bg_B, fg_R, fg_G, fg_B;
@@ -246,7 +246,7 @@ void ui_pinyin_ime_draw_bar(Global_State *global_state) {
     // 以页脚底色填充底栏区域
     gfx_draw_rectangle(gfx, 0, bar_y, gfx->width, bar_height, bg_R, bg_G, bg_B, 1);
 
-    int32_t y_top = bar_y;
+    int32_t y_top = bar_y + ui_input_footer_text_offset(font_id);
     const int32_t x0 = 2; // 底栏内容左缘
 
     // 字号基准：以全角字符“一”的实际渲染宽度确定1个全角宽度，半角宽度为其一半

@@ -536,6 +536,38 @@ void ui_draw_footer(Key_Event *key_event, Global_State *global_state, wchar_t *t
     }
 }
 
+// 输入控件底栏：高度 = 2 倍中号字体行高（ui_input_footer_height），
+// 同时承载候选字显示区与「全键盘」/「九键」按钮。
+// 与通用 ui_draw_footer 分开：其他页面（LLM 状态、关机提示、词典 4 等分等）仍保持
+// 原来的单行页脚几何，只有文本输入控件使用这条加高底栏。
+static void ui_draw_input_footer(Key_Event *key_event, Global_State *global_state, wchar_t *text, int32_t is_center) {
+    (void)key_event;
+    uint32_t font_id = global_state->ui_font;
+    int32_t line_height = gfx_font_line_height(font_id);
+    const int32_t footer_height = ui_input_footer_height();
+    const int32_t footer_bottom = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height();
+    const int32_t footer_top = footer_bottom - footer_height;
+    if (global_state->ui_color_style == UI_COLOR_LIGHT) {
+        gfx_draw_rectangle(global_state->gfx, 0, footer_top, global_state->gfx->width, footer_height, S_UI_COLOR_FOOTER_BG[0], S_UI_COLOR_FOOTER_BG[1], S_UI_COLOR_FOOTER_BG[2], 1);
+        S_UI_COLOR_FOOTER_TEXT[0] = 90;
+        S_UI_COLOR_FOOTER_TEXT[1] = 98;
+        S_UI_COLOR_FOOTER_TEXT[2] = 106;
+    }
+    else if (global_state->ui_color_style == UI_COLOR_DARK) {
+        gfx_draw_rectangle(global_state->gfx, 0, footer_top, global_state->gfx->width, footer_height, 15, 16, 17, 1);
+        S_UI_COLOR_FOOTER_TEXT[0] = 188;
+        S_UI_COLOR_FOOTER_TEXT[1] = 188;
+        S_UI_COLOR_FOOTER_TEXT[2] = 188;
+    }
+    if (text == NULL || text[0] == L'\0') return;
+    if (is_center) {
+        gfx_font_draw_text_centered(global_state->gfx, font_id, text, global_state->gfx->width / 2, footer_top + footer_height / 2, S_UI_COLOR_FOOTER_TEXT[0], S_UI_COLOR_FOOTER_TEXT[1], S_UI_COLOR_FOOTER_TEXT[2], 1);
+    }
+    else {
+        gfx_font_draw_text(global_state->gfx, font_id, text, 0, footer_top + (footer_height - line_height) / 2, S_UI_COLOR_FOOTER_TEXT[0], S_UI_COLOR_FOOTER_TEXT[1], S_UI_COLOR_FOOTER_TEXT[2], 1);
+    }
+}
+
 // 绘制页脚 4 等分提示区（类似早期手机屏幕底部的软按键提示）：
 // 4 个提示字符串依次对应当前状态下底部一行 4 个触屏热点（左→右）的功能，
 // 横向 4 等分居中对齐，纵向与 ui_draw_footer 一致（页脚高度跟随当前字体行高，文本在页脚带内
@@ -1028,14 +1060,14 @@ void ui_widget_input_init(
     // 进入控件时收起16键虚拟键盘（与 grid16 旧模式标志等价的清理；键盘为控件固有功能，随控件进入而复位）
     ui_grid16kbd_hide();
 
-    // 文本区位于页眉与页脚之间：页眉高度为 1.5 倍字体行高（与菜单控件一致），页脚为行高 + 1px
-    int32_t line_height = gfx_font_line_height(global_state->ui_font);
+    // 文本区位于页眉与页脚之间：页眉高度为 1.5 倍字体行高（与菜单控件一致），
+    // 输入底栏为 2 倍中号字体行高（见 ui_input_footer_height）
     int32_t header_height = ui_std_header_height(global_state->ui_font);
     ta->state = 0;
     ta->x = 0;
     ta->y = header_height;
     ta->width = global_state->gfx->width;
-    ta->height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - (line_height + 1); // 减去header和footer NOTE 详见结构体定义处的说明；并为触屏软键盘与16键虚拟键盘让出空间
+    ta->height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - ui_input_footer_height(); // 减去header和footer NOTE 详见结构体定义处的说明；并为触屏软键盘与16键虚拟键盘让出空间
     ta->length = 0;
     ta->is_show_scroll_bar = 1;
 
@@ -1084,7 +1116,7 @@ void ui_widget_input_dyn_layout(Key_Event *key_event, Global_State *global_state
     int32_t line_height = gfx_font_line_height(global_state->ui_font);
     int32_t header_height = ui_std_header_height(global_state->ui_font);
     int32_t footer_top = (int32_t)global_state->gfx->height
-        - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - (line_height + 1);
+        - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - ui_input_footer_height();
     int32_t avail = footer_top - header_height; // 日志区+输入框总可用高度
     // 日志区至少保留1行 → 输入框行数上限
     int32_t max_input_lines = (avail - line_height) / line_height;
@@ -1119,9 +1151,8 @@ void ui_widget_input_toggle_softkbd(Key_Event *key_event, Global_State *global_s
     }
     else {
         // 重新布局：文本区高度扣除软键盘与16键键盘高度（均隐藏时两者高度为0，布局复原）
-        int32_t line_height = gfx_font_line_height(global_state->ui_font);
         int32_t header_height = ui_std_header_height(global_state->ui_font);
-        global_state->w_input_main->textarea.height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - (line_height + 1);
+        global_state->w_input_main->textarea.height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - ui_input_footer_height();
         global_state->w_input_main->textarea.is_modified = 1;
     }
     ui_widget_input_refresh(key_event, global_state, global_state->w_input_main);
@@ -1144,9 +1175,8 @@ void ui_widget_input_toggle_grid16(Key_Event *key_event, Global_State *global_st
     }
     else {
         // 重新布局：文本区高度扣除软键盘与16键键盘高度（均隐藏时两者高度为0，布局复原）
-        int32_t line_height = gfx_font_line_height(global_state->ui_font);
         int32_t header_height = ui_std_header_height(global_state->ui_font);
-        global_state->w_input_main->textarea.height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - (line_height + 1);
+        global_state->w_input_main->textarea.height = global_state->gfx->height - ui_softkbd_height() - ui_grid16kbd_height() - header_height - ui_input_footer_height();
         global_state->w_input_main->textarea.is_modified = 1;
     }
     ui_widget_input_refresh(key_event, global_state, global_state->w_input_main);
@@ -1160,8 +1190,7 @@ static void ui_widget_input_on_leave(Global_State *global_state, Widget_Input_St
         ui_softkbd_hide();
         ui_grid16kbd_hide();
         ui_pinyin_ime_reset();
-        int32_t line_height = gfx_font_line_height(global_state->ui_font);
-        input_state->textarea.height = global_state->gfx->height - ui_std_header_height(global_state->ui_font) - (line_height + 1);
+        input_state->textarea.height = global_state->gfx->height - ui_std_header_height(global_state->ui_font) - ui_input_footer_height();
         input_state->textarea.is_modified = 1;
     }
 }
@@ -1357,9 +1386,19 @@ int32_t ui_swipe_tracker_displacement(const UI_Swipe_Tracker *tracker, int8_t di
 //   · 按下点不在矩形内（从外面拖进来）→ 不亮，也不会触发。
 // 页脚带被候选条/字母指示器占用时按钮整体停用（不绘制、不响应）。
 // ===============================================================================
-#define UI_INPUT_FOOTER_BTN_FONT  (GFX_FONT_ALPHA_12)
-#define UI_INPUT_FOOTER_BTN_PAD_X (6)
-#define UI_INPUT_FOOTER_BTN_MIN_W (40)
+// 页脚按钮版面按 320x240 / 中号 12px 的设计值书写，运行时随中号字号等比换算：
+// 水平内边距 6px、最小宽度 40px、贴边距 2px（基准 12px 字时即为原值）。
+#define UI_INPUT_FOOTER_BTN_FONT  (GFX_FONT_MEDIUM)
+#define UI_INPUT_FOOTER_BTN_PAD_X_DESIGN (6)
+#define UI_INPUT_FOOTER_BTN_MIN_W_DESIGN (40)
+#define UI_INPUT_FOOTER_BTN_EDGE_DESIGN  (2)
+#define UI_INPUT_FOOTER_BTN_BASE_PX      (12)
+
+static int32_t ui_input_footer_btn_scale(int32_t design_px) {
+    int32_t medium_px = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t v = (design_px * medium_px + UI_INPUT_FOOTER_BTN_BASE_PX / 2) / UI_INPUT_FOOTER_BTN_BASE_PX;
+    return (v < 1) ? 1 : v;
+}
 
 static int32_t ui_input_footer_btn_visible(Widget_Input_State *input_state) {
     if (ui_softkbd_height() > 0 && ui_pinyin_ime_is_composing()) return 0;
@@ -1368,24 +1407,27 @@ static int32_t ui_input_footer_btn_visible(Widget_Input_State *input_state) {
     return 1;
 }
 
-// 几何：左右按钮各按 12px 抗锯齿标签实测宽度 + 左右内边距，最小宽度兜底；
-// 高度取页脚带高减 1px（页脚带高 = 当前 UI 字体行高 + 1，与 ui_draw_footer 一致）。
+// 几何：左右按钮各按中号标签实测宽度 + 左右内边距，最小宽度兜底；
+// 高度取输入底栏全高（2 倍中号字体行高），按钮文字由控件在栏内垂直居中。
 static void ui_input_footer_btn_geom(Global_State *global_state,
     int32_t *out_lx, int32_t *out_lw, int32_t *out_rx, int32_t *out_rw,
     int32_t *out_y, int32_t *out_h) {
-    int32_t footer_height = gfx_font_line_height(global_state->ui_font) + 1;
+    int32_t footer_height = ui_input_footer_height();
     int32_t footer_bottom = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height();
-    int32_t lw = gfx_font_measure_text(UI_INPUT_FOOTER_BTN_FONT, L"全键盘") + 2 * UI_INPUT_FOOTER_BTN_PAD_X;
-    int32_t rw = gfx_font_measure_text(UI_INPUT_FOOTER_BTN_FONT, L"九键") + 2 * UI_INPUT_FOOTER_BTN_PAD_X;
-    if (lw < UI_INPUT_FOOTER_BTN_MIN_W) lw = UI_INPUT_FOOTER_BTN_MIN_W;
-    if (rw < UI_INPUT_FOOTER_BTN_MIN_W) rw = UI_INPUT_FOOTER_BTN_MIN_W;
+    int32_t pad_x = ui_input_footer_btn_scale(UI_INPUT_FOOTER_BTN_PAD_X_DESIGN);
+    int32_t min_w = ui_input_footer_btn_scale(UI_INPUT_FOOTER_BTN_MIN_W_DESIGN);
+    int32_t edge = ui_input_footer_btn_scale(UI_INPUT_FOOTER_BTN_EDGE_DESIGN);
+    int32_t lw = gfx_font_measure_text(UI_INPUT_FOOTER_BTN_FONT, L"全键盘") + 2 * pad_x;
+    int32_t rw = gfx_font_measure_text(UI_INPUT_FOOTER_BTN_FONT, L"九键") + 2 * pad_x;
+    if (lw < min_w) lw = min_w;
+    if (rw < min_w) rw = min_w;
 
-    *out_lx = 2;
+    *out_lx = edge;
     *out_lw = lw;
-    *out_rx = (int32_t)global_state->gfx->width - 2 - rw;
+    *out_rx = (int32_t)global_state->gfx->width - edge - rw;
     *out_rw = rw;
     *out_y = footer_bottom - footer_height;
-    *out_h = footer_height - 1;
+    *out_h = footer_height;
     if (*out_h < 1) *out_h = 1;
 }
 
@@ -1679,7 +1721,6 @@ int32_t ui_widget_input_event_handler(
 
     // 英文字母输入法的字母指示器与倒计时进度条均位于页脚（底栏）带：
     // 带顶 = 屏底 - 软键盘/16键键盘高度 - 带高，进度条绘制于带底沿 2px
-    int32_t alpha_band_height = gfx_font_line_height(global_state->ui_font) + 1;
     int32_t alpha_band_bottom = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height();
 
     // 定时器触发：字母输入的倒计时进度条
@@ -1834,13 +1875,13 @@ int32_t ui_widget_input_event_handler(
                 wchar_t letter[2];
                 uint32_t font_id = global_state->ui_font;
                 int32_t line_height = gfx_font_line_height(font_id);
-                int32_t band_height = line_height + 1;
+                int32_t band_height = ui_input_footer_height();
                 int32_t band_top = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - band_height;
                 uint8_t band_bg_R, band_bg_G, band_bg_B;
                 ui_footer_bg_color(global_state->ui_color_style, &band_bg_R, &band_bg_G, &band_bg_B);
                 gfx_draw_rectangle(global_state->gfx, 0, band_top, global_state->gfx->width, band_height, band_bg_R, band_bg_G, band_bg_B, 1);
                 int32_t x_pos = 1;
-                int32_t y_pos = band_top;
+                int32_t y_pos = band_top + ui_input_footer_text_offset(font_id);
                 for (int i = 0; i < wcslen(ime_alphabet[(int)(key_event->key_code - '0')]); i++) {
                     letter[0] = ime_alphabet[(int)(key_event->key_code - '0')][i]; letter[1] = 0;
                     int32_t char_width = gfx_font_char_advance(font_id, (uint32_t)letter[0]);
@@ -2676,7 +2717,7 @@ void ui_draw_input_buffer(Key_Event *key_event, Global_State *global_state, Widg
         ui_draw_input_symbol(key_event, global_state, input_state);
     }
     else {
-        ui_draw_footer(key_event, global_state, L"", 1); // 底栏仅保留左右两枚触屏按钮，不再显示提示语
+        ui_draw_input_footer(key_event, global_state, L"", 1); // 底栏仅保留左右两枚触屏按钮，不再显示提示语
     }
 
     // 顶部：标题居中；右侧“返回”标签作为页眉固有部分经 ui_draw_header_full 随页眉同时机绘制
@@ -2899,16 +2940,16 @@ void ui_draw_input_pinyin(Key_Event *key_event, Global_State *global_state, Widg
     uint32_t count = ui_candidate_page_item_count(input_state);
 
     uint32_t font_id = global_state->ui_font;
-    int32_t line_height = gfx_font_line_height(font_id);
-    // 页脚（底栏）带：底边 = 屏底 - 软键盘/16键键盘高度，带高 = 行高 + 1（同 ui_draw_footer）
-    int32_t band_height = line_height + 1;
-    int32_t y_top = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - band_height;
+    // 页脚（底栏）带：底边 = 屏底 - 软键盘/16键键盘高度，带高 = 2 倍中号字体行高
+    int32_t band_height = ui_input_footer_height();
+    int32_t band_top = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - band_height;
+    int32_t y_top = band_top + ui_input_footer_text_offset(font_id);
 
     // 清空候选条区域（整个页脚带；底色与页脚一致）
     uint8_t band_bg_R, band_bg_G, band_bg_B;
     ui_footer_bg_color(global_state->ui_color_style, &band_bg_R, &band_bg_G, &band_bg_B);
     gfx_draw_rectangle(global_state->gfx,
-        0, y_top,
+        0, band_top,
         global_state->gfx->width, band_height,
         band_bg_R, band_bg_G, band_bg_B, 1);
 
@@ -2965,16 +3006,16 @@ void ui_draw_input_symbol(Key_Event *key_event, Global_State *global_state, Widg
     uint32_t count = ui_candidate_page_item_count(input_state);
 
     uint32_t font_id = global_state->ui_font;
-    int32_t line_height = gfx_font_line_height(font_id);
-    // 页脚（底栏）带：底边 = 屏底 - 软键盘/16键键盘高度，带高 = 行高 + 1（同 ui_draw_footer）
-    int32_t band_height = line_height + 1;
-    int32_t y_top = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - band_height;
+    // 页脚（底栏）带：底边 = 屏底 - 软键盘/16键键盘高度，带高 = 2 倍中号字体行高
+    int32_t band_height = ui_input_footer_height();
+    int32_t band_top = (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height() - (int32_t)ui_grid16kbd_height() - band_height;
+    int32_t y_top = band_top + ui_input_footer_text_offset(font_id);
 
     // 清空候选条区域（整个页脚带；底色与页脚一致）
     uint8_t band_bg_R, band_bg_G, band_bg_B;
     ui_footer_bg_color(global_state->ui_color_style, &band_bg_R, &band_bg_G, &band_bg_B);
     gfx_draw_rectangle(global_state->gfx,
-        0, y_top,
+        0, band_top,
         global_state->gfx->width, band_height,
         band_bg_R, band_bg_G, band_bg_B, 1);
 

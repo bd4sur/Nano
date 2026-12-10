@@ -399,6 +399,20 @@ static inline int32_t ui_std_header_height(uint32_t font_id) {
     return gfx_font_line_height(font_id) * 3 / 2;
 }
 
+// 输入控件底栏（页脚）高度：2 倍中号字体行高。
+// 这条底栏同时承担「全键盘」/「九键」按钮与输入法候选字显示区，高度固定按
+// 语义中号档计算（不跟随 ui_font，也不写死像素），绘制、命中与文本区让位共用。
+static inline int32_t ui_input_footer_height(void) {
+    return gfx_font_line_height(GFX_FONT_MEDIUM) * 2;
+}
+
+// 底栏内单行文本的行框顶（相对栏顶）：按给定字体行高在 2 行高底栏内垂直居中。
+static inline int32_t ui_input_footer_text_offset(uint32_t font_id) {
+    int32_t band = ui_input_footer_height();
+    int32_t line = gfx_font_line_height(font_id);
+    return (band > line) ? (band - line) / 2 : 0;
+}
+
 void ui_widget_input_init(Key_Event *key_event, Global_State *global_state, Widget_Input_State *input_state, wchar_t *title_text);
 void ui_widget_input_refresh(Key_Event *key_event, Global_State *global_state, Widget_Input_State *input_state);
 // 终端模式动态布局（dyn_height==1 时由绘制/键盘 toggle 自动调用，宿主进入终端时也可显式调用）：

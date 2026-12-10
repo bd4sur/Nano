@@ -3,6 +3,7 @@
 
 #include "ui_grid16kbd.h"
 #include "ui_button.h"
+#include "font_scale.h"   // 中号字号像素值：间距/圆角按字号相对换算
 
 // ===============================================================================
 // 16键虚拟键盘（硬件无关实现）
@@ -13,22 +14,54 @@
 // 跨任务共享状态经 volatile 传递（单一写者）。
 // ===============================================================================
 
-// 按钮间距（px）：按钮以 4x4 均布于键盘区域，间隙处不命中（落在间隙的按压被吞掉）。
-// 间距与键盘边缘间距统一为 2px；纵向 150-5*2=140 恰好整除（行高35），
-// 横向 320-5*2=310 不能被 4 整除（77.5），余数 2px 分配给前 2 列（78px）、后 2 列（77px），
-// 由 ui_grid16kbd_col_geometry 统一计算（绘制与命中判定共用，保证严格一致）。
-#define UI_GRID16KBD_GAP      (2)
-#define UI_GRID16KBD_RADIUS   (4)  // 按钮圆角半径
-#define UI_GRID16KBD_CELL_H   ((UI_GRID16KBD_HEIGHT - (UI_GRID16KBD_ROWS + 1) * UI_GRID16KBD_GAP) / UI_GRID16KBD_ROWS)
+// 设计基准：320x240 下中号字 12px 时，间距 2px、圆角 4px。
+// 现在按钮行高由字体决定（= 2 倍中号字体行高），间距/圆角按中号字号相对换算：
+//   v = round(design * medium_px / 12)
+// 这样 480x360（中号 18px）→ 间距 3、圆角 6；960x720（中号 36px）→ 6、12。
+#define UI_GRID16KBD_GAP_DESIGN      (2)
+#define UI_GRID16KBD_RADIUS_DESIGN   (4)
+#define UI_GRID16KBD_BASE_PX         (12)
 
-// 逐列几何：列 col 的左缘 x 与宽度 w（横向余数分配给前列，间距/边距严格 UI_GRID16KBD_GAP）
+static int32_t ui_grid16kbd_medium_px(void) {
+    int32_t px = font_scale_px(FONT_ROLE_MEDIUM);
+    return (px > 0) ? px : UI_GRID16KBD_BASE_PX;
+}
+
+static int32_t ui_grid16kbd_scale_design(int32_t design_px) {
+    int32_t v = (design_px * ui_grid16kbd_medium_px() + UI_GRID16KBD_BASE_PX / 2) / UI_GRID16KBD_BASE_PX;
+    return (v < 1) ? 1 : v;
+}
+
+// 边缘/行/列间距（px），随中号字号等比
+static int32_t ui_grid16kbd_gap(void) {
+    return ui_grid16kbd_scale_design(UI_GRID16KBD_GAP_DESIGN);
+}
+
+// 按钮圆角半径（px），随中号字号等比
+static int32_t ui_grid16kbd_radius(void) {
+    return ui_grid16kbd_scale_design(UI_GRID16KBD_RADIUS_DESIGN);
+}
+
+// 单行按钮高度：2 倍中号字体行高（需求给定的纵向几何）
+static int32_t ui_grid16kbd_cell_height(void) {
+    return gfx_font_line_height(GFX_FONT_MEDIUM) * 2;
+}
+
+// 键盘总高度：4 行按钮 + 5 个间距（上下边缘各 1 + 行间 3）
+static int32_t ui_grid16kbd_total_height(void) {
+    return UI_GRID16KBD_ROWS * ui_grid16kbd_cell_height() + (UI_GRID16KBD_ROWS + 1) * ui_grid16kbd_gap();
+}
+
+// 逐列几何：列 col 的左缘 x 与宽度 w（横向余数分配给前列，间距/边距严格 ui_grid16kbd_gap）
 static void ui_grid16kbd_col_geometry(int32_t col, int32_t *out_x, int32_t *out_w) {
-    int32_t content = SCREEN_WIDTH - (UI_GRID16KBD_COLS + 1) * UI_GRID16KBD_GAP; // 310
-    int32_t base = content / UI_GRID16KBD_COLS; // 77
-    int32_t rem  = content % UI_GRID16KBD_COLS; // 2
-    int32_t x = UI_GRID16KBD_GAP;
+    int32_t gap = ui_grid16kbd_gap();
+    int32_t content = SCREEN_WIDTH - (UI_GRID16KBD_COLS + 1) * gap;
+    if (content < UI_GRID16KBD_COLS) content = UI_GRID16KBD_COLS;
+    int32_t base = content / UI_GRID16KBD_COLS;
+    int32_t rem  = content % UI_GRID16KBD_COLS;
+    int32_t x = gap;
     for (int32_t c = 0; c < col; c++) {
-        x += base + ((c < rem) ? 1 : 0) + UI_GRID16KBD_GAP;
+        x += base + ((c < rem) ? 1 : 0) + gap;
     }
     *out_x = x;
     *out_w = base + ((col < rem) ? 1 : 0);
@@ -50,7 +83,7 @@ static const uint8_t S_GRID16KBD_KEYCODE[UI_GRID16KBD_ROWS][UI_GRID16KBD_COLS] =
 };
 
 // 按钮内容（同已移除的"九键按键提示遮罩"）：每格 {第一行, 第二行}；
-// 第二行为 NULL 表示单行（16px 字体），否则双行（12px 字体）。
+// 第二行为 NULL 表示单行（中号字体），否则双行（小号字体）。
 static const wchar_t *S_GRID16KBD_LABEL_NORMAL[4][4][2] = {
     {{L"1", L"符号"}, {L"2", L"ABC"}, {L"3", L"DEF"}, {L"退格", NULL}},
     {{L"4", L"GHI"},  {L"5", L"JKL"}, {L"6", L"MNO"}, {L"输入法", NULL}},
@@ -101,7 +134,7 @@ void ui_grid16kbd_hide() {
 }
 
 int32_t ui_grid16kbd_height() {
-    return (s_visible) ? UI_GRID16KBD_HEIGHT : 0;
+    return (s_visible) ? ui_grid16kbd_total_height() : 0;
 }
 
 uint8_t ui_grid16kbd_touch_claimed() {
@@ -117,9 +150,11 @@ uint8_t ui_grid16kbd_take_dirty() {
 // 命中判定：严格的按钮矩形包含（按钮之间的间隙不命中）。
 // 命中返回1并输出行列；未命中（含间隙）返回0。
 static int32_t ui_grid16kbd_hit_test(int32_t x, int32_t y, int32_t *out_row, int32_t *out_col) {
-    int32_t kbd_y = SCREEN_HEIGHT - UI_GRID16KBD_HEIGHT;
-    if (x < UI_GRID16KBD_GAP || x >= SCREEN_WIDTH - UI_GRID16KBD_GAP) return 0;
-    if (y < kbd_y + UI_GRID16KBD_GAP || y >= SCREEN_HEIGHT - UI_GRID16KBD_GAP) return 0;
+    int32_t gap = ui_grid16kbd_gap();
+    int32_t cell_h = ui_grid16kbd_cell_height();
+    int32_t kbd_y = SCREEN_HEIGHT - ui_grid16kbd_total_height();
+    if (x < gap || x >= SCREEN_WIDTH - gap) return 0;
+    if (y < kbd_y + gap || y >= SCREEN_HEIGHT - gap) return 0;
 
     // 列：逐列几何（宽度不完全均分，余数分配给前列，见 ui_grid16kbd_col_geometry）
     int32_t col = -1;
@@ -127,16 +162,16 @@ static int32_t ui_grid16kbd_hit_test(int32_t x, int32_t y, int32_t *out_row, int
         int32_t cx = 0, cw = 0;
         ui_grid16kbd_col_geometry(c, &cx, &cw);
         if (x >= cx && x < cx + cw) { col = c; break; }
-        if (x < cx + cw + UI_GRID16KBD_GAP) return 0; // 落在该列之后的间隙
+        if (x < cx + cw + gap) return 0; // 落在该列之后的间隙
     }
     if (col < 0) return 0;
 
-    // 行：严格均分（CELL_H 整除）
-    int32_t pitch_y = UI_GRID16KBD_CELL_H + UI_GRID16KBD_GAP;
-    int32_t row = (y - kbd_y - UI_GRID16KBD_GAP) / pitch_y;
+    // 行：严格均分（cell_h 固定，间距等宽）
+    int32_t pitch_y = cell_h + gap;
+    int32_t row = (y - kbd_y - gap) / pitch_y;
     if (row < 0 || row >= UI_GRID16KBD_ROWS) return 0;
     // 排除按钮间隙
-    if ((y - kbd_y - UI_GRID16KBD_GAP) % pitch_y >= UI_GRID16KBD_CELL_H) return 0;
+    if ((y - kbd_y - gap) % pitch_y >= cell_h) return 0;
 
     *out_row = row;
     *out_col = col;
@@ -159,7 +194,7 @@ uint8_t ui_grid16kbd_poll(int32_t x, int32_t y, int32_t is_pressed) {
     }
 
     // 键盘区域外：不接管（滑出键盘时取消按住，允许滑入键盘时重新触发按下沿）
-    int32_t kbd_y = SCREEN_HEIGHT - UI_GRID16KBD_HEIGHT;
+    int32_t kbd_y = SCREEN_HEIGHT - ui_grid16kbd_total_height();
     if (y < kbd_y) {
         s_prev_pressed = 0;
         s_held_code = NANO_KEY_IDLE;
@@ -202,13 +237,13 @@ static void grid16_key_content(Nano_GFX *gfx, const Ui_Button *b,
     int32_t cx = b->x + b->w / 2;
     int32_t cy = ui_button_label_cy(b, vis);
     if (c->line1 != NULL) {
-        gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, (wchar_t *)c->line0,
+        gfx_font_draw_text_centered(gfx, GFX_FONT_SMALL, (wchar_t *)c->line0,
                                     cx, cy - c->off, UI_GRID16KBD_COLOR_LABEL, 1);
-        gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, (wchar_t *)c->line1,
+        gfx_font_draw_text_centered(gfx, GFX_FONT_SMALL, (wchar_t *)c->line1,
                                     cx, cy + c->off, UI_GRID16KBD_COLOR_LABEL, 1);
     }
     else {
-        gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16, (wchar_t *)c->line0,
+        gfx_font_draw_text_centered(gfx, GFX_FONT_MEDIUM, (wchar_t *)c->line0,
                                     cx, cy, UI_GRID16KBD_COLOR_LABEL, 1);
     }
 }
@@ -216,10 +251,13 @@ static void grid16_key_content(Nano_GFX *gfx, const Ui_Button *b,
 void ui_grid16kbd_draw(Nano_GFX *gfx, uint8_t is_ctrl_active) {
     if (!s_visible) return;
 
-    int32_t kbd_y = SCREEN_HEIGHT - UI_GRID16KBD_HEIGHT;
+    int32_t gap = ui_grid16kbd_gap();
+    int32_t cell_h = ui_grid16kbd_cell_height();
+    int32_t kbd_h = ui_grid16kbd_total_height();
+    int32_t kbd_y = SCREEN_HEIGHT - kbd_h;
 
     // 先以间隙色填充整个键盘区域，各按钮向内绘制，形成均匀间距
-    gfx_draw_rectangle(gfx, 0, kbd_y, SCREEN_WIDTH, UI_GRID16KBD_HEIGHT, UI_GRID16KBD_COLOR_BORDER, 1);
+    gfx_draw_rectangle(gfx, 0, kbd_y, SCREEN_WIDTH, kbd_h, UI_GRID16KBD_COLOR_BORDER, 1);
 
     const wchar_t *(*grid)[4][2] = (is_ctrl_active) ? S_GRID16KBD_LABEL_CTRL : S_GRID16KBD_LABEL_NORMAL;
 
@@ -238,25 +276,29 @@ void ui_grid16kbd_draw(Nano_GFX *gfx, uint8_t is_ctrl_active) {
         for (int32_t c = 0; c < UI_GRID16KBD_COLS; c++) {
             int32_t x = 0, cell_w = 0;
             ui_grid16kbd_col_geometry(c, &x, &cell_w);
-            int32_t y = kbd_y + UI_GRID16KBD_GAP + r * (UI_GRID16KBD_CELL_H + UI_GRID16KBD_GAP);
+            int32_t y = kbd_y + gap + r * (cell_h + gap);
 
             const wchar_t *line0 = grid[r][c][0];
             const wchar_t *line1 = grid[r][c][1];
             int32_t selected = (S_GRID16KBD_KEYCODE[r][c] == NANO_KEY_ctrl && is_ctrl_active) ? 1 : 0;
             int32_t pressed = (r == s_press_row && c == s_press_col) ? 1 : 0;
 
+            int32_t radius = ui_grid16kbd_radius();
+            int32_t radius_max = (cell_w < cell_h) ? cell_w / 2 : cell_h / 2;
+            if (radius > radius_max) radius = radius_max;
+
             Ui_Button b;
-            ui_button_init(&b, r * UI_GRID16KBD_COLS + c, x, y, cell_w, UI_GRID16KBD_CELL_H);
+            ui_button_init(&b, r * UI_GRID16KBD_COLS + c, x, y, cell_w, cell_h);
             b.style = UI_BTN_STYLE_ROUNDED;
-            b.radius = UI_GRID16KBD_RADIUS;
+            b.radius = (int16_t)radius;
             b.flags = UI_BTN_FLAG_DRAW_BG;
-            b.font_id = (line1 != NULL) ? GFX_FONT_ALPHA_12 : GFX_FONT_ALPHA_16;
+            b.font_id = (line1 != NULL) ? GFX_FONT_SMALL : GFX_FONT_MEDIUM;
             ui_button_set_text(&b, line0, NULL);
 
             Grid16_Content content;
             content.line0 = line0;
             content.line1 = line1;
-            content.off = UI_GRID16KBD_CELL_H / 4;
+            content.off = cell_h / 4;
             b.content_draw = grid16_key_content;
             b.content_user = &content;
 
