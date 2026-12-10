@@ -17,6 +17,7 @@
 (native Math)
 
 (import B "app/lib/tex_base.scm")
+(import F "app/lib/tex_font.scm")
 
 (define vx 0)
 (define vy 0)
@@ -141,6 +142,11 @@
                           (+ ox (get_item op 1)) (+ oy (get_item op 2))
                           (get_item op 3) (get_item op 4) (get_item op 5)
                           (get_item op 7) (get_item op 8) r g b))
+        ((equal? kind "v")
+          (F.draw (get_item op 6) (get_item op 7)
+                  (+ ox (get_item op 1)) (+ oy (get_item op 2))
+                  (get_item op 3) (get_item op 4) (get_item op 5)
+                  (get_item op 8) r g b))
         ((equal? kind "r")
           {
             (set! x (Math.round (+ ox (get_item op 1))))

@@ -26,6 +26,7 @@
 ;;     ("l" x1 y1 x2 y2 wd)                   抗锯齿线段（根号/矢量符号/括号）
 ;;     ("f" x y rad)                          实心圆点（\cdots 的点、乘号点）
 ;;     ("o" x y rad)                          空心圆（\circ \oplus \otimes）
+;;     ("v" x y em sx sy fid cp bold)          矢量字形（TeX 自备字库，见 tex_font.scm）
 ;; ---------------------------------------------------------------------------
 
 ;; 新建一个**全新的空列表**。灵机的 '() 是编译期静态共享对象，(push '() v) 会永久
@@ -55,6 +56,11 @@
 
 (define  l (lambda (x1 y1 x2 y2 wd)
   { (push ops `("l" ,x1 ,y1 ,x2 ,y2 ,wd))
+    (set! n (+ n 1)) }))
+
+;; 矢量字形（TeX 自备字库）：fid/cp 见 tex_font.scm，sy 是纵向拉伸（定界符/大运算符）
+(define  v (lambda (x y em sx sy fid cp bold)
+  { (push ops `("v" ,x ,y ,em ,sx ,sy ,fid ,cp ,bold))
     (set! n (+ n 1)) }))
 
 (define  fc (lambda (x y rad)

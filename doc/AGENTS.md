@@ -25395,3 +25395,178 @@ notepad 的九键「确认」只换行、进不了选字状态；全键盘回车
 - `regress_markdown.js` 的**触屏/键盘坐标**仍按 320×240 写死（底栏按钮、目录条目、文件
   选择器行），因此它只作为 320×240 的全功能回归；多分辨率/多字号的判据统一走
   `probe_markdown_res.js`（由图版诊断行现算几何）。
+
+# 2026-12-10（三十八）数学公式改用 TeX 自备矢量字体（MathJax 字库，纯 Scheme 光栅化）
+
+需求：`infer/app/markdown.scm`（及其数学引擎 `app/lib/tex_*.scm`）里的公式，字形原来
+全部取自**宿主全局字模**（12/16/18/…px 位图字体），数学符号靠 `tex_sym.scm` 用线段硬画、
+字母的"斜体"是切变合成的。改为使用 `infer/web/jslib/mathjax/` 参考实现里的**矢量字库**
+（MathJax 的 Computer Modern 系 TeX 字体）——即"公式解析器自备字体"，同时保持**可变字号**：
+公式的基础字号与所在文章的正文字号同源缩放。**只涉及 Nano-WASM-GUI 目标**，与 `infer/web/` 无关。
+
+## 为什么要离线提取 + 独立数据文件（而不是运行时解析 woff，也不是 .scm 字面量）
+
+- woff 是 zlib 压缩的 sfnt、字形是 CFF Type2 charstring：在灵机里实现 inflate +
+  charstring 解释器既不现实也不划算 → 用 `fontTools` **离线**提取成「轮廓 + 度量」。
+- 提取结果**不能**写成 `.scm` 字面量：实测灵机编译期内存 ≈ 源码体积 × 40~100
+  （见下文"量出来的数据"），400KB 的数据会把 markdown 的编译期池需求再抬高 20~30MB，
+  超出 WASM(56MB)/ESP32(16MB) 的预算。
+- 故用 `app/lib/texfonts.dat`（**纯 ASCII**，6bit VLQ + zigzag 编码），运行时
+  `(Fs.read_range)` **按需读取**：一个字形一次读，堆里只留真正用到的字形；
+  索引区（1615 条）在首次用到时整块读入并建 `Table`。
+
+## 数据格式（`tools/gen_tex_fonts.py` 生成，`app/lib/texfonts.dat`）
+
+```
+TEXFONTS 1
+<idxoff> <idxlen>              ← 索引区字节偏移/长度（十进制文本）
+# <i> <字体名>                 ← 注释（人读）
+<空行>
+<索引区 VLQ>  [count, (fid, cp, len) × count]  记录按 (fid,cp) 升序，偏移按 len 累加
+<记录区>      每条形如 [adv xmin ymin xmax ymax, 段流]
+              段：0=moveTo(x,y) 1=lineTo(x,y) 2=curveTo(c1x,c1y,c2x,c2y,x,y)
+              坐标是**按轴差分**编码（同轴上一个坐标），单位=字体单位（upem=1000，y 向上）
+```
+
+字体表（fid 顺序写死在 `tex_font.scm` 的 `F_*` 常量里）：0 main（正体：数字/运算符/
+大写希腊）、1 it（数学斜体：拉丁字母/小写希腊）、2 bit（粗斜体）、3 bf（粗正体）、
+4 ams（AMS 补充符号 ⊨ ⊤ ♯ ♮ ℵ…）、5 cal、6 scr、7 frak（真 Fraktur）、8 sf、9 tt、
+10~13 Size1~4（**可变尺寸字形**：∑ ∏ ∫ 与定界符）、14 maini（\mathit 的斜体数字）。
+共 1615 个字形、412KB。
+
+## 运行时：`app/lib/tex_font.scm`（纯 Scheme 字形引擎）
+
+三段式（详见文件头注释）：
+
+1. **数据**：VLQ 解码器（`String.charCodeAt` 返回**浮点**，`Math.bit_*` 只吃无符号整数
+   → 全程用 `mod`/乘法/`Math.floor` 代替位运算；`Table` 键用 `(* cp 1.0)` 统一成浮点，
+   避免 int/float 键混用）；`grec` 取记录并缓存。
+2. **光栅化**：轮廓 → 折线（三次贝塞尔按控制多边形长度自适应 2~14 段）→ 扫描线 +
+   **nsub 条子扫描线**（大字 8 / 中等 6 / 小字 4，同时是覆盖率归一化分母）+
+   **水平解析覆盖率**（整数像素整格累加 1.0，两端按小数累加）→ 覆盖率游程（run）。
+   非零环绕规则（边表带方向），活跃边表**按行增量**维护（边先按 y0 排序，进/出各一次）。
+3. **绘制**：图形层没有"贴 alpha 位图"的原语，但 `(Gfx.rounded_rect … mode>=4)` 就是
+   **逐像素定值 alpha 混合的填充**——每个游程当一个 1px 高的矩形上一次色。
+   alpha 量化到 4 的倍数、<4 丢弃（mode 0~3 会被解释成置黑/置色/异或/加色）。
+   伪粗体 = 同一游程右移 1px 再上一遍（与宿主字模的做法一致）。
+
+缓存：`gcache`（记录）/`rcache`（游程，键 = (fid,cp) → 尺寸键 → 行表）。尺寸键是
+**横向/纵向分开量化**的 px 键 `(round(em*sx*4), round(em*sy*4))`——定界符只拉伸纵向、
+宽重音只拉伸横向，`em` 本身是像素字号，所以**任意字号**都不需要位图放大。
+
+## 排版侧改动（`app/lib/tex_layout.scm` + `tex_base.scm` + `tex_draw.scm`）
+
+- 新操作 `("v" x y em sx sy fid cp bold)`（`B.v`）：矢量字形。`tex_draw` 交给
+  `F.draw`；`B.shift` 仍只平移 x/y（与 "g" 同构）。
+- `lay_char_em`：先问 TeX 字库（`F.pick cp cur_it cur_bold` → 数学斜体/正体/粗体，
+  缺字回退 AMS→斜体数字→粗体）；**两个字库都没有**才回落宿主字模 + `tex_sym` 矢量笔画
+  （汉字 `\text{}`、极端符号仍走这条）。
+- 斜体不再是切变（`shear=0`）：变量直接取 Math-Italic 的真斜体字形；斜体修正
+  （`italic_corr`）改用 `F.icorr = max(0, xmax-adv)`（TeX 的 italic correction）。
+- `lay_text`（`\text{}`）：西文/希腊优先用 TeX 正体字形，汉字等回落宿主字模
+  （正文文字仍与文章同字体）。
+- `draw_delim`：定界符取 Size1~4（`F.delim` 选"够高的最小一档"，必要时纵向拉伸），
+  墨迹纵向中心对齐到本体中心；字库里没有的定界符才走原来的矢量弧线 `draw_delim_vec`。
+- 大运算符（∑ ∏ ∫ ⋃…）：D/T 级取约 1.35em、S/SS 级取约 1.02em 的 Size 字形并居中对齐
+  数学轴线（原来是"宿主字模 × 1.45 拉伸"）。
+- 具名字体：`\mathcal`/`\mathscr`/`\mathfrak`/`\mathsf`/`\mathtt` 现在用**真字形**
+  （Calligraphic/Script/Fraktur/SansSerif/Typewriter）；`\mathbf`/`\boldsymbol` 用真粗体
+  （Main-Bold / Math-BoldItalic）。`\mathbb` 仍退化为粗正体（字库里没有 blackboard 字形）。
+- 重音（`lay_accent_glyph`）：改用 TeX 字库的字形（ˆ U+02C6、˜ U+02DC、˙ U+02D9、
+  ¨ U+00A8、´ U+00B4、`\vec` 用组合箭头 U+20D7），按**墨迹盒**定位/居中；
+  可拉伸的重音（ˆ ˜ ↝）宽本体时横向拉到本体宽的 0.9，点/锐音符**不拉伸**。
+- `\sqrt`：仍是矢量绘制（钩+斜杆+横线，与字号无关地清晰），本次未改成字库的 √ + 延长件。
+
+## 量出来的数据（宿主 x86，`Diag.ms`）
+
+| 项 | 数值 |
+|---|---|
+| 数据文件 | 1615 字形 / 412KB（ASCII），索引区 8988B |
+| `Fs.read_range` 300B | ~0.01ms（瓶颈不在 I/O） |
+| 字形记录解析（VLQ，~200~400 字符） | ~1.4ms/字形（**一次性**，缓存后 0） |
+| 光栅化 16px（nsub=6） | ~1.5~2ms/字形（**一次性**，按尺寸缓存） |
+| 游程重放（绘制） | 20 个字形 0~1ms/帧（缓存命中后与 `draw_glyph` 同量级） |
+| 一条 12 字形的公式：首次（解析+光栅）vs 之后 | 50~80ms vs **1ms** |
+| 编译期内存（若做成 .scm 字面量，实测对照） | 100KB 整数表 → 8MB 池；300KB → 32MB 池 |
+
+结论：**按需 + 缓存**后，滚动/翻页只重放游程；代价集中在"某条公式第一次出现在屏幕上"
+（x86 50~80ms，WASM 同级）。已足够本目标；若要更快，下一步是实现精确面积覆盖
+（FreeType 式 area/cover 累加）替代子扫描线采样。
+
+## 改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `infer/tools/gen_tex_fonts.py` | **新增**：woff → `texfonts.dat` 的离线提取器（fontTools；`--src/--out`） |
+| `infer/app/lib/texfonts.dat` | **新增**：字体数据（412KB，ASCII） |
+| `infer/app/lib/tex_font.scm` | **新增**：VLQ/索引/度量/字形选择/光栅化/绘制（~900 行） |
+| `infer/app/lib/tex_base.scm` | 新操作 `("v" …)` + `B.v` |
+| `infer/app/lib/tex_draw.scm` | 绘制 "v"（`F.draw`） |
+| `infer/app/lib/tex_layout.scm` | 字形来源改 TeX 字库（见上），定界符/大运算符/重音/具名字体/斜体修正 |
+| `infer/app/mathjax.scm` | 仅头注释 + `;@version=2026-12-10`（渲染外观随引擎变） |
+
+`app/markdown.scm` 的 `;@version` 已是 2026-12-10（本轮无代码改动，字体来源在库里）。
+
+## 验证
+
+- **语法/元数**：`python3 infer/tools/check_scm_arity.py` 对 tex_font/tex_layout/tex_base/
+  tex_draw/mathjax 全部 0 处问题（踩过：灵机算术恒二元、`String.charCodeAt` 返回浮点而
+  `Math.bit_*` 只吃无符号整数、`Table` 的 int/float 键不互通）。
+- **引擎单测** `tools/e2e/tex/run_tests.sh`：**76 → 90/90 PASS**。新增 14 条：
+  数据文件可用、数学斜体有 x、度量是字体单位、∑ 只在 Size 字库、变量用 fid=1 而数字用
+  fid=0、整条公式**无宿主字模字形**（`"g"` 计数 = 0）、mathfrak→fid=7、mathcal→fid=5、
+  ∑ 取 Size 字库且 S 级小于显示级、`set_emul 2` 时 em 翻倍（可变字号）、`\left(` 用
+  Size 字库、x 在 16px 能光栅出行表。旧的"⊢/♯/♮/ℵ 有**笔画**"4 条改成"有**墨迹**"
+  （判据：`"v"`/`"l"`/`"r"`/`"f"`/`"o"` 任一操作都算画出来了——矢量字形时代
+  一个字只有一个 "v" 操作，"笔画条数 > N"不再成立）。
+- **Markdown 单测**：test_parse 159/159、test_layout 158/158、test_menu_list 24/24。
+- **宿主 e2e** `tools/e2e/markdown/test_app.py`：**114/114 PASS**（含 [M] 块级公式组）。
+- **浏览器（真 WASM，Nano-WASM-GUI，`build_wasm_gui.sh` + `https_static_server` 9103）**：
+  `probe_markdown_res.js` 320×240 **18/18**、640×480 **18/18**；
+  `regress_markdown.js` **123/123**；`regress_markdown_math.js` **26/26**
+  （含明亮主题：矢量符号不再被加色加成纯白）。
+  `regress_mathjax.js` 12/22——与本轮无关（该用例在本机环境一直是 12/22，主菜单宫格
+  重构后"小游戏→灵机应用程序"的数字键路径已变；mathjax App 的渲染在宿主回归台上核对过）。
+- **视觉核对**（截图 + 放大）：斜体变量/正体数字、希腊字母、∑/∫/∏、`\left(\{\[|` 定界符、
+  `\mathfrak{N}`/`\mathcal{L}`/`\mathbb{R}`、`\hat\tilde\dot\ddot\acute\vec\widehat`、
+  `\overline/\underline`、cases/pmatrix/aligned、`\text{当 }n\to\infty\text{ 时}`（中文回落
+  宿主字模）、明亮/深色两套主题。
+
+## 修正（同日）：wasm32 / ESP32 的浮点是 **32 位 float**——索引不能打包大整数
+
+首版把字形索引存成 `key → off*131072 + len` 一个数。**宿主 x86 上完全正常**（`am_float_t`
+是 double，53 位尾数装得下 1e10 的低位），但在 **WASM（wasm32）/ESP32** 上 `am_float_t`
+是 32 位 float（24 位尾数），1e10 量级的打包值低位被抹平：
+
+```
+[grec] fid=1 cp=101 key=131173 v=1.04869e+10
+[grec] off=80009 ln=0 null?=#t        ← 长度被抹成 0 → 读 0 字节 → 该字形"不存在"
+[texlayout] first char cp=101 fid=-1  ← 于是每个字都回落到宿主字模（无衬线），静默无声
+```
+
+浏览器里表现为「**MathJax 字体没生效、公式还是无衬线**」，而 `lds=1`（索引加载成功）、
+`cnt=1615`（条目数正确）—— 极容易误判成"缓存没刷新"。修法：索引拆成两张表
+`itoff`（记录偏移，≤412000，float32 精确）与 `itlen`（记录长度，≤4096）。
+
+**教训（灵机上写数值打包时务必遵守）**：`Table` 键/值、位运算计数、任何要跨平台的
+紧凑数值编码，量级一律控制在 **2²⁴ 以内**；要表达更大的量就拆成两个数或改用浮点
+（但浮点本身只有 24 位尾数）。本库其余编号（`fid*131072+cp`≈1.9e6、尺寸键
+`kx*8192+ky`≈3e6）都在安全区。
+
+验证（浏览器真 WASM，`https://127.0.0.1:9002/` 静态托管 `webgui/`）：用无头 Chromium
+打开 → 主菜单下滚 12 行 → 点「MD阅读器」图标 → 读过 `ebook/mdsample.md`（明亮主题），
+公式渲染为**有衬线的 TeX 字形**（CM 斜体字母 + 带衬线的数字 + Size 字库的 ∑ ∫ √）；
+`regress_markdown.js` 123/123、`regress_markdown_math.js` 26/26、
+`probe_markdown_res.js` 18/18；宿主 e2e `test_app.py` 114/114、引擎单测 90/90。
+
+## 已知遗留
+
+- **首次出现的公式**有 50~80ms 的解析+光栅停顿（x86；每字形一次性）。滚动/翻页不受影响。
+- `gcache`/`rcache` 只增不减（`F.cache_reset` 已备但未接）。479 行公式密集文档实测
+  堆占用仍在几 MB 量级，WASM(56MB)/ESP32(16MB) 都够；超大文档若要长期运行可接到
+  "切换文档时清一次"。
+- `\sqrt` 仍是矢量绘制（没换成字库的 √ + 延长件）；`\mathbb` 没有 blackboard 字形
+  （退化为粗正体）；`\mathsf`/`\mathtt` 的字形来自字库，但 `\text{}` 里的中文仍用宿主字模。
+- 定界符只按 Size1~4 选一档 + 纵向拉伸，没有做 TeX 的"延长件拼接"（超高括号的
+  中段会略微变粗，观感可接受）。
+- 光栅化是"子扫描线超采样"（4/6/8 档）而不是精确面积覆盖，极小字号（<8px）边缘略硬。

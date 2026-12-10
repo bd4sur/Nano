@@ -20,6 +20,9 @@
 ;;     'W' 与 'i' 步进差一倍，只有实测才能保证折行既不越界也不提前折；
 ;;   · 公式跟着正文字号缩放：tex 引擎的 em 基准 = 正文字号 / 12（见 math_build）；
 ;;     行内公式的纵向预算（MDL.set_imath_metrics）与绘制基线同源（LINE_ASC）。
+;;   · **公式字形来自 TeX 自备的矢量字库**（app/lib/tex_font.scm 光栅化 MathJax 字体，
+;;     与参考实现 infer/web/jslib/mathjax/ 同源）：与正文同字号自动缩放、不再依赖宿主
+;;     全局字模，也没有"位图放大"的糊边（正文字体仍用宿主字模/矢量字体）。
 ;; 绘制一律用 (Gfx.draw_text_px)/(Gfx.draw_text_centered_px) 显式给字号：宿主全局字模
 ;; (Gfx.set_font) 是进程级静态量，共用控件（退出按钮/菜单组件/选择器）都会改它。
 ;; 验证：tools/e2e/browser/probe_markdown_res.js 五档分辨率 × 多组字号（正文不越界、

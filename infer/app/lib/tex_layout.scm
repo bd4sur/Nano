@@ -7,6 +7,10 @@
 ;; 排版模型（与 TeX 的对应关系）：
 ;;   · 字号四级：D（display，16px）/ T（text，12px）/ S（script，8.6px）/ SS（6.2px）；
 ;;     上下标降一级（D/T → S，S → SS），分式的分子分母降一级。
+;;   · **字形来自 TeX 自备的矢量字库**（app/lib/tex_font.scm 光栅化 MathJax 字体）：
+;;     字母/希腊字母走数学斜体、数字与运算符走正体、\mathfrak 是真 Fraktur、
+;;     \mathcal 是真花体，∑ ∏ ∫ 与定界符取 Size1~4 的"变量尺寸"字形。
+;;     宿主字模只在两个字库都没有该字符时兜底（汉字 \text、极端符号）。
 ;;   · atom 间距：8 个原子类（Ord Op Bin Rel Open Close Punct Inner）× 18 分制薄/中/厚
 ;;     空隙表，行首与 Bin 在 Bin/Op/Rel/Open/Punct 之后按 TeX 规则降为 Ord（一元负号）。
 ;;   · 分数轴（axis）取 0.26em：分式横线、大运算符的垂直中心都对齐到它。
@@ -30,6 +34,7 @@
 
 (import B "app/lib/tex_base.scm")
 (import S "app/lib/tex_sym.scm")
+(import F "app/lib/tex_font.scm")   ;; TeX 自备矢量字库（MathJax 字体的 Scheme 光栅化）
 
 ;; ---------------------------------------------------------------------------
 ;; 字号与字模
@@ -81,6 +86,12 @@
 ;; 当前字体状态（0 = 数学默认：字母斜、数字/运算符正；1 = 强制正体；2 = 强制斜体）
 (define cur_it 0)
 (define cur_bold 0)
+;; 具名字体（\mathcal \mathscr \mathfrak \mathsf \mathtt）：-1 = 自动（按 it/bold 选）
+(define cur_face -1)
+
+;; 具名字体下的字形选择：该字体有就用，没有就退回自动选择
+(define  face_pick (lambda (face cp it bold)
+  (if (F.has face cp) `(,face 0) (F.pick cp it bold))))
 
 ;; ---------------------------------------------------------------------------
 ;; 字形度量缓存（同一次排版内同字符会反复出现；一次 native 调用约百条 VM 指令）
@@ -212,9 +223,13 @@
 
 (define  lay_char_em (lambda (cp st x y emul2)
   (define em (* (em_of st) emul2))
-  (define fid (font_of em))
-  (define nat (nat_of fid))
-  (define k (/ em nat))
+  (define sel #f)
+  (define fid -1)
+  (define faux 0)
+  (define m #f)
+  (define k 0.0)
+  (define hfid (font_of em))
+  (define hk 0.0)
   (define sh 0.0)
   (define e #f)
   (define adv 0.0)
@@ -223,33 +238,54 @@
   (define ic 0.0)
   (define inkr 0.0)
   (define r #f)
-  ;; 斜体：数学变量（拉丁/希腊小写）默认斜；\mathit 强制斜；\mathrm 强制正
-  (if (== cur_it 2)
-      (set! sh 0.2)
-      (if (and (== cur_it 0) (italic_ch cp)) (set! sh 0.2) #f))
+  (set! hk (/ em (nat_of hfid)))
   (cond
     ((== cp 32) (set! r `(,(* 0.33 em) 0.0 0.0)))
     (else
       {
-        (set! e (mc_get fid cp))
-        (if (== (get_item e 5) 0)
-            ;; 字模里没有：交给矢量符号表（\partial \nabla \Rightarrow …）
-            (set! r (S.draw cp x y em fid cur_bold))
-            (set! r #f))
-        (if r
-            #f
+        ;; ① TeX 自备字库（MathJax 矢量字体）里的字形
+        (set! sel (if (>= cur_face 0)
+                      (face_pick cur_face cp cur_it cur_bold)
+                      (F.pick cp cur_it cur_bold)))
+        (set! fid (get_item sel 0))
+        (set! faux (get_item sel 1))
+        (cond
+          ((>= fid 0)
             {
-              (set! adv (* (get_item e 2) k))
-              (set! asc (* (get_item e 3) k))
-              (set! dsc (* (get_item e 4) k))
-              (if (> sh 0) (set! ic (* 0.05 em)) #f)
-              (B.g x y em 1 1 cp sh cur_bold fid)
-              ;; 墨迹右边界：步进往往小于位图（如大写 A / 斜体 f 的过冲），
-              ;; 斜体切变还会把顶部再向右推 sh*asc —— 盒子须覆盖，否则右侧被裁。
-              (set! inkr (* k (+ (get_item e 6) (get_item e 5))))
-              (if (> sh 0) (set! inkr (B.mx inkr (+ inkr (* (* sh asc) 0.55)))) #f)
+              (set! k (/ em 1000.0))
+              (set! m (F.metrics fid cp))
+              (set! adv (* (get_item m 0) k))
+              (set! asc (* (get_item m 1) k))
+              (set! dsc (* (get_item m 2) k))
+              (set! ic (* (F.icorr fid cp) k))
+              (B.v x y em 1.0 1.0 fid cp faux)
+              ;; 墨迹右边界 = 左留白 + 墨迹宽（= xmax）
+              (set! inkr (* (+ (get_item m 4) (get_item m 3)) k))
               (set! r `(,(B.mx (+ adv ic) inkr) ,(B.mx asc 0.0) ,(B.mx dsc 0.0)))
             })
+          (else
+            {
+              ;; ② 回落：宿主字模（缺字的数学符号交给 tex_sym 的矢量笔画）
+              (if (== cur_it 2)
+                  (set! sh 0.2)
+                  (if (and (== cur_it 0) (italic_ch cp)) (set! sh 0.2) #f))
+              (set! e (mc_get hfid cp))
+              (if (== (get_item e 5) 0)
+                  (set! r (S.draw cp x y em hfid cur_bold))
+                  (set! r #f))
+              (if r
+                  #f
+                  {
+                    (set! adv (* (get_item e 2) hk))
+                    (set! asc (* (get_item e 3) hk))
+                    (set! dsc (* (get_item e 4) hk))
+                    (if (> sh 0) (set! ic (* 0.05 em)) #f)
+                    (B.g x y em 1 1 cp sh cur_bold hfid)
+                    (set! inkr (* hk (+ (get_item e 6) (get_item e 5))))
+                    (if (> sh 0) (set! inkr (B.mx inkr (+ inkr (* (* sh asc) 0.55)))) #f)
+                    (set! r `(,(B.mx (+ adv ic) inkr) ,(B.mx asc 0.0) ,(B.mx dsc 0.0)))
+                  })
+            }))
       }))
   r))
 
@@ -261,13 +297,16 @@
 
 (define  lay_text (lambda (s st x y)
   (define em (em_of st))
-  (define fid (font_of em))
-  (define nat (nat_of fid))
-  (define k (/ em nat))
+  (define k (/ em 1000.0))
+  (define hfid (font_of em))
+  (define hk (/ em (nat_of hfid)))
   (define i 0)
   (define n (String.length s))
   (define pen x)
   (define cp 0)
+  (define sel #f)
+  (define fid -1)
+  (define m #f)
   (define e #f)
   (define h 0.0)
   (define d 0.0)
@@ -281,17 +320,35 @@
         ((== cp 126) (set! pen (+ pen (* 0.4 em))))   ;; ~ 作为空格
         (else
           {
-            (set! e (mc_get fid cp))
-            (if (== (get_item e 5) 0)
-                (set! pen (+ pen (* 0.55 em)))
+            ;; \text{} 里的字：TeX 正体字库有就用它（西文/希腊），
+            ;; 没有（汉字等）回落宿主字模——正文文字仍与文章同字体。
+            (set! sel (F.pick cp 1 cur_bold))
+            (set! fid (get_item sel 0))
+            (cond
+              ((>= fid 0)
                 {
-                  (B.g pen y em 1 1 cp 0 cur_bold fid)
-                  (set! asc (* (get_item e 3) k))
-                  (set! dsc (* (get_item e 4) k))
+                  (set! m (F.metrics fid cp))
+                  (B.v pen y em 1.0 1.0 fid cp (get_item sel 1))
+                  (set! asc (* (get_item m 1) k))
+                  (set! dsc (* (get_item m 2) k))
                   (set! h (B.mx h asc))
                   (set! d (B.mx d dsc))
-                  (set! pen (+ pen (* (get_item e 2) k)))
+                  (set! pen (+ pen (* (get_item m 0) k)))
                 })
+              (else
+                {
+                  (set! e (mc_get hfid cp))
+                  (if (== (get_item e 5) 0)
+                      (set! pen (+ pen (* 0.55 em)))
+                      {
+                        (B.g pen y em 1 1 cp 0 cur_bold hfid)
+                        (set! asc (* (get_item e 3) hk))
+                        (set! dsc (* (get_item e 4) hk))
+                        (set! h (B.mx h asc))
+                        (set! d (B.mx d dsc))
+                        (set! pen (+ pen (* (get_item e 2) hk)))
+                      })
+                }))
           }))
       (set! i (+ i 1))
     })
@@ -355,8 +412,24 @@
 
 (define  italic_corr (lambda (node st)
   (define tag (get_item node 0))
+  (define cp 0)
+  (define sel #f)
+  (define fid -1)
+  (define k 0.0)
   (if (equal? tag "c")
-      (if (and (== cur_it 0) (italic_ch (get_item node 1))) (* 0.05 (em_of st)) 0.0)
+      {
+        (set! cp (get_item node 1))
+        (set! sel (if (>= cur_face 0)
+                      (face_pick cur_face cp cur_it cur_bold)
+                      (F.pick cp cur_it cur_bold)))
+        (set! fid (get_item sel 0))
+        (if (< fid 0)
+            0.0
+            {
+              (set! k (/ (em_of st) 1000.0))
+              (* (F.icorr fid cp) k)
+            })
+      }
       0.0)))
 
 (define  lay_ord_scripts (lambda (base sub sup st x y)
@@ -437,33 +510,47 @@
   (define kind (get_item op 1))
   (define val (get_item op 2))
   (define em (em_of st))
-  (define big (if (<= st 1) 1.45 1.0))
-  (define r #f)
+  (define need 0.0)
+  (define d #f)
+  (define sel #f)
+  (define fid -1)
+  (define sy 1.0)
+  (define m #f)
+  (define k 0.0)
+  (define adv 0.0)
   (define h 0.0)
-  (define d 0.0)
-  (define dy 0.0)
-  (define s0 0)
-  (if (== kind 1)
+  (define dd 0.0)
+  (define gy 0.0)
+  (define r #f)
+  (cond
+    ((== kind 1)
       {
-        (set! s0 (B.count))
+        ;; 名字型大运算符（\sin \lim …）：正体文本，坐在基线上
         (set! r (lay_text val st x y))
-        ;; 名字型大运算符：垂直不居中（\sin \lim 坐在基线上）
         r
-      }
+      })
+    (else
       {
-        (set! s0 (B.count))
-        (set! r (lay_char_em val st x y big))
-        (set! h (get_item r 1))
-        (set! d (get_item r 2))
-        ;; 让符号中心对齐数学轴线（0.26em 上方）
-        (set! dy (- (- 0 (* 0.26 em)) (/ (- d h) 2)))
-        (if (> (B.absf dy) 0.25)
+        ;; 符号型（∑ ∏ ∫ ⋃ …）：TeX 的「变量尺寸运算符」在 Size1~4 字库里，
+        ;; D/T 级取大一号（约 1.35em），S/SS 级取正文尺寸（约 1.02em）。
+        (set! need (if (<= st 1) (* 1.35 em) (* 1.02 em)))
+        (set! d (F.delim val need 0.0 em))
+        (if (not d)
+            (lay_char_em val st x y (if (<= st 1) 1.45 1.0))
             {
-              (B.shift s0 (B.count) 0.0 dy)
-              `(,(get_item r 0) ,(- h dy) ,(+ d dy))
-            }
-            r)
-      })))
+              (set! fid (get_item d 0))
+              (set! sy (get_item d 1))
+              (set! m (F.metrics fid val))
+              (set! k (/ em 1000.0))
+              (set! adv (* (get_item m 0) k))
+              (set! h (* (* (get_item m 1) k) sy))
+              (set! dd (* (* (get_item m 2) k) sy))
+              ;; 让符号中心对齐数学轴线（0.26em 上方）
+              (set! gy (- (- 0 (* 0.26 em)) (/ (- h dd) 2)))
+              (B.v x gy em 1.0 sy fid val 0)
+              `(,adv ,(- h gy) ,(+ dd gy))
+            })
+      }))))
 
 ;; 上下限版（\sum_{i=1}^{n}、\lim_{x\to 0}）
 ;; 三段（运算符、上限、下限）各自居中到最宽者；区间平移互不重叠（按发射顺序记界）。
@@ -839,47 +926,38 @@
         `(,w ,hr ,dr)
       }))))
 
+;; 定界符：优先用 TeX 自备字库的 Size1~4 字形（纵向可拉伸），
+;; 字库里没有的才落到矢量曲线（tex_layout 的 draw_delim_vec）。
+;; 返回 (宽 上高 下深)
 (define  draw_delim (lambda (cp x y hr dr em)
-  (define fid (font_of em))
-  (define nat (nat_of fid))
-  (define k (/ em nat))
-  (define e (mc_get fid cp))
-  (define gw (get_item e 5))
+  (define d #f)
+  (define fid -1)
+  (define sy 1.0)
+  (define m #f)
+  (define k 0.0)
   (define adv 0.0)
   (define asc 0.0)
   (define dsc 0.0)
-  (define sy 1.0)
   (define gy 0.0)
-  (if (== gw 0)
-      (draw_delim_vec cp x y hr dr em)
+  (define cy 0.0)
+  (set! d (F.delim cp hr dr em))
+  (cond
+    (d
       {
-        (set! adv (* (get_item e 2) k))
-        (set! asc (* (get_item e 3) k))
-        (set! dsc (* (get_item e 4) k))
-        ;; 需要的纵向拉伸比：字形的天然墨迹高为 asc+dsc
-        (if (> (+ asc dsc) 0.0) (set! sy (/ (+ hr dr) (+ asc dsc))) (set! sy 1.0))
-        (if (< sy 1.0) (set! sy 1.0) #f)
-        (cond
-          ;; ① 天然尺寸就够：直接用字形
-          ((and (>= asc hr) (>= dsc dr))
-            {
-              (B.g x y em 1 1 cp 0 cur_bold fid)
-              `(,adv ,(B.mx asc hr) ,(B.mx dsc dr))
-            })
-          ;; ② 中等拉伸：字形纵向拉伸——形状（尤其花括号的尖角）比矢量更准。
-          ;;    花括号允许拉到 3.2 倍（再长才用矢量），圆/方括号 2.8 倍。
-          ((<= sy (if (or (== cp 123) (== cp 125)) 3.2 2.8))
-            {
-              ;; 拉伸后的墨迹占 [gy - sy*asc, gy + sy*dsc]；要让它正好等于 [y - hr, y + dr]，
-              ;; 故 gy = y - hr + sy*asc。（早期把 hr 的符号写成了 +：定界符整块上浮一个
-              ;; 行高，看起来就像“多行表格的第一行是空的”。）
-              (set! gy (+ (- y hr) (* sy asc)))
-              (B.g x gy em 1 sy cp 0 cur_bold fid)
-              `(,adv ,hr ,dr)
-            })
-          ;; ③ 很长的定界符：矢量曲线（位图拉长了会变成一条竖线/糊掉）
-          (else (draw_delim_vec cp x y hr dr em)))
-      })))
+        (set! fid (get_item d 0))
+        (set! sy (get_item d 1))
+        (set! m (F.metrics fid cp))
+        (set! k (/ em 1000.0))
+        (set! adv (* (get_item m 0) k))
+        (set! asc (* (* (get_item m 1) k) sy))
+        (set! dsc (* (* (get_item m 2) k) sy))
+        ;; 墨迹纵向中心对齐到本体中心：基线 = 中心 - (下深-上高)/2
+        (set! cy (+ y (/ (- dr hr) 2)))
+        (set! gy (- cy (/ (- dsc asc) 2)))
+        (B.v x gy em 1.0 sy fid cp 0)
+        `(,adv ,(B.mx asc hr) ,(B.mx dsc dr))
+      })
+    (else (draw_delim_vec cp x y hr dr em)))))
 
 (define  lay_delim (lambda (node st x y)
   (define open (get_item node 1))
@@ -937,20 +1015,65 @@
 ;; 把字形重音（^ ~ 等）画在本体上方：按**墨迹底边**定位（这些字形的墨迹全在基线上方，
 ;; desc 为负，直接按基线摆会浮空一大截）。
 ;; 返回：重音相对本体顶端的高度贡献。
-(define  lay_accent_glyph (lambda (cp bw bh x y em2)
-  (define em (* (em_of 1) em2))
-  (define fid (font_of em))
-  (define nat (nat_of fid))
-  (define k (/ em nat))
-  (define e (mc_get fid cp))
-  (define adv (* (get_item e 2) k))
-  (define asc (* (get_item e 3) k))
-  (define dsc (* (get_item e 4) k))
+;; 把字形重音画在本体上方（按**墨迹盒**定位与横向拉伸），返回重音带来的额外高度。
+;;   要点：重音字形（ˆ ˜ ˙ ¨ ´ ↝）的墨迹并不在基线上——它们的上高/下深都是"基线上方
+;;   的一段"，而且组合记号（如 U+20D7 ↝）的步进可能是 0。所以横向定位与拉伸都必须
+;;   用墨迹盒（xmin/宽），不能用步进。
+;;   字库里没有的重音回落宿主字模。
+;; 可横向拉伸的重音：ˆ(U+02C6) ˜(U+02DC) ↝(U+20D7)
+(define  acc_stretchy (lambda (cp)
+  (if (== cp 710) #t (if (== cp 732) #t (if (== cp 8407) #t #f)))))
+
+(define  lay_accent_glyph (lambda (cp bw bh x y em)
+  (define sel (F.pick cp 1 0))
+  (define fid (get_item sel 0))
+  (define m #f)
+  (define k (/ em 1000.0))
+  (define inkx 0.0)
+  (define inkw 0.0)
+  (define asc 0.0)
+  (define dsc 0.0)
+  (define sx 1.0)
   (define gap (* 0.05 em))
-  (define gx (+ x (/ (- bw adv) 2)))
-  (define gy (- (- (- y bh) gap) dsc))
-  (B.g gx gy em 1 1 cp 0 cur_bold fid)
-  (+ gap (+ asc dsc))))
+  (define gx 0.0)
+  (define gy 0.0)
+  (define hfid 0)
+  (define hk 0.0)
+  (define e #f)
+  (cond
+    ((>= fid 0)
+      {
+        (set! m (F.metrics fid cp))
+        (set! inkx (* (get_item m 4) k))
+        (set! inkw (* (get_item m 3) k))
+        (set! asc (* (get_item m 1) k))
+        (set! dsc (* (get_item m 2) k))
+        (if (< inkw 0.01) (set! inkw 0.01) #f)
+        ;; 宽本体：可拉伸的重音（ˆ ˜ ↝）横向拉到本体宽的 0.9（TeX 的宽重音做法）；
+        ;; 点/双点/锐音符这类**不可拉伸**（拉长了就成了横杠/怪形）。
+        (if (and (acc_stretchy cp) (> bw (* 1.15 inkw)))
+            (set! sx (/ (* 0.9 bw) inkw))
+            #f)
+        ;; 墨迹左缘居中：penx = x + (bw - inkw*sx)/2 - inkx*sx
+        (set! gx (- (+ x (/ (- bw (* inkw sx)) 2)) (* inkx sx)))
+        ;; 墨迹底边贴在本体顶上（间隔 gap）
+        (set! gy (- (- (- y bh) gap) dsc))
+        (B.v gx gy em sx 1.0 fid cp 0)
+        (+ gap (+ asc dsc))
+      })
+    (else
+      {
+        (set! hfid (font_of em))
+        (set! hk (/ em (nat_of hfid)))
+        (set! e (mc_get hfid cp))
+        (set! inkx (* (get_item e 6) hk))
+        (set! asc (* (get_item e 3) hk))
+        (set! dsc (* (get_item e 4) hk))
+        (set! gx (+ x (/ (- bw (* (get_item e 2) hk)) 2)))
+        (set! gy (- (- (- y bh) gap) dsc))
+        (B.g gx gy em 1 1 cp 0 cur_bold hfid)
+        (+ gap (+ asc dsc))
+      }))))
 
 (define  lay_accent (lambda (node st x y)
   (define name (get_item node 1))
@@ -989,7 +1112,12 @@
         (B.r (- x (* 0.02 em)) ly (+ bw (* 0.04 em)) rth)
         `(,bw ,bh ,(+ bd (+ (* 0.12 em) rth)))
       })
-    ((or (equal? name "vec") (equal? name "vecleft"))
+    ((equal? name "vec")
+      {
+        (set! ah (lay_accent_glyph 8407 bw bh x y em))  ;; ↝ U+20D7（组合右箭头）
+        `(,bw ,(+ bh ah) ,bd)
+      })
+    ((equal? name "vecleft")
       {
         (set! cy (- y (+ bh (* 0.1 em))))
         (set! hw (* 0.16 em))
@@ -1009,33 +1137,28 @@
       })
     ((equal? name "hat")
       {
-        (set! ah (lay_accent_glyph 94 bw bh x y 0.95))
+        (set! ah (lay_accent_glyph 710 bw bh x y em))   ;; ˆ U+02C6
         `(,bw ,(+ bh ah) ,bd)
       })
     ((equal? name "tilde")
       {
-        (set! cy (- y (+ bh (* 0.1 em))))
-        (set! ah (* 0.16 em))
-        (B.quad (- cx (/ bw 3)) cy cx (- cy ah) (+ cx (/ bw 3)) cy 8 lw)
-        `(,bw ,(+ bh (+ (* 0.1 em) ah)) ,bd)
+        (set! ah (lay_accent_glyph 732 bw bh x y em))   ;; ˜ U+02DC
+        `(,bw ,(+ bh ah) ,bd)
       })
     ((equal? name "dot")
       {
-        (B.fc cx (- y (+ bh (* 0.09 em))) (B.mx 0.8 (* 0.055 em)))
-        `(,bw ,(+ bh (* 0.15 em)) ,bd)
+        (set! ah (lay_accent_glyph 729 bw bh x y em))   ;; ˙ U+02D9
+        `(,bw ,(+ bh ah) ,bd)
       })
     ((equal? name "ddot")
       {
-        (B.fc (- cx (* 0.12 em)) (- y (+ bh (* 0.09 em))) (B.mx 0.8 (* 0.055 em)))
-        (B.fc (+ cx (* 0.12 em)) (- y (+ bh (* 0.09 em))) (B.mx 0.8 (* 0.055 em)))
-        `(,bw ,(+ bh (* 0.15 em)) ,bd)
+        (set! ah (lay_accent_glyph 168 bw bh x y em))   ;; ¨ U+00A8
+        `(,bw ,(+ bh ah) ,bd)
       })
     ((equal? name "acute")
       {
-        (set! cy (- y (+ bh (* 0.06 em))))
-        (set! ah (* 0.16 em))
-        (B.l (- cx (* 0.12 em)) cy (+ cx (* 0.12 em)) (- cy ah) lw)
-        `(,bw ,(+ bh (+ (* 0.06 em) ah)) ,bd)
+        (set! ah (lay_accent_glyph 180 bw bh x y em))   ;; ´ U+00B4
+        `(,bw ,(+ bh ah) ,bd)
       })
     (else `(,bw ,bh ,bd)))))
 
@@ -1072,29 +1195,27 @@
   (define nodes (get_item node 2))
   (define sb cur_bold)
   (define si cur_it)
+  (define sf cur_face)
   (define r #f)
   (cond
-    ((equal? name "bf") (set! cur_bold 1))
-    ((equal? name "bb") (set! cur_bold 1))
-    ((equal? name "rm") (set! cur_it 1))
-    ((equal? name "it") (set! cur_it 2))
-    ((equal? name "cal") (set! cur_it 2))
-    ((equal? name "scr") (set! cur_it 2))
-    ;; 黑体（Fraktur）：字模里没有 blackletter，用粗斜体代替
-    ((equal? name "frak")
-      {
-        (set! cur_bold 1)
-        (set! cur_it 2)
-      })
-    ((equal? name "bfit")
-      {
-        (set! cur_bold 1)
-        (set! cur_it 2)
-      })
+    ;; \mathbf：正体粗
+    ((equal? name "bf") { (set! cur_bold 1) (set! cur_it 1) (set! cur_face -1) })
+    ;; \mathbb：TeX 双线体（本字库没有 blackboard 字形，用粗正体代替）
+    ((equal? name "bb") { (set! cur_bold 1) (set! cur_it 1) (set! cur_face -1) })
+    ((equal? name "rm") { (set! cur_it 1) (set! cur_face -1) })
+    ((equal? name "it") { (set! cur_it 2) (set! cur_face -1) })
+    ;; 花体 / 手写体 / 哥特体 / 无衬线 / 等宽：TeX 自备字库里有真字形
+    ((equal? name "cal") { (set! cur_face F.F_CAL) (set! cur_it 1) })
+    ((equal? name "scr") { (set! cur_face F.F_SCR) (set! cur_it 1) })
+    ((equal? name "frak") { (set! cur_face F.F_FRAK) (set! cur_it 1) })
+    ((equal? name "sf") { (set! cur_face F.F_SF) (set! cur_it 1) })
+    ((equal? name "tt") { (set! cur_face F.F_TT) (set! cur_it 1) })
+    ((equal? name "bfit") { (set! cur_bold 1) (set! cur_it 2) (set! cur_face -1) })
     (else #f))
   (set! r (lay_row nodes st x y))
   (set! cur_bold sb)
   (set! cur_it si)
+  (set! cur_face sf)
   r))
 
 ;; ---------------------------------------------------------------------------
@@ -1324,5 +1445,6 @@
   (set! mcache (B.empty))
   (set! cur_it 0)
   (set! cur_bold 0)
+  (set! cur_face -1)
   (pick_fonts)                     ;; 宿主当前可用字模（预置字库 / 矢量字体），见 font_of
   (lay ast st 0.0 0.0)))
