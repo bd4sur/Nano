@@ -1,6 +1,6 @@
 ;@id=bridge
 ;@title=造桥模拟
-;@version=2026-12-04
+;@version=2026-12-10
 ;; ============================================================================
 ;; 造桥模拟 / BRIDGE BUILDER —— Nano「灵机应用程序」Scheme App（Poly Bridge 式 2D）
 ;;
@@ -25,6 +25,12 @@
 ;;   ② 轴力符号：暖色=受拉、冷色=受压（按各自的容量归一）、灰=松弛的索。
 ;;   测试结束后画面停在「复盘」：每根杆保留本轮的**最大利用率**，断掉的画成灰✕。
 ;;
+;; 分辨率（2026-12-10）：**任意逻辑分辨率自适应**。全部版面、关卡几何与物理量都写在
+;;   320×240 设计坐标系里，启动时按 RS = min(W/320, H/240) 等比映射到屏幕（只缩放、
+;;   不按 x/y 各自拉伸），绘制走 frect/rrect/dtxt/aline/acirc 等助手（吃设计坐标）、
+;;   触摸坐标先除以 RS；正文字号 = 12×RS。于是 480×360 / 480×480 / 640×480 / 960×720
+;;   上的版面比例与 320×240 完全一致（详见下面「画布与布局」一节的注释）。
+;;
 ;; 解释器约束（manual.md）：算术恒二元、无一元取负、无 let/list/append/map、
 ;;   define 只能 (define f (lambda ...))、cond 每子句单表达式、while 体非独立词法
 ;;   区域（局部量在 lambda 体顶层 define）、/ 与 mod 恒浮点、Math 无 min/max、
@@ -43,14 +49,109 @@
 (import BTN "app/lib/button.scm")
 (import EX "app/lib/exit.scm")     ; 硬 A/ESC → 全局退出确认框
 
-;; ---- 画布与布局 ------------------------------------------------------------
-(define W (Gfx.width))
-(define H (Gfx.height))
+;; ---- 画布与布局（任意分辨率适配：设计坐标系 + 等比缩放）-------------------
+;; 全部版面、关卡几何与物理量都写在 **320×240 设计坐标系**（DW×DH）里，启动时算一次
+;; 等比缩放 RS 把设计坐标映射到屏幕：
+;;     PW/PH = 屏幕像素（(Gfx.width)/(Gfx.height)）
+;;     RS    = min(PW/320, PH/240)      —— 只做等比缩放：圆还是圆、梁不会被拉扁
+;;     W/H   = 设计坐标下的屏宽/屏高 = PW/RS、PH/RS
+;; 4:3 屏（320×240 / 480×360 / 640×480 / 960×720）上 W=320、H=240，即**旧版面的每个
+;; 数值都乘了 RS**；更高的屏（480×480）H 变大，多出来的高度自然成为画面下方的地面
+;;（HUD 仍贴屏幕上沿、工具栏仍贴下沿）；更宽的屏 W 变大，工具栏按钮按现宽铺满、
+;; 右侧多出一段天空。
+;; 绘制一律走下面的助手（吃设计坐标，内部换算屏幕像素），触摸坐标一律先除以 RS。
+;; 字号：正文 = 12×RS（钳到字体系统的 8..48px），按钮字模也显式给 px（id = 512+px），
+;; 不依赖宿主 (Gfx.set_font) 的单例状态。
+(define DW 320.0)                  ; 设计基准宽
+(define DH 240.0)                  ; 设计基准高
+(define PW (Gfx.width))            ; 屏幕像素宽
+(define PH (Gfx.height))           ; 屏幕像素高
+(define RS 1.0)                    ; 设计 → 屏幕 等比缩放（layout_init 里算）
+(define W DW)                      ; 设计坐标下的屏宽
+(define H DH)                      ; 设计坐标下的屏高
+(define F12 12)                    ; 正文字号（设计 12px × RS）
+(define F16 16)                    ; 大号字（设计 16px × RS；备用：标题/强调）
+(define BTN_FONT 524)              ; 按钮字模 id = 512 + F12（0x200|px，见 layout_init）
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define clamp (lambda (v a b) (if (< v a) a (if (> v b) b v))))
+
+;; 设计 → 屏幕：浮点版（AA 图元端点/半径）、取整版（fill_rect 等整型图元）、长度版
+;;（ssz 给整型图元、ssp 给浮点图元；>0 时下限 1，否则 1 设计 px 的细节在缩放后整条消失；
+;;  0 保持 0：fill_rect 的 w/h = 0 语义是“不画”，不能被抬成 1px）
+(define sxf (lambda (x) (* x RS)))
+(define syf (lambda (y) (* y RS)))
+(define sxi (lambda (x) (Math.round (* x RS))))
+(define syi (lambda (y) (Math.round (* y RS))))
+(define ssz (lambda (v) (if (<= v 0.0) 0 (max2 1 (Math.round (* v RS))))))
+(define ssp (lambda (v) (if (<= v 0.0) 0.0 (max2 1.0 (* v RS)))))
+
+;; 触摸（屏幕像素）→ 设计坐标
+(define tdx (lambda () (/ (+ 0.0 (Touch.x)) RS)))
+(define tdy (lambda () (/ (+ 0.0 (Touch.y)) RS)))
+
+;; ---- 绘制助手（一律吃设计坐标）--------------------------------------------
+(define frect (lambda (x y w h r g b)
+  (Gfx.fill_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)))
+(define rrect (lambda (x y w h rad r g b mode)
+  (Gfx.rounded_rect (sxi x) (syi y) (ssz w) (ssz h)
+                    (ssz rad) (ssz rad) (ssz rad) (ssz rad) r g b mode)))
+;; 1px 描边：基准分辨率走整型 draw_rect（逐像素不变）；高分辨率上按 RS 加粗成四根细条，
+;; 否则 960×720 的面板边框只剩一根发丝宽
+(define drect
+  (lambda (x y w h r g b)
+    (if (< RS 1.5)
+        (Gfx.draw_rect (sxi x) (syi y) (ssz w) (ssz h) r g b)
+        {
+          (frect x y w 1 r g b)
+          (frect x (- (+ y h) 1) w 1 r g b)
+          (frect x y 1 h r g b)
+          (frect (- (+ x w) 1) y 1 h r g b)
+        })))
+(define dtxt (lambda (s x y r g b)
+  (Gfx.draw_text_px F12 s (sxi x) (syi y) r g b)))
+(define aline (lambda (x1 y1 x2 y2 w r g b mode)
+  (Gfx.draw_line_aa_mode (sxf x1) (syf y1) (sxf x2) (syf y2) (ssp w) r g b mode)))
+(define acirc (lambda (x y rad r g b mode)
+  (Gfx.fill_circle_aa (sxf x) (syf y) (ssp rad) r g b mode)))
+;; 按钮矩形存**屏幕像素**（(BTN.track) 内部直接拿 (Touch.x)/(Touch.y) 比对），故单独换算
+(define set_btn (lambda (b x y w h)
+  (BTN.set_rect b (sxi x) (syi y) (ssz w) (ssz h))))
+
+(define layout_init
+  (lambda ()
+    (set! RS (min2 (/ (+ 0.0 PW) DW) (/ (+ 0.0 PH) DH)))
+    (if (< RS 0.1) (set! RS 0.1) #f)              ; 防御：退化分辨率也能画
+    (set! W (/ (+ 0.0 PW) RS))
+    (set! H (/ (+ 0.0 PH) RS))
+    (set! F12 (clamp (Math.round (* 12.0 RS)) 8 48))
+    (set! F16 (clamp (Math.round (* 16.0 RS)) 8 48))
+    (set! BTN_FONT (+ 512 F12))
+    (display "[bridge] screen=") (display PW) (display "x") (display PH)
+    (display " design=") (display (Math.round W)) (display "x") (display (Math.round H))
+    (display " scale=") (display (Math.to_fixed RS 3))
+    (display " font=") (display F12) (newline)))
+(layout_init)
+
 (define HUD_H 14)
-(define TOOL_Y (- H 20))
+(define TOOL_Y (- H 20))           ; 工具栏顶（设计坐标；320×240 上 = 220）
 (define PPM 20)                    ; 1 m = 20 px（与 bridge_core 一致；网格即 20px）
 (define VIEW_Y0 (+ HUD_H 2))
 (define VIEW_Y1 (- TOOL_Y 1))
+
+;; ---- 版面几何（全部设计坐标；随 W/H 现算，320×240 上等于旧版面的数值）------
+;; 工具栏 9 枚按钮按现宽铺满：320 宽时恰好 x=2+35i、w=33（与旧版面一致）
+(define TBN 9)
+(define TBN_GAP 2)
+(define TBN_W (Math.floor (/ (- (- W 4) (* TBN_GAP (- TBN 1))) TBN)))
+(define TBN_STEP (+ TBN_W TBN_GAP))
+(define tool_x (lambda (i) (+ 2 (* i TBN_STEP))))
+;; 结果面板：宽 W-80、竖直居中（320×240 上 x=40 y=62 w=240 h=104）
+(define RES_W (- W 80))
+(define RES_X 40)
+(define RES_H 104)
+(define RES_Y (+ 62 (/ (- H DH) 2)))
 
 (define TICK_MS 33)
 (define STEP_MS 4)                 ; 物理子步（与 bridge_core 的 DT 一致）
@@ -264,10 +365,8 @@
 ;; ---- 小工具 --------------------------------------------------------------
 (define elist (lambda () (cdr '(0))))
 (define L3 (lambda (a b c) (cons a (cons b (cons c (cdr '(0)))))))   ; 本解释器没有 list
-(define min2 (lambda (a b) (if (< a b) a b)))
-(define max2 (lambda (a b) (if (> a b) a b)))
-(define clamp (lambda (v a b) (if (< v a) a (if (> v b) b v))))
 (define den (lambda (v) v))        ; 只为可读：这个解释器没有 Math.max/min
+;; min2/max2/clamp 在文件上方的「画布与布局」块里定义（版面换算要用）
 
 ;; 地形在某屏幕 x 处的地面 y（屏幕像素）；无地形返回 999
 (define ground_at
@@ -581,10 +680,12 @@
 (define gridon 1)                  ; 1 = 显示背景网格（灰线 + 格点）
 (define i 0)
 (while (< i 9) {
-  (define b (BTN.make (get_item bt_label i) (+ 2 (* i 35)) (+ TOOL_Y 2) 33 18))
+  (define b (BTN.make (get_item bt_label i) 2 (+ TOOL_Y 2) TBN_W 18))
+  (set_btn b (tool_x i) (+ TOOL_Y 2) TBN_W 18)
+  (BTN.set_font b BTN_FONT)        ; 标签字号 = 12×RS（显式 px，不跟宿主单例字模）
   (BTN.set_bg b 38 46 60)
   (BTN.set_active_bg b 96 150 210)
-  (BTN.set_radius b 4)
+  (BTN.set_radius b (ssz 4))
   (BTN.set_text_color b 226 232 240)
   (push BT b)
   (set! i (+ i 1)) })
@@ -597,10 +698,12 @@
 
 ;; 「锚点」工具（第 10 枚控件）：放在画布右下角（试验/复盘态的那个位置被图例占着，而
 ;; 本按钮只在建造态画）—— 这样 9 枚工具栏按钮不必再撑窄字号。
-(define ANCB (BTN.make "锚点" 250 (- TOOL_Y 18) 68 16))
+(define ANCB (BTN.make "锚点" (- W 70) (- TOOL_Y 18) 68 16))
+(set_btn ANCB (- W 70) (- TOOL_Y 18) 68 16)
+(BTN.set_font ANCB BTN_FONT)
 (BTN.set_bg ANCB 38 46 60)
 (BTN.set_active_bg ANCB 196 150 60)
-(BTN.set_radius ANCB 4)
+(BTN.set_radius ANCB (ssz 4))
 (BTN.set_text_color ANCB 238 240 244)
 
 ;; ---- 关卡装载 ------------------------------------------------------------
@@ -801,7 +904,7 @@
     (define mx 0) (define my 0)
     (if (Touch.take_press)
         {
-          (set! mx (Touch.x)) (set! my (Touch.y))
+          (set! mx (tdx)) (set! my (tdy))
           (if (< my HUD_H)
               (if (< mx 100) { (set! sel 1) (set! dirty 1) } #f)
               #f)
@@ -824,7 +927,7 @@
     (if (== drag 1)
         (if (Touch.is_pressed)
             {
-              (set! mx (Touch.x)) (set! my (Touch.y))
+              (set! mx (tdx)) (set! my (tdy))
               (snap mx my)
               (if (or (not (== sX gx1)) (not (== sY gy1)))
                   { (set! gx1 sX) (set! gy1 sY) (set! dirty 1) }
@@ -843,7 +946,7 @@
 (define draw_sky
   (lambda ()
     ;; 单一底色（原来分四条横带，浅色亮条会干扰判读；深浅交给地形与网格去表达）
-    (Gfx.fill_rect 0 0 W H 28 37 52)))
+    (frect 0 0 W H 28 37 52)))
 
 ;; 背景网格（建造态可开关）：灰色细线标出格子，格点上再点一个浅灰点
 (define draw_grid
@@ -854,7 +957,7 @@
     (while (< gx W) {
       (set! g (ground_at gx))
       (if (> g VIEW_Y1) (set! g VIEW_Y1) #f)
-      (if (> g VIEW_Y0) (Gfx.fill_rect gx VIEW_Y0 1 (- g VIEW_Y0) 50 60 78) #f)
+      (if (> g VIEW_Y0) (frect gx VIEW_Y0 1 (- g VIEW_Y0) 50 60 78) #f)
       (set! gx (+ gx PPM)) })
     ;; 横线（按列裁到地面以上）
     (set! gy (* PPM (Math.ceil (/ (+ 0.0 VIEW_Y0) (+ 0.0 PPM)))))
@@ -862,7 +965,7 @@
       (set! x2 0)
       (while (< x2 W) {
         (set! g (ground_at (+ x2 (/ PPM 2.0))))
-        (if (< gy g) (Gfx.fill_rect x2 gy PPM 1 50 60 78) #f)
+        (if (< gy g) (frect x2 gy PPM 1 50 60 78) #f)
         (set! x2 (+ x2 PPM)) })
       (set! gy (+ gy PPM)) })
     ;; 格点
@@ -871,7 +974,7 @@
       (set! gy (* PPM (Math.ceil (/ (+ 0.0 VIEW_Y0) (+ 0.0 PPM)))))
       (while (< gy VIEW_Y1) {
         (if (< gy (ground_at gx))
-            (Gfx.fill_rect (- gx 1) (- gy 1) 3 3 84 96 118)
+            (frect (- gx 1) (- gy 1) 3 3 84 96 118)
             #f)
         (set! gy (+ gy PPM)) })
       (set! gx (+ gx PPM)) })
@@ -886,9 +989,9 @@
       (if (< gy 900)
           (if (> gy VIEW_Y1) (set! gy VIEW_Y1) #f)
           (set! gy VIEW_Y1))
-      (Gfx.fill_rect x gy 10 (- VIEW_Y1 gy) 74 64 52)
+      (frect x gy 10 (- VIEW_Y1 gy) 74 64 52)
       (if (< gy VIEW_Y1)
-          (Gfx.fill_rect x gy 10 2 108 94 74)
+          (frect x gy 10 2 108 94 74)
           #f)
       (set! x (+ x 10)) })))
 
@@ -926,10 +1029,10 @@
 (define draw_member
   (lambda (x1 y1 x2 y2 w r g b)
     (if (and (== (Math.round x1) (Math.round x2)) (> (Math.abs (- y2 y1)) 1.0))
-        (Gfx.fill_rect (- x1 (/ w 2.0)) (min2 y1 y2) w (max2 1.0 (Math.abs (- y2 y1))) r g b)
+        (frect (- x1 (/ w 2.0)) (min2 y1 y2) w (max2 1.0 (Math.abs (- y2 y1))) r g b)
         (if (and (== (Math.round y1) (Math.round y2)) (> (Math.abs (- x2 x1)) 1.0))
-            (Gfx.fill_rect (min2 x1 x2) (- y1 (/ w 2.0)) (max2 1.0 (Math.abs (- x2 x1))) w r g b)
-            (Gfx.draw_line_aa_mode x1 y1 x2 y2 w r g b 1)))))
+            (frect (min2 x1 x2) (- y1 (/ w 2.0)) (max2 1.0 (Math.abs (- x2 x1))) w r g b)
+            (aline x1 y1 x2 y2 w r g b 1)))))
 
 (define draw_world_members
   (lambda (rr gg bb)
@@ -971,8 +1074,8 @@
       ;; 卡车节点（键 <0）不当作结构节点画
       (if (>= (BR.node_key i) 0)
           (if (== (get_item BR.NFIX i) 1)
-              (Gfx.fill_rect (- (BR.node_px i) 3) (- (BR.node_py i) 3) 6 6 230 230 240)
-              (Gfx.fill_rect (- (BR.node_px i) 1) (- (BR.node_py i) 1) 2 2 210 214 220))
+              (frect (- (BR.node_px i) 3) (- (BR.node_py i) 3) 6 6 230 230 240)
+              (frect (- (BR.node_px i) 1) (- (BR.node_py i) 1) 2 2 210 214 220))
           #f)
       (set! i (+ i 1)) })))
 
@@ -984,12 +1087,12 @@
     (define cx (BR.node_px c)) (define cy (BR.node_py c))
     (define ang (Math.atan2 (- fy ry) (- fx rx)))
     ;; 车厢（沿轴距方向的旋转矩形近似：画成粗线）
-    (Gfx.draw_line_aa_mode rx ry fx fy 15 210 90 70 1)
-    (Gfx.draw_line_aa_mode cx cy (+ cx (* 6.0 (Math.cos ang))) (+ cy (* 6.0 (Math.sin ang))) 13 240 220 200 1)
-    (Gfx.fill_circle_aa rx ry 6.4 40 42 50 1)
-    (Gfx.fill_circle_aa fx fy 6.4 40 42 50 1)
-    (Gfx.fill_circle_aa rx ry 2.4 150 150 160 1)
-    (Gfx.fill_circle_aa fx fy 2.4 150 150 160 1)))
+    (aline rx ry fx fy 15 210 90 70 1)
+    (aline cx cy (+ cx (* 6.0 (Math.cos ang))) (+ cy (* 6.0 (Math.sin ang))) 13 240 220 200 1)
+    (acirc rx ry 6.4 40 42 50 1)
+    (acirc fx fy 6.4 40 42 50 1)
+    (acirc rx ry 2.4 150 150 160 1)
+    (acirc fx fy 2.4 150 150 160 1)))
 
 (define draw_truck
   (lambda ()
@@ -1012,33 +1115,33 @@
                    (+ 0.0 (get_item e 2)) (+ 0.0 (get_item e 3))
                    (cond ((== k 2) 4.0) ((== k 3) 1.6) (else 2.6))
                    (get_item c 0) (get_item c 1) (get_item c 2))
-      (Gfx.fill_rect (- (get_item e 0) 2) (- (get_item e 1) 2) 4 4 225 228 235)
-      (Gfx.fill_rect (- (get_item e 2) 2) (- (get_item e 3) 2) 4 4 225 228 235)
+      (frect (- (get_item e 0) 2) (- (get_item e 1) 2) 4 4 225 228 235)
+      (frect (- (get_item e 2) 2) (- (get_item e 3) 2) 4 4 225 228 235)
       (set! i (+ i 1)) })
     ;; 锚点（关卡自带 = 白色；玩家自建 = 琥珀色，一眼能区分）
     (set! i 0)
     (while (< i (length (lv_anchors))) {
       (set! e (get_item (lv_anchors) i))
-      (Gfx.fill_rect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 230 230 240)
+      (frect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 230 230 240)
       (set! i (+ i 1)) })
     (set! i 0)
     (while (< i (length UANC)) {
       (set! e (get_item UANC i))
-      (Gfx.fill_rect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 246 198 92)
-      (Gfx.fill_rect (- (get_item e 0) 1) (- (get_item e 1) 1) 3 3 92 60 20)
+      (frect (- (get_item e 0) 3) (- (get_item e 1) 3) 7 7 246 198 92)
+      (frect (- (get_item e 0) 1) (- (get_item e 1) 1) 3 3 92 60 20)
       (set! i (+ i 1)) })
     ;; 终点线（右侧那根绿线）：立杆 + 「终点」旗
-    (Gfx.fill_rect (lv_goal) VIEW_Y0 2 (- (ground_at (lv_goal)) VIEW_Y0) 70 190 120)
-    (Gfx.fill_rect (- (lv_goal) 34) VIEW_Y0 32 13 46 150 96)
-    (Gfx.draw_text "终点" (- (lv_goal) 31) VIEW_Y0 250 252 250)
+    (frect (lv_goal) VIEW_Y0 2 (- (ground_at (lv_goal)) VIEW_Y0) 70 190 120)
+    (frect (- (lv_goal) 34) VIEW_Y0 32 13 46 150 96)
+    (dtxt "终点" (- (lv_goal) 31) VIEW_Y0 250 252 250)
     ;; 幽灵
     (if (== ghost 1)
         (if (== eraser 0)
             {
               (set! c (mat_color mat))
-              (Gfx.draw_line_aa_mode (+ 0.0 sx0) (+ 0.0 sy0) (+ 0.0 gx1) (+ 0.0 gy1) 4.0
+              (aline (+ 0.0 sx0) (+ 0.0 sy0) (+ 0.0 gx1) (+ 0.0 gy1) 4.0
                                      (get_item c 0) (get_item c 1) (get_item c 2) 1)
-              (Gfx.fill_circle_aa gx1 gy1 3.0 255 255 255 1)
+              (acirc gx1 gy1 3.0 255 255 255 1)
             }
             #f)
         #f)))
@@ -1068,65 +1171,65 @@
 
 (define draw_hud
   (lambda ()
-    (Gfx.fill_rect 0 0 W HUD_H 18 24 32)
+    (frect 0 0 W HUD_H 18 24 32)
     ;; 左侧一块「关卡名 n/N」的选关热区（点它打开选关面板）
-    (Gfx.rounded_rect 1 1 96 12 3 3 3 3 34 44 60 1)
-    (Gfx.draw_text (lv_name) 5 1 225 232 240)
-    (Gfx.draw_text (str2 (str2 "" (+ lvl 1)) (str2 "/" (length LV))) 46 1 150 190 230)
-    (Gfx.draw_text hud_str 100 1 200 220 160)
+    (rrect 1 1 96 12 3 34 44 60 1)
+    (dtxt (lv_name) 5 1 225 232 240)
+    (dtxt (str2 (str2 "" (+ lvl 1)) (str2 "/" (length LV))) 46 1 150 190 230)
+    (dtxt hud_str 100 1 200 220 160)
     (if (not (== mode MODE_BUILD))
-        (Gfx.draw_text stat_str 200 2 240 200 140)
+        (dtxt stat_str (- W 120) 2 240 200 140)
         #f)))
 
 (define draw_legend
   (lambda ()
     (define x (- W 66)) (define y (- TOOL_Y 11)) (define i 0) (define e 0)
-    (Gfx.fill_rect (- x 44) (- y 3) 108 12 18 24 32)
-    (Gfx.draw_text (if (== view 0) "利用率" "受力") (- x 42) (- y 3) 200 210 220)
+    (frect (- x 44) (- y 3) 108 12 18 24 32)
+    (dtxt (if (== view 0) "利用率" "受力") (- x 42) (- y 3) 200 210 220)
     (set! i 0)
     (while (< i 16) {
       (set! e (get_item UCPAL i))
-      (Gfx.fill_rect (+ x (* i 4)) y 4 6 (get_item e 0) (get_item e 1) (get_item e 2))
+      (frect (+ x (* i 4)) y 4 6 (get_item e 0) (get_item e 1) (get_item e 2))
       (set! i (+ i 1)) })))
 
 ;; ---- 绘制：结果面板 ------------------------------------------------------
 (define draw_result
   (lambda ()
-    (define x 40) (define y 62) (define w 240) (define h 104)
-    (Gfx.rounded_rect x y w h 8 8 8 8 20 26 36 0)
-    (Gfx.draw_rect x y w h 92 110 140)
-    (Gfx.draw_text (cond ((== result 1) "通关！两次试验均通过")
+    (define x RES_X) (define y RES_Y) (define w RES_W) (define h RES_H)
+    (rrect x y w h 8 20 26 36 0)
+    (drect x y w h 92 110 140)
+    (dtxt (cond ((== result 1) "通关！两次试验均通过")
                          ((== result 2) "失败：卡车掉下去了")
                          ((== result 3) "失败：卡车卡住了")
                          (else "已停止测试"))
                   (+ x 12) (+ y 8)
                   (if (== result 1) 120 230) (if (== result 1) 230 120) 120)
     ;; 两次加载试验的逐项结果（热力图/星级按两次的较差者算）
-    (Gfx.draw_text (str2 (str2 "试 1 单车 " (code_zh res1)) (str2 " 峰值 " (pct rmax1)))
+    (dtxt (str2 (str2 "试 1 单车 " (code_zh res1)) (str2 " 峰值 " (pct rmax1)))
                    (+ x 12) (+ y 26) 210 216 226)
-    (Gfx.draw_text (str2 (str2 "试 2 双车 " (code_zh res2)) (str2 " 峰值 " (pct rmax2)))
+    (dtxt (str2 (str2 "试 2 双车 " (code_zh res2)) (str2 " 峰值 " (pct rmax2)))
                    (+ x 12) (+ y 40) 210 216 226)
-    (Gfx.draw_text (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 56) 220 220 228)
-    (Gfx.draw_text (str2 (str2 "成本 " (cost_of EDGES)) (str2 " / 目标 " (lv_target)))
+    (dtxt (str2 "最大利用率 " (pct rmax)) (+ x 12) (+ y 56) 220 220 228)
+    (dtxt (str2 (str2 "成本 " (cost_of EDGES)) (str2 " / 目标 " (lv_target)))
                   (+ x 12) (+ y 70) 200 210 220)
     (if (== result 1)
-        (Gfx.draw_text (if (<= (cost_of EDGES) (lv_target)) "★★" "★")
-                       (+ x 190) (+ y 8) 250 214 110)
+        (dtxt (if (<= (cost_of EDGES) (lv_target)) "★★" "★")
+                       (- (+ x w) 50) (+ y 8) 250 214 110)
         #f)
-    (Gfx.draw_text (if (== result 1) "点「下一关」继续" "点「重试」再来一次")
+    (dtxt (if (== result 1) "点「下一关」继续" "点「重试」再来一次")
                   (+ x 12) (+ y 86) 150 180 210)))
 
 ;; ---- 工具栏绘制 ----------------------------------------------------------
 (define draw_toolbar
   (lambda ()
     (define i 0) (define b 0)
-    (Gfx.fill_rect 0 TOOL_Y W (- H TOOL_Y) 18 24 32)
+    (frect 0 TOOL_Y W (- H TOOL_Y) 18 24 32)
     (if (== mode MODE_BUILD)
         {
           (set! i 0)
           (while (< i 9) {
             (set! b (get_item BT i))
-            (BTN.set_rect b (+ 2 (* i 35)) (+ TOOL_Y 2) 33 18)
+            (set_btn b (tool_x i) (+ TOOL_Y 2) TBN_W 18)
             (BTN.set_label b (get_item bt_label i))
             (if (== i 0) (BTN.draw_state b (== mat 2))
                 (if (== i 1) (BTN.draw_state b (and (== mat 0) (== eraser 0)))
@@ -1137,7 +1240,7 @@
                                     (BTN.draw_state b (BTN.armed b))))))))
             (set! i (+ i 1)) })
           ;; 右下角的「锚点」工具（第 10 枚控件）：建造态才有，位置借画布下沿
-          (BTN.set_rect ANCB 250 (- TOOL_Y 18) 68 16)
+          (set_btn ANCB (- W 70) (- TOOL_Y 18) 68 16)
           (BTN.set_label ANCB (if (== anc_mode 1) "* 锚点" "锚点"))
           (BTN.draw_state ANCB (== anc_mode 1))
         }
@@ -1146,23 +1249,23 @@
               {
                 ;; 停止 = 取消本次试验、保留设计回建造态；重试 = 重跑
                 (BTN.set_label (get_item BT 6) "停止")
-                (BTN.set_rect (get_item BT 6) 198 (+ TOOL_Y 2) 56 18)
+                (set_btn (get_item BT 6) (- W 122) (+ TOOL_Y 2) 56 18)
                 (BTN.draw (get_item BT 6))
                 (BTN.set_label (get_item BT 7) "重试")
-                (BTN.set_rect (get_item BT 7) 258 (+ TOOL_Y 2) 56 18)
+                (set_btn (get_item BT 7) (- W 62) (+ TOOL_Y 2) 56 18)
                 (BTN.draw (get_item BT 7))
               }
               {
                 (BTN.set_label (get_item BT 6) "建造")
-                (BTN.set_rect (get_item BT 6) (if (== result 1) 138 198) (+ TOOL_Y 2) 56 18)
+                (set_btn (get_item BT 6) (if (== result 1) (- W 182) (- W 122)) (+ TOOL_Y 2) 56 18)
                 (BTN.draw (get_item BT 6))
                 (BTN.set_label (get_item BT 7) "重试")
-                (BTN.set_rect (get_item BT 7) (if (== result 1) 198 258) (+ TOOL_Y 2) 56 18)
+                (set_btn (get_item BT 7) (if (== result 1) (- W 122) (- W 62)) (+ TOOL_Y 2) 56 18)
                 (BTN.draw (get_item BT 7))
                 (if (== result 1)
                     {
                       (BTN.set_label (get_item BT 5) "下一关")
-                      (BTN.set_rect (get_item BT 5) 258 (+ TOOL_Y 2) 56 18)
+                      (set_btn (get_item BT 5) (- W 62) (+ TOOL_Y 2) 56 18)
                       (BTN.draw (get_item BT 5))
                     }
                     #f)
@@ -1171,8 +1274,14 @@
 
 ;; ---- 选关面板 ------------------------------------------------------------
 ;; 两列 × 最多 4 行的卡片网格（7~8 个关卡都放得下），当前关高亮，通关过的显示星级与最佳成本。
-(define SEL_X 32) (define SEL_Y 50) (define SEL_W 120) (define SEL_H 34)
-(define SEL_DX 128) (define SEL_DY 38) (define SEL_COLS 2)
+;; 几何按现屏宽/高现算（320×240 上：x=32 y=50 w=120 h=34、步进 128/38，与旧版面一致）
+(define SEL_COLS 2)
+(define SEL_H 34)
+(define SEL_X 32)
+(define SEL_W (Math.floor (/ (- W 80) SEL_COLS)))
+(define SEL_DX (+ SEL_W 8))
+(define SEL_Y (+ 50 (/ (- H DH) 2)))
+(define SEL_DY (+ SEL_H 4))
 
 (define sel_index
   (lambda (mx my)
@@ -1191,10 +1300,10 @@
 (define draw_select
   (lambda ()
     (define i 0) (define c 0) (define r 0) (define x 0) (define y 0) (define b 0)
-    (Gfx.fill_rect 0 0 W H 16 20 30)
-    (Gfx.rounded_rect 20 20 280 198 9 9 9 9 30 38 52 1)
-    (Gfx.draw_rect 20 20 280 198 96 116 148)
-    (Gfx.draw_text "选择关卡" 32 28 232 238 246)
+    (frect 0 0 W H 16 20 30)
+    (rrect 20 20 (- W 40) (- H 42) 9 30 38 52 1)
+    (drect 20 20 (- W 40) (- H 42) 96 116 148)
+    (dtxt "选择关卡" 32 28 232 238 246)
     (set! i 0)
     (while (< i (length LV)) {
       (set! c (- i (* SEL_COLS (Math.floor (/ i SEL_COLS)))))
@@ -1202,17 +1311,17 @@
       (set! x (+ SEL_X (* c SEL_DX)))
       (set! y (+ SEL_Y (* r SEL_DY)))
       (set! b (get_item BEST i))
-      (Gfx.rounded_rect x y SEL_W SEL_H 6 6 6 6
+      (rrect x y SEL_W SEL_H 6
                         (if (== i lvl) 58 44) (if (== i lvl) 92 52) (if (== i lvl) 140 66) 1)
-      (Gfx.draw_text (str2 (str2 "" (+ i 1)) (str2 "  " (get_item (get_item LV i) 0)))
+      (dtxt (str2 (str2 "" (+ i 1)) (str2 "  " (get_item (get_item LV i) 0)))
                      (+ x 8) (+ y 5) 228 234 242)
-      (Gfx.draw_text (if (== b 0)
+      (dtxt (if (== b 0)
                          "未通关"
                          (str2 (if (<= b (get_item (get_item LV i) 8)) "★★ " "★ ") b))
                      (+ x 8) (+ y 19)
                      (if (== b 0) 132 204) (if (== b 0) 148 222) (if (== b 0) 168 178))
       (set! i (+ i 1)) })
-    (Gfx.draw_text "点卡片进入 · 点面板外关闭" 34 202 150 166 190)
+    (dtxt "点卡片进入 · 点面板外关闭" 34 (- H 38) 150 166 190)
     (EX.draw_button)
     (Gfx.refresh)))
 
@@ -1221,7 +1330,7 @@
     (define mx 0) (define my 0) (define k 0)
     (if (Touch.take_press)
         {
-          (set! mx (Touch.x)) (set! my (Touch.y))
+          (set! mx (tdx)) (set! my (tdy))
           (set! k (sel_index mx my))
           (if (and (>= k 0) (< k (length LV)))
               { (load_level k) (set! sel 0) }
@@ -1260,9 +1369,9 @@
     (if (not (== mode MODE_BUILD))
         (draw_legend)
         (if (> msg_t 0)
-            (Gfx.draw_text msg 6 (- TOOL_Y 14) 240 170 120)
+            (dtxt msg 6 (- TOOL_Y 14) 240 170 120)
             (if (== (length EDGES) 0)
-                (Gfx.draw_text "拖动建桥：从桥台拖到对岸" 6 (- TOOL_Y 14) 170 190 210)
+                (dtxt "拖动建桥：从桥台拖到对岸" 6 (- TOOL_Y 14) 170 190 210)
                 #f)))
     (draw_hud)
     (draw_toolbar)
@@ -1313,7 +1422,7 @@
           ;; （这一支在 TEST/RESULT 态也要能用 —— 复盘时想换关不必先点「建造」。）
           (if (Touch.take_press)
               {
-                (set! tapmx (Touch.x)) (set! tapmy (Touch.y))
+                (set! tapmx (tdx)) (set! tapmy (tdy))
                 (if (and (< tapmy HUD_H) (< tapmx 100))
                     { (set! sel 1) (set! dirty 1) }
                     (if (and (> tapmx (- W 110)) (> tapmy (- TOOL_Y 16)))
