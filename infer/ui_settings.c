@@ -494,9 +494,9 @@ typedef struct {
     int32_t scroll;
 } SettingsMenuLayout;
 
-// 行高（设计值 34 / 38 / 44，按基准单位等比换算）
+// 行高（设计值 34 / 38，按基准单位等比换算）。亮度/音量已去掉底部滑块，
+// 与普通行同高（34），步进器在行内垂直居中。
 static int32_t settings_row_height(const SettingsMetrics *m, int32_t id) {
-    if (id == ROW_BRIGHT || id == ROW_VOLUME) return st_px(m, 44);
     // 字号三档是步进行（-/+），比普通行略高一点便于触控
     if (id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) return st_px(m, 38);
     return st_px(m, 34);
@@ -581,18 +581,17 @@ static int32_t settings_row_right(const SettingsMetrics *m) {
 }
 
 static void settings_stepper_geom(const SettingsMetrics *m, int32_t *minus_x, int32_t *val_x,
-                                  int32_t *plus_x, int32_t *btn_y, int32_t row_sy, int32_t row_h) {
+                                  int32_t *plus_x, int32_t *btn_y, int32_t row_sy) {
     int32_t btn_w = st_px(m, ST_STEP_BTN_W);
     int32_t val_w = st_px(m, ST_STEP_VAL_W);
     int32_t gap = st_px(m, ST_STEP_GAP);
     int32_t right = settings_row_right(m);
     int32_t total = btn_w + gap + val_w + gap + btn_w;
     int32_t x0 = right - total;
-    int32_t by = row_sy + st_px(m, (row_h >= st_px(m, 44)) ? 4 : 6);
     *minus_x = x0;
     *val_x = x0 + btn_w + gap;
     *plus_x = *val_x + val_w + gap;
-    *btn_y = by;
+    *btn_y = row_sy + st_px(m, 6);
 }
 
 static int32_t settings_chip_count(int32_t id) {
@@ -822,13 +821,32 @@ static void settings_down_content(Nano_GFX *g, const Ui_Button *b,
                           settings_icon_fg(ctx->p, vis));
 }
 
-// 页眉右侧动作胶囊（设置=返回；编辑器=取消/保存）的矩形；绘制与命中共用
+// 页眉右侧动作胶囊（设置=返回；编辑器=取消/保存）的矩形；绘制与命中共用。
+// 纵向一律在页眉内垂直居中（不再用设计常量偏移）。
 static void settings_header_action_rect(const SettingsMetrics *m,
                                         int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
     *w = st_px(m, 58);
     *h = st_px(m, 24);
     *x = m->w - st_px(m, 10) - *w;
-    *y = st_px(m, 4);
+    *y = (st_px(m, ST_HEADER_H) - *h) / 2;
+}
+
+// 页眉左侧「取消」胶囊（编辑器专用）的矩形；绘制与命中共用
+static void settings_header_cancel_rect(const SettingsMetrics *m,
+                                        int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    *w = st_px(m, 58);
+    *h = st_px(m, 24);
+    *x = st_px(m, 10);
+    *y = (st_px(m, ST_HEADER_H) - *h) / 2;
+}
+
+// 页眉文字的光学垂直居中：与 ui_button 的按钮标签同一口径（按文字实际墨迹盒），
+// 返回值可直接作为 gfx_font_draw_text_centered 的 cy。用「行框居中」时 CJK 墨迹会
+// 因行框降部留白而整体偏上（960x720 实测偏 3~4px），与装饰竖条/按钮不在一条线上。
+static int32_t settings_header_text_cy(uint32_t font, const wchar_t *s, int32_t header_h) {
+    Ui_Button b;
+    ui_button_init(&b, 0, 0, 0, 1, header_h);
+    return ui_button_text_cy(&b, font, s, UI_BTN_VIS_NORMAL);
 }
 
 static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
@@ -840,16 +858,22 @@ static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
     int32_t header_h = st_px(m, ST_HEADER_H);
     // 标题字号：页眉装不下大号字时逐级缩小（正常版面下就是大号字，与改造前一致）
     uint32_t title_font = settings_fit_font(header_h, st_px(m, 3), m->px_title, NULL);
+    int32_t title_lh = gfx_font_line_height(title_font);
+    int32_t title_cy = settings_header_text_cy(title_font, title, header_h);
 
     if (center_title) {
         // 编辑器：标题居中，左右两侧分别留给「取消」「保存」
-        settings_text_centered(gfx, title_font, title, W / 2, header_h / 2, p->text, 1);
+        settings_text_centered(gfx, title_font, title, W / 2, title_cy, p->text, 1);
     }
     else {
-        // 菜单：标题左侧强调色竖条
-        settings_round_rect(gfx, st_px(m, 14), st_px(m, 11), st_px(m, 3), st_px(m, 14),
+        // 菜单：标题左侧强调色竖条（与标题墨迹/右侧按钮同一条垂直中线）
+        int32_t bar_h = st_px(m, 14);
+        int32_t bar_y = (header_h - bar_h) / 2;
+        settings_round_rect(gfx, st_px(m, 14), bar_y, st_px(m, 3), bar_h,
                             st_min1(m, 1), p->accent, 1);
-        settings_text(gfx, title_font, title, st_px(m, 24), st_px(m, 7), p->text, 1);
+        int32_t title_y = title_cy - title_lh / 2;
+        if (title_y < 0) title_y = 0;
+        settings_text(gfx, title_font, title, st_px(m, 24), title_y, p->text, 1);
     }
 
     // 右侧动作胶囊（设置=返回；编辑器=取消/保存，由调用方用 action_kind 区分配色）
@@ -946,7 +970,7 @@ static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L
                 out->kind = ST_HIT_NONE;      // 预置字库：字号不可调
                 return;
             }
-            settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
+            settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy);
             (void)val_x;
             int32_t sbw = st_px(m, ST_STEP_BTN_W);
             int32_t sbh = st_px(m, ST_STEP_H);
@@ -1146,11 +1170,11 @@ static int32_t settings_menu_activate(Global_State *gs, const SettingsHit *hit) 
 
 static void settings_draw_stepper(Global_State *gs, const SettingsMetrics *m,
                                   const UiSettingsPalette *p,
-                                  int32_t id, int32_t sy, int32_t sh,
+                                  int32_t id, int32_t sy,
                                   const SettingsHit *press) {
     Nano_GFX *gfx = gs->gfx;
     int32_t minus_x, val_x, plus_x, btn_y;
-    settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy, sh);
+    settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, sy);
 
     int32_t press_minus = (press != NULL && press->kind == ST_HIT_MINUS && press->row == id);
     int32_t press_plus = (press != NULL && press->kind == ST_HIT_PLUS && press->row == id);
@@ -1189,26 +1213,6 @@ static void settings_draw_stepper(Global_State *gs, const SettingsMetrics *m,
     settings_text_centered(gfx, m->font_body, value,
                            val_x + st_px(m, ST_STEP_VAL_W) / 2, btn_y + btn_h / 2, p->text, 1);
 
-    // 亮度/音量：底部进度条（纯展示，触控用步进按钮）
-    if (id == ROW_BRIGHT || id == ROW_VOLUME) {
-        int32_t mh = st_px(m, 6);
-        int32_t meter_x = st_px(m, ST_CARD_X) + st_px(m, 14);
-        int32_t meter_w = settings_row_right(m) - meter_x;
-        int32_t meter_y = sy + st_px(m, 30);
-        if (meter_w < st_px(m, 20)) meter_w = st_px(m, 20);
-        if (mh < 1) mh = 1;
-        settings_round_rect(gfx, meter_x, meter_y, meter_w, mh, mh / 2, p->track, 1);
-        int32_t v = (id == ROW_BRIGHT) ? gs->brightness : gs->volume;
-        int32_t fill_w = meter_w * settings_clamp(v, 0, 255) / 255;
-        if (fill_w > 0) {
-            settings_round_rect(gfx, meter_x, meter_y, fill_w, mh, mh / 2, p->accent, 1);
-        }
-        int32_t kr = st_min1(m, 5);
-        int32_t kmin = st_min1(m, 4);
-        int32_t kcx = meter_x + settings_clamp(fill_w, kmin, meter_w - kmin);
-        settings_circle(gfx, kcx, meter_y + mh / 2, kr, p->knob, 1);
-        settings_circle(gfx, kcx, meter_y + mh / 2, st_min1(m, 3), p->accent, 1);
-    }
 }
 
 // 行标签可用宽度：控件左缘 - 标签左内边距 - 间隙（值行单独处理）
@@ -1219,8 +1223,7 @@ static int32_t settings_row_label_max(const SettingsMetrics *m, int32_t id,
     if (id == ROW_BRIGHT || id == ROW_VOLUME || id == ROW_AUTOOFF ||
         id == ROW_FONT_S || id == ROW_FONT_M || id == ROW_FONT_L) {
         int32_t minus_x, val_x, plus_x, btn_y;
-        settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y,
-                              0, st_px(m, 34));
+        settings_stepper_geom(m, &minus_x, &val_x, &plus_x, &btn_y, 0);
         limit = minus_x - st_px(m, 6);
     }
     else if (id == ROW_FONT_RESET) {
@@ -1299,7 +1302,7 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
                                     vr - (label_x + st_px(m, 6)), p->dim, 1);
         }
         else {
-            settings_draw_stepper(gs, m, p, id, sy, sh, press);
+            settings_draw_stepper(gs, m, p, id, sy, press);
         }
     }
     else if (id == ROW_FONT_RESET) {
@@ -1356,6 +1359,7 @@ static void settings_draw_row(Global_State *gs, const UiSettingsPalette *p,
     }
 }
 
+// 列表滚动条（右侧竖条 + 滑块；纯指示，滚动仍由触屏拖动/滚轮/上下键驱动）
 static void settings_draw_scrollbar(Global_State *gs, const UiSettingsPalette *p,
                                     const SettingsMenuLayout *L) {
     if (L->max_scroll <= 0) return;
@@ -2096,8 +2100,9 @@ void ui_settings_editor_draw(Global_State *gs) {
     {
         Ui_Button b;
         Ui_Button_Theme t;
-        int32_t bw = st_px(m, 58), bh = st_px(m, 24);
-        ui_button_init(&b, 0, st_px(m, 10), st_px(m, 4), bw, bh);
+        int32_t bw, bh, bx, by;
+        settings_header_cancel_rect(m, &bx, &by, &bw, &bh);
+        ui_button_init(&b, 0, bx, by, bw, bh);
         b.style = UI_BTN_STYLE_PILL;
         b.radius = (int16_t)(bh / 2);
         b.flags = UI_BTN_FLAG_DRAW_BG;
@@ -2239,10 +2244,9 @@ static void settings_edit_hit_test(Global_State *gs, int32_t x, int32_t y, Edito
     settings_editor_layout(gs, &E);
     const SettingsMetrics *m = &E.m;
 
-    int32_t bw = st_px(m, 58), bh = st_px(m, 24);
-    int32_t br = bh / 2;
-    int32_t bx, by, hbw, hbh;
-    if (settings_button_hit(st_px(m, 10), st_px(m, 4), bw, bh, br, x, y)) {
+    int32_t bx, by, bw, bh, hbw, hbh;
+    settings_header_cancel_rect(m, &bx, &by, &bw, &bh);
+    if (settings_button_hit(bx, by, bw, bh, bh / 2, x, y)) {
         out->kind = ED_HIT_CANCEL;
         return;
     }
