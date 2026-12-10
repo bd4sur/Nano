@@ -118,6 +118,7 @@ struct Ui_Button {
     uint8_t selected;
     uint8_t quiet;           // 1 = 画弱化色但仍可命中
     uint8_t text_mode;       // 文字绘制 mode；默认 1（不透明置色）
+    uint8_t bold;            // 1 = label/value 用 Bold 字重（有配套 Bold 则真实粗体）
 
     const Ui_Button_Theme *theme; // 可选，覆盖 group theme
     Ui_Button_Content_Draw content_draw;

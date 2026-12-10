@@ -1217,7 +1217,7 @@ static void ui_shutdown_draw_slider(Global_State *global_state, const Shutdown_U
     const int32_t fill_w = knob_cx - x + r;  // 右端半圆（圆心 knob_cx）即推钮，故 +r
     const int32_t armed = (progress >= UI_SHUTDOWN_COMPLETE_PCT);
     const uint8_t *ac = armed ? p.hot : p.accent;
-    const uint32_t label_font = (h >= 36) ? GFX_FONT_ALPHA_16 : GFX_FONT_ALPHA_12;
+    const uint32_t label_font = GFX_FONT_BOLD((h >= 36) ? GFX_FONT_ALPHA_16 : GFX_FONT_ALPHA_12);
     const int32_t text_cx = x + w / 2;
 
     // 1. 轨道胶囊（抗锯齿圆角矩形；圆角半径 = 高度/2）

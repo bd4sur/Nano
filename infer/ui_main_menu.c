@@ -528,7 +528,7 @@ static void menu_draw_loading_banner(Global_State *global_state) {
     // 主文案（16px 抗锯齿）与右侧辅助文案（12px 低饱和）。
     const int32_t sep_x = gfx->width - 62;
     const int32_t right_cx = gfx->width - 32;
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16,
+    gfx_font_draw_text_centered(gfx, GFX_FONT_BOLD(GFX_FONT_ALPHA_16),
                                 (wchar_t *)L"正在加载主菜单",
                                 gfx->width / 2, 15,
                                 245, 250, 255, 1);

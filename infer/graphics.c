@@ -1833,6 +1833,7 @@ typedef uint8_t (*Gfx_Font_Get_Glyph_Fn)(uint32_t codepoint, uint8_t *alpha,
 //   0..63        历史字面 id（BITMAP_12 / ALPHA_12 / ALPHA_16 / ALPHA_18/24/32/36）
 //   0x100|role   语义档位（GFX_FONT_SMALL / MEDIUM / LARGE），px 由 font_scale 现取
 //   0x200|px     显式像素字号（_px 系列 API 内部使用）
+//   0x400        字重（GFX_FONT_BOLD；与上面三段正交，解析前先剥掉）
 //
 // 历史 id 的语义映射（产品口径）：
 //   GFX_FONT_ALPHA_12 → 中号（中号 = 标准正文；320x240 下恰为 12px）
@@ -1841,6 +1842,7 @@ typedef uint8_t (*Gfx_Font_Get_Glyph_Fn)(uint32_t codepoint, uint8_t *alpha,
 //（与改造前相同；字形来源由烧录字模换成了矢量字体，细节见 gfx_font_ttf.c）。
 // ============================================================================
 static int32_t gfx_font_px_for_id(uint32_t font_id) {
+    font_id = GFX_FONT_BASE_ID(font_id);
     if ((font_id & GFX_FONT_ID_PX_FLAG) != 0u) {
         return (int32_t)(font_id & 0xFFu);
     }
@@ -1883,33 +1885,46 @@ static Gfx_Font_Get_Glyph_Fn gfx_font_nearest_baked(int32_t px) {
     }
 }
 
-// 按字体ID取 alpha 字模访问函数；非 alpha 字体（二值点阵）返回 NULL
-static Gfx_Font_Get_Glyph_Fn gfx_font_alpha_accessor(uint32_t font_id) {
+// 按字体ID取 alpha 字模访问函数；非 alpha 字体（二值点阵）返回 NULL。
+// synthetic_bold（可传 NULL）：Bold 请求没有真实 Bold face 时置 1，调用方在绘制时
+// 对覆盖率做 1px 横向膨胀（预置点阵/烧录字模/只有 Regular 的 TTF 都走这条路）。
+static Gfx_Font_Get_Glyph_Fn gfx_font_alpha_accessor(uint32_t font_id, int32_t *synthetic_bold) {
     int32_t px = gfx_font_px_for_id(font_id);
+    int32_t bold = GFX_FONT_IS_BOLD(font_id);
+    if (synthetic_bold != NULL) *synthetic_bold = 0;
     if (px <= 0) return NULL;                 // 二值点阵：没有 alpha 字模
 #if LLOS_FONT_TTF
-    // 矢量字体通路优先：字形全部由 stb_truetype 现取现栅格化（每 px 一个 thunk，
-    // 函数指针即字体身份 ⇒ 字形缓存天然按字号区分）。
+    // 矢量字体通路优先：字形全部由 stb_truetype 现取现栅格化（每 px/字重一个 thunk，
+    // 函数指针即字体身份 ⇒ 字形缓存天然按字号与字重区分）。
     {
-        Gfx_Font_Fetch_Fn fn = gfx_font_ttf_fetch_for_px((uint32_t)px);
-        if (fn != NULL) return fn;
+        Gfx_Font_Fetch_Fn fn = NULL;
+        if (bold) {
+            fn = gfx_font_ttf_fetch_for_px_w((uint32_t)px, GFX_TTF_WEIGHT_BOLD);
+            if (fn != NULL) return fn;        // 真实 Bold
+            // 没有配套 Bold：不要掉到烧录字模！继续取同一 TTF 的 Regular thunk，
+            // 由绘制层做 1px 膨胀。否则 LLOS_FONT_BAKED=0 时（WASM）烧录字模是空桩，
+            // 粗体文本会整段不可见（YaHeiConsolas 等无 Bold 字体即此坑）。
+            if (synthetic_bold != NULL) *synthetic_bold = 1;
+        }
+        fn = gfx_font_ttf_fetch_for_px((uint32_t)px);
+        if (fn != NULL) return fn;            // Regular（或合成粗体的字形来源）
     }
 #endif
-    // 回落：取像素字号最接近的烧录字模
+    // TTF 不可用：回落烧录字模；Bold 同样由绘制层做合成粗体
+    if (bold && synthetic_bold != NULL) *synthetic_bold = 1;
     return gfx_font_nearest_baked(px);
 }
 
 // ===================== alpha 字模缓存（B2 字体渲染优化） =====================
-// 每字符两次 get_glyph（元数据 + 4bpp RLE 解码到 576B 栈缓冲）是文本密集界面的
-// 绘制侧主开销，且 UI 文本字符集高度重复。缓存解码结果（元数据 + 每像素 0..15
-// 覆盖率，定长 576B 槽位）于 PSRAM，tick 式 LRU 淘汰；缺字（字库中不存在）同样
-// 缓存（found=0），避免缺字重的文本（如拼音）反复查表。
+// 每字符两次 get_glyph（元数据 + 4bpp RLE 解码）是文本密集界面的绘制侧主开销，
+// 且 UI 文本字符集高度重复。缓存解码结果（元数据 + 每像素 0..15 覆盖率）于 PSRAM，
+// tick 式 LRU 淘汰；缺字（字库中不存在）同样缓存（found=0），避免缺字重的文本反复查表。
 // 仅 Core0 渲染任务使用 alpha 字体（Core1 忙提示走二值点阵路径），无需跨核锁。
 // PSRAM 分配失败时回退原“两次调用 + 栈上解码”路径（行为不变）。
 // 注意：缓存项指针仅在下一次缓存访问前有效（可能被后续 LRU 淘汰覆写）。
 
 #ifndef GFX_GLYPH_CACHE_SIZE
-#define GFX_GLYPH_CACHE_SIZE (192)   // 192 槽 × 约 592B ≈ 111KB PSRAM（常驻）
+#define GFX_GLYPH_CACHE_SIZE (192)   // 192 槽 × 2328B ≈ 436KB PSRAM（TTF 48x48 槽位）
 #endif
 
 typedef struct {
@@ -1994,11 +2009,13 @@ void gfx_glyph_cache_flush(void) {
 // 字体行高：同一套字体行高固定，与字符无关
 int32_t gfx_font_line_height(uint32_t font_id) {
     int32_t px = gfx_font_px_for_id(font_id);
+    int32_t weight = GFX_FONT_IS_BOLD(font_id) ? GFX_TTF_WEIGHT_BOLD : GFX_TTF_WEIGHT_REGULAR;
     if (px > 0) {
 #if LLOS_FONT_TTF
-        // 矢量字体：行高由「字符集墨盒范围」现算（与字模提取同口径），按 px 缓存
+        // 矢量字体：行高由「字符集墨盒范围」现算（与字模提取同口径），按 (weight, px) 缓存。
+        // Bold 不可用时 _w 内部自动回落到 Regular 度量（合成粗体不改变行高）。
         if (gfx_font_ttf_usable()) {
-            int32_t lh = gfx_font_ttf_line_height((uint32_t)px);
+            int32_t lh = gfx_font_ttf_line_height_w(weight, (uint32_t)px);
             if (lh > 0) return lh;
         }
 #endif
@@ -2023,10 +2040,11 @@ int32_t gfx_font_line_height(uint32_t font_id) {
 // 基线：行顶到基线的距离
 int32_t gfx_font_baseline(uint32_t font_id) {
     int32_t px = gfx_font_px_for_id(font_id);
+    int32_t weight = GFX_FONT_IS_BOLD(font_id) ? GFX_TTF_WEIGHT_BOLD : GFX_TTF_WEIGHT_REGULAR;
     if (px > 0) {
 #if LLOS_FONT_TTF
         if (gfx_font_ttf_usable()) {
-            int32_t bl = gfx_font_ttf_baseline((uint32_t)px);
+            int32_t bl = gfx_font_ttf_baseline_w(weight, (uint32_t)px);
             if (bl > 0) return bl;
         }
 #endif
@@ -2051,7 +2069,7 @@ int32_t gfx_font_baseline(uint32_t font_id) {
 int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint) {
     if (codepoint == (uint32_t)'\n') return 0;
 
-    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id);
+    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id, NULL);
     if (get_glyph) {
         const Gfx_Glyph_Cache_Entry *ce = gfx_glyph_cache_get(get_glyph, codepoint);
         if (ce == NULL) {
@@ -2081,13 +2099,15 @@ int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint) {
 //       字模 4bpp alpha 作为像素覆盖率参与计算；为保证边缘平滑，
 //       mode 1 与 >=4 均按覆盖率将前景色混合到背景（即抗锯齿渲染）
 // 返回笔位步进宽度（x_advance）；字符不在字库中或字模超大时返回 0（不推进笔位）
+// synth_bold：没有真实 Bold face 时，对覆盖率做 1px 横向膨胀（max(q, 左邻)）。
 //
 // B2 优化：字模经 gfx_glyph_cache_get 取解码缓存（消除每字符两次 get_glyph 与
 // 栈上解码）；RGB565 路径按行直写帧缓冲——行/列范围按屏幕与裁剪矩形预夹，
 // mode 分支外提，混合公式与原逐像素路径逐位一致（a8 = q*17，四舍五入 (…+127)/255）。
 static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_Get_Glyph_Fn get_glyph,
                                          uint32_t codepoint, int32_t pen_x, int32_t baseline_y,
-                                         uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
+                                         uint8_t red, uint8_t green, uint8_t blue, uint8_t mode,
+                                         int32_t synth_bold) {
     uint8_t w = 0, h = 0, x_advance = 0;
     int8_t x_offset = 0, y_offset = 0;
     const uint8_t *alpha = NULL;
@@ -2151,6 +2171,7 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
                 // 异或无中间态，覆盖率过半才反转（a8=q*17>=128 ⇔ q>=8）
                 for (int32_t i = i0; i < i1; i++) {
                     uint8_t q = *ar++;
+                    if (synth_bold && i > 0 && ar[-2] > q) q = ar[-2];
                     if (q >= 8) {
                         uint16_t v = *px;
                         *px = (v == 0) ? 0xFFFF : 0;
@@ -2161,6 +2182,7 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
                 // 加色：颜色按覆盖率加权后叠加
                 for (int32_t i = i0; i < i1; i++) {
                     uint8_t q = *ar++;
+                    if (synth_bold && i > 0 && ar[-2] > q) q = ar[-2];
                     if (q == 0) { px++; continue; }
                     uint32_t a8 = (uint32_t)((q << 4) | q);
                     uint16_t v = *px;
@@ -2174,6 +2196,7 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
                 // 置黑(mode 0)/置色(mode 1)/Alpha混合(mode >= 4)：按覆盖率将前景色混合到背景
                 for (int32_t i = i0; i < i1; i++) {
                     uint8_t q = *ar++;
+                    if (synth_bold && i > 0 && ar[-2] > q) q = ar[-2];
                     if (q == 0) { px++; continue; }
                     if (q == 15) { *px = fg565; px++; continue; } // 全覆盖直写
                     uint32_t a8 = (uint32_t)((q << 4) | q);
@@ -2195,6 +2218,7 @@ static PLATFORM_IRAM int32_t gfx_draw_glyph_alpha_impl(Nano_GFX *gfx, Gfx_Font_G
             if (py < gfx->clip_y0 || py >= gfx->clip_y1) continue;
             for (int32_t i = 0; i < w; i++) {
                 uint8_t q = alpha[j * w + i];
+                if (synth_bold && i > 0 && alpha[j * w + i - 1] > q) q = alpha[j * w + i - 1];
                 if (q == 0) continue;
                 int32_t px = draw_x + i;
                 if (px < 0 || px >= (int32_t)gfx->width) continue;
@@ -2226,13 +2250,16 @@ int32_t gfx_font_draw_char(Nano_GFX *gfx, uint32_t font_id, uint32_t codepoint, 
                            uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
     if (codepoint == (uint32_t)'\n') return 0;
 
-    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id);
+    int32_t synthetic_bold = 0;
+    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id, &synthetic_bold);
     if (get_glyph) {
         int32_t baseline_y = y_top + gfx_font_baseline(font_id);
-        int32_t advance = gfx_draw_glyph_alpha_impl(gfx, get_glyph, codepoint, x, baseline_y, red, green, blue, mode);
+        int32_t advance = gfx_draw_glyph_alpha_impl(gfx, get_glyph, codepoint, x, baseline_y,
+                                                    red, green, blue, mode, synthetic_bold);
         if (advance == 0) {
             // 缺字时用 '?' 代替
-            advance = gfx_draw_glyph_alpha_impl(gfx, get_glyph, (uint32_t)'?', x, baseline_y, red, green, blue, mode);
+            advance = gfx_draw_glyph_alpha_impl(gfx, get_glyph, (uint32_t)'?', x, baseline_y,
+                                                red, green, blue, mode, synthetic_bold);
         }
         return advance;
     }
@@ -2246,6 +2273,12 @@ int32_t gfx_font_draw_char(Nano_GFX *gfx, uint32_t font_id, uint32_t codepoint, 
         if (!glyph) return 0;
     }
     gfx_draw_char(gfx, (uint32_t)x, (uint32_t)y_top, glyph, font_width, font_height, red, green, blue, mode);
+    // 二值点阵的合成粗体：原位右移 1px 再描一次（XOR 模式双描会相互抵消，保持单描）。
+    // 步进宽度不变（与 Regular 完全一致），只影响墨迹。
+    if (GFX_FONT_IS_BOLD(font_id) && mode != 2) {
+        gfx_draw_char(gfx, (uint32_t)(x + 1), (uint32_t)y_top, glyph, font_width, font_height,
+                      red, green, blue, mode);
+    }
     return (int32_t)font_width;
 }
 
@@ -2274,7 +2307,7 @@ float gfx_font_native_size(uint32_t font_id) {
 
 // 取字形元数据（走 alpha 字模缓存；缺字返回 0，adv 为 0）
 static const Gfx_Glyph_Cache_Entry *gfx_scaled_glyph_entry(uint32_t font_id, uint32_t codepoint) {
-    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id);
+    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id, NULL);
     if (get_glyph == NULL) return NULL;
     const Gfx_Glyph_Cache_Entry *ce = gfx_glyph_cache_get(get_glyph, codepoint);
     return ce;
@@ -2282,7 +2315,7 @@ static const Gfx_Glyph_Cache_Entry *gfx_scaled_glyph_entry(uint32_t font_id, uin
 
 int32_t gfx_font_glyph_metrics(uint32_t font_id, uint32_t codepoint,
                                float *adv, float *asc, float *desc, float *w, float *lsb) {
-    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id);
+    Gfx_Font_Get_Glyph_Fn get_glyph = gfx_font_alpha_accessor(font_id, NULL);
     const Gfx_Glyph_Cache_Entry *ce = (get_glyph != NULL) ? gfx_glyph_cache_get(get_glyph, codepoint) : NULL;
     if (ce == NULL) {
         // 缓存不可用（超大字形 / 缓存分配失败）：直接取元数据，不解码位图。
@@ -2310,7 +2343,7 @@ int32_t gfx_font_glyph_metrics(uint32_t font_id, uint32_t codepoint,
     }
     if (!ce->found) {
         // 缺字：给出回退字符（'?'）的步进，其余为 0，便于调用方兜底
-        const Gfx_Glyph_Cache_Entry *cq = gfx_glyph_cache_get(gfx_font_alpha_accessor(font_id), (uint32_t)'?');
+        const Gfx_Glyph_Cache_Entry *cq = gfx_glyph_cache_get(gfx_font_alpha_accessor(font_id, NULL), (uint32_t)'?');
         if (adv) *adv = (cq != NULL && cq->found) ? (float)cq->x_advance : 0.0f;
         if (asc) *asc = 0.0f;
         if (desc) *desc = 0.0f;
@@ -2354,6 +2387,8 @@ float gfx_font_draw_glyph_scaled(Nano_GFX *gfx, uint32_t font_id, uint32_t codep
                                  float pen_x, float baseline_y, float em,
                                  float sx, float sy, float shear, int32_t bold,
                                  uint8_t red, uint8_t green, uint8_t blue) {
+    // font id 已经是 Bold 字形时，不要再叠加“右移 0.5px 再采”的合成粗体（会过粗）。
+    if (GFX_FONT_IS_BOLD(font_id)) bold = 0;
     const Gfx_Glyph_Cache_Entry *ce = gfx_scaled_glyph_entry(font_id, codepoint);
     if (ce == NULL) return 0.0f;
     float native = gfx_font_native_size(font_id);
@@ -2502,7 +2537,8 @@ uint8_t gfx_get_glyph_alpha(uint32_t codepoint, uint8_t *alpha,
 // 在笔位处绘制一个 16px alpha 字符（pen_x, baseline_y），返回笔位步进宽度
 int32_t gfx_draw_glyph_alpha(Nano_GFX *gfx, uint32_t codepoint, int32_t pen_x, int32_t baseline_y,
                              uint8_t red, uint8_t green, uint8_t blue, uint8_t mode) {
-    return gfx_draw_glyph_alpha_impl(gfx, gfx_font_16_get_glyph, codepoint, pen_x, baseline_y, red, green, blue, mode);
+    return gfx_draw_glyph_alpha_impl(gfx, gfx_font_16_get_glyph, codepoint, pen_x, baseline_y,
+                                     red, green, blue, mode, 0);
 }
 
 // 计算一行文本用 16px alpha 字体渲染后的总宽度，不修改帧缓冲

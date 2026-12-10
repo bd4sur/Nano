@@ -10,9 +10,11 @@ tools/gen_misans_glyphs.js 同源：默认取自 infer/glyph_16.h 的索引表�
     # 默认：输入 tools/fonts/MiSans-Regular.ttf，字符集取自 infer/glyph_16.h
     python3 tools/gen_font_subset.py
 
-    # 指定输入/输出/字符集文件
+    # 指定输入/输出/字符集文件（Bold 同理；两套必须来自同版本字体）
     python3 tools/gen_font_subset.py --src tools/fonts/MiSans-Regular.ttf \\
         --out tools/fonts/MiSans-Regular-subset.ttf [--charset FILE]
+    python3 tools/gen_font_subset.py --src tools/fonts/MiSans-Bold.ttf \\
+        --out tools/fonts/MiSans-Bold-subset.ttf [--charset FILE]
 
 依赖：fontTools（pip install fonttools）
 

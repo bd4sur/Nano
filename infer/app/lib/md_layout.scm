@@ -40,7 +40,8 @@
 ;;   18 段内换行（仅排版期的原子标记，不会落到段表里）
 ;;
 ;; 字宽（任意字体 / 任意字号）：
-;;   本文件**不做等宽假设**。宽度有两个来源，由 App 用 (set_measure 文本宽 单字宽) 选：
+;;   本文件**不做等宽假设**。宽度有两个来源，由 App 用 (set_measure 文本宽 单字宽)
+;;   或 (set_measure_w 常规文本宽 常规单字宽 Bold文本宽 Bold单字宽) 注入：
 ;;     · 默认（没注入时）：按「半角 W_HALF / 全角 W_FULL」的算术估算——那是 320×240 基本
 ;;       分辨率下 12px 等宽烧录字模的真实步进，纯逻辑单测与基准分辨率下逐字节正确；
 ;;     · 注入后：全部问宿主（App 传 Gfx.text_width_px / Gfx.glyph_metrics 的包装）。
@@ -172,15 +173,27 @@
 ;; 因此 App 用 (MDL.set_measure 文本宽 单字宽) 注入两个宿主度量回调：
 ;;   文本宽 : (string) → px     —— 与绘制端逐像素一致（都是各字符步进之和）
 ;;   单字宽 : (码点) → px       —— clip_text / 代码块折行逐字累加用
+;; (set_measure_w ...) 额外接受 Bold 的两个回调；行内粗体、H1/H2 按 Bold 宽度排版。
 ;; 注入后 char_w / text_w 全部走宿主（含缓存），未注入时行为与改造前逐字节相同。
 (define measure_text #f)
 (define measure_char #f)
+;; Bold 的宿主度量（可选）：没有注入时 = Regular，行为与改造前完全一致。
+;; 真实 Bold 的 ASCII/标点步进与 Regular 不同（CJK 相同），排版必须按字重分别测量，
+;; 否则行内粗体会把后面的段推歪或越界。
+(define measure_text_bold #f)
+(define measure_char_bold #f)
+
+(define set_measure_w
+  (lambda (tf cf tfb cfb)
+    (set! measure_text tf)
+    (set! measure_char cf)
+    (set! measure_text_bold (if tfb tfb tf))
+    (set! measure_char_bold (if cfb cfb cf))
+    #t))
 
 (define set_measure
   (lambda (tf cf)
-    (set! measure_text tf)
-    (set! measure_char cf)
-    #t))
+    (set_measure_w tf cf tf cf)))
 
 ;; ---- 行内公式的纵向预算 ---------------------------------------------------
 ;; 行内公式不能像块级公式那样独占一行（段落会被切成碎片），也不能硬塞进 15px 的文字行
@@ -266,6 +279,26 @@
               (set! i (+ i 1)) })
           w })))
 
+;; 该行内样式是否用粗体字形（与 markdown.scm 的 draw_seg 保持同一口径：
+;; 正文加粗 + H1/H2；H3 仍按当前观感保持常规 + 下划线）。
+(define style_is_bold
+  (lambda (st)
+    (if (== st ST_BOLD) #t
+        (if (== st ST_H1) #t
+            (== st ST_H2)))))
+
+(define char_w_s
+  (lambda (cp st)
+    (if (if (style_is_bold st) measure_char_bold #f)
+        (measure_char_bold cp)
+        (char_w cp))))
+
+(define text_w_s
+  (lambda (s st)
+    (if (if (style_is_bold st) measure_text_bold #f)
+        (if (== (String.length s) 0) 0 (measure_text_bold s))
+        (text_w s))))
+
 ;; 按像素宽裁剪字符串（表格单元格 / 超长不可断词用），超出部分用 … 代替
 (define clip_text
   (lambda (s maxw)
@@ -329,12 +362,12 @@
     (define l (String.length w))
     (define i 0)
     (if (> l 0)
-        (if (> (text_w w) atom_avail)
+        (if (> (text_w_s w style) atom_avail)
             (while (< i l)
               { (push atoms (mk4 (String.charAt w i) style
-                                 (char_w (String.charCodeAt i w)) atom_url))
+                                 (char_w_s (String.charCodeAt i w) style) atom_url))
                 (set! i (+ i 1)) })
-            (push atoms (mk4 w style (text_w w) atom_url)))
+            (push atoms (mk4 w style (text_w_s w style) atom_url)))
         #f)))
 
 ;; 纯文本 → 原子流：空格单独成原子（可在此断行），全角字符逐字成原子（可在任意字间断行），
@@ -360,7 +393,7 @@
                 (if (>= cp CJK_BASE)
                     { (emit_word word style)
                       (set! word "")
-                      (push atoms (mk4 (String.charAt s i) style (char_w cp) atom_url)) }
+                      (push atoms (mk4 (String.charAt s i) style (char_w_s cp style) atom_url)) }
                     (set! word (String.concat word (String.charAt s i))))))
         (set! i (+ i 1)) })
     (emit_word word style)))
@@ -1011,8 +1044,8 @@
 (define TABLE_GRID 1)      ;; 1 = 画列间竖线；0 = 只靠对齐 + 表头横线
 
 ;; 行内节点列表的"一行排开"宽度（忽略换行，只加文本宽）
-(define inl_width
-  (lambda (inls)
+(define inl_width_st
+  (lambda (inls style)
     (define n (length inls))
     (define i 0)
     (define w 0)
@@ -1023,13 +1056,13 @@
       { (set! nd (get_item inls i))
         (set! tag (get_item nd 0))
         (if (== tag 'text)
-            (set! w (+ w (text_w (get_item nd 1))))
+            (set! w (+ w (text_w_s (get_item nd 1) style)))
             (if (== tag 'code)
                 (set! w (+ w (text_w (get_item nd 1))))
                 (if (== tag 'bold)
-                    (set! w (+ w (inl_width (get_item nd 1))))
+                    (set! w (+ w (inl_width_st (get_item nd 1) ST_BOLD)))
                     (if (== tag 'link)
-                        (set! w (+ w (inl_width (get_item nd 1))))
+                        (set! w (+ w (inl_width_st (get_item nd 1) style)))
                         (if (== tag 'imath)
                             { (set! dims (if math_measure
                                              (math_measure (get_item nd 1)
@@ -1039,6 +1072,10 @@
                             #f)))))
         (set! i (+ i 1)) })
     w))
+
+(define inl_width
+  (lambda (inls)
+    (inl_width_st inls ST_BODY)))
 
 ;; 表格列数 = 表头与所有数据行里最大的单元格个数
 (define table_cols

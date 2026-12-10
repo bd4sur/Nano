@@ -1171,7 +1171,8 @@ static void musicbox_draw_card(Nano_GFX *gfx, const Musicbox_Ui *u, const Musicb
     else if (s_track_idx >= 0 && s_track_idx < s_list_count && s_list_w != NULL && s_list_w[s_track_idx] != NULL) {
         name = s_list_w[s_track_idx];
     }
-    musicbox_draw_text_ellipsis_centered(gfx, GFX_FONT_ALPHA_16, name, u->w / 2, u->filename_cy,
+    musicbox_draw_text_ellipsis_centered(gfx, GFX_FONT_BOLD(GFX_FONT_ALPHA_16), name,
+                                         u->w / 2, u->filename_cy,
                                          u->card_w - 28, p->text[0], p->text[1], p->text[2], 1);
 
     // 格式参数

@@ -856,8 +856,9 @@ static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
     Nano_GFX *gfx = gs->gfx;
     int32_t W = m->w;
     int32_t header_h = st_px(m, ST_HEADER_H);
-    // 标题字号：页眉装不下大号字时逐级缩小（正常版面下就是大号字，与改造前一致）
-    uint32_t title_font = settings_fit_font(header_h, st_px(m, 3), m->px_title, NULL);
+    // 标题字号：页眉装不下大号字时逐级缩小（正常版面下就是大号字，与改造前一致）；
+    // 页眉标题用 Bold（有配套 Bold 字体时是真实粗体，否则合成粗体）。
+    uint32_t title_font = GFX_FONT_BOLD(settings_fit_font(header_h, st_px(m, 3), m->px_title, NULL));
     int32_t title_lh = gfx_font_line_height(title_font);
     int32_t title_cy = settings_header_text_cy(title_font, title, header_h);
 
@@ -890,6 +891,7 @@ static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
     b.radius = (int16_t)(bh / 2);
     b.flags = UI_BTN_FLAG_DRAW_BG;
     b.font_id = settings_fit_font(bh, st_px(m, 2), m->px_body, NULL);
+    b.bold = (action_kind == 1) ? 1 : 0;   // 主操作（保存）用粗体，返回/取消保持常规
     ui_button_set_text(&b, action, NULL);
 
     Ui_Button_Theme t;
@@ -1427,7 +1429,7 @@ void ui_settings_menu_draw(Global_State *gs) {
         // 分组标题
         int32_t ty = L.content_y0 + L.section_title_y[s] - L.scroll;
         if (ty + st_px(m, ST_TITLE_H) > L.content_y0 && ty < L.content_y1) {
-            settings_text(gfx, m->font_body, SETTINGS_SECTION_TITLES[s],
+            settings_text(gfx, GFX_FONT_BOLD(m->font_body), SETTINGS_SECTION_TITLES[s],
                           card_x + st_px(m, 8), ty + st_px(m, 4), p.dim, 1);
         }
 

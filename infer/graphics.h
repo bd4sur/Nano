@@ -219,13 +219,26 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
  *   GFX_FONT_SMALL  小号（脚注/次要信息）
  *   GFX_FONT_MEDIUM 中号（标准正文；= 旧 GFX_FONT_ALPHA_12 的语义）
  *   GFX_FONT_LARGE  大号（标题/强调；= 旧 GFX_FONT_ALPHA_16 的语义）
- * 另有 GFX_FONT_PX(px) 直接指定像素字号（8..48）。 */
+ * 另有 GFX_FONT_PX(px) 直接指定像素字号（8..48）。
+ *
+ * 字重（0x400 位）与字号/档位正交：任何 font id 都可以套 GFX_FONT_BOLD()。
+ *   GFX_FONT_BOLD(GFX_FONT_LARGE)      大号粗体
+ *   GFX_FONT_BOLD(GFX_FONT_PX(16))     16px 粗体
+ * 有配套 Bold 矢量字体时用真实粗体字形；没有（或预置点阵字库）时图形层做
+ * 1px 横向膨胀的合成粗体。字重只影响字形与 Bold 自己的行高/基线，Regular 的
+ * 度量与渲染结果完全不变；同一行混排 Regular/Bold 时，调用方要用「公共基线」
+ * 对齐（y_top = 公共基线 - gfx_font_baseline(该段 font_id)）。 */
 #define GFX_FONT_ID_ROLE_FLAG (0x100u)
 #define GFX_FONT_ID_PX_FLAG   (0x200u)
+#define GFX_FONT_ID_BOLD_FLAG (0x400u)
 #define GFX_FONT_SMALL        (GFX_FONT_ID_ROLE_FLAG | 0u)
 #define GFX_FONT_MEDIUM       (GFX_FONT_ID_ROLE_FLAG | 1u)
 #define GFX_FONT_LARGE        (GFX_FONT_ID_ROLE_FLAG | 2u)
 #define GFX_FONT_PX(px)       (GFX_FONT_ID_PX_FLAG | ((uint32_t)(px) & 0xFFu))
+#define GFX_FONT_BOLD(id)     ((uint32_t)(id) | GFX_FONT_ID_BOLD_FLAG)
+#define GFX_FONT_IS_BOLD(id)  (((uint32_t)(id) & GFX_FONT_ID_BOLD_FLAG) != 0u)
+#define GFX_FONT_BASE_ID(id)  ((uint32_t)(id) & ~GFX_FONT_ID_BOLD_FLAG)
+#define GFX_FONT_PX_BOLD(px)  GFX_FONT_BOLD(GFX_FONT_PX(px))
 
 // alpha 字模包装函数（分别由 gfx_font_12.c / gfx_font_16.c / gfx_font_24.c /
 // gfx_font_32.c / gfx_font_18.c / gfx_font_36.c 实现；自动生成的字模头文件内部符号
@@ -252,6 +265,13 @@ uint8_t gfx_font_36_get_glyph(uint32_t codepoint, uint8_t *alpha,
 // 字体整体参数：行高（固定）、基线（行顶到基线的距离）
 int32_t gfx_font_line_height(uint32_t font_id);
 int32_t gfx_font_baseline(uint32_t font_id);
+
+/* 混排辅助：已知一行的公共基线，求某字体 run 的 y_top（传给 gfx_font_draw_text）。
+ * 同一行同时有 Regular/Bold 时：common_baseline = max(两段 baseline)，
+ * 各段 y_top = gfx_font_run_top(该段 font_id, common_baseline)，即可对齐基线。 */
+static inline int32_t gfx_font_run_top(uint32_t font_id, int32_t common_baseline) {
+    return common_baseline - gfx_font_baseline(font_id);
+}
 
 // 逐字符笔位步进宽度（'\n' 为 0；缺字时返回回退字符的宽度）
 int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint);

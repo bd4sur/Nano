@@ -70,8 +70,9 @@ mkdir -p "$OUT_DIR"
 ln -sfn "$LINGLONG" "$OUT_DIR/files"
 
 # 运行时矢量字体（gfx_font_ttf.c 经 hal_fs 读取）：MiSans 子集 TTF（7540 码点，约 1.6MB）。
-# 由 tools/gen_font_subset.py 从 tools/fonts/MiSans-Regular.ttf 生成；
-# 这里只做「拷进资源目录」——生成是显式步骤（字体文件不应由每次构建隐式重算）。
+# Regular / Bold 由 tools/gen_font_subset.py 分别从 tools/fonts/MiSans-{Regular,Bold}.ttf
+# 生成（两套必须同版本）；这里只做「拷进资源目录」——生成是显式步骤（字体文件不应由
+# 每次构建隐式重算）。同名 family 的 *-Regular/-Bold 在运行时自动配对。
 # 可放多个字体（设置页可切换）：tools/fonts/*-subset.ttf 全量同步到 font/
 mkdir -p "$LINGLONG/font"
 if ls tools/fonts/*-subset.ttf >/dev/null 2>&1; then

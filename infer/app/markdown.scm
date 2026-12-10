@@ -425,15 +425,6 @@
     (Gfx.draw_text_centered_px fsize s x y
                                (get_item c 0) (get_item c 1) (get_item c 2) 1)))
 
-;; 伪粗体：字模没有粗体字形，粗体 = 同一行向右重复描（步距 BOLD_DX，描 style_weight 次）
-(define tx_w
-  (lambda (s x y c n)
-    (define k 0)
-    (while (< k n)
-      { (tx s (+ x (* k BOLD_DX)) y c)
-        (set! k (+ k 1)) })
-    #t))
-
 ;; 页眉文字墨迹顶 / 页脚文字墨迹顶（界面号字模；栏内垂直居中 + 墨迹空隙）
 (define bar_text_y (lambda (bar_h) (+ (Math.floor (/ (- bar_h LHH) 2)) GAPH)))
 (define footer_text_y (lambda () (+ (- SH BOT_H) (bar_text_y BOT_H))))
@@ -445,6 +436,7 @@
 ;; 文本宽直接问宿主（与绘制逐像素一致：两边都是各字符步进之和）。
 (define cw_cache_b (Table.make))   ;; 码点 → 正文号单字宽
 (define cw_cache_h (Table.make))   ;; 码点 → 界面号单字宽
+(define cw_cache_b_bold (Table.make))   ;; 码点 → 正文号 Bold 单字宽
 
 (define cw_b
   (lambda (cp)
@@ -462,12 +454,30 @@
           (Table.set cw_cache_h cp w)
           w })))
 
+;; 正文号 Bold 的宿主度量。真实 Bold 的 ASCII/标点步进与 Regular 不同（CJK 相同），
+;; 所以行内粗体必须用单独的字宽缓存；没有配套 Bold 字体时宿主走合成粗体，步进与
+;; Regular 相同，这里自然退化为同一组数字。
+(define cw_b_bold
+  (lambda (cp)
+    (define w (Table.get cw_cache_b_bold cp))
+    (if (number? w) w
+        { (set! w (get_item (Gfx.glyph_metrics (Gfx.font_bold (+ 512 FZB)) cp) 0))
+          (Table.set cw_cache_b_bold cp w)
+          w })))
+
 ;; 整串宽：单字符走缓存，多字符问宿主（字形服务内部就是这么累加的，无 kerning）
 (define tw_b
   (lambda (s)
     (define n (String.length s))
     (if (== n 0) 0
         (if (== n 1) (cw_b (String.charCodeAt 0 s)) (Gfx.text_width_px FZB s)))))
+
+(define tw_b_bold
+  (lambda (s)
+    (define n (String.length s))
+    (if (== n 0) 0
+        (if (== n 1) (cw_b_bold (String.charCodeAt 0 s))
+            (Gfx.text_width_px_w FZB 1 s)))))
 
 (define tw_h
   (lambda (s)
@@ -616,7 +626,7 @@
     (set! cw_cache_b (Table.make))
     (set! cw_cache_h (Table.make))
     (MDL.set_font_metrics (half_of fid) (full_of fid) LHB)
-    (MDL.set_measure tw_b cw_b)
+    (MDL.set_measure_w tw_b cw_b tw_b_bold cw_b_bold)
     (MDL.set_imath_metrics (+ LINE_ASC IMATH_PAD)
                            (+ (+ (- LHB LINE_ASC) IMATH_PAD) 0)
                            LINE_ASC)
@@ -827,8 +837,8 @@
 
 ;; ---- 正文样式 → 颜色 -----------------------------------------------------
 
-;; 正文段（按样式查色；style_weight = 描几次实现"伪粗体"——字模没有粗体字形，
-;; 没有粗体字形，因此粗体靠同一行 1px 偏移重复描一次/两次得到视觉加粗）
+;; 正文段（按样式查色）。字重已改由 draw_seg 的 bold_seg? 走真实 Bold/宿主合成粗体，
+;; style_weight 仅为历史字段保留（不再参与绘制）。
 (define cr 205) (define cg 214) (define cb 228) (define style_weight 1)
 
 ;; 把调色板颜色装进 cr/cg/cb（绘制端与 tex_draw 都读这三个）
@@ -838,6 +848,11 @@
     (set! cg (get_item c 1))
     (set! cb (get_item c 2))
     #t))
+
+;; 与 md_layout 的 style_is_bold 同一口径：正文加粗 + H1/H2；H3 保持常规 + 下划线。
+(define bold_seg?
+  (lambda (st)
+    (or (== st MDL.ST_BOLD) (== st MDL.ST_H1) (== st MDL.ST_H2))))
 
 (define set_style_color
   (lambda (st)
@@ -2027,11 +2042,10 @@
              (not (== st MDL.ST_IMAGE_MISSING))
              (not (== st MDL.ST_MATH))
              (not (== st MDL.ST_IMATH)))
-        {
-          (set! k 0)
-          (while (< k style_weight)
-            { (Gfx.draw_text_px FZB txt (+ x (* k BOLD_DX)) (+ y TEXT_PAD) cr cg cb)
-              (set! k (+ k 1)) }) }
+        (if (bold_seg? st)
+            ;; 真实 Bold（有配套字体）或宿主合成粗体；不再用"右移重复描"的伪粗体。
+            (Gfx.draw_text_px_w FZB 1 txt x (+ y TEXT_PAD) cr cg cb)
+            (Gfx.draw_text_px FZB txt x (+ y TEXT_PAD) cr cg cb))
         #f)
     #t))
 
@@ -2146,7 +2160,10 @@
     (if (< px (+ PAD_X (ssc 8))) (set! px (+ PAD_X (ssc 8))) #f)
     (txh txt px ty P_HEADER_DIM)
     ;; 标题按可用宽度裁剪（右边留给百分比与右上角的「退出」按钮）
-    (txh (MDL.clip_text cur_title (- (- px PAD_X) (ssc 4))) PAD_X ty P_HEADER_TEXT)
+    (Gfx.draw_text_px_w FZH 1 (MDL.clip_text cur_title (- (- px PAD_X) (ssc 4)))
+                        PAD_X ty
+                        (get_item P_HEADER_TEXT 0) (get_item P_HEADER_TEXT 1)
+                        (get_item P_HEADER_TEXT 2))
     #t))
 
 (define draw_footer

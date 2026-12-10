@@ -211,7 +211,8 @@ int32_t ui_button_label_cy(const Ui_Button *b, Ui_Button_Visual vis) {
     if (b == NULL) return 0;
     // 有 label 时按实际文本墨迹盒居中；没有 label（纯 content_draw 按钮）时
     // 回落到该字体的 CJK 墨迹样本，至少保证不随字体行高变化而上下漂移。
-    return ui_button_text_cy(b, b->font_id, b->label, vis);
+    uint32_t font_id = b->bold ? GFX_FONT_BOLD(b->font_id) : b->font_id;
+    return ui_button_text_cy(b, font_id, b->label, vis);
 }
 
 int32_t ui_button_icon_cx(const Ui_Button *b, Ui_Button_Visual vis) {
@@ -340,19 +341,21 @@ static void ui_button_draw_default_text(Nano_GFX *gfx, const Ui_Button *b,
 
     int32_t cx = ui_button_label_cx(b, vis);
     uint8_t mode = (b->text_mode != 0) ? b->text_mode : 1;
+    uint32_t label_font = b->bold ? GFX_FONT_BOLD(b->font_id) : b->font_id;
+    uint32_t value_font = b->bold ? GFX_FONT_BOLD(b->value_font_id) : b->value_font_id;
 
     // 单行按实际文本墨迹盒居中；双行分别按各自文本/字体居中后再叠加行偏移，
     // 这样同一按钮里字号不同的 label/value 也不会各自被行框底部空白带偏。
-    int32_t label_cy = ui_button_text_cy(b, b->font_id, b->label, vis);
+    int32_t label_cy = ui_button_text_cy(b, label_font, b->label, vis);
     if (b->value != NULL) {
-        int32_t value_cy = ui_button_text_cy(b, b->value_font_id, b->value, vis);
-        gfx_font_draw_text_centered(gfx, b->font_id, (wchar_t *)b->label,
+        int32_t value_cy = ui_button_text_cy(b, value_font, b->value, vis);
+        gfx_font_draw_text_centered(gfx, label_font, (wchar_t *)b->label,
             cx, label_cy + b->label_dy, fg.r, fg.g, fg.b, mode);
-        gfx_font_draw_text_centered(gfx, b->value_font_id, (wchar_t *)b->value,
+        gfx_font_draw_text_centered(gfx, value_font, (wchar_t *)b->value,
             cx, value_cy + b->value_dy, fg.r, fg.g, fg.b, mode);
     }
     else {
-        gfx_font_draw_text_centered(gfx, b->font_id, (wchar_t *)b->label,
+        gfx_font_draw_text_centered(gfx, label_font, (wchar_t *)b->label,
             cx, label_cy + b->label_dy, fg.r, fg.g, fg.b, mode);
     }
 }

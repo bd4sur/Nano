@@ -25651,3 +25651,108 @@ v（下标降低） = max(0.2em, d + 0.2·x-height)     x-height = 0.442em（Mat
 - 定界符只按 Size1~4 选一档 + 纵向拉伸，没有做 TeX 的"延长件拼接"（超高括号的
   中段会略微变粗，观感可接受）。
 - 光栅化是"子扫描线超采样"（4/6/8 档）而不是精确面积覆盖，极小字号（<8px）边缘略硬。
+
+# 2026-12-11（三十九）矢量字体支持双字重（Regular / Bold）
+
+需求：在现有「有限字符集矢量字体」上支持 Regular/Bold 两种字重，先以 MiSans 为例。
+实现分三步落地（A 合成粗体 → B 真实 Bold face → C UI/Markdown 接入）。
+
+## A. 字重作为 font id 的一位属性
+
+- `graphics.h` 新增：
+  ```c
+  #define GFX_FONT_ID_BOLD_FLAG (0x400u)
+  #define GFX_FONT_BOLD(id)      ((uint32_t)(id) | GFX_FONT_ID_BOLD_FLAG)
+  #define GFX_FONT_IS_BOLD(id)   (((uint32_t)(id) & GFX_FONT_ID_BOLD_FLAG) != 0u)
+  #define GFX_FONT_BASE_ID(id)   ((uint32_t)(id) & ~GFX_FONT_ID_BOLD_FLAG)
+  #define GFX_FONT_PX_BOLD(px)   GFX_FONT_BOLD(GFX_FONT_PX(px))
+  ```
+  与字号/档位正交，所有现有 `gfx_font_*` API 不用改签名：
+  `gfx_font_draw_text(gfx, GFX_FONT_BOLD(GFX_FONT_LARGE), ...)` 即可。
+- `gfx_font_px_for_id()` 解析前先剥掉 0x400 位；`gfx_font_alpha_accessor()` 多一个
+  `synthetic_bold` 出参：没有真实 Bold face（预置点阵/烧录字模/只有 Regular 的 TTF）时，
+  绘制层对覆盖率做 1px 横向膨胀（`q = max(q, 左邻)`）；二值点阵则原位右移 1px 再描一次
+  （XOR 模式保持单描）。
+- 合成粗体不改变步进/行高/基线，Regular 单独排版逐像素不变。
+
+## B. 真实 Bold face + family 配对
+
+- `gfx_font_ttf.{c,h}` 从「单文件」改为「family + 两个 face」：
+  - 文件名配对：`MiSans-Regular-subset.ttf` + `MiSans-Bold-subset.ttf` → family `MiSans`；
+    只把 `Regular/Normal/Bold` 当字重 token，`Medium/Light` 等仍留在 family 名里。
+  - 设置页只列 family；持久化仍写 Regular 文件名（旧版存的
+    `MiSans-Regular-subset.ttf` / `MiSans-Bold-subset.ttf` / `preset` 都能还原）。
+  - Bold **懒加载**：第一次 `line_height(bold)/glyph(bold)` 时才读盘；失败一次后本 family
+    生命周期内不再重试，直接合成粗体。`LLOS_FONT_BOLD=0` 可整体关掉真实 Bold（省 1.5MB）；
+    加载前还检查 `platform_get_free_heap_size() >= GFX_TTF_BOLD_MIN_FREE`（默认 2MB），
+    8MB PSRAM 机型余量不足时自动退合成粗体。
+  - 82 个 thunk（41 px × 2 字重），函数指针仍是字形缓存键，天然按字号/字重分桶。
+  - 度量按 `(weight, px)` 各自计算（MiSans v2.0 实测 12px 16/12 vs 18/14，
+    16px 21/16 vs 23/18，48px 59/46 vs 67/53）；Bold 缺某码点时回退 Regular 面并就地膨胀。
+  - 混排契约：同一行 Regular/Bold 用公共基线对齐：
+    `y_top = 公共基线 - gfx_font_baseline(该段 id)`；新增
+    `gfx_font_run_top(id, common_baseline)`。
+- Scheme 绑定（`am_native_Gfx.c`）：
+  - `(Gfx.font_bold id)` / `(Gfx.font_is_bold id)`；
+  - `(Gfx.draw_text_px_w px weight text ...)`、`(Gfx.draw_text_centered_px_w ...)`、
+    `(Gfx.text_width_px_w px weight text)`、`(Gfx.font_info_px_w px weight)`。
+  - 收 font id 的 `draw_text / font_info / line_height / baseline / glyph_metrics` 直接
+    接受带 0x400 位的 id。
+
+## C. 接入点
+
+- 设置页：页眉标题、分区标题用 Bold；“保存”主操作按钮用 Bold（`Ui_Button.bold` 新字段）。
+- 其它：音乐盒文件名、关机滑动条标签、主菜单加载提示用 Bold。
+- Markdown 阅读器：
+  - 废弃“同一行右移 1px 重复描”的伪粗体，改用 `Gfx.draw_text_px_w`；
+  - `md_layout.scm` 新增 `set_measure_w(regular_text, regular_char, bold_text, bold_char)`，
+    `emit_word/atomize_text/inl_width` 按样式取宽；`set_measure` 保持旧语义（bold=regular）。
+  - 样式口径：正文粗体 + H1/H2 用 Bold；H3 保持常规 + 下划线（与改造前观感一致）。
+  - CJK 步进 Regular/Bold 完全相同（实测 0/6763），中文文档折行基本不变；ASCII/标点会略宽
+    （16px 下 ASCII 86/95 不同、标点 47/218，最大 +3/+5px），折行按真实 Bold 宽度重算。
+
+## 资源与版本
+
+- 仓库现有 `MiSans-Regular.ttf` 是 **v2.000**；Bold 必须用同版本（v4.003 的 Bold 与旧
+  Regular 字形/步进不一致，禁止混用）。已下载：
+  - `infer/tools/fonts/MiSans-Bold.ttf`（7,804,780 B，v2.000，weight 700，
+    sha256 `250fb5c8…421be`）
+  - `infer/tools/fonts/MiSans-Bold-subset.ttf`（1,618,688 B，7540 码点，
+    sha256 `bfc75d3e…e94`）
+  - `infer/tools/fonts/MiSans-LICENSE.pdf`
+- 两套子集合计约 3.11 MiB PSRAM；Bold 懒加载，不用 Bold 的会话只占 Regular。
+- `tools/gen_font_subset.py` 用法不变（Regular/Bold 各跑一次）；`build_wasm_gui.sh`
+  自动把 `tools/fonts/*-subset.ttf` 拷进资源 `font/`（p1），Android assets 需手工同步。
+- MiSans 许可要求“在软件中特别注明使用了 MiSans 字体”，README 权利声明已含；子集化/
+  再分发条款建议法务确认。
+
+## 验证
+
+- 宿主回归台：`test_app.py` 114/114、`test_layout.scm` 158/158、`test_parse.scm` 159/159。
+- 新增构造验证：Bold 度量 12/16/24px 与 stb 探针一致；Regular 单独渲染逐像素不变；
+  移走 Bold 文件 → 合成粗体；预置字库/`LLOS_FONT_BOLD=0` → 合成粗体。
+- 字体切换/持久化：旧 `data/font_ttf.txt` 三种值都能还原到 family；`MiSans` 与
+  `YaHeiConsolas`（无 Bold）来回切换无残留字形（thunk 指针区分 + 切字体清缓存）。
+
+## 修正（同日）：无配套 Bold 的矢量字体，粗体文本不可见
+
+现象：YaHeiConsolas 等只有 Regular、没有配套 Bold 的字体，设置页标题（Bold）整段不绘制；
+在 320×240 / 480×360 / 480×480 / 640×480 / 960×720 均可复现。MiSans（有 Bold）正常。
+
+根因：`gfx_font_alpha_accessor()` 在 Bold 请求失败时**直接掉到烧录字模**，没有继续取同一
+TTF 的 Regular thunk。桌面/ESP32 默认 `LLOS_FONT_BAKED=1` 时还能看到烧录字模（所以观感
+“字体不对但至少可见”）；WASM 构建传 `LLOS_FONT_BAKED=0`，烧录字模全是“全部缺字”的空桩，
+于是整段粗体被静默跳过。
+
+修法：按「真实 Bold → 同 family 的 Regular（置 synthetic_bold，由绘制层 1px 膨胀）→
+烧录字模」的顺序回落；只有 TTF 本身不可用时才用烧录字模。这样：
+- 无 Bold 的 TTF：粗体仍是该字体的字形，只是宿主合成加粗；
+- 预置点阵/`LLOS_FONT_TTF=0`：仍走烧录字模 + 合成粗体；
+- 有任何一种可用字形就不会出现“整段不画”。
+
+验证：
+- 宿主 `-DLLOS_FONT_BAKED=0` + YaHeiConsolas：Bold 文本像素正常（修复前为 0）。
+- 真 WASM（9002）：写入 `data/font_ttf.txt` 选 YaHeiConsolas，逐档打开设置页，
+  320×240 / 480×360 / 480×480 / 640×480 / 960×720 的「系统设置」标题均正常显示粗体；
+  控制台确认 `[font] 使用字体: YaHeiConsolas（Regular，无配套 Bold）`。
+- 恢复 MiSans 后 `test_app.py` 仍 114/114、`test_layout.scm` 158/158、`test_parse.scm` 159/159。
