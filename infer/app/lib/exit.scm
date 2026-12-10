@@ -127,6 +127,10 @@
 ;; 屏幕宽度（画按钮时用；安装时记录，缺省 320）
 (define sw 0)
 
+;; 调用方「页眉/顶栏」的高度：显式给定时按钮在栏内**垂直居中**（markdown 阅读器等自己画
+;; 顶栏的 App 用），不给则沿用旧的行为（贴顶 2k）。见 (EX.set_bar_h]。
+(define bar_h 0)
+
 ;; 标签像素宽 / 中号字模行高（按钮几何随字号撑开的判据，见 scale_geom）
 (define label_px
   (lambda (s) (Gfx.text_width_px (Gfx.font_role_px 1) s)))
@@ -187,11 +191,22 @@
                          (Math.round (* 8.0 k_scale)))))
     (set! btn_h (max2 (Math.round (* 16.0 k_scale))
                       (+ (line_px) (Math.round (* 2.0 k_scale)))))
-    (set! btn_y (Math.round (* 2.0 k_scale)))
+    ;; 纵向：给了栏高就在栏内居中（与栏内文字同一条中线），否则沿用贴顶 2k（旧行为）
+    (set! btn_y (if (> bar_h 0)
+                    (max2 0 (Math.floor (/ (- bar_h btn_h) 2)))
+                    (Math.round (* 2.0 k_scale))))
     (set! btn_margin (Math.round (* 4.0 k_scale)))
     (BTN.set_radius btn (Math.round (* 4.0 k_scale)))
     (BTN.set_size btn btn_w btn_h)
     (BTN.set_pos btn 0 btn_y)
+    #t))
+
+;; 指定「顶栏高」：按钮在栏内垂直居中（0 = 取消，回到贴顶 2k）。
+;; 由调用方在算好自己页眉高度后调（本模块不知道别人的版面）。会立即重算几何。
+(define set_bar_h
+  (lambda (h)
+    (set! bar_h (if (and (number? h) (> h 0)) h 0))
+    (scale_geom)      ;; 立即按新栏高重算按钮矩形（幂等；内部自己读屏宽）
     #t))
 
 ;; 按钮左上角（自动位置时按当前屏宽算）

@@ -380,10 +380,22 @@
     (set! back_x x) (set! back_y y) (set! back_w w) (set! back_h h)
     #t))
 
-;; 按屏幕宽自动放到右上角（默认 36×16，右边留 4px、上边留 2px；set_scale 会放大）
+;; 调用方「面板顶栏」的高度：显式给定时返回键在栏内**垂直居中**（0 = 贴顶 2）。
+;; 见 (ML.set_bar_h)。
+(define bar_h 0)
+(define set_bar_h
+  (lambda (h)
+    (set! bar_h (if (and (number? h) (> h 0)) h 0))
+    #t))
+(define back_center_y
+  (lambda ()
+    (if (> bar_h 0) (max2 0 (Math.floor (/ (- bar_h back_h) 2))) back_y)))
+
+;; 按屏幕宽自动放到右上角（默认 36×16，右边留 4px、上边留 2px；set_scale 会放大；
+;; 调用方给了栏高 (set_bar_h) 时纵向居中）
 (define back_top_right
   (lambda (sw)
-    (back_geom (- sw (+ back_w (msc 4))) back_y back_w back_h)))
+    (back_geom (- sw (+ back_w (msc 4))) (back_center_y) back_w back_h)))
 
 (define hit_back
   (lambda (px py)

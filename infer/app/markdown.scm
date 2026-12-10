@@ -226,6 +226,7 @@
 ;; 页眉高也要保证它完整落在栏内。两个量的公式与 exit.scm 的 scale_geom 同源
 ;; （那边按 k = max(1, min(W/320,H/240)) 放大，这边照抄同一套），见 layout_init 的 ③。
 (define EXW 50)     ;; 按钮宽 + 右边距
+(define EXH 18)     ;; 按钮高
 (define EXB 18)     ;; 按钮底边 y
 ;; 伪粗体横移（字模只有一套 alpha，粗体 = 同一行向右重复描）
 (define BOLD_DX 1)
@@ -425,8 +426,15 @@
     (Gfx.draw_text_centered_px fsize s x y
                                (get_item c 0) (get_item c 1) (get_item c 2) 1)))
 
-;; 页眉文字墨迹顶 / 页脚文字墨迹顶（界面号字模；栏内垂直居中 + 墨迹空隙）
-(define bar_text_y (lambda (bar_h) (+ (Math.floor (/ (- bar_h LHH) 2)) GAPH)))
+;; 栏内文字的**墨迹顶**（页眉/页脚/按钮标签共用）。
+;;
+;; 按「墨迹盒」居中：ink_top = (栏高 − 墨高)/2。为什么不是按行框居中：行框里有字体自带
+;; 的非对称留白（WASM 的 12px 烧录字模行高 15、墨高 11，上 2 下 2；矢量字体 12px 行高 16、
+;; 墨高 12，上 1 下 3……），按行框居中会让文字在各种字体/字号下**忽高忽低**（实测 960×720
+;; 上偏高 1.5px、320×240 矢量字体偏低 1px）。`Gfx.draw_text_px` 的 y 参数就是墨迹顶
+;; （见 am_native_Gfx.c 的 native_text_top_gap），所以这里直接用墨高算。
+(define bar_text_y
+  (lambda (bar_h) (max2 0 (Math.floor (/ (- bar_h INKH) 2)))))
 (define footer_text_y (lambda () (+ (- SH BOT_H) (bar_text_y BOT_H))))
 
 ;; ---- 文本度量（宿主真实字模步进，不做等宽假设）----------------------------
@@ -603,15 +611,15 @@
     (set! LHH (line_h_of fidh))
     (set! GAPH (ink_gap_of fidh))
     (set! INKH (ink_h_of fidh))
-    ;; ③ 页眉/页脚：需求 = 1.6 × 中号行高。另加下限：右上角「退出」按钮的几何由
-    ;;    app/lib/exit.scm 按 k = max(1, min(W/320,H/240)) 缩放（高 16k、上边 2k），
-    ;;    字号很小时 1.6 × 行高 会比它还矮，拉高页眉让按钮完整落在栏内。
-    ;; 「退出」按钮在屏右上角：宽 max(46k, 标签宽+8k)、高 max(16k, 行高+2k)、上边 2k
-    ;; （与 exit.scm 的 scale_geom 同一公式；那边还按标签宽/行高撑开，这里照抄）
+    ;; ③ 页眉/页脚：需求 = **1.6 × 中号行高**。另加下限：右上角「退出」按钮的几何由
+    ;;    app/lib/exit.scm 按 k = max(1, min(W/320,H/240)) 缩放（宽 max(46k, 标签宽+8k)、
+    ;;    高 max(16k, 行高+2k)），并且**在栏内垂直居中**（见下面的 (EX.set_bar_h)）——
+    ;;    所以栏高至少要容得下它（上下各留 1k）；字号远小于分辨率时 1.6 × 行高 会比它还矮。
+    (set! EXH (max2 (ksc 16) (+ LHH (ksc 2))))
     (set! EXW (+ (max2 (ksc 46) (+ (tw_h "退出") (ksc 8))) (ksc 4)))
-    (set! EXB (+ (ksc 2) (max2 (ksc 16) (+ LHH (ksc 2)))))
-    (set! TOP_H (max2 (Math.round (* 1.6 LHH)) (+ EXB (ssc 1))))
+    (set! TOP_H (max2 (Math.round (* 1.6 LHH)) (+ EXH (ksc 2))))
     (set! BOT_H TOP_H)
+    (set! EXB (+ (max2 0 (Math.floor (/ (- TOP_H EXH) 2))) EXH))   ;; 按钮底边（文档/诊断用）
     ;; ④ 正文几何：留白跟正文行高走，行内公式的上/下余量同比例
     (set! PAD_X (max2 1 (Math.round (* 0.4 LHB))))
     (set! CW (- SW (* 2 PAD_X)))
@@ -644,6 +652,10 @@
     (setup_buttons)
     (set! TOC_TOP (+ TOP_H (Math.round (* 0.55 LHH))))
     (set! SET_TOP (+ TOP_H (Math.round (* 0.8 LHH))))
+    ;; 栏内的**按钮**也跟文字同一条中线：右上角「退出」（exit.scm）与面板里的「返回」
+    ;; （menu_list.scm）都由这里告知页眉高，它们自己算 floor((栏高−按钮高)/2)。
+    (EX.set_bar_h TOP_H)
+    (ML.set_bar_h TOP_H)
     (display "MDLAYOUT screen=") (display SW) (display "x") (display SH)
     (display " sc=") (display (Math.to_fixed SC 3))
     (display " role=") (display ROLE)
@@ -1516,8 +1528,10 @@
         (if (and (>= py btn_y) (< py (+ btn_y BTN_H))) 1 0)
         0)))
 
-;; 按钮文字：水平居中，垂直按行框居中 + 墨迹空隙
-(define btn_text_y (lambda () (+ btn_y (+ (Math.floor (/ (- BTN_H LHH) 2)) GAPH))))
+;; 按钮标签的墨迹顶：水平居中由 btn_label 负责；纵向按**墨迹盒**在按钮内居中，
+;; 与栏内文字同一条中线（见 bar_text_y 的说明）。
+(define btn_text_y
+  (lambda () (+ btn_y (max2 0 (Math.floor (/ (- BTN_H INKH) 2))))))
 
 (define draw_open_btn
   (lambda ()
