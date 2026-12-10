@@ -938,6 +938,19 @@ static int32_t s_menu_scroll_at_down = 0;
 static int32_t s_menu_repeat_started = 0;
 static uint64_t s_menu_repeat_next_ms = 0;
 
+// 拖动速度采样（松手惯性初速度估算）与松手惯性滚动。
+// 参数与通用菜单控件 ui_main_menu.c 完全一致：指数平滑 0.6/0.4、停顿 >100ms 速度作废、
+// 减速度 2000 px/s²、限速 ±4000 px/s、启动阈值 50 px/s、帧间隔限幅 50ms。
+#define ST_FLING_DECEL (2000.0f)
+#define ST_FLING_VMAX  (4000.0f)
+#define ST_FLING_VMIN  (50.0f)
+static float s_menu_track_vel = 0.0f;    // 拖动速度（px/s，指数平滑）
+static int32_t s_menu_track_scroll = 0;
+static uint64_t s_menu_track_ts = 0;
+static float s_menu_fling_vel = 0.0f;    // 惯性速度（px/s，0=未激活）
+static float s_menu_fling_scroll = 0.0f; // 惯性滚动位置（浮点 px）
+static uint64_t s_menu_fling_ts = 0;
+
 static void settings_menu_hit_test(Global_State *gs, const SettingsMenuLayout *L,
                                    int32_t x, int32_t y, SettingsHit *out) {
     (void)gs;
@@ -1471,6 +1484,8 @@ void ui_settings_menu_enter(Global_State *gs, int32_t reset) {
     s_menu_touch_active = 0;
     s_menu_dragging = 0;
     s_menu_repeat_started = 0;
+    s_menu_track_vel = 0.0f;
+    s_menu_fling_vel = 0.0f;
     (void)gs;
 }
 
@@ -1479,6 +1494,48 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
     settings_metrics(gs, &em);
     int32_t drag_dx = st_px(&em, 8);
     int32_t drag_dy = st_px(&em, 6);
+
+    // 松手惯性（fling）：动画激活期间本 handler 每帧推进一次；任意新触摸/按键/滚轮
+    // 立即终止动画（随后的输入逻辑以当前滚动位置接管）。参数同 ui_main_menu.c。
+    if (s_menu_fling_vel != 0.0f) {
+        if (ke->is_touching || ke->touch_edge != 0 || ke->key_edge != 0 || ke->wheel_dy != 0) {
+            s_menu_fling_vel = 0.0f;
+        }
+        else {
+            uint64_t now = get_timestamp_in_ms();
+            float dt_s = (float)(now - s_menu_fling_ts) / 1000.0f;
+            s_menu_fling_ts = now;
+            if (dt_s > 0.05f) dt_s = 0.05f;   // 帧间隔异常（阻塞/掉帧）时限幅，避免跳动
+            if (dt_s > 0.0f) {
+                SettingsMenuLayout L;
+                settings_menu_layout(gs, &L);
+                float scroll = s_menu_fling_scroll + s_menu_fling_vel * dt_s;
+                float decel = ST_FLING_DECEL * dt_s;      // 线性减速度，速度归零即停
+                if (s_menu_fling_vel > 0.0f) {
+                    s_menu_fling_vel -= decel;
+                    if (s_menu_fling_vel < 0.0f) s_menu_fling_vel = 0.0f;
+                }
+                else {
+                    s_menu_fling_vel += decel;
+                    if (s_menu_fling_vel > 0.0f) s_menu_fling_vel = 0.0f;
+                }
+                if (scroll <= 0.0f) {
+                    scroll = 0.0f;
+                    s_menu_fling_vel = 0.0f;
+                }
+                if (scroll >= (float)L.max_scroll) {
+                    scroll = (float)L.max_scroll;
+                    s_menu_fling_vel = 0.0f;
+                }
+                s_menu_fling_scroll = scroll;
+                int32_t next = (int32_t)scroll;
+                if (next != s_menu_scroll) {
+                    s_menu_scroll = next;
+                    ui_settings_menu_draw(gs);
+                }
+            }
+        }
+    }
 
     // 实体键盘（下降沿 -1 短按 / -2 长按重复）
     if (ke->key_code != NANO_KEY_IDLE && (ke->key_edge == -1 || ke->key_edge == -2)) {
@@ -1532,6 +1589,10 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
         s_menu_dragging = 0;
         s_menu_repeat_started = 0;
         s_menu_scroll_at_down = s_menu_scroll;
+        s_menu_fling_vel = 0.0f;
+        s_menu_track_vel = 0.0f;
+        s_menu_track_scroll = s_menu_scroll;
+        s_menu_track_ts = get_timestamp_in_ms();
 
         SettingsMenuLayout L;
         settings_menu_layout(gs, &L);
@@ -1565,6 +1626,15 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
             if (new_scroll != s_menu_scroll) {
                 s_menu_scroll = new_scroll;
                 ui_settings_menu_draw(gs);
+            }
+            // 拖动速度采样：指数平滑（0.6/0.4），供松手惯性初速度估算
+            uint64_t now = get_timestamp_in_ms();
+            uint32_t dt_ms = (uint32_t)(now - s_menu_track_ts);
+            if (dt_ms > 0) {
+                float v_inst = (float)(new_scroll - s_menu_track_scroll) * 1000.0f / (float)dt_ms;
+                s_menu_track_vel = s_menu_track_vel * 0.6f + v_inst * 0.4f;
+                s_menu_track_scroll = new_scroll;
+                s_menu_track_ts = now;
             }
         }
         else if (s_menu_press.kind == ST_HIT_MINUS || s_menu_press.kind == ST_HIT_PLUS) {
@@ -1600,6 +1670,7 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
     // 触屏：松开沿
     if (ke->touch_edge & TOUCH_EDGE_UP) {
         int32_t changed_state = 0;
+        int32_t was_dragging = s_menu_dragging;   // 真实拖动轨迹（已做速度采样）
         // 同一帧内到达的 DOWN+UP（滚轮合成手势、极快点按）没有中间电平帧可做
         // 拖动判定：这里用按下点与松开点的总位移补判，避免把滑动误认成点按。
         if (s_menu_touch_active && !s_menu_dragging) {
@@ -1636,6 +1707,20 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
                 else {
                     changed_state = settings_menu_activate(gs, &s_menu_press);
                 }
+            }
+        }
+
+        // 松手惯性（fling）：只有真实拖动轨迹才启动；手指停顿过久（>100ms 无新采样）
+        // 速度作废。参数与通用菜单控件一致（限速/启动阈值见 ST_FLING_*）。
+        if (was_dragging && !changed_state) {
+            uint64_t now = get_timestamp_in_ms();
+            float v0 = (now - s_menu_track_ts <= 100) ? s_menu_track_vel : 0.0f;
+            if (v0 > ST_FLING_VMAX) v0 = ST_FLING_VMAX;
+            if (v0 < -ST_FLING_VMAX) v0 = -ST_FLING_VMAX;
+            if (v0 > ST_FLING_VMIN || v0 < -ST_FLING_VMIN) {
+                s_menu_fling_vel = v0;
+                s_menu_fling_scroll = (float)s_menu_scroll;
+                s_menu_fling_ts = now;
             }
         }
 
