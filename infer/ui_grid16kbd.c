@@ -3,7 +3,7 @@
 
 #include "ui_grid16kbd.h"
 #include "ui_button.h"
-#include "font_scale.h"   // 中号字号像素值：间距/圆角按字号相对换算
+#include "font_scale.h"   // 中号字号像素值：圆角按字号相对换算
 
 // ===============================================================================
 // 16键虚拟键盘（硬件无关实现）
@@ -14,11 +14,11 @@
 // 跨任务共享状态经 volatile 传递（单一写者）。
 // ===============================================================================
 
-// 设计基准：320x240 下中号字 12px 时，间距 2px、圆角 4px。
-// 现在按钮行高由字体决定（= 2 倍中号字体行高），间距/圆角按中号字号相对换算：
+// 键盘按钮之间的间隔固定为 1px（绝对值，不随分辨率/字号缩放）。
+// 圆角仍以 320x240 下中号字 12px 的设计值 4px 为基准按中号字号相对换算：
 //   v = round(design * medium_px / 12)
-// 这样 480x360（中号 18px）→ 间距 3、圆角 6；960x720（中号 36px）→ 6、12。
-#define UI_GRID16KBD_GAP_DESIGN      (2)
+// 这样 480x360（中号 18px）→ 圆角 6；960x720（中号 36px）→ 12。
+#define UI_GRID16KBD_GAP             (1)
 #define UI_GRID16KBD_RADIUS_DESIGN   (4)
 #define UI_GRID16KBD_BASE_PX         (12)
 
@@ -32,9 +32,9 @@ static int32_t ui_grid16kbd_scale_design(int32_t design_px) {
     return (v < 1) ? 1 : v;
 }
 
-// 边缘/行/列间距（px），随中号字号等比
+// 边缘/行/列间距（px）：固定 1px 绝对值
 static int32_t ui_grid16kbd_gap(void) {
-    return ui_grid16kbd_scale_design(UI_GRID16KBD_GAP_DESIGN);
+    return UI_GRID16KBD_GAP;
 }
 
 // 按钮圆角半径（px），随中号字号等比
