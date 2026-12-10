@@ -531,9 +531,11 @@
       })
     (else
       {
-        ;; 符号型（∑ ∏ ∫ ⋃ …）：TeX 的「变量尺寸运算符」在 Size1~4 字库里，
-        ;; D/T 级取大一号（约 1.35em），S/SS 级取正文尺寸（约 1.02em）。
-        (set! need (if (<= st 1) (* 1.35 em) (* 1.02 em)))
+        ;; 符号型（∑ ∏ ∫ ⋃ …）：TeX 的「变量尺寸运算符」在 Size1~4 字库里。
+        ;; **display 级（st=0）用大号字形（Size2，约 1.4em）**，text/script 级用
+        ;; Size1（约 1.0em）——与 TeX 的 display/text 变体一致（早期把小字级也取
+        ;; 1.02em，恰好越过了 Size1 的 1.0em，反而挑了更大的 Size2）。
+        (set! need (if (== st 0) (* 1.35 em) (* 0.98 em)))
         (set! d (F.delim val need 0.0 em))
         (if (not d)
             (lay_char_em val st x y (if (<= st 1) 1.45 1.0))
@@ -545,8 +547,12 @@
               (set! adv (* (get_item m 0) k))
               (set! h (* (* (get_item m 1) k) sy))
               (set! dd (* (* (get_item m 2) k) sy))
-              ;; 让符号中心对齐数学轴线（0.26em 上方）
-              (set! gy (- (- 0 (* 0.26 em)) (/ (- h dd) 2)))
+              ;; 让**墨迹中心**落到数学轴线上（0.26em 上方，与分数线同高）。
+              ;;   墨迹占 [gy-h, gy+dd]（y 向下），中心 = gy+(dd-h)/2 = -0.26em
+              ;;   ⇒ gy = -0.26em + (h-dd)/2
+              ;; 注意符号：早期写成 "-0.26em - (h-dd)/2"（把 TeX 里 (d-h) 的减数顺序
+              ;; 写反了），∑/∫ 整体上浮约半行高——用户报的"求和号/积分号偏高"就是它。
+              (set! gy (+ (- 0 (* 0.26 em)) (/ (- h dd) 2)))
               (B.v x gy em 1.0 sy fid val 0)
               `(,adv ,(- h gy) ,(+ dd gy))
             })

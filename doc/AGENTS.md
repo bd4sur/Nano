@@ -25572,6 +25572,38 @@ am_make_value_of_float: bits >>= 5; bits <<= 5; // 低 5 位尾数清零
 `regress_markdown.js` 123/123、`regress_markdown_math.js` 26/26、
 `probe_markdown_res.js` 18/18（960×720）；宿主 e2e `test_app.py` 114/114、引擎单测 **93/93**。
 
+## 修正（同日，二）：∑ / ∫ / ∏ 的垂直位置偏高——轴线对齐的符号写反了
+
+现象：`\sum` `\prod` `\int` `\bigcup` 等大运算符整体比公式轴线（分数线）高一截，
+分式密集的式子里尤其明显；换成 MathJax 字体**之前**没有这个问题。
+
+根因：`tex_layout.scm` 的 `lay_bigop_body` 要把符号的**墨迹中心**对到数学轴线上，
+墨迹占 `[gy-h, gy+dd]`（y 向下为正）、中心 = `gy + (dd-h)/2`，应有
+`gy = -axis + (h-dd)/2`。旧代码（宿主字模时代）写的是 `dy = -axis - (d-h)/2`，
+把 `d-h` 的**减数顺序**换过来正好等价；我改写成 `-axis - (h-dd)/2` 时只换了变量名、
+没换符号 → `gy` 比正确值小 `(h-dd)`（≈0.5em）：
+
+```
+\frac{a}{b}=\sum ...  分数线中心 y=-4.16（= -0.26em，axis）
+修复前 ∑ 的 gy=-8.16 → 墨迹 [-23.36,-0.96]，中心 -12.16（比轴线高 8px）
+修复后 ∑ 的 gy=-0.16 → 墨迹 [-15.36,+7.04]，中心 -4.16  ← 与分数线同高
+```
+
+顺带修正一处"变体选择"错误：`need` 原先按 `st<=1` 取 1.35em，而 1.02em 恰好越过
+Size1 的 1.0em，**text/script 级也挑了更大的 Size2**。现在按 TeX 的变体规则：
+`st=0`（display）取 Size2（≈1.4em），其余取 Size1（≈1.0em）。
+
+回归（`tools/e2e/tex/test_tex.scm`，93 → **95/95**）：新增「∑ 的墨迹中心对齐数学轴线
+（≈-0.26em）」（从操作流的 gy/em/fid/cp 现算墨迹中心，容差 0.06em）与「text 级取
+Size1(fid=10)、display 级取 Size2(fid=11)」两条。
+
+验证：浏览器真 WASM 逐屏核对 —— `e^x=\sum_{n=0}^{∞}\frac{x^n}{n!}`、
+`\sum_{i=1}^{n}i,\ \prod_{i=1}^{n}i=n!,\ \sum_{i=1}^{n}A_i`、
+`\bigcup/\bigcap`、`\int_{-\infty}^{\infty}e^{-x^2}dx=\sqrt{\pi}`、
+「24 · 超长公式」的分式链 + ∑：∑ 中线与分数线齐平；`regress_markdown` 123/123、
+`regress_markdown_math` 26/26、`probe_markdown_res` 18/18（640×480）、
+宿主 `test_app.py` 114/114、引擎单测 95/95。
+
 ## 已知遗留
 
 - **首次出现的公式**有 50~80ms 的解析+光栅停顿（x86；每字形一次性）。滚动/翻页不受影响。
