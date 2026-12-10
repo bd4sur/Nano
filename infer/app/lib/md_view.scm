@@ -23,6 +23,13 @@
 ;; 缓存策略：已布局段按"总行数上限"淘汰（离锚点最远的先淘汰，锚点段永不淘汰）；
 ;;   每拍最多布局 1 段（预取预算），避免掉帧。
 ;;
+;; 任意分辨率 / 任意字号（2026-12-10）：
+;;   · 正文左边缘（App 的 PAD_X）不再是常量——链接命中测试要把段的相对 x 换成屏幕 x，
+;;     由 App 用 (MDV.set_pad_x n) 在打开前注入；
+;;   · 未访问段的高度估算下限取排版模块的 LINE_H（换字号/分辨率后行高随之变），
+;;     初值校准系数也按「当前行高 / 15」缩放（1.30 是 12px 字模的实测值）；
+;;   · 其余（段切分、字节记账、目录跳转）与字号无关。
+;;
 ;; 解释器约束（manual.md）：算术恒二参数、无 let/list/append/map、空表现造、
 ;;   push 返回 #undefined、while 循环体不是独立词法区域（循环变量都在函数体顶层 define）。
 ;;   另外：**不要用重复 concat 拼大字符串**（实测会在 ~10KB 处因池内碎片而 OOM）。
@@ -61,6 +68,11 @@
 
 (define vw_path "")
 (define vw_width 308)
+;; 正文左边缘（= App 的 PAD_X）：命中测试要把段的“相对正文左缘的 x”换成屏幕 x。
+;; 以前直接写死 6（320×240 + PAD_X 6 的基准），换分辨率/字号后就不再成立，改由
+;; App 在 open 前用 (MDV.set_pad_x n) 注入。
+(define vw_padx 6)
+(define set_pad_x (lambda (n) (set! vw_padx (if (< n 0) 0 n)) #t))
 (define vw_measure #f)          ;; 图片度量回调 (path → (宽 高) | #f)
 (define vw_segs (new_list))     ;; 段记录（md_stream 的 9 元组），按段号
 (define vw_h (new_list))        ;; 每段精确高度（0 = 尚未布局）
@@ -72,7 +84,7 @@
 (define vw_scan_done 0)         ;; 1 = 段扫描已到文件尾
 (define vw_bytes_done 0)        ;; 已切段覆盖的源码字节数
 (define vw_chars_done 0)        ;; 已切段覆盖的源码码点数
-(define vw_cal 1.30)            ;; 校准：像素/码点（初值，随实测更新）
+(define vw_cal 1.30)            ;; 校准：像素/码点（初值 = 320×240 + 12px 基准，随实测更新）
 (define vw_sum_h 0)             ;; 已布局段高度合计（校准用）
 (define vw_sum_chars 0)         ;; 已布局段码点合计（校准用）
 (define vw_sum_bytes 0)         ;; 已布局段字节合计（校准用）
@@ -104,7 +116,7 @@
     (set! vw_scan_done 0)
     (set! vw_bytes_done 0)
     (set! vw_chars_done 0)
-    (set! vw_cal 1.30)
+    (set! vw_cal (max2 0.05 (* 1.30 (/ MDL.LINE_H 15.0))))   ;; 初值按行高缩放（基准 1.30）
     (set! vw_sum_h 0)
     (set! vw_sum_chars 0)
     (set! vw_sum_bytes 0)
@@ -221,7 +233,7 @@
     (set! bychars (Math.floor (* (get_item rec 3) vw_cal)))
     (set! bylines (* (get_item rec 2) MDL.LINE_H))
     (set! e (max2 bychars bylines))
-    (if (< e 15) 15 e)))
+    (if (< e MDL.LINE_H) MDL.LINE_H e)))
 
 (define height
   (lambda (i)
@@ -253,7 +265,7 @@
           (set! est (Math.floor (* (/ left bpc) vw_cal)))
           (set! h (+ h est)) }
         #f)
-    (if (< h 15) 15 h)))
+    (if (< h MDL.LINE_H) MDL.LINE_H h)))
 
 ;; ---- 缓存 ---------------------------------------------------------------
 
@@ -580,7 +592,7 @@
                   (while (< k (length segs))
                     { (set! sg (get_item segs k))
                       (if (== (get_item sg 1) MDL.ST_LINK)
-                          { (set! sx (+ 6 (get_item sg 2)))     ;; PAD_X = 6（App 约定）
+                          { (set! sx (+ vw_padx (get_item sg 2)))   ;; 正文左边缘（App 注入）
                             (if (and (>= px sx) (< px (+ sx (get_item sg 3))))
                                 { (set! r (get_item sg 4))
                                   (set! k (length segs)) }
@@ -670,7 +682,7 @@
                 (set_anchor seg dy) })
           (ensure seg)
           (set! fy (find_heading_y seg txt))
-          (if (>= fy 0) (set_anchor seg (max2 0 (- fy 6))) #f)
+          (if (>= fy 0) (set_anchor seg (max2 0 (- fy (Math.round (* MDL.LINE_H 0.4))))) #f)
           #t })))
 
 ;; ---- 诊断 ---------------------------------------------------------------

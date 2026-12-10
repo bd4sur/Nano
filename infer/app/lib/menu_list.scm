@@ -39,6 +39,15 @@
 ;;   故所有循环变量都在函数体顶层 define。
 ;;
 ;; 单例：模块级状态（同一时刻只有一个菜单在交互；调用方每次打开面板时 ML.begin）。
+;;
+;; 任意分辨率 / 任意字号（2026-12-10，只增接口，默认行为不变）：
+;;   (ML.set_scale k)          —— 内边距/指示灯/滚动条/返回键按 k 等比放大（1.0 = 320×240
+;;                                基准，逐像素与原实现一致）。高分辨率 App 传
+;;                                min(W/320, H/240)；组件**不自己读屏幕**（调用方可能已在
+;;                                自己的设计坐标系里画）。
+;;   (ML.set_measure 文本宽 单字宽) —— 注入宿主字体度量，替换「半角 7 / 全角 12」的等宽
+;;                                估算（矢量字体下 ASCII 各字符步进不同，估算会误裁）。
+;;   (ML.metrics 半角 全角 墨高 内缩 空隙) —— 仍由调用方喂（行内垂直居中用）。
 ;; ============================================================================
 
 (native Gfx)
@@ -51,7 +60,7 @@
 (define max2 (lambda (a b) (if (> a b) a b)))
 
 ;; ---- 字模度量（调用方按当前字模喂进来）----------------------------------
-;;   half/full —— 半角/全角步进（按像素裁剪文字用）
+;;   half/full —— 半角/全角步进（**未注入度量时**按像素裁剪文字用；注入后走宿主）
 ;;   ink_h     —— 字形墨高（12px 字模 = 12，16px 字模 = 16；行内垂直居中用）
 ;;   pad       —— 文字框顶相对行内居中位置的内缩（点阵字模 0，抗锯齿字模 1）
 ;;   top_gap   —— 字模的「行顶 → 墨迹」空隙（点阵 0 / 12px 抗锯齿 2 / 16px 抗锯齿 1）。
@@ -75,7 +84,39 @@
     (set! ink_gap (if (undefined? gap) 0 gap))
     #t))
 
-(define char_w (lambda (cp) (if (>= cp 11904) w_full w_half)))   ;; 0x2E80 起算全角
+;; ---- 文本度量注入（不做等宽假设）--------------------------------------
+;; 默认用「半角/全角步进」估算（= 12px 烧录等宽字模的真实步进，既有调用方不变）；
+;; 换矢量字体/任意字号时，调用方用 (ML.set_measure 文本宽 单字宽) 注入宿主度量。
+(define measure_text #f)
+(define measure_char #f)
+
+(define set_measure
+  (lambda (tf cf)
+    (set! measure_text tf)
+    (set! measure_char cf)
+    #t))
+
+;; ---- 几何缩放（分辨率适配）--------------------------------------------
+;; 320×240 基准下 m_k = 1，内边距/指示灯/滚动条/返回键尺寸均保持原值（逐像素不变）；
+;; 高分辨率下按 m_k 等比放大。**组件不自己读屏幕尺寸**——调用方可能已经在自己的
+;; 设计坐标系里画（如 app/filemgr.scm 的 RS 映射），由它把缩放比传进来才不打架。
+(define m_k 1.0)
+(define msc (lambda (n) (max2 1 (Math.round (* n m_k)))))
+
+(define set_scale
+  (lambda (k)
+    (set! m_k (if (< k 0.05) 1.0 k))
+    (set! BAR_W (msc 3))
+    (set! back_w (msc 36))
+    (set! back_h (msc 16))
+    (set! back_y (msc 2))
+    #t))
+
+(define char_w
+  (lambda (cp)
+    (if measure_char
+        (measure_char cp)
+        (if (>= cp 11904) w_full w_half))))   ;; 0x2E80 起算全角
 
 ;; 按像素宽裁剪（超出用 … 代替）——与 md_layout 的同名逻辑等价，但本组件不依赖它
 (define clip_text
@@ -86,9 +127,11 @@
     (define cw 0)
     (define stop 0)
     (define cut -1)
+    (define ell 0)
+    (set! ell (char_w 8230))   ;; 「…」（裁剪预留；等宽字模下 = 半角）
     (while (and (< i n) (== stop 0))
       { (set! cw (char_w (String.charCodeAt i s)))
-        (if (> (+ w cw) (- maxw w_half))
+        (if (> (+ w cw) (- maxw ell))
             { (set! cut i) (set! stop 1) }
             { (set! w (+ w cw)) (set! i (+ i 1)) }) })
     (if (< cut 0) s
@@ -337,10 +380,10 @@
     (set! back_x x) (set! back_y y) (set! back_w w) (set! back_h h)
     #t))
 
-;; 按屏幕宽自动放到右上角（默认 36x16，右边留 4px、上边留 2px）
+;; 按屏幕宽自动放到右上角（默认 36×16，右边留 4px、上边留 2px；set_scale 会放大）
 (define back_top_right
   (lambda (sw)
-    (back_geom (- sw (+ back_w 4)) 2 back_w back_h)))
+    (back_geom (- sw (+ back_w (msc 4))) back_y back_w back_h)))
 
 (define hit_back
   (lambda (px py)
@@ -352,7 +395,8 @@
   (lambda ()
     (Gfx.fill_rect back_x back_y back_w back_h BACK_BG_R BACK_BG_G BACK_BG_B)
     (Gfx.draw_rect back_x back_y back_w back_h BACK_BR_R BACK_BR_G BACK_BR_B)
-    (Gfx.draw_text back_label (+ back_x 6) (+ back_y 2) BACK_TX_R BACK_TX_G BACK_TX_B)
+    (Gfx.draw_text back_label (+ back_x (msc 6)) (+ back_y (msc 2))
+                   BACK_TX_R BACK_TX_G BACK_TX_B)
     #t))
 
 ;; ---- 绘制 ---------------------------------------------------------------
@@ -363,23 +407,23 @@
     (define txt (get_item it 0))
     (define ind (get_item it 4))
     (define lamp (get_item it 5))
-    (define tx (+ vx (+ 6 (* ind 10))))
+    (define tx (+ vx (+ (msc 6) (* ind (msc 10)))))
     ;; 行内**垂直居中**：墨高居中（再减掉字模的框顶内缩 pad），最后加回字模的
     ;; 「行顶→墨迹」空隙 gap —— 绘制端以墨迹顶为 y（见 am_native_Gfx.c），不加回就偏高。
     (define ty (+ (+ y (- (Math.floor (/ (- row_h ink_h) 2)) ink_pad)) ink_gap))
-    (define ly (+ y (Math.floor (/ (- row_h 5) 2))))
+    (define ly (+ y (Math.floor (/ (- row_h (msc 5)) 2))))
     (if (== i sel)
         { (Gfx.fill_rect vx y vw row_h HL_R HL_G HL_B)
-          (Gfx.draw_text (clip_text txt (- (- vw (- tx vx)) 12))
+          (Gfx.draw_text (clip_text txt (- (- vw (- tx vx)) (msc 12)))
                          tx ty (get_item it 6) (get_item it 7) (get_item it 8)) }
-        (Gfx.draw_text (clip_text txt (- (- vw (- tx vx)) 12))
+        (Gfx.draw_text (clip_text txt (- (- vw (- tx vx)) (msc 12)))
                        tx ty (get_item it 1) (get_item it 2) (get_item it 3)))
     ;; 琴键开关指示灯：实心 = 开，空心 = 关（画在文字左侧，与缩进/高亮底色都不冲突）
     (if (> lamp 0)
-        { (set! tx (+ vx (+ 2 (* ind 10))))
+        { (set! tx (+ vx (+ (msc 2) (* ind (msc 10)))))
           (if (== lamp 2)
-              (Gfx.fill_rect tx ly 5 5 LAMP_ON_R LAMP_ON_G LAMP_ON_B)
-              (Gfx.draw_rect tx ly 5 5 LAMP_OFF_R LAMP_OFF_G LAMP_OFF_B)) }
+              (Gfx.fill_rect tx ly (msc 5) (msc 5) LAMP_ON_R LAMP_ON_G LAMP_ON_B)
+              (Gfx.draw_rect tx ly (msc 5) (msc 5) LAMP_OFF_R LAMP_OFF_G LAMP_OFF_B)) }
         #f)
     #t))
 
@@ -405,7 +449,7 @@
     ;; 滑块长度按"视口/内容"比例，位置按滚动比例——目录上千条时也能一眼看出位置。
     (if (> ch vh)
         { (set! slot (Math.floor (/ (* vh vh) ch)))
-          (if (< slot 14) (set! slot 14) #f)
+          (if (< slot (msc 14)) (set! slot (msc 14)) #f)
           (if (> slot vh) (set! slot vh) #f)
           (Gfx.fill_rect (- (+ vx vw) BAR_W) vy BAR_W vh BAR_R BAR_G BAR_B)
           (Gfx.fill_rect (- (+ vx vw) BAR_W)

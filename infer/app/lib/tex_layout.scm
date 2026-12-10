@@ -42,8 +42,41 @@
 (define  set_emul (lambda (k) (set! emul k)))
 (define  get_emul (lambda () emul))
 (define  em_of (lambda (st) (* (get_item EMS st) emul)))
-(define  font_of (lambda (em) (if (>= em 13.5) 2 1)))
-(define  nat_of (lambda (fid) (if (== fid 2) 16 12)))
+
+;; ---- 字模选择（任意字号）---------------------------------------------------
+;;
+;; 字形是**按本征字号栅格化、再按 em/本征字号 缩放**绘制的（见 graphic.h 的
+;; gfx_font_draw_glyph_scaled）。所以「挑哪个字模 id」直接决定清晰度：拿 16px 字模去画
+;; 48px 的字是把位图放大 3 倍（糊），反之缩小则丢失细节。
+;;
+;; 本机可用字模有两类（见 graphics.h 的 GFX_FONT_ALPHA_*）：
+;;   · **预置字库模式**（320×240 基本分辨率默认选它，`(Gfx.font_locked)` 为真）：
+;;     只有 12px / 16px 两档烧录字模，其余字号在图形层内部回落到“尺寸最接近的烧录字模”
+;;     —— 此时只能在这两档里挑，否则请求 24px 却拿到 16px 位图，再按 24 当本征尺寸
+;;     缩放 → 整式凭空小掉 1/3（实测过）。
+;;   · **矢量字体模式**（其它分辨率默认，或用户选了 TTF）：任意 px 都能精确栅格化。
+;;     这时按 em 就近挑一档本征字号（误差最多 1.5×，且 6 档覆盖 12~36px）。
+;;
+;; fine_fonts 在每次 layout() 入口现查一次（宿主可能在两次排版之间换了字体）。
+(define fine_fonts 0)
+(define  pick_fonts (lambda () (set! fine_fonts (if (Gfx.font_locked) 0 1))))
+
+;; 本征字号档（与 graphics.h 的 id 对应）：1=12px、2=16px、5=18px、3=24px、4=32px、6=36px
+(define  font_of (lambda (em)
+  (if (== fine_fonts 0)
+      (if (>= em 13.5) 2 1)
+      (if (< em 14.5) 1
+        (if (< em 17.0) 2
+          (if (< em 21.0) 5
+            (if (< em 28.0) 3
+              (if (< em 34.0) 4 6))))))))
+
+(define  nat_of (lambda (fid)
+  (if (== fid 2) 16
+    (if (== fid 5) 18
+      (if (== fid 3) 24
+        (if (== fid 4) 32
+          (if (== fid 6) 36 12)))))))
 
 ;; 当前字体状态（0 = 数学默认：字母斜、数字/运算符正；1 = 强制正体；2 = 强制斜体）
 (define cur_it 0)
@@ -1291,4 +1324,5 @@
   (set! mcache (B.empty))
   (set! cur_it 0)
   (set! cur_bold 0)
+  (pick_fonts)                     ;; 宿主当前可用字模（预置字库 / 矢量字体），见 font_of
   (lay ast st 0.0 0.0)))

@@ -1,8 +1,29 @@
 ;@id=markdown
 ;@title=MD阅读器
-;@version=2026-11-24
+;@version=2026-12-10
 ;; ============================================================================
 ;; Markdown 阅读器 —— 灵机应用程序（解析 / 排版 / 渲染全部用 Scheme 实现）
+;;
+;; ---- 任意分辨率 / 任意字体 / 任意字号（2026-12-10）--------------------------
+;; 改造前：320×240 + 内置 12px/16px 固定字模，几何与字宽全部写死（等宽假设）。
+;; 现在：**版面比例取自 320×240 基准，尺寸由「画布 + 宿主字号」现算**，几何寄存器全部
+;; 由 boot 的 layout_init 写好（换字号/从后台恢复时重算），绘制代码只读它们：
+;;   · 画布 SW/SH = (Gfx.width)/(Gfx.height)；SC = min(W/320, H/240) 只用于线宽/描边；
+;;   · **正文**字号 = 宿主语义档位（设置里可选小/中/大：0/1/2，默认中号），
+;;     行高/基线/墨迹空隙/墨高全部问宿主（Gfx.font_info / Gfx.glyph_metrics）；
+;;   · **界面**（页眉/页脚/面板/按钮）恒用中号：需求规定「顶栏底栏高 = 1.6 × 中号行高」，
+;;     所以界面字必须与栏高同源（正文选大号也不会把顶栏挤破）；
+;;   · 字号相关的间距/缩进/装饰由**行高**推（0.4×行高留白、0.65×行高按钮内缩…），
+;;     见本文件「版面」段与 md_layout 的 U_K/pu；
+;;   · **文本宽度一律问宿主**（Gfx.text_width_px / Gfx.glyph_metrics + 单字缓存），
+;;     并把同一套度量注入 md_layout（(MDL.set_measure …)）——矢量字体不是等宽的，
+;;     'W' 与 'i' 步进差一倍，只有实测才能保证折行既不越界也不提前折；
+;;   · 公式跟着正文字号缩放：tex 引擎的 em 基准 = 正文字号 / 12（见 math_build）；
+;;     行内公式的纵向预算（MDL.set_imath_metrics）与绘制基线同源（LINE_ASC）。
+;; 绘制一律用 (Gfx.draw_text_px)/(Gfx.draw_text_centered_px) 显式给字号：宿主全局字模
+;; (Gfx.set_font) 是进程级静态量，共用控件（退出按钮/菜单组件/选择器）都会改它。
+;; 验证：tools/e2e/browser/probe_markdown_res.js 五档分辨率 × 多组字号（正文不越界、
+;;      页眉页脚比例、公式宽度、滚动/复原、无 pageerror）；宿主 test_app.py 全绿。
 ;;
 ;; 结构（四个模块，各管一段，可分别单测）：
 ;;   app/lib/md_parse.scm   文本 → 块树（块级规则表 + 行内规则表，扩展点见其文件头）
@@ -83,8 +104,9 @@
 ;;   引擎侧的 Markdown 来源容错（在 tex_parse 里）：行分隔符写成 `\\\\`（转义后两个记号）
 ;;   按一个处理、末尾空行丢弃——所以从网页源码里拷下来的 align/cases 能直接排对。
 ;;
-;; 标题的视觉区分（字模只有一套 12px，靠装饰而非字号）：H1 粗体 + 2px 通栏横线；
-;; H2 粗体 + 左侧 3px 装饰竖线（#66ccff）；H3 粗体 + 文字下划线。
+;; 标题的视觉区分：**字号不变**（Markdown 的层级不用字号表达），靠"伪粗体 + 装饰"：
+;; H1 粗体 + 通栏横线（0.13 × 行高粗）；H2 粗体 + 左侧装饰竖线（0.2 × 行高，主题色）；
+;; H3 粗体 + 文字下划线。装饰的粗细/间距都随行高缩放（见 md_layout 的 pu）。
 ;;
 ;; 文档来源（都走 Fs 真文件链路）——**没有内置示例**，能读的文档一律来自文件系统：
 ;;   · 启动时默认打开**上次打开的文档**：路径记在 data/md-last.txt（用户数据目录），
@@ -120,6 +142,7 @@
 (native String)
 (native Math)
 (native System)
+(native Table)
 (native Ui)
 (native App)
 (import EX "app/lib/exit.scm")
@@ -136,14 +159,84 @@
 (import D "app/lib/tex_draw.scm")
 (import B "app/lib/tex_base.scm")
 
-;; ---- 布局常量 ------------------------------------------------------------
+;; ---- 版面：320×240 设计比例 × 宿主字号 × 任意分辨率 ------------------------
+;;
+;; 本文件原按 **320×240 固定分辨率 + 内置 12px/16px 固定字模**写死了全部几何。现在全部
+;; 由三个现测量推出来（`layout_init` 在启动时与每次换字号/恢复时重算）：
+;;   ① 画布 (Gfx.width)/(Gfx.height)；
+;;   ② 宿主**语义字号档位**（小/中/大，px 由宿主按逻辑分辨率预置、用户可调）；
+;;   ③ SC = min(W/320, H/240) —— 只用于线宽/描边/命中容差这类「厚度」量。
+;;
+;; 下列是 320×240 + 中号 12px（行高 15、基线 12、行顶→墨迹 2）基准下量到的比例：
+;;
+;;   元素（基准 px）              相对度量                                 基准现值
+;;   正文左右留白 6               = 0.4 × 正文行高                           6
+;;   页眉 18 / 页脚 16            = 1.6 × **中号**行高（需求）                24 / 24
+;;   页眉标题墨迹顶 3             = 栏内垂直居中                              —
+;;   正文行高 15 / 折行宽 308     = 字模行高 / 屏宽 − 2×留白                    同
+;;   底栏按钮 44×14（打开）       = 标签实测宽 + 2×0.65×行高、高 1.2×行高     44×18
+;;   底栏按钮间距 4               = 0.27 × 行高                                4
+;;   滚动条宽 3 / 滑块下限 10     = 0.2 × 行高 / 0.67 × 行高                   3 / 10
+;;   目录面板首行 26              = 页眉高 + 0.55 × 行高                       26→32
+;;   设置面板标题行 30            = 页眉高 + 0.8 × 行高                        30→36
+;;   菜单行高 24                  = 1.6 × 界面行高                             24
+;;   行内公式上下余量 6           = 0.4 × 正文行高                             6
+;;   行内代码药丸高 13            = 正文行高 − 2                               13
+;;   伪粗体横移 1                 = max(1, 0.07 × 正文字号)                    1
+;;
+;; 运行期可变量（全部由 layout_init 写好，绘制代码只读）：
+(define SW 320)        ;; 屏宽（屏幕 px）
+(define SH 240)        ;; 屏高
+(define SC 1.0)        ;; 厚度比例 = min(W/320, H/240)
+(define KS 1.0)        ;; 退出按钮缩放 = max(1.0, SC)（与 app/lib/exit.scm 同口径）
+;; 正文（阅读）字号：走宿主**语义档位**（默认中号），用户可在设置面板里换成小/大号
+(define ROLE 1)        ;; 正文档位：0 = 小号、1 = 中号、2 = 大号
+(define FZB 12)        ;; 正文字号（屏幕 px）
+(define LHB 15)        ;; 正文行高
+(define BASB 12)       ;; 正文基线（行顶→基线）
+(define GAPB 2)        ;; 正文行顶→墨迹顶
+(define INKB 12)       ;; 正文墨高（基线以上 + 以下）
+;; 界面字号：页眉/页脚/面板/按钮**恒为中号**（顶栏高按需求取 1.6 × 中号行高，
+;; 所以界面文字必须用中号才落在栏内；正文选大号时也不会把页眉挤破）
+(define FZH 12)        ;; 界面字号（屏幕 px，= 中号）
+(define LHH 15)        ;; 界面行高
+(define GAPH 2)        ;; 界面行顶→墨迹顶
+(define INKH 12)       ;; 界面墨高
+;; 栏与正文
+(define TOP_H 24)      ;; 页眉高 = 1.6 × 中号行高（另加下限：退出按钮必须落在栏内）
+(define BOT_H 24)      ;; 页脚高（同上）
+(define PAD_X 6)       ;; 正文左右留白
+(define CW 308)        ;; 正文宽 = SW - 2*PAD_X
+(define LINE_ASC 11)   ;; 行顶 → 文字基线（与 MDL 的 LINE_ASC 同值，行内公式对齐用）
+(define IMATH_PAD 6)   ;; 行内公式允许比文字盒上下各多占的像素
+(define TEXT_PAD 1)    ;; 文字框顶相对行框顶的偏移（给 (Gfx.draw_text_px) 的 y）
+;; 底栏按钮（2026-12-10 起按标签实测宽现算，见 setup_buttons）
+(define BTN_H 18)      ;; 按钮高
+(define BTN_GAP 4)     ;; 按钮间距
+(define open_bw 46) (define toc_bw 46) (define set_bw 46)
+(define open_bx 270) (define toc_bx 222) (define set_bx 178) (define btn_y 219)
+(define btn_padx 10)  ;; 按钮标签左右内缩（极端字号下会被压缩到 2）
+;; 滚动条
+(define SB_W 3)
+(define SB_MIN 10)
+;; 右上角「退出」按钮（app/lib/exit.scm）的占位：页眉右侧要为它（与百分比）让位，
+;; 页眉高也要保证它完整落在栏内。两个量的公式与 exit.scm 的 scale_geom 同源
+;; （那边按 k = max(1, min(W/320,H/240)) 放大，这边照抄同一套），见 layout_init 的 ③。
+(define EXW 50)     ;; 按钮宽 + 右边距
+(define EXB 18)     ;; 按钮底边 y
+;; 伪粗体横移（字模只有一套 alpha，粗体 = 同一行向右重复描）
+(define BOLD_DX 1)
 
-(define SW 320)
-(define SH 240)
-(define TOP_H 18)     ;; 页眉高度
-(define BOT_H 16)     ;; 页脚高度
-(define PAD_X 6)      ;; 正文左右留白
-(define CW 308)       ;; 正文宽 = SW - 2*PAD_X（启动时按实际屏宽重算）
+;; ---- 小工具（分辨率/字号无关）------------------------------------------
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
+;; 基准像素量 → 当前像素量（按厚度比例 SC，至少 1px）
+(define ssc (lambda (n) (max2 1 (Math.round (* n SC)))))
+;; 与**行高**成比例的量（间距/内边距：随字号也随分辨率走）
+(define lsc (lambda (nh n) (max2 1 (Math.round (* n (/ nh 15.0))))))
+;; 与退出按钮（app/lib/exit.scm 的 k = max(1, min(W/320,H/240))）同一口径的缩放
+(define ksc (lambda (n) (max2 1 (Math.round (* n KS)))))
 
 ;; 单篇文档的字节上限：1MB。
 ;; 为什么能放开到 1MB：本阅读器已改为**分段流式**——文档按 4KB 源码切成段，只有
@@ -309,23 +402,256 @@
   (lambda (x y w h c)
     (Gfx.draw_rect x y w h (get_item c 0) (get_item c 1) (get_item c 2))))
 
+;; ---- 文本：一律显式给字号（不吃 (Gfx.set_font) 的单例状态）-----------------
+;;
+;; 用 draw_text_px / draw_text_centered_px 而不是 (Gfx.set_font) + (Gfx.draw_text)：
+;; 后者是**宿主进程级静态量**，共用的控件（退出按钮菜单组件选择器）都会改它，
+;; 本 App 的顺序里一旦别的组件先画过，正文就会用错字号。显式 px 也没有副作用。
+;; 正文（正文段 / 表格 / 代码块）用正文号，页眉页脚面板按钮用界面号（中号）。
 (define tx
   (lambda (s x y c)
-    (Gfx.draw_text s x y (get_item c 0) (get_item c 1) (get_item c 2))))
+    (Gfx.draw_text_px FZB s x y (get_item c 0) (get_item c 1) (get_item c 2))))
+
+(define txh
+  (lambda (s x y c)
+    (Gfx.draw_text_px FZH s x y (get_item c 0) (get_item c 1) (get_item c 2))))
 
 ;; 居中文字（启动提示用；居中标志固定为 1，与改造前一致）
 (define txc
-  (lambda (font_id_ s x y c)
-    (Gfx.draw_text_centered font_id_ s x y
-                            (get_item c 0) (get_item c 1) (get_item c 2) 1)))
+  (lambda (fsize s x y c)
+    (Gfx.draw_text_centered_px fsize s x y
+                               (get_item c 0) (get_item c 1) (get_item c 2) 1)))
 
-;; 伪粗体：字模只有一套 12px alpha，粗体 = 同一行向右 1px 重复描（n = 描几次）
+;; 伪粗体：字模没有粗体字形，粗体 = 同一行向右重复描（步距 BOLD_DX，描 style_weight 次）
 (define tx_w
   (lambda (s x y c n)
     (define k 0)
     (while (< k n)
-      { (tx s (+ x k) y c)
+      { (tx s (+ x (* k BOLD_DX)) y c)
         (set! k (+ k 1)) })
+    #t))
+
+;; 页眉文字墨迹顶 / 页脚文字墨迹顶（界面号字模；栏内垂直居中 + 墨迹空隙）
+(define bar_text_y (lambda (bar_h) (+ (Math.floor (/ (- bar_h LHH) 2)) GAPH)))
+(define footer_text_y (lambda () (+ (- SH BOT_H) (bar_text_y BOT_H))))
+
+;; ---- 文本度量（宿主真实字模步进，不做等宽假设）----------------------------
+;;
+;; 以前的阅读器假定字模等宽（ASCII 半角 / 其余全角）；现在字号、字体都可变，
+;; 折行与裁剪必须问宿主。两个缓存：单字宽按码点缓存（正文里汉字高度重复），
+;; 文本宽直接问宿主（与绘制逐像素一致：两边都是各字符步进之和）。
+(define cw_cache_b (Table.make))   ;; 码点 → 正文号单字宽
+(define cw_cache_h (Table.make))   ;; 码点 → 界面号单字宽
+
+(define cw_b
+  (lambda (cp)
+    (define w (Table.get cw_cache_b cp))
+    (if (number? w) w
+        { (set! w (get_item (Gfx.glyph_metrics (+ 512 FZB) cp) 0))
+          (Table.set cw_cache_b cp w)
+          w })))
+
+(define cw_h
+  (lambda (cp)
+    (define w (Table.get cw_cache_h cp))
+    (if (number? w) w
+        { (set! w (get_item (Gfx.glyph_metrics (+ 512 FZH) cp) 0))
+          (Table.set cw_cache_h cp w)
+          w })))
+
+;; 整串宽：单字符走缓存，多字符问宿主（字形服务内部就是这么累加的，无 kerning）
+(define tw_b
+  (lambda (s)
+    (define n (String.length s))
+    (if (== n 0) 0
+        (if (== n 1) (cw_b (String.charCodeAt 0 s)) (Gfx.text_width_px FZB s)))))
+
+(define tw_h
+  (lambda (s)
+    (define n (String.length s))
+    (if (== n 0) 0
+        (if (== n 1) (cw_h (String.charCodeAt 0 s)) (Gfx.text_width_px FZH s)))))
+
+;; 字模度量：行高/基线/墨高/行顶→墨迹空隙。档位 id 是 0x100|role（见 graphics.h），
+;; 取不到时退化为 12px 字模的常量（不报错，宁可版面退化也不能黑屏）。
+(define ink_gap_of
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (define gm (Gfx.glyph_metrics fid 20013))   ;; 20013 = U+4E2D「中」
+    (define g 0.0)
+    (if (if (list? fi) (list? gm) #f)
+        (set! g (- (get_item fi 3) (get_item gm 1)))
+        #f)
+    (if (< g 0.0) (set! g 0.0) #f)
+    (Math.round g)))
+
+(define line_h_of
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (if (list? fi) (max2 (get_item fi 2) 1) 15)))
+
+(define ink_h_of
+  (lambda (fid)
+    (define gm (Gfx.glyph_metrics fid 20013))
+    (if (list? gm) (max2 (+ (get_item gm 1) (get_item gm 2)) 1) 12)))
+
+(define bas_of
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (if (list? fi) (max2 (get_item fi 3) 1) 12)))
+
+;; 字模的代表性步进（`font_info` 的 第1项 = 'i' 的步进、第2项 = '中' 的步进）。
+;; 只给 md_layout 做“没注入度量时”的兜底估算用；实际排版走注入的宿主度量。
+(define half_of
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (if (list? fi) (max2 (get_item fi 0) 1) 7)))
+(define full_of
+  (lambda (fid)
+    (define fi (Gfx.font_info fid))
+    (if (list? fi) (max2 (get_item fi 1) 1) 12)))
+
+;; ---- 版面重算（启动时一次 / 换字号一次 / 从后台恢复时一次）------------------
+;;
+;; 只算几何与度量，**不碰已打开的文档**——换字号需要重排版，那一步在 apply_font 里
+;; （清公式缓存 → 保留锚点 → 重开文档）。
+;; 底栏三个按钮的几何：宽 = 标签实测宽 + 2×内缩，从右往左排。
+;;
+;; 极端字号兜底（如 320×240 上把中号调到 48px，两个汉字就 96px）：三个标签本身就要
+;; 288px，加上内缩/间距/边距会超出屏宽 → **逐步压缩内缩**（最少 1px/侧），仍不够再把
+;; 间距与右边距压到最小。这样按钮永远不会跑出屏幕（跑出去就点不到了），代价只是标签
+;; 贴着边框（btn_label 会按内宽裁剪）。正常字号下压不动，几何与「标签宽 + 0.65×行高内缩」
+;; 完全一致。
+(define setup_buttons
+  (lambda ()
+    (define tws 0)
+    (define padx 0)
+    (define gap 0)
+    (define marg 0)
+    (define total 0)
+    (define guard 0)
+    (set! BTN_H (max2 1 (Math.round (* 1.2 LHH))))
+    (set! tws (+ (+ (tw_h "打开") (tw_h "目录")) (tw_h "设置")))
+    (set! gap (max2 1 (Math.round (* 0.27 LHH))))
+    (set! marg (max2 1 (Math.round (* 0.4 LHH))))
+    (set! padx (max2 1 (Math.round (* 0.65 LHH))))
+    (set! guard 0)
+    (while (and (> padx 1) (< guard 400))
+      { (set! total (+ tws (+ (* 6 padx) (+ (* 2 gap) marg))))
+        (if (> total SW)
+            (set! padx (- padx 1))
+            (set! guard 400))
+        (set! guard (+ guard 1)) })
+    ;; 内缩压到 1 还放不下：把间距与右边距也压到最小
+    (if (> (+ tws (+ 6 (+ (* 2 gap) marg))) SW)
+        { (set! gap 1) (set! marg 2) }
+        #f)
+    (set! BTN_GAP gap)
+    (set! btn_padx padx)
+    (set! open_bw (+ (tw_h "打开") (* 2 padx)))
+    (set! toc_bw (+ (tw_h "目录") (* 2 padx)))
+    (set! set_bw (+ (tw_h "设置") (* 2 padx)))
+    (set! open_bx (- SW (+ open_bw marg)))
+    (set! toc_bx (- open_bx (+ toc_bw gap)))
+    (set! set_bx (- toc_bx (+ set_bw gap)))
+    (set! btn_y (+ (- SH BOT_H) (Math.floor (/ (- BOT_H BTN_H) 2))))
+    #t))
+
+;; 按钮标签：水平居中，并按按钮内宽裁剪（内缩被压缩到极限时标签会略宽于按钮）
+(define btn_label
+  (lambda (s bx bw y c)
+    (define inner 0)
+    (define t "")
+    ;; clip_text 会为「…」预留一个字宽；按钮这里"刚好放得下"就该原样画，所以把预留量
+    ;; 补回去（内缩被压到最小时按钮恰好等于标签宽，不补的话会莫名其妙裁成「设…」）。
+    (set! inner (- bw (* 2 btn_padx)))
+    (set! t (MDL.clip_text s (+ inner (tw_h "…"))))
+    (txh t (+ bx (Math.floor (/ (- bw (tw_h t)) 2))) y c)))
+
+(define layout_init
+  (lambda ()
+    (define fid 0)
+    (define fidh 0)
+    ;; ① 画布与厚度比例
+    (set! SW (max2 (Gfx.width) 1))
+    (set! SH (max2 (Gfx.height) 1))
+    (set! SC (min2 (/ SW 320.0) (/ SH 240.0)))
+    (if (< SC 0.4) (set! SC 0.4) #f)
+    (set! KS (max2 SC 1.0))
+    ;; ② 字号：正文走阅读档位，界面恒为中号（顶栏/底栏 = 1.6 × 中号行高，务必同一档）
+    (set! fid (+ 256 ROLE))
+    (set! fidh (+ 256 1))
+    (set! FZB (max2 (Gfx.font_role_px ROLE) 1))
+    (set! LHB (line_h_of fid))
+    (set! BASB (bas_of fid))
+    (set! GAPB (ink_gap_of fid))
+    (set! INKB (ink_h_of fid))
+    (set! FZH (max2 (Gfx.font_role_px 1) 1))
+    (set! LHH (line_h_of fidh))
+    (set! GAPH (ink_gap_of fidh))
+    (set! INKH (ink_h_of fidh))
+    ;; ③ 页眉/页脚：需求 = 1.6 × 中号行高。另加下限：右上角「退出」按钮的几何由
+    ;;    app/lib/exit.scm 按 k = max(1, min(W/320,H/240)) 缩放（高 16k、上边 2k），
+    ;;    字号很小时 1.6 × 行高 会比它还矮，拉高页眉让按钮完整落在栏内。
+    ;; 「退出」按钮在屏右上角：宽 max(46k, 标签宽+8k)、高 max(16k, 行高+2k)、上边 2k
+    ;; （与 exit.scm 的 scale_geom 同一公式；那边还按标签宽/行高撑开，这里照抄）
+    (set! EXW (+ (max2 (ksc 46) (+ (tw_h "退出") (ksc 8))) (ksc 4)))
+    (set! EXB (+ (ksc 2) (max2 (ksc 16) (+ LHH (ksc 2)))))
+    (set! TOP_H (max2 (Math.round (* 1.6 LHH)) (+ EXB (ssc 1))))
+    (set! BOT_H TOP_H)
+    ;; ④ 正文几何：留白跟正文行高走，行内公式的上/下余量同比例
+    (set! PAD_X (max2 1 (Math.round (* 0.4 LHB))))
+    (set! CW (- SW (* 2 PAD_X)))
+    (set! TEXT_PAD (max2 0 (- GAPB 1)))   ;; 传给 draw_text_px 的 y（= 行框顶 + 它）
+    (set! LINE_ASC (- BASB 1))            ;; 行顶 → 文字基线（与 draw_text_px 同口径）
+    (set! IMATH_PAD (max2 2 (Math.round (* 0.4 LHB))))
+    (set! BOLD_DX (max2 1 (Math.round (* 0.07 FZB))))
+    (set! SB_W (max2 1 (Math.round (* 0.2 LHB))))
+    (set! SB_MIN (max2 4 (Math.round (* 0.667 LHB))))
+    (set! pill_h (max2 1 (- LHB 2)))
+    ;; ⑤ 字宽缓存作废（字号/字体变了），重新注入度量
+    (set! cw_cache_b (Table.make))
+    (set! cw_cache_h (Table.make))
+    (MDL.set_font_metrics (half_of fid) (full_of fid) LHB)
+    (MDL.set_measure tw_b cw_b)
+    (MDL.set_imath_metrics (+ LINE_ASC IMATH_PAD)
+                           (+ (+ (- LHB LINE_ASC) IMATH_PAD) 0)
+                           LINE_ASC)
+    (MDL.set_view_h (view_h))
+    (MDV.set_pad_x PAD_X)      ;; 链接命中测试要知道正文左边缘（段的 x 是相对值）
+    ;; 公式引擎：基准字号 = 16px × (正文字号 / 12)，即公式随正文一起缩放
+    ;; （320×240 + 12px 正文下 em 基准 = 1，与改造前逐像素一致）
+    (L.set_emul (/ (+ 0.0 FZB) 12.0))
+    ;; 共用菜单组件（目录/设置）：几何按 SC 放大，度量喂界面号字模
+    (ML.set_scale SC)
+    (ML.metrics (half_of fidh) (full_of fidh) INKH TEXT_PAD GAPH)
+    (ML.set_measure tw_h cw_h)
+    ;; 全局字模（菜单组件、文件选择器用 (Gfx.draw_text)）：切到界面号
+    (Gfx.set_font (+ 512 FZH))
+    (setup_buttons)
+    (set! TOC_TOP (+ TOP_H (Math.round (* 0.55 LHH))))
+    (set! SET_TOP (+ TOP_H (Math.round (* 0.8 LHH))))
+    (display "MDLAYOUT screen=") (display SW) (display "x") (display SH)
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " role=") (display ROLE)
+    (display " fzb=") (display FZB) (display " lhb=") (display LHB)
+    (display " gapb=") (display GAPB) (display " fzh=") (display FZH)
+    (display " lhh=") (display LHH)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " pad=") (display PAD_X) (display " cw=") (display CW)
+    (display " btn=") (display open_bw) (display "x") (display BTN_H)
+    (display " btn_y=") (display btn_y)
+    (display " bxO=") (display open_bx)
+    (display " bxT=") (display toc_bx)
+    (display " bxS=") (display set_bx)
+    (display " imath=") (display IMATH_PAD)
+    (display " inkb=") (display INKB)
+    (display " exw=") (display EXW) (display " exb=") (display EXB)
+    (display " toc_top=") (display TOC_TOP)
+    (display " set_top=") (display SET_TOP)
+    (display " menu_row=") (display (menu_row_h))
+    (display " bw=") (display toc_bw)
+    (newline)
     #t))
 
 ;; 菜单条目（ml = app/lib/menu_list.scm 的 item：文本 r g b 缩进 指示灯 选中 r g b）
@@ -383,7 +709,7 @@
 ;; 判“解析失败”用 (number? v)，**不是 (null? v)**：String.parseNumber 失败时返回的是
 ;; #undefined（manual §6.2.6），而 (null? #undefined) 为假——用 null? 会把 #undefined
 ;; 当成合法值交给 (Math.floor)，直接抛运行时错误（实测：data/md-theme.txt 末尾多一个
-;; 换行就整个 App 启动即死）。load_font 里同样的坑已一并改掉。
+;; 换行就整个 App 启动即死）。load_font_pref / load_mode 里同样的坑已一并改掉。
 (define load_theme
   (lambda ()
     (define s (Fs.read THEME_PATH))
@@ -498,7 +824,7 @@
 
 ;; ---- 正文样式 → 颜色 -----------------------------------------------------
 
-;; 正文段（按样式查色；style_weight = 描几次实现"伪粗体"——字模只有一套 12px，
+;; 正文段（按样式查色；style_weight = 描几次实现"伪粗体"——字模没有粗体字形，
 ;; 没有粗体字形，因此粗体靠同一行 1px 偏移重复描一次/两次得到视觉加粗）
 (define cr 205) (define cg 214) (define cb 228) (define style_weight 1)
 
@@ -520,7 +846,7 @@
         { (use P_CODE) (set! style_weight 1) } #f)
     (if (== st MDL.ST_LINK)
         { (use P_LINK) (set! style_weight 1) } #f)
-    ;; 注意：字模只有一套 12px alpha，「伪粗体」= 同一行 1px 偏移重复描。
+    ;; 注意：「伪粗体」= 同一行按 BOLD_DX 偏移重复描（字模没有粗体字形）。
     ;; 描 3 次对汉字会糊成一团（笔画粘连），故最多描 2 次；标题层级差异靠
     ;; 颜色深浅（各主题按自己的对比度调 h1/h2/h3）+ 段前留白 + 分隔线表达。
     (if (== st MDL.ST_H1)
@@ -665,6 +991,8 @@
 ;;   · 惯性期间节拍保持 16ms（见 pace_tick），撞到上/下边界立即停（不做回弹）。
 ;; 速度单位是 **px/ms**（与节拍无关）：每拍推进量 = v × 实测 dt，浏览器掉帧不会让
 ;; 惯性变慢或变远（这就是 verlet 那条"别把物理绑在拍子上"的同一条教训）。
+;; 注意：下三个速度阀值是 **320×240 基准的 px/ms**，实际用时乘 SC（分辨率越高，
+;; 同样"一屏 / 秒"的手感对应的像素速度越大），见 fling_start/handle_fling。
 (define FLING_MIN_V 0.20)      ;; 松手速度低于它不甩（px/ms ≈ 320px/s ≈ filepicker 的 5px/16ms）
 (define FLING_VMAX 2.8)        ;; 初速上限（px/ms ≈ 45px/16ms，同 filepicker 的 VMAX）
 (define FLING_VMIN 0.05)       ;; 衰减到它以下就停（px/ms ≈ 0.8px/16ms）
@@ -830,8 +1158,14 @@
 ;; 绘制前用 (B.set_ops 缓存流 操作数) 换回去；缓存的流此后只读（排版器每次 layout
 ;; 都先 reset，不会原地改旧流）。
 (define MATH_CACHE_MAX 48)
-(define MATH_MIN_EM 0.20)     ;; 超长公式的最小缩放（再小已不可读，超出部分靠裁剪）
+;; 超长公式的最小缩放（相对**基准 em**：正文 12px 时 = 0.20；再小已不可读，超出部分靠裁剪）
+(define MATH_MIN_K 0.20)
 (define math_cache (cdr '(0)))  ;; (源串 em 宽 上高 下深 op流 操作数)，最近加入的在前
+
+;; 公式的**基准 em**：tex 引擎的 em=1 对应 16px 字。本阅读器把公式跟着正文字号缩：
+;; 正文 12px → 基准 em 1（与改造前逐像素一致）；正文 18px → 1.5；正文 36px → 3。
+;; 于是超宽/超高时的“缩小到位”也是相对这个基准算的，不会因为字号而变形。
+(define math_base_em (lambda () (/ (+ 0.0 FZB) 12.0)))
 
 ;; 按 (源串 em) 找缓存条目；em < 0 表示"只要源串匹配的那一条"（诊断/兼容用）
 (define math_cache_find
@@ -880,7 +1214,7 @@
     (math_cache_put e)
     e))
 
-;; 排一条公式并满足约束：先按 em=1 排，再按 maxw/maxh 等比缩小 em **重排**。
+;; 排一条公式并满足约束：先按**基准 em** 排，再按 maxw/maxh 等比缩小 em **重排**。
 ;;   · maxw 是宽度上限（块级 = 正文宽；行内 = 本块正文宽）；
 ;;   · maxh > 0 是高度上限（行内 = 一行文字能容的上下空间；块级传 0 = 不限）。
 ;; 度量取整会让缩放不严格线性，因此最多补 3 轮迭代（常规一~两轮就到位）。
@@ -891,8 +1225,11 @@
     (define h 0.0)
     (define d 0.0)
     (define em 1.0)
+    (define emin 0.2)
     (define k 0.0)
     (define round 0)
+    (set! em (math_base_em))
+    (set! emin (* em MATH_MIN_K))
     (set! e (math_build_em src em))
     (set! w (get_item e 2))
     (set! h (get_item e 3))
@@ -904,7 +1241,7 @@
             (set! k (B.mn k (/ maxh (+ h d))))
             #f)
         (set! em (* em k))
-        (if (< em MATH_MIN_EM) (set! em MATH_MIN_EM) #f)
+        (if (< em emin) (set! em emin) #f)
         (set! e (math_build_em src em))
         (set! w (get_item e 2))
         (set! h (get_item e 3))
@@ -968,10 +1305,12 @@
         { (set! w (Math.ceil (get_item e 2)))
           (set! h (get_item e 3))
           (set! d (get_item e 4))
-          (set! base (+ y (+ text_pad font_base)))
-          ;; 盒子顶边 = 基线 - 上高（y 向下为正）；裁剪矩形略放宽 2px 容抗锯齿笔画
-          (Gfx.set_clip (- x 2) (- (- base h) 2) (+ w 4) (+ (+ h d) 4))
-          (D.set_view (- x 2) (- (- base h) 2) (+ w 4) (+ (+ h d) 4))
+          (set! base (+ y LINE_ASC))
+          ;; 盒子顶边 = 基线 - 上高（y 向下为正）；裁剪矩形略放宽容抗锯齿笔画
+          (Gfx.set_clip (- x (ssc 2)) (- (- base h) (ssc 2))
+                        (+ w (* 2 (ssc 2))) (+ (+ h d) (* 2 (ssc 2))))
+          (D.set_view (- x (ssc 2)) (- (- base h) (ssc 2))
+                      (+ w (* 2 (ssc 2))) (+ (+ h d) (* 2 (ssc 2))))
           (B.set_ops (get_item e 5) (get_item e 6))
           (D.draw x base cr cg cb)
           (Gfx.reset_clip) }
@@ -979,7 +1318,7 @@
     #t))
 
 ;; 画一条块级公式。
-;; 裁剪矩形 = 公式行（左右各留 2px 给抗锯齿线段），与 mathjax 的视口裁剪同一机制。
+;; 裁剪矩形 = 公式行（左右放宽容抗锯齿线段），与 mathjax 的视口裁剪同一机制。
 (define draw_math
   (lambda (src x y h)
     (define e (math_entry src CW 0))
@@ -988,35 +1327,39 @@
     (if e
         { (set! bw (Math.ceil (get_item e 2)))
           (set! bh (get_item e 3))
-          (Gfx.set_clip (- x 2) y (+ bw 4) h)
-          (D.set_view (- x 2) y (+ bw 4) h)
+          (Gfx.set_clip (- x (ssc 2)) y (+ bw (* 2 (ssc 2))) h)
+          (D.set_view (- x (ssc 2)) y (+ bw (* 2 (ssc 2))) h)
           (B.set_ops (get_item e 5) (get_item e 6))
           (D.draw x (+ y (+ MDL.MATH_PAD bh)) cr cg cb)
           (Gfx.reset_clip) }
         #f)
     #t))
 
-;; 虚线框兜底（方案 D）：沿矩形边画 3px 亮 / 3px 暗的短线段 + alt 文本
+;; 虚线框兜底（方案 D）：沿矩形边画亮/暗相间的短线段 + alt 文本（尺寸随厚度比例缩放）
 (define draw_dashed_rect
   (lambda (x y w h c)
     (define k 0)
     (define on 1)
+    (define dsh 0)
+    (define lw 0)
+    (set! dsh (ssc 3))
+    (set! lw (ssc 1))
     (while (< k w)
       { (if (== on 1)
-            { (fr (+ x k) y 3 1 c)
-              (fr (+ x k) (- (+ y h) 1) 3 1 c) }
+            { (fr (+ x k) y dsh lw c)
+              (fr (+ x k) (- (+ y h) lw) dsh lw c) }
             #f)
         (set! on (if (== on 1) 0 1))
-        (set! k (+ k 3)) })
+        (set! k (+ k dsh)) })
     (set! k 0)
     (set! on 1)
     (while (< k h)
       { (if (== on 1)
-            { (fr x (+ y k) 1 3 c)
-              (fr (- (+ x w) 1) (+ y k) 1 3 c) }
+            { (fr x (+ y k) lw dsh c)
+              (fr (- (+ x w) lw) (+ y k) lw dsh c) }
             #f)
         (set! on (if (== on 1) 0 1))
-        (set! k (+ k 3)) })
+        (set! k (+ k dsh)) })
     #t))
 
 (define draw_image_missing
@@ -1025,8 +1368,8 @@
     (tx (MDL.clip_text (if (> (String.length alt) 0)
                             (String.concat "[图片] " alt)
                             "[图片缺失]")
-                       (- w 8))
-        (+ x 4) (+ y (Math.floor (/ (- h 14) 2)))
+                       (- w (* 2 (ssc 4))))
+        (+ x (ssc 4)) (+ y (Math.floor (/ (- h LHB) 2)))
         P_IMAGE_TEXT)
     #t))
 
@@ -1146,23 +1489,23 @@
 ;; 用户挑文档的唯一入口：在整棵资源树里浏览，选中即按上面的同一条链路打开。
 ;; 活动期间**不调 (EX.check)**——返回请求归选择器消费（= 取消选择）。
 
-(define OPEN_BTN_W 44)
-(define OPEN_BTN_H 14)
-
-(define open_btn_x (lambda () (- SW (+ OPEN_BTN_W 6))))
-(define open_btn_y (lambda () (- SH 17)))
+;; 底栏三个按钮：「打开」（最右）/「目录」/「设置」。几何全部由 (setup_buttons) 按
+;; 界面行高与**标签实测宽**现算（见 layout_init）：320×240 基准下 = 44×18，右缘距屏缘 6。
 
 (define hit_open_btn
   (lambda (px py)
-    (if (and (>= px (open_btn_x)) (< px (+ (open_btn_x) OPEN_BTN_W)))
-        (if (and (>= py (open_btn_y)) (< py (+ (open_btn_y) OPEN_BTN_H))) 1 0)
+    (if (and (>= px open_bx) (< px (+ open_bx open_bw)))
+        (if (and (>= py btn_y) (< py (+ btn_y BTN_H))) 1 0)
         0)))
+
+;; 按钮文字：水平居中，垂直按行框居中 + 墨迹空隙
+(define btn_text_y (lambda () (+ btn_y (+ (Math.floor (/ (- BTN_H LHH) 2)) GAPH))))
 
 (define draw_open_btn
   (lambda ()
-    (fr (open_btn_x) (open_btn_y) OPEN_BTN_W OPEN_BTN_H P_BTN_BG)
-    (drct (open_btn_x) (open_btn_y) OPEN_BTN_W OPEN_BTN_H P_BTN_BORDER)
-    (tx "打开" (+ (open_btn_x) 7) (+ (open_btn_y) 1) P_BTN_TEXT)
+    (fr open_bx btn_y open_bw BTN_H P_BTN_BG)
+    (drct open_bx btn_y open_bw BTN_H P_BTN_BORDER)
+    (btn_label "打开" open_bx open_bw (btn_text_y) P_BTN_TEXT)
     #t))
 
 (define start_picker
@@ -1213,37 +1556,23 @@
 
 (define toc_items (cdr '(0)))   ;; 当前文档目录：(层级 段号 种类 数值 文本) 的列表
 (define toc_open 0)             ;; 1 = 面板打开
-(define TOC_TOP 26)             ;; 条目区起始 y（页眉 18 + 8）
-(define MENU_ROW_K 1.6)         ;; 菜单项高度 = 字号行高 × 1.6（触屏点按更好按）
+(define TOC_TOP 26)             ;; 条目区起始 y（layout_init 按页眉高现算）
+(define MENU_ROW_K 1.6)         ;; 菜单项高度 = 界面行高 × 1.6（触屏点按更好按）
 
-;; 当前字模下菜单项的统一样式参数（行高 / 墨高 / 顶部内缩）
-(define menu_row_h (lambda () (Math.floor (* line_h MENU_ROW_K))))
-(define menu_ink_h (lambda () (if (== font_id 2) 16 12)))
-(define menu_ink_pad (lambda () text_pad))
-(define menu_ink_gap (lambda () text_gap))
-
-(define menu_metrics
-  (lambda (info)
-    ;; info = (Gfx.font_info id) → (半角 全角 行高 基线)
-    (ML.metrics (get_item info 0) (get_item info 1) (menu_ink_h) (menu_ink_pad) (menu_ink_gap))
-    #t))
-(define TOC_BTN_W 40)
-(define TOC_BTN_H 14)
-
-(define toc_btn_x (lambda () (- (open_btn_x) (+ TOC_BTN_W 4))))
-(define toc_btn_y (lambda () (- SH 17)))
-
+;; 菜单行高（共用组件 app/lib/menu_list.scm 的条目高；行内文字居中由组件按
+;; (ML.metrics 传入的墨高/内缩/空隙) 自己算，这里只给行高）。
+(define menu_row_h (lambda () (max2 1 (Math.floor (* LHH MENU_ROW_K)))))
 (define hit_toc_btn
   (lambda (px py)
-    (if (and (>= px (toc_btn_x)) (< px (+ (toc_btn_x) TOC_BTN_W)))
-        (if (and (>= py (toc_btn_y)) (< py (+ (toc_btn_y) TOC_BTN_H))) 1 0)
+    (if (and (>= px toc_bx) (< px (+ toc_bx toc_bw)))
+        (if (and (>= py btn_y) (< py (+ btn_y BTN_H))) 1 0)
         0)))
 
 (define draw_toc_btn
   (lambda ()
-    (fr (toc_btn_x) (toc_btn_y) TOC_BTN_W TOC_BTN_H P_BTN_BG)
-    (drct (toc_btn_x) (toc_btn_y) TOC_BTN_W TOC_BTN_H P_BTN_BORDER)
-    (tx "目录" (+ (toc_btn_x) 7) (+ (toc_btn_y) 1) P_BTN_TEXT)
+    (fr toc_bx btn_y toc_bw BTN_H P_BTN_BG)
+    (drct toc_bx btn_y toc_bw BTN_H P_BTN_BORDER)
+    (btn_label "目录" toc_bx toc_bw (btn_text_y) P_BTN_TEXT)
     #t))
 
 (define toc_refresh
@@ -1331,24 +1660,29 @@
 (define draw_toc_panel
   (lambda ()
     (define n (length toc_items))
+    (define hx 0)
     (fr 0 0 SW SH P_PANEL_BG)
     (ML.draw)
     (if (== n 0)
-        (tx (if (MDV.toc_done) "（本文没有 1~3 级标题）" "（正在扫描全文标题…）")
-            PAD_X TOC_TOP P_HEADER_DIM)
+        (txh (MDL.clip_text (if (MDV.toc_done) "（本文没有 1~3 级标题）" "（正在扫描全文标题…）")
+                            (- SW (* 2 PAD_X)))
+             PAD_X TOC_TOP P_HEADER_DIM)
         #f)
     ;; 页眉：标题 + 条目数/扫描进度（左对齐排在标题后，右侧留给返回键）
     (fr 0 0 SW TOP_H P_HEADER_BG)
-    (tx "目录" PAD_X 3 P_HEADER_TEXT)
+    (txh "目录" PAD_X (bar_text_y TOP_H) P_HEADER_TEXT)
+    (set! hx (+ (+ PAD_X (tw_h "目录")) (Math.round (* 0.5 LHH))))
     (if (not (MDV.toc_done))
-        (tx (String.concat (String.atom_to_string n)
-                           (String.concat " 条 · "
-                             (String.concat (String.atom_to_string (MDV.index_progress)) "%")))
-            38 3 P_HEADER_DIM)
-        (tx (String.concat (String.atom_to_string n) " 条") 38 3 P_HEADER_DIM))
+        (txh (String.concat (String.atom_to_string n)
+                            (String.concat " 条 · "
+                              (String.concat (String.atom_to_string (MDV.index_progress)) "%")))
+             hx (bar_text_y TOP_H) P_HEADER_DIM)
+        (txh (String.concat (String.atom_to_string n) " 条")
+             hx (bar_text_y TOP_H) P_HEADER_DIM))
     (ML.draw_back)
     (fr 0 (- SH BOT_H) SW BOT_H P_FOOTER_BG)
-    (tx "拖动/↑↓ 选择 · 点按跳转 · 右上返回" PAD_X (- SH 14) P_FOOTER_TEXT)
+    (txh (MDL.clip_text "拖动/↑↓ 选择 · 点按跳转 · 右上返回" (- CW (ssc 8)))
+         PAD_X (footer_text_y) P_FOOTER_TEXT)
     (Gfx.refresh)
     #t))
 
@@ -1394,88 +1728,63 @@
       (draw_toc_panel) }))
 
 ;; ---- 设置（模态框）-------------------------------------------------------
-;; 第一个设置项：字体。系统有三套字模左右可用——
-;;   0 = 12px 二值点阵（锐利、无灰阶）、1 = 12px 抗锯齿（默认）、2 = 16px 抗锯齿（更大更平滑）。
-;; 字模决定**行高与字符步进**，所以换字体后必须：
-;;   ① (Gfx.set_font id) 让绘制端换字模；
-;;   ② 用 (Gfx.font_info id) 拿到 (半角 全角 行高 基线)，喂给 (MDL.set_font_metrics ...)；
-;;   ③ 重新排版当前文档（折行位置、行高、表格列宽、目录 y 全都会变）。
-;; 选择写入 data/md-font.txt，下次启动沿用。
+;;
+;; 第一个设置项：**阅读字号**。宿主把字号分成三个语义档位（小/中/大），每档的 px 由宿主
+;; 按逻辑分辨率预置、用户还能在系统设置里调；本 App 只是选「用哪一档当正文」，因此
+;; 无论宿主字号怎么变（包括换矢量字体后行高变），版面都会跟着重排：
+;;   ① layout_init 重算全部几何与度量（行高/基线/留白/页眉页脚/按钮/公式 em 基准）；
+;;   ② 清空段缓存重排版当前文档（折行位置、行高、表格列宽、目录 y 全都会变），
+;;      阅读位置按锚点比例保留。
+;; 选择（档位 0/1/2）写入 data/md-font.txt，下次启动沿用（旧版本的 0/1/2 也是这三个数，
+;; 只是含义从「字模 id」变成了「字号档位」）。
 
 (define FONT_PATH "data/md-font.txt")
-(define font_id 1)       ;; 当前字模
-(define font_saved -1)   ;; 已经落到 data/md-font.txt 里的 id（-1 = 还不知道）；见 apply_font
-(define line_h 15)       ;; 当前行高（由字模决定）
-(define font_base 12)    ;; 基线（行顶到基线）
-(define text_pad 1)      ;; 文字框顶相对行框顶的偏移（点阵 0 / 抗锯齿 1）
-;; 字模的「行顶 → 墨迹」空隙（点阵 0 / 12px 抗锯齿 2 / 16px 抗锯齿 1）。
-;; 本地库现在把 (Gfx.draw_text) 的 y 当**墨迹顶**（见 am_native_Gfx.c 的 native_text_top_gap），
-;; 所以：① 行内装饰（链接/三级标题的下划线）要按墨迹的位置**上移**这段空隙，
-;;       ② 菜单组件（目录/设置）的行框顶要**加回**这段空隙（否则整列文字偏高）。
-(define text_gap 2)
-(define pill_h 13)       ;; 行内代码药丸底高
-(define IMATH_PAD 6)     ;; 行内公式允许比文字盒上下各多占的像素（分式/根号靠它不变形）
+(define font_saved -1)   ;; 已经落到 data/md-font.txt 里的档位（-1 = 还不知道）
+(define pill_h 13)       ;; 行内代码药丸底高（layout_init 里 = 正文行高 − 2）
 
 (define SET_TOP 30)
 (define settings_open 0)
-(define SET_BTN_W 40)
-
-(define set_btn_x (lambda () (- (toc_btn_x) (+ SET_BTN_W 4))))
-(define set_btn_y (lambda () (- SH 17)))
 
 (define hit_set_btn
   (lambda (px py)
-    (if (and (>= px (set_btn_x)) (< px (+ (set_btn_x) SET_BTN_W)))
-        (if (and (>= py (set_btn_y)) (< py (+ (set_btn_y) 14))) 1 0)
+    (if (and (>= px set_bx) (< px (+ set_bx set_bw)))
+        (if (and (>= py btn_y) (< py (+ btn_y BTN_H))) 1 0)
         0)))
 
+;; 档位名（行表里显示）
 (define font_name
   (lambda (id)
-    (if (== id 0) "点阵 12px"
-        (if (== id 1) "抗锯齿 12px"
-            (if (== id 2) "抗锯齿 16px" "?")))))
+    (if (== id 0) "小号"
+        (if (== id 1) "中号"
+            (if (== id 2) "大号" "?")))))
 
-;; 按字模 id 应用：查度量 → 设绘制字模 → 设排版度量 → 重新排版当前文档
+;; 应用阅读字号档位：重算版面 → （有文档时）重排版并保留阅读位置。
+;; 注意：**镜头/面板的界面字号恒为中号**（见 layout_init 的 ②），所以换正文档位不会
+;; 把顶栏/底栏挤破——顶栏高始终 = 1.6 × 中号行高。
 (define apply_font
   (lambda (id)
-    (define info (Gfx.font_info id))
-    (define keep 0)
-    (define old_h line_h)
+    (define old_h LHB)
     (define keep_a #f)
     (define keep_ratio 1)
-    (if info
-        { (set! font_id id)
-          (Gfx.set_font id)
-          (set! text_pad (if (== id 0) 0 1))
-          (set! text_gap (if (== id 0) 0 (if (== id 1) 2 1)))
-          (set! font_base (get_item info 3))
-          (set! line_h (get_item info 2))
-          (set! pill_h (- line_h 2))
-          (MDL.set_font_metrics (get_item info 0) (get_item info 1) (get_item info 2))
-          ;; 行内公式的纵向预算：文字基线以上/以下各留 6px 余量（分式/根号能落在
-          ;; 一行文字里而不被压成看不清），多出来的位由 md_layout 用空行/行高让开
-          (MDL.set_imath_metrics (+ (+ font_base text_pad) IMATH_PAD)
-                                 (+ (- line_h (+ font_base text_pad)) IMATH_PAD)
-                                 (+ font_base text_pad))
-          ;; 目录/设置菜单的行高跟着字模走（16px 字模下 15px 行距会挤）
-          (menu_metrics info)             ;; 把新字模的步进/墨高/内缩同步给菜单组件
-          ;; 只在「文件里的值与本次要用的不同」时才写盘：
-          ;;   · 启动时 load_font 已经把读到的值记进 font_saved，这里就变成空操作——
-          ;;     否则每次冷启动都要在首帧前白白做一次写盘（掌机是 SD 卡写）；
-          ;;   · 用户在设置面板里换字模时 id 一定变了，照旧落盘。
+    (if (and (>= id 0) (<= id 2))
+        { (set! ROLE id)
+          (layout_init)
+          ;; 只在「文件里的值与本次要用的不同」时才写盘（同 apply_theme 的套路）：
+          ;; 冷启动时 load_font_pref 已把读到的值记进 font_saved，这里就是空操作。
           (if (== id font_saved)
               #f
               { (Fs.write FONT_PATH (String.atom_to_string id))
                 (set! font_saved id) })
-          (display "MDFONT id=") (display id)
-          (display " line_h=") (display line_h) (newline)
-          ;; 换字模后所有段的折行/行高都变了：清空段缓存重来，但**保留阅读位置**——
-          ;; 锚点按"段号 + 段内 dy 比例"换算（新行高/旧行高），重开文档后落回原处。
-          ;; 没有打开文档时：有错误提示就重排提示文案（行高也变了），否则什么都不做
-          ;;（boot 阶段的 load_font 就跑在这里，那时还没决定打开哪篇文档）。
+          (display "MDFONT role=") (display id)
+          (display " name=") (display (font_name id))
+          (display " fzb=") (display FZB)
+          (display " lhb=") (display LHB) (newline)
+          ;; 换字号后所有段的折行/行高都变了：清空段缓存重来，但**保留阅读位置**——
+          ;; 锚点按「段号 + 段内 dy 比例」换算（新行高/旧行高）。
+          ;; 没有打开文档时：有错误提示就重排提示文案，否则什么都不做。
           (if (== MDV_ok 1)
               { (set! keep_a (MDV.anchor))
-                (set! keep_ratio (/ line_h old_h))
+                (set! keep_ratio (/ (+ 0.0 LHB) (max2 old_h 1)))
                 (open_path cur_path cur_title)
                 (if (== MDV_ok 1)
                     { (MDV.set_anchor (get_item keep_a 0)
@@ -1489,46 +1798,56 @@
         #f)
     #t))
 
-;; 启动时读回上次的选择。注意三个坑：
-;;   ① 记录缺失（Fs.read 返回 #null）→ 兜底 (apply_font 1)。
+;; 启动时读回上次的选择（只**定档位**，不碰文档）：必须在第一帧之前跑，
+;; 启动提示与后续所有几何都按最终字号算。注意三个坑：
+;;   ① 记录缺失（Fs.read 返回 #null）→ 用中号（1）。
 ;;   ② 记录被改坏（内容不是 0/1/2、只写了半截、末尾多了换行）时 (String.parseNumber)
 ;;      返回 **#undefined**（manual §6.2.6）。用 (number? v) 判失败，不能用 (null? v)：
 ;;      后者对 #undefined 为假，会让 (Math.floor #undefined) 直接抛运行时错误。
-;;      同样必须兜底：否则 (Gfx.set_font) 与 (MDL.set_font_metrics) 一次都不调，整套
-;;      排版用宿主默认度量（行高/折行/表格列宽全错）而**没有报错**——静默错排。
 ;;   ③ 读到合法值就先记进 font_saved，让 apply_font 跳过重复写盘（见上）。
-(define load_font
+;; 应用顺序：先进 ROLE 再 layout_init（度量全部由 ROLE 推导），最后调用方再跑一次
+;; layout_init 也无害（幂等）。
+(define load_font_pref
   (lambda ()
     (define s (Fs.read FONT_PATH))
     (define v #f)
-    (define applied 0)
+    (define ok 0)
     (if (null? s) #f
         { (set! v (String.parseNumber (trim_ws s)))   ;; 容忍用户编辑器留下的换行
           (if (number? v)
               { (set! v (Math.floor v))
-                (set! font_saved v)
-                (apply_font v)
-                (set! applied 1) }
+                (if (and (>= v 0) (<= v 2))
+                    { (set! ROLE v)
+                      (set! font_saved v)
+                      (set! ok 1) }
+                    #f) }
               #f) })
-    (if (== applied 0) (apply_font 1) #f)
+    (if (== ok 0) { (set! ROLE 1) (set! font_saved -1) } #f)
+    (layout_init)
+    ;; 诊断行（e2e 据此断言"启动时就应用了记录里的阅读字号"；与 apply_font 同一个前缀）
+    (display "MDFONT role=") (display ROLE)
+    (display " name=") (display (font_name ROLE))
+    (display " fzb=") (display FZB)
+    (display " lhb=") (display LHB)
+    (display " boot") (newline)
     #t))
 
 ;; 设置面板：同样交给通用菜单组件（一列"带琴键指示灯"的单选行）。
-;;   行表 = **前 3 行是字模，其后每个主题一行**（行文本自带小节名，比如
-;;   "字体 抗锯齿 12px" / "配色 明亮"）——这样加设置项或加配色只是往列表里追加行，
+;;   行表 = **前 3 行是阅读字号档位，其后每个主题一行**（行文本自带小节名，比如
+;;   "字号 中号" / "配色 明亮"）——这样加设置项或加配色只是往列表里追加行，
 ;;   不必为"分组标题"再发明一种不可选的行。指示灯：当前项实心、其余空心。
-(define FONT_ROWS 3)      ;; 行表里字模占前几行（其余是主题；两者下标由此推算）
+(define FONT_ROWS 3)      ;; 行表里"阅读字号"占前几行（其余是主题/显示模式；下标由此推算）
 
 (define settings_rows (lambda () (+ (+ FONT_ROWS (TH.count)) MODE_ROWS)))
 
-;; 设置面板的行高：比目录的 (menu_row_h) 矮 2px —— 8 行（3 字模 + 2 配色 + 3 显示）
-;; 要在一屏内摆完（视口 176px / 8 行 = 22px）；16px 字模下会自动超出一屏，交给组件滚动。
+;; 设置面板的行高：比目录的 (menu_row_h) 矮一点（基准矮 2px）—— 8 行（3 字号 + 2 配色
+;; + 3 显示）要在一屏内摆完；字号放大后会自动超出一屏，交给组件滚动。
 ;; 注意：本解释器没有 max/min 内建（只有 Math.mx/Math.mn 之类），这里手写取大
 (define settings_row_h
   (lambda ()
-    (define h (- (menu_row_h) 2))
-    (if (< h 16) 16 h)))
-(define settings_view_y (lambda () (+ SET_TOP 18)))
+    (define h (- (menu_row_h) (ssc 2)))
+    (if (< h LHH) LHH h)))
+(define settings_view_y (lambda () (+ SET_TOP (Math.round (* 1.2 LHH)))))
 (define settings_view_h (lambda () (- (- SH BOT_H) (settings_view_y))))
 
 (define settings_menu_items
@@ -1537,8 +1856,8 @@
     (define nt 0)
     (define out (new_list))
     (while (< i FONT_ROWS)
-      { (push out (ml_item (String.concat "字体 " (font_name i))
-                           P_TOC_L1 0 (if (== i font_id) 2 1) P_TOC_S1))
+      { (push out (ml_item (String.concat "字号 " (font_name i))
+                           P_TOC_L1 0 (if (== i ROLE) 2 1) P_TOC_S1))
         (set! i (+ i 1)) })
     (set! i 0)
     (set! nt (TH.count))
@@ -1576,15 +1895,17 @@
     (ML.set_items (settings_menu_items))
     (ML.draw)
     ;; 小节标签（页眉页脚最后画，盖住边界半行）
-    (tx "外观" PAD_X SET_TOP P_HEADER_DIM)
+    (txh "外观" PAD_X SET_TOP P_HEADER_DIM)
     (fr 0 0 SW TOP_H P_HEADER_BG)
-    (tx "设置" PAD_X 3 P_HEADER_TEXT)
+    (txh "设置" PAD_X (bar_text_y TOP_H) P_HEADER_TEXT)
     (ML.draw_back)
     (fr 0 (- SH BOT_H) SW BOT_H P_FOOTER_BG)
     ;; 页脚右侧顺带报出当前**有效**的显示模式（自动时可能与"显示"行的选择不同：
     ;; 例如自动 + 打开的是 .txt → 这里显示"纯文本"）
-    (tx (String.concat "↑↓ 选择 · 点按切换 · " (if (== rich_mode 1) "富文本" "纯文本"))
-        PAD_X (- SH 14) P_FOOTER_TEXT)
+    (txh (MDL.clip_text (String.concat "↑↓ 选择 · 点按切换 · "
+                                       (if (== rich_mode 1) "富文本" "纯文本"))
+                        (- SW (* 2 PAD_X)))
+         PAD_X (footer_text_y) P_FOOTER_TEXT)
     (Gfx.refresh)
     #t))
 
@@ -1594,7 +1915,7 @@
     (ML.geom 0 (settings_view_y) SW (settings_view_h))
     (ML.back_top_right SW)
     (App.set_exit_button 0 0 0 0)   ;; 同上：右上角归设置面板自己的返回键
-    (ML.set_sel font_id)          ;; 高亮项默认落在当前字模上
+    (ML.set_sel ROLE)             ;; 高亮项默认落在当前阅读字号上
     (set! settings_open 1)
     (display "MDSET open") (newline)
     #t))
@@ -1632,9 +1953,9 @@
 
 (define draw_set_btn
   (lambda ()
-    (fr (set_btn_x) (set_btn_y) SET_BTN_W 14 P_BTN_BG)
-    (drct (set_btn_x) (set_btn_y) SET_BTN_W 14 P_BTN_BORDER)
-    (tx "设置" (+ (set_btn_x) 7) (+ (set_btn_y) 1) P_BTN_TEXT)
+    (fr set_bx btn_y set_bw BTN_H P_BTN_BG)
+    (drct set_bx btn_y set_bw BTN_H P_BTN_BORDER)
+    (btn_label "设置" set_bx set_bw (btn_text_y) P_BTN_TEXT)
     #t))
 
 ;; ---- 绘制：单个段 --------------------------------------------------------
@@ -1652,10 +1973,12 @@
     (define k 0)
     (set_style_color st)
     (if (== st MDL.ST_BULLET)
-        (Gfx.fill_rect (+ x 4) (+ y (Math.floor (/ (- line_h 4) 2))) 3 3 cr cg cb)
+        (Gfx.fill_rect (+ x (ssc 4))
+                       (+ y (Math.floor (/ (- LHB (ssc 3)) 2)))
+                       (ssc 3) (ssc 3) cr cg cb)
         #f)
     (if (== st MDL.ST_TABLE_SEP)
-        (Gfx.fill_rect x y 1 h cr cg cb)
+        (Gfx.fill_rect x y (max2 1 w) h cr cg cb)
         #f)
     ;; 块级图片：交给宿主解码（带 LRU 缓存），失败就走虚线框兜底（方案 D）
     (if (== st MDL.ST_IMAGE)
@@ -1667,7 +1990,7 @@
         (draw_image_missing x y w h txt)
         #f)
     (if (== st MDL.ST_HR)
-        (Gfx.fill_rect x y w 1 cr cg cb)
+        (Gfx.fill_rect x y w (max2 1 h) cr cg cb)
         #f)
     (if (== st MDL.ST_QUOTE_BAR)
         (Gfx.fill_rect x y w h cr cg cb)
@@ -1684,16 +2007,16 @@
         (draw_imath txt x y (get_item sg 4))
         #f)
     (if (and (> (String.length txt) 0) (== st MDL.ST_CODE))
-        (fr (- x 1) (+ y text_pad) (+ w 2) pill_h P_PILL_BG)
+        (fr (- x 1) (+ y TEXT_PAD) (+ w 2) pill_h P_PILL_BG)
         #f)
-    ;; 链接下划线：墨迹底在 y+text_pad+12，下划线再往下 3px，与字形留出呼吸感。
-    ;; 绘制端把 y 当墨迹顶（文字上移了 text_gap），下划线必须跟着上移同样的量。
+    ;; 链接下划线：文字基线（行顶 + LINE_ASC）再往下 3px，与字形留出呼吸感。
+    ;; 下划线的粗细随厚度比例 SC 走（1px 发丝线在 960×720 上看不见）。
     (if (and (> (String.length txt) 0) (== st MDL.ST_LINK))
-        (fr x (- (+ y (+ text_pad (+ font_base 3))) text_gap) w 1 P_LINK_UL)
+        (fr x (+ y (+ LINE_ASC (lsc LHB 3))) w (ssc 1) P_LINK_UL)
         #f)
-    ;; 三级标题：文字下划线（比字形淡一档，避免和链接下划线混淆；同样下移 3px）
+    ;; 三级标题：文字下划线（比字形淡一档，避免和链接下划线混淆；同样下移）
     (if (and (> (String.length txt) 0) (== st MDL.ST_H3))
-        (fr x (- (+ y (+ text_pad (+ font_base 2))) text_gap) w 1 P_H3_UL)
+        (fr x (+ y (+ LINE_ASC (lsc LHB 2))) w (ssc 1) P_H3_UL)
         #f)
     ;; 图片段（ST_IMAGE / ST_IMAGE_MISSING）的 alt 与公式段的源串都不走通用文字绘制
     (if (and (> (String.length txt) 0)
@@ -1704,7 +2027,7 @@
         {
           (set! k 0)
           (while (< k style_weight)
-            { (Gfx.draw_text txt (+ x k) (+ y text_pad) cr cg cb)
+            { (Gfx.draw_text_px FZB txt (+ x (* k BOLD_DX)) (+ y TEXT_PAD) cr cg cb)
               (set! k (+ k 1)) }) }
         #f)
     #t))
@@ -1718,10 +2041,10 @@
     (define segs (get_item ln 2))
     (define i 0)
     (if (== bg MDL.BG_CODE)
-        (fr (- PAD_X 4) y (+ CW 8) h P_BG_CODE)
+        (fr (- PAD_X (ssc 4)) y (+ CW (* 2 (ssc 4))) h P_BG_CODE)
         #f)
     (if (== bg MDL.BG_TABLE)
-        (fr (- PAD_X 4) y (+ CW 8) h P_BG_TABLE)
+        (fr (- PAD_X (ssc 4)) y (+ CW (* 2 (ssc 4))) h P_BG_TABLE)
         #f)
     (if (== bg MDL.BG_RULE)
         (fr PAD_X y CW h P_BG_RULE)
@@ -1800,30 +2123,45 @@
     (define pct 0)
     (define mx (max_scroll))
     (define txt "100%")
+    (define ty 0)
+    (define px 0)
+    (define room 0)
     (fr 0 0 SW TOP_H P_HEADER_BG)
-    ;; 标题按可用宽度裁剪（右侧留给百分比与右上角的「退出」按钮，见 tools/e2e 的像素判据）
-    (tx (MDL.clip_text cur_title 232) PAD_X 3 P_HEADER_TEXT)
+    (set! ty (bar_text_y TOP_H))
+    ;; 右侧预留：右上角「退出」按钮（app/lib/exit.scm：宽 46k、右边距 4k）+ 百分比
+    (set! room (+ EXW (ssc 4)))
+    (set! px (- (- SW room) (tw_h txt)))
     (if (> mx 0)
         { (set! pct (Math.floor (/ (* (MDV.top_y) 100) (MDV.total_height))))
           (if (> pct 100) (set! pct 100) #f)
           ;; 索引还没走到文件尾时百分比是**估算**，用 ≈ 如实标注（宁可不精确也要诚实）
           (set! txt (if (MDV.scan_done)
                         (String.concat (String.atom_to_string pct) "%")
-                        (String.concat "≈" (String.concat (String.atom_to_string pct) "%"))))
-          (tx txt 250 3 P_HEADER_DIM) }
-        (tx "100%" 250 3 P_HEADER_DIM))
+                        (String.concat "≈" (String.concat (String.atom_to_string pct) "%")))) }
+        #f)
+    (set! px (- (- SW room) (tw_h txt)))
+    (if (< px (+ PAD_X (ssc 8))) (set! px (+ PAD_X (ssc 8))) #f)
+    (txh txt px ty P_HEADER_DIM)
+    ;; 标题按可用宽度裁剪（右边留给百分比与右上角的「退出」按钮）
+    (txh (MDL.clip_text cur_title (- (- px PAD_X) (ssc 4))) PAD_X ty P_HEADER_TEXT)
     #t))
 
 (define draw_footer
   (lambda ()
+    (define ty 0)
+    (define room 0)
     (fr 0 (- SH BOT_H) SW BOT_H P_FOOTER_BG)
+    (set! ty (footer_text_y))
+    ;; 提示文字的可用宽 = 左侧留白 → 「设置」按钮左边（再给底栏按钮让位）
+    (set! room (- (- set_bx PAD_X) (ssc 4)))
+    (if (< room (ssc 24)) (set! room (ssc 24)) #f)
     (if (== MDV_ok 1)
-        (tx "拖动/↑↓ 滚动" PAD_X (- SH 14) P_FOOTER_TEXT)
-        (tx "点按/Enter 选文档" PAD_X (- SH 14) P_FOOTER_TEXT))
+        (txh (MDL.clip_text "拖动/↑↓ 滚动" room) PAD_X ty P_FOOTER_TEXT)
+        (txh (MDL.clip_text "点按/Enter 选文档" room) PAD_X ty P_FOOTER_TEXT))
     (if (and (== MDV_ok 1) (> (MDV.toc_count) 0))
         (draw_toc_btn)      ;; 底栏右侧偏左：目录（仅阅读页且有标题时）
         #f)
-    (draw_set_btn)    ;; 设置（App 级：字体 + 配色）
+    (draw_set_btn)    ;; 设置（App 级：阅读字号 + 配色 + 显示模式）
     (draw_open_btn)   ;; 底栏右侧：打开选择器（挑文档的入口）
     #t))
 
@@ -1839,10 +2177,11 @@
         { (set! vh (view_h))
           (set! th (MDV.total_height))
           (set! bar (Math.floor (/ (* vh vh) th)))
-          (if (< bar 10) (set! bar 10) #f)
+          (if (< bar SB_MIN) (set! bar SB_MIN) #f)
+          (if (> bar vh) (set! bar vh) #f)
           (set! by (+ TOP_H (Math.floor (/ (* (MDV.top_y) (- vh bar)) mx))))
-          (fr (- SW 3) TOP_H 3 vh P_SB_TRACK)
-          (fr (- SW 3) by 3 bar P_SB_THUMB) }
+          (fr (- SW SB_W) TOP_H SB_W vh P_SB_TRACK)
+          (fr (- SW SB_W) by SB_W bar P_SB_THUMB) }
         #f)
     #t))
 
@@ -1874,12 +2213,12 @@
 
 ;; ---- 绘制：启动提示（第一帧，不依赖任何已打开的文档）------------------------
 ;;
-;; 只做一件事：用 5 个 Gfx 调用把「机器在忙、在看哪一篇」画出来并推屏。
+;; 只做一件事：用几个 Gfx 调用把「机器在忙、在看哪一篇」画出来并推屏。
 ;; 配色取自**当前主题**（深色主题下与宿主 ui_scheme_app.c 的 app_draw_start_screen
 ;; 逐色一致：同一块底 14/17/22、同一个忙条色 96/160/235；明亮主题下换纸白底——
 ;; 此时宿主那张启动图仍是深色，过渡会闪一下，但比"阅读页是亮的却在深色提示上等"
-;; 更自然）。字模 id 显式给出（2 = 16px 标题、1 = 12px 说明），不依赖当前
-;; (Gfx.set_font) 的值——启动时它还没被 apply_font 设过。
+;; 更自然）。字号显式给出（界面号 = 20px 相对比例 ≈ 改造前的 16px 标题），
+;; 不依赖全局字模状态——启动时 layout_init 刚把它设成界面号。
 (define draw_splash
   (lambda ()
     (define cx 0)
@@ -1887,10 +2226,12 @@
     (set! cx (Math.floor (/ SW 2)))
     (set! cy (Math.floor (/ SH 2)))
     (fr 0 0 SW SH P_PAGE_BG)
-    (txc 2 "MD阅读器" cx (- cy 22) P_HEADER_TEXT)
-    (txc 1 splash_msg cx (+ cy 2) P_HEADER_DIM)
-    (fr (- cx 64) (+ cy 24) 128 3 P_BUSY_SLOT)    ;; 忙条槽
-    (fr (- cx 64) (+ cy 24) 42 3 P_BUSY_BAR)     ;; 忙条亮段（静态）
+    (txc FZH "MD阅读器" cx (- cy (Math.round (* 1.5 LHH))) P_HEADER_TEXT)
+    (txc LHH splash_msg cx (+ cy (Math.round (* 0.15 LHH))) P_HEADER_DIM)
+    (fr (- cx (Math.round (* 4.27 LHH))) (+ cy (Math.round (* 1.6 LHH)))
+        (Math.round (* 8.53 LHH)) (ssc 3) P_BUSY_SLOT)    ;; 忙条槽
+    (fr (- cx (Math.round (* 4.27 LHH))) (+ cy (Math.round (* 1.6 LHH)))
+        (Math.round (* 2.8 LHH)) (ssc 3) P_BUSY_BAR)      ;; 忙条亮段（静态）
     (Gfx.refresh)
     #t))
 
@@ -1970,7 +2311,7 @@
               #f) }
         { (if (== prev_down 1)
               { (set! prev_down 0)
-                (if (< (Math.abs drag_total) 8)
+                (if (< (Math.abs drag_total) (ssc 8))
                     (if (== (hit_set_btn press_x press_y) 1)
                         { (settings_open_panel) }
                         (if (== (hit_open_btn press_x press_y) 1)
@@ -1998,7 +2339,7 @@
     (define r wheel_rest)
     (define a (Math.abs r))
     (define s 0)
-    (if (<= a 2)
+    (if (<= a (ssc 2))
         (set! s r)
         { (set! s (Math.round (* r WHEEL_GAIN)))
           (if (== s 0) (set! s (if (> r 0) 1 -1)) #f) })
@@ -2016,7 +2357,9 @@
           (set! wheel_idle WHEEL_IDLE_TICKS) }
         { (if (not (== wheel_total 0))
               { (fling_stop)   ;; 滚轮是主动定位：先刹车，再按像素缓动
-                (set! wheel_rest (+ wheel_rest wheel_total))
+                ;; 滚轮增量是**屏幕像素**（页面按一格 28px 换算），换算成版面像素要乘 SC，
+                ;; 否则 960×720 上一格只走过不到一行
+                (set! wheel_rest (+ wheel_rest (* wheel_total SC)))
                 (set! wheel_idle 0) }
               (set! wheel_idle (+ wheel_idle 1)))
           (if (not (== wheel_rest 0))
@@ -2057,11 +2400,11 @@
 (define fling_start
   (lambda ()
     (define v drag_v)
-    (if (and (>= (Math.abs drag_total) 8)
-             (>= (Math.abs v) FLING_MIN_V)
+    (if (and (>= (Math.abs drag_total) (ssc 8))
+             (>= (Math.abs v) (* FLING_MIN_V SC))
              (ms_recent drag_vt (System.timestamp) FLING_STALE_MS))
-        { (if (> v FLING_VMAX) (set! v FLING_VMAX) #f)
-          (if (< v (- 0 FLING_VMAX)) (set! v (- 0 FLING_VMAX)) #f)
+        { (if (> v (* FLING_VMAX SC)) (set! v (* FLING_VMAX SC)) #f)
+          (if (< v (- 0 (* FLING_VMAX SC))) (set! v (- 0 (* FLING_VMAX SC))) #f)
           (set! fling_v v)
           (set! fling_acc 0)
           (set! fling_t (System.timestamp))
@@ -2100,7 +2443,7 @@
                     #f)
                 (if (not (== fling_v 0))
                     { (set! fling_v (* fling_v (Math.pow FLING_DECAY (/ dt 16.0))))
-                      (if (< (Math.abs fling_v) FLING_VMIN) (fling_stop) #f) }
+                      (if (< (Math.abs fling_v) (* FLING_VMIN SC)) (fling_stop) #f) }
                     #f) }) }
         #f)
     #t))
@@ -2133,8 +2476,8 @@
 (define apply_key
   (lambda (k)
     (if (== MDV_ok 1)
-        { (if (== k 1) { (scroll_by_px (- 0 15)) (sync_scroll) } #f)
-          (if (== k 2) { (scroll_by_px 15) (sync_scroll) } #f)
+        { (if (== k 1) { (scroll_by_px (- 0 LHB)) (sync_scroll) } #f)
+          (if (== k 2) { (scroll_by_px LHB) (sync_scroll) } #f)
           (if (== k 3) { (scroll_by_px (- 0 (view_h))) (sync_scroll) } #f)
           (if (== k 4) { (scroll_by_px (view_h)) (sync_scroll) } #f) }
         (if (== k 13) (start_picker) #f))
@@ -2285,9 +2628,13 @@
 ;; 上屏。代价一拍（TICK_MS = 60ms），换来「点开就有反馈」。
 (define boot
   (lambda ()
-    { (set! SW (Gfx.width))
-      (set! SH (Gfx.height))
-      (set! CW (- SW (* 2 PAD_X)))
+    { ;; ① 版面：画布尺寸 → 厚度比例 → 字号档位 → 全部几何/度量寄存器（layout_init）。
+      ;;    必须在**第一帧之前**跑完：启动提示就是按当前的页宽/字号画的。
+      (layout_init)
+      ;; 阅读字号也在这里先定：只是读一个几字节的记录（无记录就用中号），
+      ;; 不重排任何文档（boot_work 里才真正打开文档，那时再用最终字号）。
+      (load_font_pref)
+      (layout_init)
       ;; 滚轮原生通道（见文件头「滚轮」）：WASM GUI 有，掌机/桌面/串口键盘没有
       ;; （返回 #f → WHEEL_OK 保持 0，滚轮/拖动全部走原路）。
       ;; 必须在装定时器之前认领：页面收到第一个 wheel 事件时就要知道该走哪条通路。
@@ -2304,7 +2651,7 @@
       ;; 显示模式（富文本/纯文本）也在这里读回：boot_work 里打开文档时要按它解析
       (load_mode)
       (MDL.set_math_measure doc_math_measure)  ;; 打开公式排版能力（必须在排版之前）
-      (draw_splash)                           ;; ① 启动提示：5 个 Gfx 调用，<1ms
+      (draw_splash)                           ;; ① 启动提示：几个 Gfx 调用，<1ms
       (display "MDBOOT splash t=") (display (System.timestamp)) (newline)
       ;; ② 装常规拍就 return（回调包一层 lambda 注册：wasm32 上“自由变量很多的
       ;;    模块级闭包”直接当定时器回调会一次都不被调用，见 app/doom.scm）。
@@ -2317,7 +2664,7 @@
 ;; 这些诊断行的内容与顺序与改造前完全一致（只多了 MDBOOT 两行）。
 (define boot_work
   (lambda ()
-    { (load_font)           ;; 恢复上次选择的字模（字体影响排版度量，必须在打开文档之前）
+    { ;; 阅读字号已在 boot 里读回并应用（load_font_pref → layout_init）；这里不再重复。
       ;; 启动分两条路（没有内置示例，也没有文档列表）：
       ;;   · 被拉起（启动参数 = 待读文件）→ 直接打开它；
       ;;   · 从主菜单冷启动 → 续读 data/md-last.txt 里的上次文档；

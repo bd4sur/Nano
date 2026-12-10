@@ -39,9 +39,14 @@
 ;;   17 行内数学公式
 ;;   18 段内换行（仅排版期的原子标记，不会落到段表里）
 ;;
-;; 字宽：本机 12px alpha 字模是等宽的——半角步进 7px、全角（>= U+2E80）12px
-;;   （实测：i/M/W/a 均为 7，中文/全角标点为 12；见 infer/glyph_12.h 头注释）。
-;;   因此排版端可以用纯算术得到与绘制端**逐像素一致**的宽度，不需要回问宿主。
+;; 字宽（任意字体 / 任意字号）：
+;;   本文件**不做等宽假设**。宽度有两个来源，由 App 用 (set_measure 文本宽 单字宽) 选：
+;;     · 默认（没注入时）：按「半角 W_HALF / 全角 W_FULL」的算术估算——那是 320×240 基本
+;;       分辨率下 12px 等宽烧录字模的真实步进，纯逻辑单测与基准分辨率下逐字节正确；
+;;     · 注入后：全部问宿主（App 传 Gfx.text_width_px / Gfx.glyph_metrics 的包装）。
+;;       矢量字体（MiSans 等）各字符步进不同（'W' 远宽于 'i'），只有实测才能保证
+;;       折行既不越界也不提前折。
+;;   同理，间距/缩进/装饰线不再是写死的像素，而是「行高 × 基准比例」（见下面的 U_K/pu）。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）
 ;; ---------------------------------------------------------------------------
@@ -93,11 +98,88 @@
 (define W_HALF 7)        ;; 半角步进
 (define W_FULL 12)       ;; 全角步进
 
+;; ---- 相对尺寸：排版间距 / 装饰厚度 ----------------------------------------
+;;
+;; 本文件原来把间距、缩进、装饰线这类像素量写死（段间距 7、列表缩进 14、引用块竖线 2、
+;; 表格列距 10…），那是「320×240 + 12px 等宽字模」下的比例。现在全部改成**以行高为基准
+;; 的相对量**：U_K = 当前行高 / 15（15 = 12px 抗锯齿字模的行高，也就是量取这些数字时的
+;; 基准），每个常量 = 基准值 × U_K（不少于 1px）。于是换字号、换分辨率、换字体（行高
+;; 随之变）时，正文的疏密比例与 320×240 基准保持一致。
+;;
+;; 为什么以**行高**而不是屏宽为基准：这些量都是「文字周围的空白」，属于排版度量；
+;; 屏宽只决定折行（width 参数由调用方给），不该反过来影响段间距。
+(define U_K 1.0)
+
+;; 二数取大（本文件不用内建 max）
+(define imax (lambda (a b) (if (> a b) a b)))
+
+;; 基准像素量 → 当前像素量（0 保持 0；正数至少 1，免得缩放后细线/间距整条消失）
+(define pu
+  (lambda (n)
+    (if (<= n 0) 0 (imax 1 (Math.round (* n U_K))))))
+
 (define set_font_metrics
   (lambda (half full line_h)
     (set! W_HALF half)
     (set! W_FULL full)
     (set! LINE_H line_h)
+    (set! U_K (if (< line_h 1) 1.0 (/ line_h 15.0)))
+    ;; 间距 / 缩进 / 装饰（基准值见各自的 define）
+    (set! LIST_IND (pu 14))
+    (set! QUOTE_IND (pu 10))
+    (set! QUOTE_BAR_W (pu 2))
+    (set! H2_BAR_W (pu 3))
+    (set! H2_BAR_GAP (pu 1))
+    (set! IMG_MISS_H (pu 26))
+    (set! MATH_PAD (pu 3))
+    (set! CODE_PAD_X (pu 6))
+    (set! CODE_PAD_R (pu 8))
+    (set! TABLE_MINW (pu 26))
+    (set! TABLE_MAXW (pu 120))
+    (set! TABLE_GAP (pu 10))
+    (set! TABLE_PAD (pu 2))
+    (set! PARA_GAP (pu 7))
+    (set! HEAD_GAP1 (pu 13))
+    (set! HEAD_GAPN (pu 9))
+    (set! HEAD_RULE_GAP (pu 3))
+    (set! HEAD_RULE_H (pu 2))
+    (set! HEAD_TAIL (pu 7))
+    (set! LIST_ITEM_GAP (pu 3))
+    (set! CODE_GAP_TOP (pu 6))
+    (set! CODE_GAP_BOT (pu 8))
+    (set! RULE_GAP_A (pu 8))
+    (set! RULE_H (pu 1))
+    (set! RULE_GAP_B (pu 9))
+    (set! TABLE_GAP_A (pu 7))
+    (set! TABLE_GAP_B (pu 2))
+    (set! TABLE_GAP_C (pu 9))
+    #t))
+
+;; 块级图片的最大高度：按**可视区高**取（基准 320×240：可视 206px → 160px，约 2/3 屏）。
+;; 由 App 在算好页眉页脚后调 (MDL.set_view_h 可视高)；不调则用基准值。
+(define VW_H 206)
+(define set_view_h
+  (lambda (h)
+    (set! VW_H (if (< h 1) 206 h))
+    (set! IMG_MAX_H (imax LINE_H (Math.round (* 0.7767 VW_H))))
+    #t))
+
+;; ---- 文本度量：由 App 注入宿主字体度量 -------------------------------------
+;;
+;; 本文件**不做等宽假设**。默认（纯逻辑单测 / 没注入时）用「半角 W_HALF、全角 W_FULL」
+;; 的算术估算——那是 12px 等宽烧录字模的真实步进，基准分辨率下完全正确；但换矢量字体、
+;; 换字号后 ASCII 各字符的步进并不相同（'W' 远宽于 'i'），估算会让右边界溢出或提前折行。
+;; 因此 App 用 (MDL.set_measure 文本宽 单字宽) 注入两个宿主度量回调：
+;;   文本宽 : (string) → px     —— 与绘制端逐像素一致（都是各字符步进之和）
+;;   单字宽 : (码点) → px       —— clip_text / 代码块折行逐字累加用
+;; 注入后 char_w / text_w 全部走宿主（含缓存），未注入时行为与改造前逐字节相同。
+(define measure_text #f)
+(define measure_char #f)
+
+(define set_measure
+  (lambda (tf cf)
+    (set! measure_text tf)
+    (set! measure_char cf)
     #t))
 
 ;; ---- 行内公式的纵向预算 ---------------------------------------------------
@@ -122,13 +204,32 @@
 ;; 行内公式的总高上限（喂给 (math_measure 源串 最大宽 最大高) 的第三个参数）
 (define imath_maxh (lambda () (+ IMATH_ASC IMATH_DSC)))
 
-(define LIST_IND 14)     ;; 列表每级缩进（与项目符号的悬挂缩进一致）
-(define QUOTE_IND 10)    ;; 引用块正文右移量
-(define QUOTE_BAR_W 2)   ;; 引用块左侧竖线宽度
-(define H2_BAR_W 3)      ;; 二级标题装饰竖线宽度
-(define H2_BAR_GAP 1)    ;; 竖线与右侧文字之间的间距（1px margin）
-(define IMG_MAX_H 160)      ;; 块级图片的最大高度（约 2/3 屏；超出按比例缩）
-(define IMG_MISS_H 26)      ;; 图片取不到时占位框的高度
+;; 下列 (pu n) 的 n 是 320×240 + 12px 字模（行高 15）下量到的像素值，注释里给出相对行高。
+(define LIST_IND (pu 14))     ;; 列表每级缩进（≈0.93 行高；与项目符号的悬挂缩进一致）
+(define QUOTE_IND (pu 10))    ;; 引用块正文右移量（≈0.67）
+(define QUOTE_BAR_W (pu 2))   ;; 引用块左侧竖线宽度
+(define H2_BAR_W (pu 3))      ;; 二级标题装饰竖线宽度
+(define H2_BAR_GAP (pu 1))    ;; 竖线与右侧文字之间的间距
+(define IMG_MAX_H 160)        ;; 块级图片的最大高度（set_view_h 按可视区高重算）
+(define IMG_MISS_H (pu 26))   ;; 图片取不到时占位框的高度（≈1.73 行高）
+;; 块间距 / 内边距（基准 320×240 + 行高 15）
+(define PARA_GAP (pu 7))       ;; 段落段后间距（≈0.47 行高）
+(define HEAD_GAP1 (pu 13))     ;; 一级标题段前（≈0.87）
+(define HEAD_GAPN (pu 9))      ;; 二/三级标题段前（≈0.6）
+(define HEAD_RULE_GAP (pu 3))  ;; 一级标题与通栏横线之间
+(define HEAD_RULE_H (pu 2))    ;; 一级标题通栏横线粗细
+(define HEAD_TAIL (pu 7))      ;; 标题段后
+(define LIST_ITEM_GAP (pu 3))  ;; 列表项之间
+(define CODE_GAP_TOP (pu 6))   ;; 代码块上间隙
+(define CODE_GAP_BOT (pu 8))   ;; 代码块下间隙
+(define CODE_PAD_X (pu 6))     ;; 代码块文字左内缩
+(define CODE_PAD_R (pu 8))     ;; 代码块右边界余量
+(define RULE_GAP_A (pu 8))     ;; 分隔线上方
+(define RULE_H (pu 1))         ;; 分隔线粗细
+(define RULE_GAP_B (pu 9))     ;; 分隔线下方
+(define TABLE_GAP_A (pu 7))    ;; 表格上方
+(define TABLE_GAP_B (pu 2))    ;; 表格框线与内容之间
+(define TABLE_GAP_C (pu 9))    ;; 表格下方
 (define IMG_MAX_COUNT 24)   ;; 单篇文档最多渲染多少张图（超出退化为占位文本，防池子被吃光）
 (define CJK_BASE 11904)  ;; 0x2E80
 (define CP_SP 32)
@@ -149,17 +250,21 @@
 
 (define char_w
   (lambda (cp)
-    (if (>= cp CJK_BASE) W_FULL W_HALF)))
+    (if measure_char
+        (measure_char cp)
+        (if (>= cp CJK_BASE) W_FULL W_HALF))))
 
 (define text_w
   (lambda (s)
     (define n (String.length s))
     (define i 0)
     (define w 0)
-    (while (< i n)
-      { (set! w (+ w (char_w (String.charCodeAt i s))))
-        (set! i (+ i 1)) })
-    w))
+    (if measure_text
+        (if (== n 0) 0 (measure_text s))
+        { (while (< i n)
+            { (set! w (+ w (char_w (String.charCodeAt i s))))
+              (set! i (+ i 1)) })
+          w })))
 
 ;; 按像素宽裁剪字符串（表格单元格 / 超长不可断词用），超出部分用 … 代替
 (define clip_text
@@ -170,9 +275,11 @@
     (define cw 0)
     (define stop 0)
     (define cut -1)
+    (define ell 0)
+    (set! ell (char_w 8230))   ;; 「…」的宽度（裁剪预留；等宽字模下 = 半角）
     (while (and (< i n) (== stop 0))
       { (set! cw (char_w (String.charCodeAt i s)))
-        (if (> (+ w cw) (- maxw W_HALF))
+        (if (> (+ w cw) (- maxw ell))
             { (set! cut i) (set! stop 1) }
             { (set! w (+ w cw)) (set! i (+ i 1)) }) })
     (if (< cut 0) s
@@ -187,9 +294,6 @@
 (define atom_avail 300)   ;; 单原子最大宽度（超过就逐字符拆，保证一定能折行）
 (define atom_url "")      ;; 当前所处的链接目标（非空表示原子属于链接）
 (define atom_width 308)   ;; 本块的正文可用宽（行内公式按它算缩放上限）
-
-;; 小工具：二数取大（本文件不用内建 max）
-(define imax (lambda (a b) (if (> a b) a b)))
 
 ;; 行内公式的上/下让位（px）：公式盒高出文字盒的部分，用空行/行高真实让出来
 (define imath_top
@@ -296,7 +400,7 @@
                           (atomize (get_item nd 1) ST_LINK)
                           (set! atom_url save) }
                         (if (== tag 'bullet)
-                            (push atoms (mk4 "" ST_BULLET 14 atom_url))
+                            (push atoms (mk4 "" ST_BULLET LIST_IND atom_url))
                             (if (== tag 'image)
                                 ;; 行内图片（一期）：退化为占位文本，不参与行高计算
                                 (atomize_text
@@ -335,7 +439,7 @@
 ;;   返回的第 4 项 em 会存进公式段里，绘制端按 (源串 em) 取同一份缓存 op 流。
 (define math_measure #f)
 (define set_math_measure (lambda (fn) (set! math_measure fn) #t))
-(define MATH_PAD 3)       ;; 公式行内上下内边距（px）
+(define MATH_PAD (pu 3))   ;; 公式行内上下内边距（px；基准 3，随行高缩放）
 
 ;; 本次 layout 实际画出的图片张数（诊断用：App 会打到 MDSTAT 里）
 (define images_placed 0)
@@ -584,7 +688,7 @@
     (if (> shown 3) (set! shown 3) #f)
     (if (== shown 2) (set! base ST_H2) #f)
     (if (== shown 3) (set! base ST_H3) #f)
-    (emit_gap (if (> lvl 1) 9 13))
+    (emit_gap (if (> lvl 1) HEAD_GAPN HEAD_GAP1))
     ;; 目录条目：层级取"显示层级"（4~6 级按 3 级归档），y 就是标题行的顶端偏移
     (if (== quote_depth 0)
         (push toc_entries (mk3 shown cur_y (inlines_text (get_item b 2))))
@@ -603,16 +707,16 @@
               (set! i (+ i 1)) }) }
         #f)
     (if (== shown 1)
-        { (emit_gap 3) (emit_line 2 BG_RULE (new_list)) }
+        { (emit_gap HEAD_RULE_GAP) (emit_line HEAD_RULE_H BG_RULE (new_list)) }
         #f)
-    (emit_gap 7)))
+    (emit_gap HEAD_TAIL)))
 
 ;; ---- 段落 ----------------------------------------------------------------
 ;; 块形状：(para inlines) —— 行内节点在下标 1（与 heading 的 lvl 占位不同，注意）
 (define lay_para
   (lambda (b width)
     (emit_wrapped (get_item b 1) width 0 0 BG_NONE ST_BODY)
-    (emit_gap 7)))
+    (emit_gap PARA_GAP)))
 
 ;; ---- 纯文本 --------------------------------------------------------------
 ;; 块形状：(plain 行数组) —— 行数组是**源码原样**（md_parse 的 h_plain 直接搬过来）。
@@ -717,14 +821,14 @@
         (if (> (length (get_item it 2)) 0)
             (lay_items (get_item it 2) (+ indent LIST_IND) width)
             #f)
-        (if (< (+ i 1) n) (emit_gap 3) #f)
+        (if (< (+ i 1) n) (emit_gap LIST_ITEM_GAP) #f)
         (set! i (+ i 1)) })
     #t))
 
 (define lay_list
   (lambda (b width)
     (lay_items (get_item b 1) 0 width)
-    (emit_gap 7)))
+    (emit_gap PARA_GAP)))
 
 ;; ---- 引用块 --------------------------------------------------------------
 ;; 做法：**先把引用树摊平**成 (层号 块) 序列，再逐块排版、逐块右移并插竖线。
@@ -788,7 +892,7 @@
 (define lay_quote
   (lambda (b width)
     (define flat (new_list))
-    (emit_gap 7)
+    (emit_gap PARA_GAP)
     (flatten_quote (get_item b 1) 1 flat)
     (if (== (length flat) 0)
         (emit_line LINE_H BG_NONE (cons (mk5 "" ST_QUOTE_BAR 0 QUOTE_BAR_W "")
@@ -797,7 +901,7 @@
           (set! quote_depth (+ quote_depth 1))
           (lay_quote_items flat width)
           (set! quote_depth (- quote_depth 1)) })
-    (emit_gap 7)))
+    (emit_gap PARA_GAP)))
 
 ;; ---- 围栏代码块 ----------------------------------------------------------
 (define lay_code
@@ -808,7 +912,7 @@
     ;; 分段续接：首块是"接上来"的代码块时，不再留上间隙与上内边距（缝上无缝拼接）
     (if (== seg_code_top 1)
         (set! seg_code_top 0)
-        { (emit_gap 6)
+        { (emit_gap CODE_GAP_TOP)
           (emit_line LINE_H BG_CODE (new_list)) })   ;; 上内边距
     (while (< i n)
       { (emit_code_line (get_item lns i) width)
@@ -816,7 +920,7 @@
     (if (== seg_code_bot 1)
         (set! seg_code_bot 0)
         (emit_line LINE_H BG_CODE (new_list)))       ;; 下内边距
-    (emit_gap 8)))
+    (emit_gap CODE_GAP_BOT)))
 
 ;; 代码块的一行：等宽字模，超出正文宽就续行；制表符按 4 个空格。
 ;;
@@ -835,8 +939,8 @@
     (define i 0)
     (define cp 0)
     (define segs (new_list))
-    (define x 6)
-    (define lim (- width 8))
+    (define x CODE_PAD_X)
+    (define lim (- width CODE_PAD_R))
     (define cw 0)
     (define start 0)      ;; 当前片段的起始下标
     (define x0 0)         ;; 当前片段的起始 x
@@ -850,7 +954,7 @@
               (if (> (+ x cw) lim)
                   { (emit_line LINE_H BG_CODE segs)
                     (set! segs (new_list))
-                    (set! x 6) }
+                    (set! x CODE_PAD_X) }
                   #f)
               (set! x (place_atom segs "    " ST_CODEBLOCK x cw ""))
               (set! i (+ i 1))
@@ -862,9 +966,9 @@
                   { (flush_code_chunk segs s start i x0 cwsum)
                     (emit_line LINE_H BG_CODE segs)
                     (set! segs (new_list))
-                    (set! x 6)
+                    (set! x CODE_PAD_X)
                     (set! start i)
-                    (set! x0 6)
+                    (set! x0 CODE_PAD_X)
                     (set! cwsum 0) }
                   #f)
               (set! x (+ x cw))
@@ -876,9 +980,9 @@
 ;; ---- 分隔线 --------------------------------------------------------------
 (define lay_rule
   (lambda (b width)
-    (emit_gap 8)
-    (emit_line 1 BG_RULE (new_list))
-    (emit_gap 9)))
+    (emit_gap RULE_GAP_A)
+    (emit_line RULE_H BG_RULE (new_list))
+    (emit_gap RULE_GAP_B)))
 
 ;; ---- 表格 ---------------------------------------------------------------
 ;;
@@ -900,10 +1004,10 @@
 ;;      横线宽度 = 表格实际宽度（用 ST_HR 段表达，不是满宽的 BG_RULE 行）。
 ;;      绘制端只认"段"，不知道这是表格。
 
-(define TABLE_MINW 26)     ;; 单列最小宽（太窄汉字挤成竖排）
-(define TABLE_MAXW 120)    ;; 单列最大宽（避免一列吃掉整行）
-(define TABLE_GAP 10)      ;; 列间空隙（竖线画在空隙中央）
-(define TABLE_PAD 2)       ;; 单元格左右内缩（文字不贴着竖线）
+(define TABLE_MINW (pu 26))     ;; 单列最小宽（太窄汉字挤成竖排）
+(define TABLE_MAXW (pu 120))    ;; 单列最大宽（避免一列吃掉整行）
+(define TABLE_GAP (pu 10))      ;; 列间空隙（竖线画在空隙中央）
+(define TABLE_PAD (pu 2))       ;; 单元格左右内缩（文字不贴着竖线）
 (define TABLE_GRID 1)      ;; 1 = 画列间竖线；0 = 只靠对齐 + 表头横线
 
 ;; 行内节点列表的"一行排开"宽度（忽略换行，只加文本宽）
@@ -1122,7 +1226,7 @@
     (define x 0)
     (while (< i ncol)
       { (set! x (- (get_item xs i) (Math.floor (/ (+ TABLE_GAP 1) 2))))
-        (if (> x 0) (push segs (mk5 "" ST_TABLE_SEP x 1 "")) #f)
+        (if (> x 0) (push segs (mk5 "" ST_TABLE_SEP x RULE_H "")) #f)
         (set! i (+ i 1)) })
     #t))
 
@@ -1192,7 +1296,7 @@
 ;; 画一条"只到表格宽度"的横线（1px 高的一行，里面只有一个 ST_HR 段）
 (define emit_span_hr
   (lambda (w)
-    (emit_line 1 BG_NONE (mk1 (mk5 "" ST_HR 0 w "")))))
+    (emit_line RULE_H BG_NONE (mk1 (mk5 "" ST_HR 0 w "")))))
 
 (define lay_table
   (lambda (b width)
@@ -1203,9 +1307,9 @@
     (define rows (get_item b 3))
     (define span (table_span widths ncol))
     (define i 0)
-    (emit_gap 7)
+    (emit_gap TABLE_GAP_A)
     (emit_span_hr span)                       ;; ── 上框线
-    (emit_gap 2)
+    (emit_gap TABLE_GAP_B)
     (emit_table_row (get_item b 2) widths xs aligns ncol BG_TABLE ST_BOLD)
     (emit_span_hr span)                       ;; ── 表头下框线
     (set! i 0)
@@ -1217,7 +1321,7 @@
             #f)
         (set! i (+ i 1)) })
     (emit_span_hr span)                       ;; ── 下框线
-    (emit_gap 9)))
+    (emit_gap TABLE_GAP_C)))
 
 ;; ---- 图片（块级）---------------------------------------------------------
 ;; 一期：块级图片独占一行、水平居中、等比缩放进 (正文宽, IMG_MAX_H) 的框里。
@@ -1257,7 +1361,7 @@
     (define fit #f)
     (define w 0)
     (define h 0)
-    (emit_gap 7)
+    (emit_gap PARA_GAP)
     (if (>= images_placed IMG_MAX_COUNT)
         (emit_image_placeholder path alt width)   ;; 超上限：不再解码绘制
         { (set! dims (measure_image path))
@@ -1275,7 +1379,7 @@
                                      w path)))
                 (set! images_placed (+ images_placed 1)) }
               (emit_image_placeholder path alt width)) })
-    (emit_gap 8)))
+    (emit_gap CODE_GAP_BOT)))
 
 ;; ---- 块级数学公式 -------------------------------------------------------
 ;; 独占一行、**水平居中**；超宽时由注入的度量回调按比例缩小字号**重排**到与正文等宽
@@ -1292,7 +1396,7 @@
     (define h 0)
     (define d 0)
     (define x 0)
-    (emit_gap 7)
+    (emit_gap PARA_GAP)
     (if math_measure
         (set! dims (math_measure src width 0))   ;; maxh = 0：块级公式不限高
         #f)
@@ -1309,7 +1413,7 @@
         (emit_wrapped (mk1 (mk2 'text (String.concat "$$ "
                                         (String.concat src " $$"))))
                       width 0 0 BG_NONE ST_CODE))
-    (emit_gap 8)))
+    (emit_gap CODE_GAP_BOT)))
 
 ;; ---- 注册块排版（顺序无关，按种类查表）----------------------------------
 

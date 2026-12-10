@@ -127,6 +127,16 @@
 ;; 屏幕宽度（画按钮时用；安装时记录，缺省 320）
 (define sw 0)
 
+;; 标签像素宽 / 中号字模行高（按钮几何随字号撑开的判据，见 scale_geom）
+(define label_px
+  (lambda (s) (Gfx.text_width_px (Gfx.font_role_px 1) s)))
+(define line_px
+  (lambda ()
+    (define fi (Gfx.font_info (+ 256 1)))   ;; 0x100|1 = 语义中号
+    (if (list? fi) (max2 1 (get_item fi 2)) 15)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
 ;; “留下”之后要调用的重绘函数；#f 表示不需要（依赖 App 自己的重绘）
 (define redraw_fn #f)
 
@@ -166,8 +176,17 @@
     (set! ky (/ (Gfx.height) 240.0))
     (set! k_scale (if (< kx ky) kx ky))
     (if (< k_scale 1.0) (set! k_scale 1.0) #f)
-    (set! btn_w (Math.round (* 46.0 k_scale)))
-    (set! btn_h (Math.round (* 16.0 k_scale)))
+    ;; 尺寸先按分辨率等比放大，再按**标签实测宽**与字号行高撑开：
+    ;;   ① 标签字体固定为语义中号（见文件末尾的 (BTN.set_font btn 1)），用户把中号调到
+    ;;      24px 以上时，46×16 的按钮装不下 2 个汉字——BTN 会把它裁成空串（实测
+    ;;      320×240 + 中号 24px 上按钮变成一块空的圆角底，用户找不到退出入口）；
+    ;;   ② 高度至少容纳一行中号字（行高 + 上下各 1 个设计 px 内缩）。
+    ;; 正常字号/分辨率下 max() 两边都取前者，逐像素与改动前一致。
+    (set! btn_w (max2 (Math.round (* 46.0 k_scale))
+                      (+ (label_px "退出")
+                         (Math.round (* 8.0 k_scale)))))
+    (set! btn_h (max2 (Math.round (* 16.0 k_scale))
+                      (+ (line_px) (Math.round (* 2.0 k_scale)))))
     (set! btn_y (Math.round (* 2.0 k_scale)))
     (set! btn_margin (Math.round (* 4.0 k_scale)))
     (BTN.set_radius btn (Math.round (* 4.0 k_scale)))
