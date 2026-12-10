@@ -27,6 +27,17 @@
 ;; 灵机约束：算术恒二元；无 let/apply/map；块内不 define；cond 每子句单表达式；
 ;; (and …)/(or …) 只返回布尔；(/ a b) 恒浮点、Math.floor/round 返回浮点——
 ;; 喂给 Math.bit_* 的量必须是整数。
+;;
+;; **32 位平台的浮点只有 19 位有效尾数（务必遵守）**：32 位宿主（wasm32 / ESP32）的
+;; am_float_t 是 IEEE f32，而值的 TPV 打包会**吃掉低 5 位尾数**当类型标签
+;; （animac_core.h 的 am_make_value_of_float：bits>>=5; bits<<=5）。于是 f32 的 24 位
+;; 尾数只剩 19 位：**绝对值 > 2^19 (524288) 的浮点整数不再精确**。因此本文件里所有
+;; Table 键/值都刻意做小（两级表 + 每个键 < 2^18）；数据文件的**总大小**也必须留在
+;; 512KB 以内，否则记录偏移会开始取整（gen_tex_fonts.py 有断言）。
+;; 反面教材（本文件曾踩过两次，宿主 x86 是 double，看不出来）：
+;;   · 把「偏移+长度」打包成 off*131072+len（≈1e10）→ 长度被抹成 0 → 字形全部"不存在"；
+;;   · 用 fid*131072+cp（≈1.7e6）当键 → `(`(40) 与 `)`(41) 塌进同一个量化桶 →
+;;     **左括号被画成右括号**（索引 1615 条只剩 1176 条）。
 ;; ============================================================================
 
 (native Fs)
@@ -130,15 +141,54 @@
 
 ;; 0 = 未加载、1 = 就绪、2 = 不可用（文件缺失/损坏 → 调用方回落宿主字模）
 (define lds 0)
-;; 索引拆成两张表：key(=fid*131072+cp) → 记录字节偏移 / 记录字节长度。
-;; **不能**把两者打包成一个数（早期写成 off*131072+len）：宿主 x86 的浮点是 double
-;; （53 位尾数）看不出问题，但 wasm32/ESP32 的 am_float_t 是 32 位 float（24 位尾数），
-;; 1e10 量级的打包值低位被抹平 → 长度读成 0 → 每个字形都"不存在" → 公式静默回落
-;; 宿主字模（浏览器里表现为"MathJax 字体没生效、还是无衬线"）。
-(define itoff #f)         ;; Table: key → 记录起点（字节）
-(define itlen #f)         ;; Table: key → 记录长度（字节）
-(define gcache #f)        ;; Table: 同上 → 字形记录（扁平整数列表）
-(define rcache #f)        ;; Table: 同上 → Table: 尺寸键 → 游程行表
+;; 表结构一律**两级**（fid → cp），键都是小整数：fid ≤ 14、cp ≤ 65535、偏移 < 2^19。
+(define itoff #f)         ;; Table: fid → Table: cp → 记录起点（字节）
+(define itlen #f)         ;; Table: fid → Table: cp → 记录长度（字节）
+(define gcache #f)        ;; Table: fid → Table: cp → 字形记录（扁平整数列表）
+(define rcache #f)        ;; Table: fid → Table: cp → Table: kx → Table: ky → 游程行表
+
+;; 索引条目总数（自检/回归用：32 位平台上键若过大，条目会因量化而丢，见文件头）
+(define  index_count (lambda ()
+  (define f 0)
+  (define t #f)
+  (define n 0)
+  (ensure)
+  (if (not (== lds 1))
+      0
+      {
+        (while (< f 15)
+          {
+            (set! t (Table.get itoff (* f 1.0)))
+            (if (undefined? t) #f (set! n (+ n (Table.length t))))
+            (set! f (+ f 1))
+          })
+        n
+      })))
+
+;; 两级查询：t[fid][cp] → 值 或 #f
+(define  idx2 (lambda (t fid cp)
+  (define two #f)
+  (define v #f)
+  (set! two (Table.get t (* fid 1.0)))
+  (if (undefined? two)
+      #f
+      {
+        (set! v (Table.get two (* cp 1.0)))
+        (if (undefined? v) #f v)
+      })))
+
+;; 取（或新建）二级表：t 的 key k 对应的子表（k 统一按浮点规格化）
+(define  sub2 (lambda (t k)
+  (define s #f)
+  (define kk (* k 1.0))
+  (set! s (Table.get t kk))
+  (if (undefined? s)
+      {
+        (set! s (Table.make))
+        (Table.set t kk s)
+      }
+      #f)
+  s))
 
 (define  ready (lambda () { (ensure) (== lds 1) }))
 
@@ -192,8 +242,8 @@
                         (set! fid (rd))
                         (set! cp (rd))
                         (set! ln (rd))
-                        (Table.set itoff (+ (* fid 131072) (* cp 1.0)) off)
-                        (Table.set itlen (+ (* fid 131072) (* cp 1.0)) ln)
+                        (Table.set (sub2 itoff fid) (* cp 1.0) off)
+                        (Table.set (sub2 itlen fid) (* cp 1.0) ln)
                         (set! off (+ off ln))
                         (set! i (+ i 1))
                       })
@@ -205,30 +255,27 @@
 ;; 取字形记录：返回扁平整数列表
 ;;   (adv xmin ymin xmax ymax  后接段流：0 x y | 1 x y | 2 x1 y1 x2 y2 x y …) 或 #f
 (define  grec (lambda (fid cp)
-  (define key 0)
-  (define v #f)
+  (define off #f)
+  (define ln #f)
   (define part #f)
   (define txt "")
   (define acc #f)
-  (define off 0)
-  (define ln 0)
   (ensure)
   (if (not (== lds 1))
       #f
       {
-        (set! key (+ (* fid 131072) (* cp 1.0)))
-        (set! v (Table.get itoff key))
-        (if (undefined? v)
+        (set! off (idx2 itoff fid cp))
+        (if (not off)
             #f
             {
-              (set! acc (Table.get gcache key))
-              (if (undefined? acc)
+              (set! acc (idx2 gcache fid cp))
+              (if acc
+                  #f
                   {
-                    (set! off v)
-                    (set! ln (Table.get itlen key))
+                    (set! ln (idx2 itlen fid cp))
                     (set! part (Fs.read_range TF_PATH off ln))
                     (if (null? part)
-                        (set! acc #f)
+                        #f
                         {
                           (set! txt (get_item part 0))
                           (set! vs txt)
@@ -236,10 +283,9 @@
                           (set! vn (String.length txt))
                           (set! acc (B.empty))
                           (while (< vp vn) { (push acc (rd)) })
-                          (Table.set gcache key acc)
+                          (Table.set (sub2 gcache fid) (* cp 1.0) acc)
                         })
-                  }
-                  #f)
+                  })
               acc
             })
       })))
@@ -813,17 +859,19 @@
     })
   rows))
 
-;; 尺寸键：横向缩放 px 键（0.25px 步长）× 8192 + 纵向缩放 py 键（0.25px 步长）。
-;; 横向/纵向分开量化，是因为定界符只拉伸纵向、宽重音只拉伸横向。
+;; 尺寸键：横向/纵向**分开**量化到 0.25px（(round(em*sx*4), round(em*sy*4))）。
+;; 分开是因为定界符只拉伸纵向、宽重音只拉伸横向；em 本身就是像素字号，
+;; 所以任意字号都不需要"位图放大"。
 (define  skey (lambda (em sx sy)
   `(,(Math.round (* (* em sx) 4)) ,(Math.round (* (* em sy) 4)))))
 
-(define  sizekey (lambda (kx ky) (+ (* kx 8192) ky)))
-
-;; 取（或生成）一个字形的游程行表；#f = 无此字形
+;; 取（或生成）一个字形的游程行表；#f = 无此字形 / 无墨迹
+;;   缓存四级：fid → cp → kx（横向 px 键）→ ky（纵向 px 键）→ 行表。
+;;   分级而不是打包成一个键，同样是为了 32 位平台的浮点精度（见文件头）。
 (define  runs (lambda (fid cp em sx sy)
-  (define key (+ (* fid 131072) (* cp 1.0)))
-  (define inner #f)
+  (define t1 #f)
+  (define t2 #f)
+  (define t3 #f)
   (define sk #f)
   (define r #f)
   (define rec #f)
@@ -839,14 +887,13 @@
         (if (not rec)
             #f
             {
-              (set! inner (Table.get rcache key))
-              (if (undefined? inner)
-                  { (set! inner (Table.make)) (Table.set rcache key inner) }
-                  #f)
               (set! sk (skey em sx sy))
               (set! kx (get_item sk 0))
               (set! ky (get_item sk 1))
-              (set! r (Table.get inner (sizekey kx ky)))
+              (set! t1 (sub2 rcache fid))
+              (set! t2 (sub2 t1 cp))
+              (set! t3 (sub2 t2 kx))
+              (set! r (Table.get t3 (* ky 1.0)))
               (if (undefined? r)
                   {
                     (set! skx (/ kx 4000.0))
@@ -862,7 +909,7 @@
                           (set! r (sweep))
                         }
                         (set! r #f))
-                    (Table.set inner (sizekey kx ky) r)
+                    (Table.set t3 (* ky 1.0) r)
                   }
                   #f)
               r

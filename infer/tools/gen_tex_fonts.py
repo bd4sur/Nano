@@ -185,6 +185,10 @@ def main():
         idx_off = len(hdr_txt)
     blobs = [s.encode("ascii") for idx, cp, s in records]
     data = hdr_txt + idx_bytes + b"\n" + b"".join(blobs)
+    # 32 位宿主（wasm32/ESP32）的浮点只有 19 位有效尾数：字形记录偏移必须 < 2^19，
+    # 否则 Scheme 侧按偏移读取会开始取整（详见 app/lib/tex_font.scm 文件头）。
+    if len(data) >= 520000:
+        sys.exit("[FAIL] 数据文件 %d 字节超过 512KB 上限：32 位平台的浮点偏移会失真" % len(data))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "wb") as fp:
         fp.write(data)
