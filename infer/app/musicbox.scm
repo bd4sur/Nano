@@ -1,6 +1,6 @@
 ;@id=musicbox
 ;@title=音乐盒
-;@version=2026-12-01
+;@version=2026-12-11
 ;; ============================================================================
 ;; 音乐盒（Music Box）—— 灵机应用程序（Scheme App）
 ;;
@@ -28,7 +28,9 @@
 ;;     这样的双空格分隔、播放键圆心 (160,168) r=24、上一首/下一首 ±72 r=17、
 ;;     底部「音量 + 百分比 + 音量条 + −/+」一排。**唯一的不同是顶栏**：本 App 必须
 ;;     保留左上「返回」与右上「退出」两个按钮，故 C 版顶栏的标题组（强调色竖条 +
-;;     12px 标题）整体右移到「返回」胶囊右侧，其余几何/字号不变。
+;;     12px 标题）整体右移到「返回」胶囊右侧，其余几何/字号不变。上列数值都是
+;;     **320x240 + 中号 12px / 大号 16px 设计基准**下的值，运行时按比例现算
+;;     （见下方「任意分辨率 / 任意字号」）。
 ;;   · 返回文件列表**不停止播放**（继续放，列表里用强调色圆点标出正在播放的曲目）；
 ;;     要停就进播放页按暂停，或直接退出 App（会关闭音频）。
 ;;   · 列表页支持拖动手势滚动（C 版靠菜单控件）——本 App 用的是灵机侧的同类控件
@@ -36,6 +38,26 @@
 ;;   · 资源后台加载：WASM 下 music/ 和别的资源一样由页面在启动后**后台**拉进 MEMFS
 ;;     （manifest 的 p2 层，无按需层）。首次进入时可能还没拉完，本 App 显示"正在加载
 ;;     音乐资源…"并每 500ms 重试 (Music.list)。
+;;
+;; 任意分辨率 / 任意字号（2026-12-11）：
+;;   原实现按 **320x240 固定分辨率 + 固定 12px/16px 字模** 写死全部几何（顶栏 26、
+;;   行高 26、卡片 (12,36,296,104)、进度面板 (22,98,276,36)、播放键 (160,168) r=24、
+;;   上/下一首 ±72 r=17、音量按钮 34x30 @ (14,204)/(272,204)、音量条 (58,224,204,4)、
+;;   返回胶囊 50x18 …）。现在全部几何量都由 (layout_init) 按**320x240 量出来的相对
+;;   比例**现算：
+;;     · 设计比例 K（= 基准单位 a/12）：取「分辨率比例 min(W/320,H/240)」与「宿主字号
+;;       档位（中号/大号）」的较大者，并以屏高兜底（整页设计高 240 必须放得下）；
+;;     · 文字按**有效字号** PM（中号）/ PL（大号）显式绘制（draw_text_px 系列），不再
+;;       依赖 (Gfx.set_font) 的单例状态；PM/PL 取「宿主字号」与「设计字号 × K」的较小
+;;       者 —— 版面能给多大就用多大，给不了（字号远大于屏）才收小，永不叠字越界；
+;;     · 横向弹性：卡片/列表/渐变铺满屏宽，音量排与顶栏贴左右缘；
+;;     · 纵向弹性：列表随屏高多显示几行；播放页多出来的高度一半给卡片（卡片内三行按
+;;       「进度面板以上可用区」的比例摊开）、其余留在播放键与音量排之间；音量排贴屏底；
+;;     · 顶栏高 = **1.6 × 中号行高**（下限：容得下右上角「退出」按钮），栏内一切
+;;       （标题/计数文字、「返回」胶囊、强调色竖条、「退出」按钮）**垂直居中**。
+;;   320x240 + 默认字号下 K = 1、PM = 12、PL = 16 ⇒ 除顶栏（高 26 → 24、内容按栏内居中
+;;   重新落位）外与改造前逐像素一致。
+;;   量出来的相对比例见 doc/AGENTS.md 的 2026-12-11 条目。
 ;;
 ;; 节拍与重绘策略：
 ;;   UI 33ms 一拍（≈30Hz）保证触屏点按采样足够密；音频供数另有独立 20ms 定时器，
@@ -64,11 +86,29 @@
 (import ML "app/lib/menu_list.scm") ; 列表页 = 可复用滚动菜单控件（高亮/拖动/点选/滚动条）
 
 ;; ============================================================================
-;; 常量：布局（320x240 基准，按实际画布宽高推导）
+;; 常量：布局（320x240 + 中号 12px / 大号 16px 设计基准 → 任意分辨率 / 任意字号）
+;;
+;;   下面每个变量都是 **320x240 基准下的像素值**（等号右侧即基准版面），真正的像素
+;;   值由 (layout_init) 在启动时与从后台恢复时按现测的屏尺寸与宿主字号重算。
+;;   量出来的相对比例见 doc/AGENTS.md 的 2026-12-11 条目。
 ;; ============================================================================
 
-(define SW (Gfx.width))
-(define SH (Gfx.height))
+(define DW 320)            ; 设计基准宽
+(define DH 240)            ; 设计基准高
+(define SW 320)            ; 屏宽（px；layout_init 现算）
+(define SH 240)            ; 屏高（px）
+(define SC 1.0)            ; 屏比例 = min(SW/320, SH/240)：共用控件（EX/ML）的缩放口径
+(define K 1.0)             ; 设计 → 像素比例（= 基准单位 a/12；1.0 = 320x240 基准）
+(define FIDM 524)          ; 中号字模 id = GFX_FONT_PX(12)（0x200|px）
+(define FIDL 528)          ; 大号字模 id = GFX_FONT_PX(16)
+(define PM 12)             ; 中号有效字号（px）
+(define PL 16)             ; 大号有效字号（px）
+(define LHM 15)            ; 中号行高
+(define LHL 18)            ; 大号行高
+(define INKM 12)           ; 中号墨高（基线上高 + 基线下深）
+(define INKL 16)           ; 大号墨高
+(define GAPM 2)            ; 中号「行框顶 → 墨迹顶」空隙（宿主字模度量现算）
+(define GAPL 1)            ; 大号同上
 
 (define TICK_MS 33)        ; 一拍 33ms（≈30Hz 输入采样）
 (define DRAW_EVERY 3)      ; 播放中每 3 拍（≈100ms）刷新一次进度
@@ -80,79 +120,89 @@
 (define PAGE_LIST 0)
 (define PAGE_PLAY 1)
 
-(define TOP_H 26)                                        ; 列表页顶栏高度
-(define LIST_Y 30)                                       ; 列表首行 y
-(define ROW_H 26)                                        ; 行高（喂给菜单控件的 (ML.reset rows ROW_H)）
-(define LIST_ROWS (Math.floor (/ (- (- SH LIST_Y) 2) ROW_H)))  ; 可见行数（320x240 → 8）
-(define LIST_H (* LIST_ROWS ROW_H))                      ; 列表视口高（菜单控件的 vh）
+;; ---- 列表页（基准：顶栏 24 = 1.6×中号行高、首行 30、行高 26、可见 8 行 = 视口 208）----
+(define TOP_H 24)          ; 顶栏高 = round(1.6 × 中号行高)（下限：容得下右上角「退出」按钮）
+(define BAR_Y 6)           ; 顶栏装饰竖条顶（栏内垂直居中）
+(define BAR_H 12)          ; 顶栏装饰竖条高（= max(12K, 中号墨高)）
+(define TCY 6)             ; 顶栏文字的墨迹顶（栏内垂直居中）
+(define LIST_Y 30)         ; 列表首行 y
+(define ROW_H 26)          ; 行高（喂给菜单控件的 (ML.reset rows ROW_H)）
+(define LIST_ROWS 8)       ; 可见行数（320x240 → 8）
+(define LIST_H 208)        ; 列表视口高（菜单控件的 vh）
+(define EMP1_Y 108)        ; 空列表提示第 1 行（行框中心 y）
+(define EMP2_Y 126)        ; 空列表提示第 2 行
 
 ;; ---- 播放页布局：与 C 版 ui_musicbox.c 的 musicbox_ui_layout 逐项一致 ----------
-;; C 版只由画布宽高推导（含小屏兜底），这里照抄同一套推导；320x240 下即
+;; 320x240 基准即
 ;;   卡片 (12,36,296,104) r=14；内嵌进度面板 (22,98,276,36) r=10；时间行 y=100；
 ;;   轨道 (34,120,252,5) 圆角 2、拇指半径 6；
 ;;   播放键圆心 (160,168) r=24，上一首/下一首圆心 (88/232,168) r=17；
 ;;   音量排 y=204 高 30 圆角 10（− 在 x=14、+ 在 x=272），音量条 (58,224,204,4)。
+;; 比 C 版多一条纵向规则：屏幕比 4:3 更高时，多出来的高度**一半给卡片**（卡片内三行
+;; 按「进度面板以上可用区」的比例摊开），其余留在播放键与音量排之间 —— 于是 480x480
+;; 上不会出现一大块空白，而 4:3 各档仍与 C 版逐像素一致。
 (define CARD_X 12)
-(define CARD_W (- SW 24))
-(if (< CARD_W 96) { (set! CARD_X 4) (set! CARD_W (- SW 8)) } #f)
 (define CARD_Y 36)
+(define CARD_W 296)
 (define CARD_H 104)
-(if (> (+ CARD_Y CARD_H) (- SH 100)) (set! CARD_H (- (- SH 100) CARD_Y)) #f)
-(if (< CARD_H 70) (set! CARD_H 70) #f)
 (define CARD_RAD 14)
-(define COUNTER_X (+ CARD_X 14))
-(define COUNTER_Y (+ CARD_Y 8))
-(define FILENAME_CY (+ CARD_Y 35))
-(define FORMAT_CY (+ CARD_Y 53))
+(define COUNTER_X 26)
+(define COUNTER_Y 44)
+(define FILENAME_CY 71)
+(define FORMAT_CY 89)
 
-(define PROG_X (+ CARD_X 10))
-(define PROG_W (- CARD_W 20))
+(define PROG_X 22)
+(define PROG_Y 98)
+(define PROG_W 276)
 (define PROG_H 36)
-(define PROG_Y (- (- (+ CARD_Y CARD_H) PROG_H) 6))
 (define PROG_RAD 10)
-(define TIME_Y (+ PROG_Y 2))
+(define TIME_Y 100)
 
-(define TRK_X (+ PROG_X 12))
-(define TRK_W (- PROG_W 24))
-(if (< TRK_W 20) (set! TRK_W 20) #f)
-(define TRK_Y (+ PROG_Y 22))
+(define TRK_X 34)
+(define TRK_Y 120)
+(define TRK_W 252)
 (define TRK_H 5)
 (define THUMB_R 6)
 
+(define PLAY_CX 160)
+(define PLAY_CY 168)
 (define PLAY_R 24)
-(define PLAY_CX (Math.floor (/ SW 2)))
-(define PLAY_CY (+ (+ CARD_Y CARD_H) 28))
-(define SKIP_R 17)
 (define SKIP_DX 72)
-(define PREV_CX (- PLAY_CX SKIP_DX))
-(define NEXT_CX (+ PLAY_CX SKIP_DX))
+(define PREV_CX 88)
+(define NEXT_CX 232)
+(define SKIP_R 17)
 
 (define VOL_BTN_W 34)
 (define VOL_BTN_H 30)
 (define VOL_BTN_RAD 10)
-(define VOL_Y (- SH 36))
+(define VOL_Y 204)
 (define VOL_DN_X 14)
-(define VOL_UP_X (- (- SW 14) VOL_BTN_W))
-(define VOL_TEXT_Y (- VOL_Y 2))
-(define VOL_METER_X (+ (+ VOL_DN_X VOL_BTN_W) 10))
-(define VOL_METER_W (- (- VOL_UP_X 10) VOL_METER_X))
-(if (< VOL_METER_W 40) (set! VOL_METER_W 40) #f)
-(define VOL_METER_Y (+ VOL_Y 20))
+(define VOL_UP_X 272)
+(define VOL_TEXT_Y 202)
+(define VOL_METER_X 58)
+(define VOL_METER_W 204)
+(define VOL_METER_Y 224)
 (define VOL_METER_H 4)
 (define VOL_STEP 8)
 (define VOL_MAX 128)
 (define VOL_HOLD_MS 350)                 ; 按住首次延迟
 (define VOL_REPEAT_MS 120)               ; 之后连发间隔
 
+;; ---- 顶栏：返回胶囊 + 标题组（基准：胶囊 50x18 @ (8,3)、竖条 3x12 @ (66,6)、标题 @ (74,墨迹顶 6)）----
 (define BACK_X 8)
-(define BACK_Y 4)
+(define BACK_Y 3)
 (define BACK_W 50)
 (define BACK_H 18)
+(define BACK_TXT_Y 6)      ; 返回标签墨迹顶（胶囊内垂直居中；基准 = 3 + (18−11)/2）
 
-;; 播放页顶栏的标题组：几何取 C 版顶栏（强调色竖条 3x12 @ y=13、标题 12px @ y=10），
-;; 但整体右移到「返回」胶囊右侧——C 版顶栏没有返回按钮，本 App 必须保留它。
-(define TITLE_BAR_X (+ (+ BACK_X BACK_W) 8))
-(define TITLE_X (+ TITLE_BAR_X 8))
+;; 播放页顶栏的标题组：几何取 C 版顶栏（强调色竖条 + 12px 标题），但**整组在顶栏内
+;; 垂直居中**，并整体右移到「返回」胶囊右侧——C 版顶栏没有返回按钮，本 App 必须保留它。
+(define TITLE_BAR_X 66)
+(define TITLE_BAR_Y 6)
+(define TITLE_BAR_W 3)
+(define TITLE_BAR_H 12)
+(define TITLE_X 74)
+(define TITLE_TXT_Y 4)     ; 标题行框顶（C 版口径；= TCY − GAPM，绘制时再补 GAPM）
 
 ;; 配色：逐项取自 C 版 ui_musicbox.c 的 Musicbox_Palette（深色主题）
 (define BG_R 14)  (define BG_G 18)  (define BG_B 26)   ; 列表页平底色
@@ -173,11 +223,8 @@
 ;; 故不调 (ML.set_colors)；控件其余默认色（滚动条槽/滑块、指示灯）也恰好在本 App
 ;; 的深色调内）
 
-;; 字体度量（12px 抗锯齿字模：半角 7px / 全角 12px；16px 抗锯齿：9px / 16px）
-(define W_HALF 7)
-(define W_FULL 12)
-(define W16_HALF 9)
-(define W16_FULL 16)
+;; 字模度量不再写死：中号/大号的步进、行高、墨高、行顶空隙全部由宿主字模现算
+;; （见 (layout_init) 的 font_info / glyph_metrics），文字一律按有效字号显式绘制。
 
 ;; ============================================================================
 ;; 状态
@@ -238,81 +285,74 @@
     (if (< v lo) lo (if (> v hi) hi v))))
 
 (define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define rnd (lambda (v) (Math.floor (+ v 0.5))))
 
-(define char_w
-  (lambda (cp) (if (>= cp 11904) W_FULL W_HALF)))   ;; 0x2E80 起算全角
+;; 设计 px → 像素：尺寸/厚度用（至少 1px）
+(define u (lambda (n) (max2 1 (rnd (* n K)))))
 
-;; 按像素宽估算文本宽度（12px 字模的步进表足够做对齐与裁剪）
-(define text_w
-  (lambda (s)
-    (define n (String.length s))
-    (define i 0)
-    (define w 0)
-    (while (< i n)
-      {
-        (set! w (+ w (char_w (String.charCodeAt i s))))
-        (set! i (+ i 1))
-      })
-    w))
+;; ---- 文本度量与绘制（全部向宿主字体度量要，不做等宽假设）------------------
+(define tw (lambda (s) (Gfx.text_width_px PM s)))      ; 中号文本宽（px）
+(define twl (lambda (s) (Gfx.text_width_px PL s)))     ; 大号文本宽（px）
+(define cw1 (lambda (cp) (Gfx.text_width_px PM (String.fromCharCode cp))))  ; 中号单字步进
 
-;; 16px 抗锯齿字模的步进（半角 9px / 全角 16px，同 gfx_font_char_advance）
-(define char_w16
-  (lambda (cp) (if (>= cp 11904) W16_FULL W16_HALF)))
+;; y 一律是**墨迹顶**（与 (Gfx.draw_text_px) 同口径），调用方一律传设计坐标。
+(define dt
+  (lambda (s x y r g b)
+    (Gfx.draw_text_px PM s (rnd x) (rnd y) r g b)))
 
-(define text_w16
-  (lambda (s)
-    (define n (String.length s))
-    (define i 0)
-    (define w 0)
-    (while (< i n)
-      {
-        (set! w (+ w (char_w16 (String.charCodeAt i s))))
-        (set! i (+ i 1))
-      })
-    w))
+;; 右对齐（右缘为基准）
+(define dtr
+  (lambda (s right y r g b)
+    (dt s (- right (tw s)) y r g b)))
 
-;; 超宽文本按 16px 字模截断为"前缀…"：判据与 C 版
-;; musicbox_draw_text_ellipsis_centered 逐字一致——总宽不超限就整串不动，
-;; 否则逐字累加，`w + adv + ell_w > max_w` 即停（ell_w = '…' 在 16px 字模的步进 = 9）。
-(define clip_text16
+;; C 版 gfx_font_draw_text 的 y 是**行框顶**，而 (Gfx.draw_text_px) 的 y 是**墨迹顶**
+;; （宿主已把字模的行顶空隙补偿掉，见 am_native_Gfx.c 的 native_text_top_gap）。
+;; 播放页要与 C 版逐像素对齐，凡按 C 版 y_top 排的位置一律 +GAPM（12px 字模下 = 2），
+;; 因此这两个辅助过程只给播放页用。GAPM 由 (layout_init) 从字模度量现算。
+(define dt_top
+  (lambda (s x y r g b)
+    (dt s x (+ y GAPM) r g b)))
+
+(define dtr_top
+  (lambda (s right y r g b)
+    (dt_top s (- right (tw s)) y r g b)))
+
+;; 居中：cx/cy = **行框中心**（与 (Gfx.draw_text_centered_px) 同口径）
+(define dtc
+  (lambda (s cx cy r g b)
+    (Gfx.draw_text_centered_px PM s (rnd cx) (rnd cy) r g b 1)))
+(define dtcl
+  (lambda (s cx cy r g b)
+    (Gfx.draw_text_centered_px PL s (rnd cx) (rnd cy) r g b 1)))
+
+;; 超宽文本按**大号**字模截断为"前缀…"：判据与 C 版
+;; musicbox_draw_text_ellipsis_centered 一致——总宽不超限就整串不动，否则逐字累加，
+;; `w + adv + ell_w > max_w` 即停（ell_w = '…' 在该字号下的**实测**步进）。
+(define clip_text_l
   (lambda (s maxw)
     (define n (String.length s))
     (define i 0)
     (define w 0)
     (define cw 0)
+    (define ell 0)
     (define stop 0)
     (define cut -1)
-    (if (<= (text_w16 s) maxw)
+    (set! ell (Gfx.text_width_px PL "…"))
+    (if (<= (twl s) maxw)
         s
         {
           (while (and (< i n) (== stop 0))
             {
-              (set! cw (char_w16 (String.charCodeAt i s)))
-              (if (> (+ (+ w cw) W16_HALF) maxw)
+              (set! cw (Gfx.text_width_px PL (String.charAt s i)))
+              (if (> (+ (+ w cw) ell) maxw)
                   { (set! cut i) (set! stop 1) }
                   { (set! w (+ w cw)) (set! i (+ i 1)) })
             })
-          (String.concat (String.slice s 0 cut) "…")
+          (if (< cut 0)
+              s
+              (if (== cut 0) "…" (String.concat (String.slice s 0 cut) "…")))
         })))
-
-;; 右对齐绘制
-(define draw_right
-  (lambda (s right y r g b)
-    (Gfx.draw_text s (- right (text_w s)) y r g b)))
-
-;; C 版 gfx_font_draw_text 的 y 是**行框顶**，而 (Gfx.draw_text) 的 y 是**墨迹顶**
-;; （宿主已把两种字模的行顶空隙补偿掉：12px 抗锯齿为 2px、16px 为 1px，见
-;; am_native_Gfx.c 的 native_text_top_gap）。播放页要与 C 版逐像素对齐，凡按 C 版
-;; y_top 排的位置一律 +2，故这两个辅助过程只给播放页用。
-(define TEXT_TOP_GAP 2)
-
-(define draw_text_c
-  (lambda (s x y r g b)
-    (Gfx.draw_text s x (+ y TEXT_TOP_GAP) r g b)))
-
-(define draw_right_c
-  (lambda (s right y r g b)
-    (Gfx.draw_text s (- right (text_w s)) (+ y TEXT_TOP_GAP) r g b)))
 
 ;; 毫秒 → "m:ss"
 (define fmt_time
@@ -344,6 +384,231 @@
 (define ratio_from_x
   (lambda (x)
     (clamp (/ (- x TRK_X) TRK_W) 0.0 1.0)))
+
+;; 进度面板的命中区（面板外扩：左右 6 / 上下 4 设计 px，同 C 版 musicbox_hit_progress）
+(define seek_hit
+  (lambda (x y)
+    (in_rect x y (- PROG_X (u 6)) (- PROG_Y (u 4))
+             (+ PROG_W (u 12)) (+ PROG_H (u 8)))))
+
+;; 音量按钮的命中区（外扩 2 设计 px）
+(define vol_hit
+  (lambda (x y bx)
+    (in_rect x y (- bx (u 2)) (- VOL_Y (u 2))
+             (+ VOL_BTN_W (u 4)) (+ VOL_BTN_H (u 4)))))
+
+;; ============================================================================
+;; 版面计算（屏尺寸 + 宿主字号 → 全部几何量）
+;;
+;; 量出来的相对比例（320x240 + 中号 12px/行高 15 基准）：
+;;   顶栏 = 1.6 × 中号行高（基准 24），栏内文字/胶囊/竖条/「退出」按钮一律垂直居中；
+;;   列表行高 26（行内文字按字模墨高居中）；
+;;   卡片 (12,36,W−24,104) = 左右边距 12、圆角 14、内行 8/35/53；
+;;   进度面板 = 卡片内缩 10、高 36、贴卡片底 6；轨道 = 面板内缩 12、高 5、拇指 6；
+;;   播放键 r=24 @（屏宽中心，卡片底 + 28），上/下一首 r=17 ± 72；
+;;   音量排贴屏底 36、按钮 34x30、音量条高 4；返回胶囊 50x18、标题组右移 8。
+;; 全部以「设计值 × K」得到像素，文字则取有效字号 PM/PL（≤ 设计字号 × K）。
+;; ============================================================================
+
+(define layout_init
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define kf 0.0)
+    (define pxm 12)
+    (define pxl 16)
+    (define fi #null)
+    (define gm #null)
+    (define extra 0.0)
+    (define cap 0)
+    (define zone 1)
+    (begin
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! ky (/ (* 1.0 SH) (* 1.0 DH)))
+      (set! SC (max2 (min2 kx ky) 0.01))
+
+      ;; ---- ① 字号与设计比例 K ----
+      ;; 宿主语义档位：中号 = 正文，大号 = 文件名/标题
+      (set! pxm (max2 (rnd (Gfx.font_role_px 1)) 8))
+      (set! pxl (max2 (rnd (Gfx.font_role_px 2)) 8))
+      ;; 设计比例：分辨率比例优先；字号比它大时版面跟着字长；但整页设计高 240 必须
+      ;; 放得下（K ≤ SH/240），否则走下面的“有效字号收小”分支。
+      (set! kf (max2 (/ (* 1.0 pxm) 12.0) (/ (* 1.0 pxl) 16.0)))
+      (set! K (min2 (max2 (min2 kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      ;; 有效字号：宿主字号 ≤ 设计字号 × K 就用宿主的（版面能装下）；否则收小到装得下
+      (set! PM (min2 pxm (max2 (rnd (* 12.0 K)) 8)))
+      (set! PL (min2 pxl (max2 (rnd (* 16.0 K)) 8)))
+      (set! FIDM (+ 512 PM))
+      (set! FIDL (+ 512 PL))
+      ;; ---- ② 字模度量（行高 / 墨高 / 行顶→墨迹空隙）----
+      (set! fi (Gfx.font_info FIDM))
+      (set! LHM (if (list? fi) (max2 (rnd (get_item fi 2)) 1) 15))
+      (set! gm (Gfx.glyph_metrics FIDM 20013))   ;; 20013 = U+4E2D「中」
+      (set! INKM (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) PM))
+      (set! GAPM (if (if (list? fi) (list? gm) #f)
+                     (max2 (- (rnd (get_item fi 3)) (rnd (get_item gm 1))) 0)
+                     2))
+      (set! fi (Gfx.font_info FIDL))
+      (set! LHL (if (list? fi) (max2 (rnd (get_item fi 2)) 1) 18))
+      (set! gm (Gfx.glyph_metrics FIDL 20013))
+      (set! INKL (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) PL))
+      (set! GAPL (if (if (list? fi) (list? gm) #f)
+                     (max2 (- (rnd (get_item fi 3)) (rnd (get_item gm 1))) 0)
+                     1))
+
+      ;; ---- ③ 顶栏：高 = 1.6 × 中号行高；栏内一切（文字/按钮/装饰竖条）垂直居中 ----
+      ;; 先 (EX.set_bar_h 0) 让 exit.scm 用**当前字号**重算「退出」按钮几何（拿到 btn_h），
+      ;; 再定顶栏高（下限：至少容得下按钮 —— 字号远大于分辨率时按钮会比 1.6×行高还高），
+      ;; 最后 (EX.set_bar_h TOP_H) 让按钮在栏内垂直居中。
+      (EX.set_bar_h 0)
+      (set! TOP_H (max2 (rnd (* 1.6 LHM)) EX.btn_h))
+      (EX.set_bar_h TOP_H)
+      ;; 栏内居中：文字按**墨高**居中（CJK 行框带降部留白，按行框居中会显偏上），
+      ;; 装饰竖条按自身高居中，囊/按钮按矩形居中。
+      (set! BAR_H (max2 (u 12) INKM))
+      (set! TCY (Math.floor (/ (- TOP_H INKM) 2)))
+      (set! BAR_Y (Math.floor (/ (- TOP_H BAR_H) 2)))
+      ;; 播放页左上「返回」胶囊（标签按实测宽撑开，不会裁字；在栏内居中）
+      (set! BACK_X (u 8))
+      (set! BACK_W (max2 (u 50) (+ (tw "返回") (u 26))))
+      (set! BACK_H (max2 (u 18) (+ INKM (u 6))))
+      (set! BACK_Y (max2 0 (Math.floor (/ (- TOP_H BACK_H) 2))))
+      (set! BACK_TXT_Y (+ BACK_Y (Math.floor (/ (- BACK_H INKM) 2))))
+      ;; 标题组：竖条与标题文字同样在栏内居中（标题用 C 版的行框顶口径，故减 GAPM）
+      (set! TITLE_BAR_X (+ (+ BACK_X BACK_W) (u 8)))
+      (set! TITLE_BAR_W (u 3))
+      (set! TITLE_BAR_H BAR_H)
+      (set! TITLE_BAR_Y BAR_Y)
+      (set! TITLE_X (+ TITLE_BAR_X (u 8)))
+      (set! TITLE_TXT_Y (max2 0 (- TCY GAPM)))
+
+      ;; ---- ④ 列表页（行高跟字模行高走，屏高决定可见行数）----
+      (set! LIST_Y (max2 (u 30) (+ TOP_H (u 4))))
+      (set! ROW_H (max2 (u 26) (+ LHM (u 6))))
+      (set! LIST_ROWS (max2 (Math.floor (/ (* 1.0 (- (- SH LIST_Y) (u 2))) (* 1.0 ROW_H))) 1))
+      (set! LIST_H (* LIST_ROWS ROW_H))
+      (set! EMP1_Y (+ LIST_Y (rnd (/ (* 0.375 LIST_H) 1.0))))
+      (set! EMP2_Y (+ EMP1_Y (u 18)))
+
+      ;; ---- ⑤ 底部音量排（贴屏底，横向弹性）----
+      (set! VOL_BTN_W (u 34))
+      (set! VOL_BTN_H (u 30))
+      (set! VOL_BTN_RAD (u 10))
+      (set! VOL_Y (- SH (u 36)))
+      (set! VOL_DN_X (u 14))
+      (set! VOL_UP_X (- (- SW (u 14)) VOL_BTN_W))
+      (set! VOL_TEXT_Y (- VOL_Y (u 2)))
+      (set! VOL_METER_X (+ (+ VOL_DN_X VOL_BTN_W) (u 10)))
+      (set! VOL_METER_W (max2 (- (- VOL_UP_X (u 10)) VOL_METER_X) (u 40)))
+      (set! VOL_METER_Y (+ VOL_Y (u 20)))
+      (set! VOL_METER_H (max2 (u 4) 2))
+
+      ;; ---- ⑥ 播放控制（圆形按钮）----
+      (set! PLAY_R (u 24))
+      (set! SKIP_R (u 17))
+      (set! SKIP_DX (u 72))
+      (set! PLAY_CX (Math.floor (/ SW 2)))
+
+      ;; ---- ⑦ 信息卡片（多出来的纵向空间一半给卡片）----
+      (set! extra (max2 (- (* 1.0 SH) (* (* 1.0 DH) K)) 0.0))
+      (set! CARD_X (u 12))
+      (set! CARD_W (- SW (* 2 CARD_X)))
+      (if (< CARD_W (u 96)) { (set! CARD_X (u 4)) (set! CARD_W (- SW (u 8))) } #f)
+      (set! CARD_Y (max2 (u 36) (+ TOP_H (u 10))))
+      (set! CARD_H (+ (u 104) (rnd (/ extra 2.0))))
+      ;; 纵向兜底：卡片不得压到播放键/音量排（只在字号远大于屏时才触发）
+      (set! cap (- (- (- VOL_TEXT_Y (u 4)) PLAY_R) (+ (u 28) CARD_Y)))
+      (if (< CARD_H cap) #f (set! CARD_H (max2 (u 70) cap)))
+      (set! CARD_RAD (u 14))
+      (set! COUNTER_X (+ CARD_X (u 14)))
+
+      ;; ---- ⑧ 内嵌进度面板（贴卡片底部）----
+      (set! PROG_X (+ CARD_X (u 10)))
+      (set! PROG_W (- CARD_W (u 20)))
+      (set! PROG_H (u 36))
+      (set! PROG_Y (- (- (+ CARD_Y CARD_H) PROG_H) (u 6)))
+      (set! PROG_RAD (u 10))
+      (set! TIME_Y (+ PROG_Y (u 2)))
+      (set! TRK_X (+ PROG_X (u 12)))
+      (set! TRK_W (max2 (- PROG_W (u 24)) (u 20)))
+      (set! TRK_Y (+ PROG_Y (u 22)))
+      (set! TRK_H (max2 (u 5) 2))
+      (set! THUMB_R (max2 (u 6) 2))
+
+      ;; ---- ⑨ 卡片内三行：序号 / 文件名 / 格式，按「面板以上可用区」的比例落位 ----
+      ;; ZONE = 62×K（基准）时 8 / 35 / 53 恰为设计值；卡片被拉高时三行一起摊开；
+      ;; 卡片被挤压时三行一起上收，不会压到进度面板。
+      (set! zone (max2 (- PROG_Y CARD_Y) 1))
+      (set! COUNTER_Y (+ CARD_Y (rnd (/ (* 8.0 zone) 62.0))))
+      (set! FILENAME_CY (+ CARD_Y (rnd (/ (* 35.0 zone) 62.0))))
+      (set! FORMAT_CY (+ CARD_Y (rnd (/ (* 53.0 zone) 62.0))))
+
+      ;; ---- ⑩ 播放键/上下一首（跟着卡片底走）----
+      (set! PLAY_CY (+ (+ CARD_Y CARD_H) (u 28)))
+      (set! PREV_CX (- PLAY_CX SKIP_DX))
+      (set! NEXT_CX (+ PLAY_CX SKIP_DX))
+
+      ;; ---- ⑪ 共用控件：菜单列表（几何按 SC 放大；度量喂中号字模）----
+      (ML.set_scale SC)
+      (set! fi (Gfx.font_info FIDM))
+      (ML.metrics (if (list? fi) (max2 (rnd (get_item fi 0)) 1) 7)
+                  (if (list? fi) (max2 (rnd (get_item fi 1)) 1) 12)
+                  INKM (max2 (- GAPM (u 1)) 0) GAPM)
+      (ML.set_measure tw cw1)
+      ;; 全局字模（菜单组件用 (Gfx.draw_text) 画行文本）：显式字号，不用语义档位
+      (Gfx.set_font FIDM)
+
+      (layout_log)
+      #t)))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda ()
+    (begin
+      (display "[musicbox] layout=") (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " pm=") (display PM) (display " pl=") (display PL)
+      (display " lhm=") (display LHM) (display " lhl=") (display LHL)
+      (display " inkm=") (display INKM) (display " inkl=") (display INKL)
+      (display " gapl=") (display GAPL)
+      (display " top=") (display TOP_H)
+      (display " tcy=") (display TCY)
+      (display " bary=") (display BAR_Y) (display " barh=") (display BAR_H)
+      (display " listy=") (display LIST_Y) (display " row=") (display ROW_H)
+      (display " rows=") (display LIST_ROWS) (display " listh=") (display LIST_H)
+      (display " card=") (display CARD_X) (display ",") (display CARD_Y)
+      (display ",") (display CARD_W) (display ",") (display CARD_H)
+      (display ",") (display CARD_RAD)
+      (display " fn=") (display FILENAME_CY) (display " fmt=") (display FORMAT_CY)
+      (display " counter=") (display COUNTER_X) (display ",") (display COUNTER_Y)
+      (display " prog=") (display PROG_X) (display ",") (display PROG_Y)
+      (display ",") (display PROG_W) (display ",") (display PROG_H)
+      (display ",") (display PROG_RAD)
+      (display " trk=") (display TRK_X) (display ",") (display TRK_Y)
+      (display ",") (display TRK_W) (display ",") (display TRK_H)
+      (display ",") (display THUMB_R)
+      (display " play=") (display PLAY_CX) (display ",") (display PLAY_CY)
+      (display ",") (display PLAY_R)
+      (display " skip=") (display PREV_CX) (display ",") (display NEXT_CX)
+      (display ",") (display SKIP_R)
+      (display " vol=") (display VOL_DN_X) (display ",") (display VOL_Y)
+      (display ",") (display VOL_BTN_W) (display ",") (display VOL_BTN_H)
+      (display ",") (display VOL_BTN_RAD)
+      (display " volup=") (display VOL_UP_X)
+      (display " meter=") (display VOL_METER_X) (display ",") (display VOL_METER_Y)
+      (display ",") (display VOL_METER_W) (display ",") (display VOL_METER_H)
+      (display " back=") (display BACK_X) (display ",") (display BACK_Y)
+      (display ",") (display BACK_W) (display ",") (display BACK_H)
+      (display " title=") (display TITLE_BAR_X) (display ",") (display TITLE_BAR_Y)
+      (display ",") (display TITLE_BAR_W) (display ",") (display TITLE_BAR_H)
+      (display ",") (display TITLE_X) (display ",") (display TITLE_TXT_Y)
+      (display " emp=") (display EMP1_Y) (display ",") (display EMP2_Y)
+      (display " exbtn=") (display EX.btn_w) (display "x") (display EX.btn_h)
+      (newline))))
 
 ;; ============================================================================
 ;; 播放引擎封装
@@ -592,24 +857,25 @@
 ;; 条形/圆角块走 (Gfx.rounded_rect)（= C 版 gfx_draw_rounded_rectangle）。
 ;; 早先的"逐列 draw_line 拼三角形"是妥协写法，已删除。
 
-;; 播放 / 暂停图标：播放态两根圆角竖条，暂停态向右的三角形
+;; 播放 / 暂停图标：播放态两根圆角竖条，暂停态向右的三角形（几何全部随 rad 走）
 (define draw_play_icon
   (lambda (cx cy rad is_playing cr cg cb)
     (define bh 0)
     (define bw 0)
     (define gap 0)
+    (define rr 0)
     (define hh 0)
     (define ww 0)
+    (set! rr (max2 (u 2) 1))
     (if is_playing
         {
           (set! bh rad)
-          (set! bw (Math.floor (/ rad 4)))
-          (if (< bw 3) (set! bw 3) #f)
+          (set! bw (max2 (Math.floor (/ rad 4)) (u 3)))
           (set! gap (Math.floor (/ rad 3)))
           (Gfx.rounded_rect (- (- cx (Math.floor (/ gap 2))) bw) (- cy (Math.floor (/ bh 2)))
-                            bw bh 2 2 2 2 cr cg cb 1)
+                            bw bh rr rr rr rr cr cg cb 1)
           (Gfx.rounded_rect (+ cx (Math.floor (/ gap 2))) (- cy (Math.floor (/ bh 2)))
-                            bw bh 2 2 2 2 cr cg cb 1)
+                            bw bh rr rr rr rr cr cg cb 1)
         }
         {
           (set! hh (Math.floor (/ (* rad 4) 5)))
@@ -626,9 +892,9 @@
     (define hh 0)
     (define bar_w 0)
     (define bar_x 0)
-    (set! hh (Math.floor (/ (* rad 4) 5)))
-    (if (< hh 6) (set! hh 6) #f)
-    (set! bar_w (if (>= rad 20) 3 2))
+    (set! hh (max2 (Math.floor (/ (* rad 4) 5)) (u 6)))
+    ;; 竖条粗细 = rad/8（基准：rad=17 → 2px）
+    (set! bar_w (max2 (Math.floor (/ rad 8)) 2))
     (set! bar_x (if (< dir 0)
                     (- cx (Math.floor (/ (* rad 9) 16)))
                     (+ cx (Math.floor (/ (* rad 7) 16)))))
@@ -646,10 +912,12 @@
 ;; 音量减 / 加图标：12×2 的圆角横条（加号再加一条竖条）
 (define draw_vol_icon
   (lambda (cx cy is_plus cr cg cb)
-    (Gfx.rounded_rect (- cx 6) (- cy 1) 12 2 1 1 1 1 cr cg cb 1)
+    (Gfx.rounded_rect (- cx (u 6)) (- cy (u 1)) (u 12) (u 2)
+                      (u 1) (u 1) (u 1) (u 1) cr cg cb 1)
     ;; 注意：灵机里只有 #f 为假，0 是真值 —— is_plus 必须是布尔（传 0 会画出加号）
     (if is_plus
-        (Gfx.rounded_rect (- cx 1) (- cy 6) 2 12 1 1 1 1 cr cg cb 1)
+        (Gfx.rounded_rect (- cx (u 1)) (- cy (u 6)) (u 2) (u 12)
+                          (u 1) (u 1) (u 1) (u 1) cr cg cb 1)
         #f)))
 
 ;; 顶栏
@@ -657,26 +925,32 @@
 ;;   播放页：**不画底色/分隔线**（C 版顶栏直接叠在渐变背景上），只画「返回」胶囊
 ;;   （灵机 App 必须保留的顶部按钮）与 C 版标题组（强调色竖条 + 12px 标题），标题组
 ;;   整体右移到「返回」右侧；右上角「退出」仍由 EX 统一绘制。
+;; 全部位置都是**设计坐标**（320x240 基准），由 dt/dtr/dtc 换算成像素与字号；
+;; 竖向一律用栏内居中量：文字墨迹顶 = TCY、装饰竖条顶 = BAR_Y（layout_init 现算）。
 (define draw_topbar
   (lambda ()
     (if (== page PAGE_LIST)
         {
           (Gfx.fill_rect 0 0 SW TOP_H BG_R BG_G BG_B)
-          (Gfx.fill_rect 0 TOP_H SW 1 EDGE_R EDGE_G EDGE_B)
-          (Gfx.rounded_rect 12 7 3 12 1 1 1 1 ACC_R ACC_G ACC_B 1)
-          (Gfx.draw_text "音乐盒" 20 6 TXT_R TXT_G TXT_B)
-          ;; 右对齐到「退出」按钮左侧 6px（按钮矩形 [SW-(EX.btn_w+4), SW-4]，别写死 48）
-          (draw_right (String.concat (String.atom_to_string nfiles) " 首")
-                      (- SW (+ EX.btn_w 10)) 7 DIM_R DIM_G DIM_B)
+          (Gfx.fill_rect 0 TOP_H SW (u 1) EDGE_R EDGE_G EDGE_B)
+          (Gfx.rounded_rect (u 12) BAR_Y (u 3) BAR_H
+                            (u 1) (u 1) (u 1) (u 1) ACC_R ACC_G ACC_B 1)
+          (dt "音乐盒" (u 20) TCY TXT_R TXT_G TXT_B)
+          ;; 右对齐到「退出」按钮左侧（按钮矩形 [SW-(EX.btn_w+4), SW-4]，别写死宽度）
+          (dtr (String.concat (String.atom_to_string nfiles) " 首")
+               (- SW (+ EX.btn_w (u 10))) TCY DIM_R DIM_G DIM_B)
         }
         {
-          (Gfx.rounded_rect BACK_X BACK_Y BACK_W BACK_H 9 9 9 9
+          (Gfx.rounded_rect BACK_X BACK_Y BACK_W BACK_H (u 9) (u 9) (u 9) (u 9)
                             (press_bg_r ARM_BACK SUR_R)
                             (press_bg_g ARM_BACK SUR_G)
                             (press_bg_b ARM_BACK SUR_B) 1)
-          (Gfx.draw_text "返回" (+ BACK_X 13) (+ BACK_Y 3) TXT_R TXT_G TXT_B)
-          (Gfx.rounded_rect TITLE_BAR_X 13 3 12 1 1 1 1 ACC_R ACC_G ACC_B 1)
-          (draw_text_c "音乐盒" TITLE_X 10 TXT_R TXT_G TXT_B)
+          ;; 标签在胶囊内**水平+垂直**都居中（胶囊宽度按实测标签宽撑开时也不会偏左）
+          (dt "返回" (+ BACK_X (Math.floor (/ (- BACK_W (tw "返回")) 2))) BACK_TXT_Y
+              TXT_R TXT_G TXT_B)
+          (Gfx.rounded_rect TITLE_BAR_X TITLE_BAR_Y TITLE_BAR_W TITLE_BAR_H
+                            (u 1) (u 1) (u 1) (u 1) ACC_R ACC_G ACC_B 1)
+          (dt_top "音乐盒" TITLE_X TITLE_TXT_Y TXT_R TXT_G TXT_B)
         })
     (EX.draw_button)))    ; 右上角「退出」（点按由宿主在触摸边沿判定）
 
@@ -736,6 +1010,24 @@
     (ML.reset (list_rows) ROW_H)
     #t))
 
+;; 从后台/挂起恢复（含去设置页改完字号回来）：重算版面 + 重建列表几何 + 重绘。
+;; 行高只能在 (ML.reset) 里设，所以先存下控件的选中/滚动位置，重建后再放回去。
+(define layout_resume
+  (lambda ()
+    (define sel0 (ML.sel_of))
+    (define scr0 (ML.scroll_of))
+    (begin
+      (layout_init)
+      (set! menu_stale #f)
+      (ML.reset (list_rows) ROW_H)
+      (ML.geom 0 LIST_Y SW LIST_H)
+      (ML.set_sel sel0)
+      (ML.set_scroll scr0)
+      (set! last_sel sel0)
+      (set! last_scroll scr0)
+      (set! dirty #t)
+      (draw))))
+
 ;; ============================================================================
 ;; 绘制：列表页
 ;; ============================================================================
@@ -751,13 +1043,12 @@
         {
           (if loading
               {
-                (Gfx.draw_text_centered 1 "正在加载音乐资源…" (/ SW 2) 108 DIM_R DIM_G DIM_B 1)
-                (Gfx.draw_text_centered 1 "首次进入需下载，请稍候" (/ SW 2) 126 DIM_R DIM_G DIM_B 1)
+                (dtc "正在加载音乐资源…" (/ SW 2) EMP1_Y DIM_R DIM_G DIM_B)
+                (dtc "首次进入需下载，请稍候" (/ SW 2) EMP2_Y DIM_R DIM_G DIM_B)
               }
               {
-                (Gfx.draw_text_centered 1 "未找到音乐文件" (/ SW 2) 104 TXT_R TXT_G TXT_B 1)
-                (Gfx.draw_text_centered 1 "请把 .wav / .mp3 放进 music/ 目录" (/ SW 2) 126
-                                        DIM_R DIM_G DIM_B 1)
+                (dtc "未找到音乐文件" (/ SW 2) EMP1_Y TXT_R TXT_G TXT_B)
+                (dtc "请把 .wav / .mp3 放进 music/ 目录" (/ SW 2) EMP2_Y DIM_R DIM_G DIM_B)
               })
         }
         #f)))
@@ -804,7 +1095,7 @@
         "文件格式不支持或已损坏")))
 
 ;; 信息卡片：外层 card_edge 边框 + 内缩 1px 卡片底、序号/总数、状态灯+状态、
-;; 16px 文件名（超宽截断）、12px 格式行。几何/配色/字号全部同 C 版 musicbox_draw_card。
+;; 大号文件名（超宽截断）、中号格式行。几何/配色/字号全部同 C 版 musicbox_draw_card。
 (define draw_card
   (lambda ()
     (define st "")
@@ -812,19 +1103,22 @@
     (define idx_txt "")
     (define right 0)
     (define tx 0)
+    (define t1 0)
     (define dot_r 0)
     (define dot_g 0)
     (define dot_b 0)
+    (set! t1 (u 1))
     (Gfx.rounded_rect CARD_X CARD_Y CARD_W CARD_H CARD_RAD CARD_RAD CARD_RAD CARD_RAD
                       EDGE_R EDGE_G EDGE_B 1)
-    (Gfx.rounded_rect (+ CARD_X 1) (+ CARD_Y 1) (- CARD_W 2) (- CARD_H 2)
-                      (- CARD_RAD 1) (- CARD_RAD 1) (- CARD_RAD 1) (- CARD_RAD 1)
+    (Gfx.rounded_rect (+ CARD_X t1) (+ CARD_Y t1) (- CARD_W (* 2 t1)) (- CARD_H (* 2 t1))
+                      (max2 1 (- CARD_RAD t1)) (max2 1 (- CARD_RAD t1))
+                      (max2 1 (- CARD_RAD t1)) (max2 1 (- CARD_RAD t1))
                       CARD_FILL_R CARD_FILL_G CARD_FILL_B 1)
     ;; 序号（强调色）/ 总数（弱化色）
     (set! idx_txt (if (< cur nfiles) (String.atom_to_string (+ cur 1)) "-"))
-    (draw_text_c idx_txt COUNTER_X COUNTER_Y ACC_R ACC_G ACC_B)
-    (draw_text_c (String.concat " / " (String.atom_to_string nfiles))
-                (+ COUNTER_X (text_w idx_txt)) COUNTER_Y DIM_R DIM_G DIM_B)
+    (dt_top idx_txt COUNTER_X COUNTER_Y ACC_R ACC_G ACC_B)
+    (dt_top (String.concat " / " (String.atom_to_string nfiles))
+            (+ COUNTER_X (tw idx_txt)) COUNTER_Y DIM_R DIM_G DIM_B)
     ;; 状态（右对齐）+ 左侧状态指示灯：错误=警示色 / 播放中=强调色点 / 已暂停=弱化色点；
     ;; 文字颜色除错误态外一律弱化色（同 C 版 musicbox_draw_status）
     (if fail
@@ -835,19 +1129,18 @@
         (if playing
             { (set! dot_r ACC_R) (set! dot_g ACC_G) (set! dot_b ACC_B) }
             { (set! dot_r DIM_R) (set! dot_g DIM_G) (set! dot_b DIM_B) }))
-    (set! right (- (+ CARD_X CARD_W) 14))
-    (set! tx (- right (text_w st)))
-    (draw_text_c st tx COUNTER_Y
-                (if fail DAN_R DIM_R) (if fail DAN_G DIM_G) (if fail DAN_B DIM_B))
-    (Gfx.fill_circle_aa (- tx 10) (+ COUNTER_Y 7) 3 dot_r dot_g dot_b 1)
-    ;; 文件名（16px 抗锯齿字模，超宽截断为"前缀…"后居中）
+    (set! right (- (+ CARD_X CARD_W) (u 14)))
+    (set! tx (- right (tw st)))
+    (dt_top st tx COUNTER_Y
+            (if fail DAN_R DIM_R) (if fail DAN_G DIM_G) (if fail DAN_B DIM_B))
+    (Gfx.fill_circle_aa (- tx (u 10)) (+ COUNTER_Y (u 7)) (u 3) dot_r dot_g dot_b 1)
+    ;; 文件名（大号字模，超宽截断为"前缀…"后居中）
     (if fail
         (set! nm "无法播放该文件")
         (set! nm (if (< cur nfiles) (get_item files cur) "")))
-    (Gfx.draw_text_centered 2 (clip_text16 nm (- CARD_W 28)) (/ SW 2) FILENAME_CY
-                            TXT_R TXT_G TXT_B 1)
-    ;; 格式参数（12px，居中；C 版不截断）
-    (Gfx.draw_text_centered 1 (format_line) (/ SW 2) FORMAT_CY DIM_R DIM_G DIM_B 1)))
+    (dtcl (clip_text_l nm (- CARD_W (u 28))) (/ SW 2) FILENAME_CY TXT_R TXT_G TXT_B)
+    ;; 格式参数（中号，居中；C 版不截断）
+    (dtc (format_line) (/ SW 2) FORMAT_CY DIM_R DIM_G DIM_B)))
 
 ;; 内嵌进度面板（在卡片内，不透明底整块重绘）：已播/总时长、圆角轨道、强调色填充、
 ;; 三层拇指（光晕 alpha 40 / 强调色环 / 白色内芯）。几何同 C 版 musicbox_draw_progress。
@@ -870,8 +1163,8 @@
     (set! dur (Music.duration_ms))
     (set! el (if (>= seek_prev 0.0) (Math.floor (* dur ratio)) (Music.elapsed_ms)))
     (if (> el dur) (set! el dur) #f)
-    (draw_text_c (fmt_time el) (+ PROG_X 8) TIME_Y TXT_R TXT_G TXT_B)
-    (draw_right_c (fmt_time dur) (- (+ PROG_X PROG_W) 8) TIME_Y DIM_R DIM_G DIM_B)
+    (dt_top (fmt_time el) (+ PROG_X (u 8)) TIME_Y TXT_R TXT_G TXT_B)
+    (dtr_top (fmt_time dur) (- (+ PROG_X PROG_W) (u 8)) TIME_Y DIM_R DIM_G DIM_B)
     ;; 轨道 + 已播放部分（圆角半径 = 轨道半高 = 2）
     (set! rh (Math.floor (/ TRK_H 2)))
     (if (< rh 1) (set! rh 1) #f)
@@ -885,9 +1178,9 @@
     (set! tcy (+ TRK_Y (Math.floor (/ TRK_H 2))))
     ;; 三层抗锯齿圆是进度面板的最大绘图开销；开始前先补泵，避免与前半段耗时相加。
     (feed_audio)
-    (Gfx.fill_circle_aa tx tcy (+ THUMB_R 3) ACC_R ACC_G ACC_B 40)
+    (Gfx.fill_circle_aa tx tcy (+ THUMB_R (u 3)) ACC_R ACC_G ACC_B 40)
     (Gfx.fill_circle_aa tx tcy THUMB_R ACC_R ACC_G ACC_B 1)
-    (Gfx.fill_circle_aa tx tcy (- THUMB_R 2) 250 250 252 1)))
+    (Gfx.fill_circle_aa tx tcy (max2 1 (- THUMB_R (u 2))) 250 250 252 1)))
 
 ;; 按住（active）配色的取色器：arm 与控件 id 相同即为"正被按住"，
 ;; 于是按下沿的下一拍就换色、松手沿（或拖出取消）的下一拍复原——
@@ -919,7 +1212,7 @@
     (draw_skip_icon NEXT_CX PLAY_CY SKIP_R 1 TXT_R TXT_G TXT_B)
     (if play_ok
         {
-          (Gfx.fill_circle_aa PLAY_CX (+ PLAY_CY 2) (+ PLAY_R 2) 0 0 0 70)
+          (Gfx.fill_circle_aa PLAY_CX (+ PLAY_CY (u 2)) (+ PLAY_R (u 2)) 0 0 0 70)
           (Gfx.fill_circle_aa PLAY_CX PLAY_CY PLAY_R
                               (if (== arm ARM_PLAY) ACCP_R ACC_R)
                               (if (== arm ARM_PLAY) ACCP_G ACC_G)
@@ -939,10 +1232,10 @@
     (define fw 0)
     (define pct 0)
     (define rh 2)
-    (draw_text_c "音量" VOL_METER_X VOL_TEXT_Y DIM_R DIM_G DIM_B)
+    (dt_top "音量" VOL_METER_X VOL_TEXT_Y DIM_R DIM_G DIM_B)
     (set! pct (Math.floor (/ (* vol 100) VOL_MAX)))
-    (draw_right_c (String.concat (String.atom_to_string pct) "%")
-                 (+ VOL_METER_X VOL_METER_W) VOL_TEXT_Y TXT_R TXT_G TXT_B)
+    (dtr_top (String.concat (String.atom_to_string pct) "%")
+             (+ VOL_METER_X VOL_METER_W) VOL_TEXT_Y TXT_R TXT_G TXT_B)
     (set! rh (Math.floor (/ VOL_METER_H 2)))
     (if (< rh 1) (set! rh 1) #f)
     (Gfx.rounded_rect VOL_METER_X VOL_METER_Y VOL_METER_W VOL_METER_H rh rh rh rh
@@ -972,27 +1265,30 @@
                    (if (>= vol VOL_MAX) DIM_R TXT_R) (if (>= vol VOL_MAX) DIM_G TXT_G)
                    (if (>= vol VOL_MAX) DIM_B TXT_B))))
 
-;; 背景竖向渐变：按 8px 条带填充，条带按全局 y 对齐，颜色取条带中线 y+4 处做整数插值
-;; ——与 C 版 musicbox_fill_bg / musicbox_bg_color 同一算式（无浮点舍入差异）。
+;; 背景竖向渐变：按条带填充（基准 8px，随 K 缩放），条带按全局 y 对齐，颜色取条带
+;; 中线处做整数插值——与 C 版 musicbox_fill_bg / musicbox_bg_color 同一算式
+;; （320x240 下条带 = 8px、中线偏移 = 4，与 C 版逐像素一致）。
 (define draw_bg_gradient
   (lambda ()
     (define by 0)
+    (define band 0)
     (define t 0)
     (define h 0)
     (define rr 0)
     (define gg 0)
     (define bb 0)
+    (set! band (u 8))
     (while (< by SH)
       {
-        (set! t (Math.floor (/ (* (+ by 4) 255) (- SH 1))))
+        (set! t (Math.floor (/ (* (+ by (Math.floor (/ band 2))) 255) (- SH 1))))
         (if (< t 0) (set! t 0) #f)
         (if (> t 255) (set! t 255) #f)
-        (set! h (min2 8 (- SH by)))
+        (set! h (min2 band (- SH by)))
         (set! rr (+ BG_TOP_R (Math.floor (/ (* (- BG_BOT_R BG_TOP_R) t) 255))))
         (set! gg (+ BG_TOP_G (Math.floor (/ (* (- BG_BOT_G BG_TOP_G) t) 255))))
         (set! bb (+ BG_TOP_B (Math.floor (/ (* (- BG_BOT_B BG_TOP_B) t) 255))))
         (Gfx.fill_rect 0 by SW h rr gg bb)
-        (set! by (+ by 8))
+        (set! by (+ by band))
       })))
 
 (define draw_play
@@ -1035,24 +1331,24 @@
           (if (in_rect x y BACK_X BACK_Y BACK_W BACK_H)
               (set! arm ARM_BACK)
               #f)
-          (if (in_rect x y (- PROG_X 6) (- PROG_Y 4) (+ PROG_W 12) (+ PROG_H 8))
+          (if (seek_hit x y)
               {
                 (set! arm ARM_SEEK)
                 (set! seek_prev (ratio_from_x x))
                 (set! dirty #t)
               }
               #f)
-          (if (in_circle x y PREV_CX PLAY_CY (+ SKIP_R 6)) (set! arm ARM_PREV) #f)
-          (if (in_circle x y PLAY_CX PLAY_CY (+ PLAY_R 5)) (set! arm ARM_PLAY) #f)
-          (if (in_circle x y NEXT_CX PLAY_CY (+ SKIP_R 6)) (set! arm ARM_NEXT) #f)
-          (if (in_rect x y (- VOL_DN_X 2) (- VOL_Y 2) (+ VOL_BTN_W 4) (+ VOL_BTN_H 4))
+          (if (in_circle x y PREV_CX PLAY_CY (+ SKIP_R (u 6))) (set! arm ARM_PREV) #f)
+          (if (in_circle x y PLAY_CX PLAY_CY (+ PLAY_R (u 5))) (set! arm ARM_PLAY) #f)
+          (if (in_circle x y NEXT_CX PLAY_CY (+ SKIP_R (u 6))) (set! arm ARM_NEXT) #f)
+          (if (vol_hit x y VOL_DN_X)
               {
                 (set! arm ARM_VOL_DN)
                 (change_vol -1)
                 (set! vol_next (+ now_ms VOL_HOLD_MS))
               }
               #f)
-          (if (in_rect x y (- VOL_UP_X 2) (- VOL_Y 2) (+ VOL_BTN_W 4) (+ VOL_BTN_H 4))
+          (if (vol_hit x y VOL_UP_X)
               {
                 (set! arm ARM_VOL_UP)
                 (change_vol 1)
@@ -1073,7 +1369,7 @@
         #f)
     (if (== arm ARM_SEEK)
         {
-          (if (in_rect x y (- PROG_X 6) (- PROG_Y 4) (+ PROG_W 12) (+ PROG_H 8))
+          (if (seek_hit x y)
               {
                 (if (Music.seek (ratio_from_x x))
                     #f
@@ -1087,13 +1383,13 @@
         }
         #f)
     (if (== arm ARM_PLAY)
-        (if (in_circle x y PLAY_CX PLAY_CY (+ PLAY_R 5)) (toggle_play) #f)
+        (if (in_circle x y PLAY_CX PLAY_CY (+ PLAY_R (u 5))) (toggle_play) #f)
         #f)
     (if (== arm ARM_PREV)
-        (if (in_circle x y PREV_CX PLAY_CY (+ SKIP_R 6)) (switch_track -1) #f)
+        (if (in_circle x y PREV_CX PLAY_CY (+ SKIP_R (u 6))) (switch_track -1) #f)
         #f)
     (if (== arm ARM_NEXT)
-        (if (in_circle x y NEXT_CX PLAY_CY (+ SKIP_R 6)) (switch_track 1) #f)
+        (if (in_circle x y NEXT_CX PLAY_CY (+ SKIP_R (u 6))) (switch_track 1) #f)
         #f)
     (set! arm ARM_NONE)
     ;; 松手/拖出取消：无论是否触发了动作，都要把按住配色擦回常态
@@ -1159,12 +1455,10 @@
               {
                 (set! hit 0)
                 (if (== arm ARM_VOL_DN)
-                    (set! hit (if (in_rect (Touch.x) (Touch.y) (- VOL_DN_X 2) (- VOL_Y 2)
-                                            (+ VOL_BTN_W 4) (+ VOL_BTN_H 4)) 1 0))
+                    (set! hit (if (vol_hit (Touch.x) (Touch.y) VOL_DN_X) 1 0))
                     #f)
                 (if (== arm ARM_VOL_UP)
-                    (set! hit (if (in_rect (Touch.x) (Touch.y) (- VOL_UP_X 2) (- VOL_Y 2)
-                                            (+ VOL_BTN_W 4) (+ VOL_BTN_H 4)) 1 0))
+                    (set! hit (if (vol_hit (Touch.x) (Touch.y) VOL_UP_X) 1 0))
                     #f)
                 (if (== hit 0)
                     (set! arm ARM_NONE)
@@ -1299,17 +1593,17 @@
       (System.clear_interval audio_timer_id)
     }))
 
-;; 字模固定 12px 抗锯齿：本 App 的版面按它排（行内居中、播放页的 +2 墨迹补偿）。
-;; 宿主在**冷启动**时会复位字模，但**恢复（resume）**不会，所以这里显式设一次。
-(Gfx.set_font 1)
-;; 菜单控件的字模度量（半角/全角步进取自宿主，墨高 12、框顶内缩 1、行顶空隙 2 ——
-;; 与 app/dict.scm / app/recorder.scm 同一套口径）。
-;; 行高只能在 (ML.reset) 里设定（没有单独的 setter），所以先用**空表**立起行高与视口，
-;; 条目随后由 menu_sync 的 (ML.set_items) 填入（空表 = 启动瞬间还没枚举到文件）。
-(define fi (Gfx.font_info 1))
-(if (null? fi)
-    (ML.metrics W_HALF W_FULL 12 1 2)
-    (ML.metrics (get_item fi 0) (get_item fi 1) 12 1 2))
+;; 版面：屏尺寸 + 宿主字号 → 全部几何量（公式见「版面计算」段与 doc/AGENTS.md）。
+;; 必须早于首次 (draw)，也必须晚于 (EX.install_with)：顶栏高度要容得下右上角「退出」
+;; 按钮（按钮宽高由 exit.scm 按分辨率与中号字行高现算）。
+(EX.install_with draw)
+(EX.on_exit on_exit)
+(EX.on_resume layout_resume)      ; 去设置页改完字号回来：重算版面 + 重绘
+(layout_init)
+
+;; 菜单控件的行高只能在 (ML.reset) 里设定（没有单独的 setter），所以先用**空表**立起
+;; 行高与视口，条目随后由 menu_sync 的 (ML.set_items) 填入
+;; （空表 = 启动瞬间还没枚举到文件）。
 (ML.reset (FSX.new_list) ROW_H)
 (ML.geom 0 LIST_Y SW LIST_H)
 
@@ -1322,6 +1616,4 @@
 (draw)
 (set! timer_id (System.set_interval TICK_MS tick))
 (set! audio_timer_id (System.set_interval AUDIO_TICK_MS feed_audio))
-(EX.install_with draw)
-(EX.on_exit on_exit)
 (display "[musicbox] start files=") (display nfiles) (newline)
