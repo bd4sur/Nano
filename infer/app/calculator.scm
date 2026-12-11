@@ -1,6 +1,6 @@
 ;@id=calculator
 ;@title=计算器
-;@version=2026-11-17
+;@version=2026-12-11
 ;; ============================================================================
 ;; 触屏计算器（Touch Calculator）—— Nano「灵机应用程序」Scheme App
 ;;
@@ -32,12 +32,28 @@
 ;;   · "=" 提交：把自动补齐括号后的表达式定稿、缓存结果供 Ans、置「可续算」态
 ;;     （随后按数字键用结果开新表达式，按运算符键则在结果上继续算）。
 ;;
-;; 界面（320x240，键为矩形、无圆角；结果与历史均为 12px 文本，不使用数码管）：
-;;      0 .. 98   显示区：6 行 x 15px（行 0..4 = 历史，最旧→最新；行 5 = 当前计算）
-;;    100 .. 240  键区：6 列 x 5 行，每键 53x28
+;; 界面（**任意逻辑分辨率 / 任意字号**，键为矩形、无圆角；结果与历史均为正文字号
+;; 文本，不使用数码管）。版面以 320x240 + 中号 12px 为**设计基准**，相对比例如下：
+;;      0 .. 98   显示区（98/240 ≈ 0.408 屏高）：5 行历史（行距 14 = 行高 15 − 1，
+;;                首行顶端 1）+ 当前计算行（高亮条 72..90、上下各 1px 描边、底部留白 6）
+;;    100 .. 240  键区：6 列 x 5 行，每键 53x28（= 屏宽/6 × 键区高/5，内缩 1px 画底色块）
 ;;   键区整体位于 y>=100（键盘下半屏更好按）。注：触屏不派生任何按键事件（全屏宫格
 ;;   软键已整体退场），App 内的返回全靠自绘按钮；退出由 app/lib/exit.scm 的
 ;;   硬 A/ESC 全局确认框负责（见 infer/am_native_App.h）。
+;;
+;; 自适应口径（layout_init 一处现算，doc/AGENTS.md 2026-12-11 条目）：
+;;   · 正文取宿主「中号」档位 PX = (Gfx.font_role_px 1)（320x240→12、480x360/480x480→18、
+;;     640x480→24、960x720→36，用户可在设置页再调），KS = PX/12 是**字号比例**：
+;;     首行顶端 / 描边 / 键内缩 / 文本边距 / 底部留白等间距量一律 ×KS；
+;;   · 行高由宿主度量 ((Gfx.font_info_px PX) 第 3 项)，行距 LP = 行高 − KS（基准 14），
+;;     换成行高更大的字体也不会压行；
+;;   · 显示区高由「行数×LP + 高亮条 + 描边 + 留白」推出，**键区吃掉剩余全部高度**
+;;     ⇒ 任意宽高比都填满整屏（不做等比世界缩放、不留黑边）；
+;;   · 键宽 = 屏宽/6、键高 = 键区高/5，余数留在右侧/底部（键始终是矩形、不拉伸）；
+;;   · 字号相对屏幕过大（键区装不下一行字）时逐条减少**显示**的历史行（内存仍留 5 条），
+;;     键面字仍放不下就按实测宽/键高缩小键面字号 KF（< PX）。
+;;   · 文本一律 (Gfx.draw_text_px)/(Gfx.text_width_px) 显式给字号并**实测宽度**，
+;;     不再假设「半角 7px / 全角 12px」（480x360 起宿主动用矢量字体，步进不等宽）。
 ;;
 ;; 健壮性设计（这是本 App 与上游用例的关键差异）：
 ;;   上游 calculator.scm 是批处理用例，输入固定且合法；交互式输入则可能残缺
@@ -76,26 +92,18 @@
 
 ;; ---- 画布与布局 -----------------------------------------------------------
 
-(define SW (Gfx.width))                  ; 320
-(define SH (Gfx.height))                 ; 240
-(define DISP_H 98)                       ; 显示区高度（键区从 100 起）
-(define LINE_H 14)                       ; 行距（12px 字模 + 2px 间隙）
-(define LINE_Y0 1)                       ; 首行文本顶端
-(define HIST_MAX 5)                      ; 历史记录条数（显示区行 0..4）
-(define CUR_BAR_Y 72)                    ; 当前计算行的高亮条
-(define CUR_BAR_H 19)
+(define SW (Gfx.width))                  ; 逻辑宽（layout_init 会重新取）
+(define SH (Gfx.height))                 ; 逻辑高
 (define COLS 6)
 (define ROWS 5)
-(define KEY_W (Math.floor (/ SW COLS)))  ; 53
-(define KEY_H 28)
-(define KEY_Y0 100)                       ; 5*28 = 140 -> 100+140 = 240
+(define HIST_MAX 5)                      ; 历史记录条数（内存里始终保留 5 条）
 (define TICK_MS 33)                      ; 触屏采样节拍（约 30fps）
 
-;; 文本显示：12px 字模。实测步进——ASCII/希腊/数学符号 7px，CJK 与全角 12px
-;; （见 tools/e2e 的字体探针），故对齐/裁剪一律按**像素宽度**算，不能按字符数
-(define CHAR_W 7)
-(define CJK_W 12)
-(define TEXT_MAXW (- SW 16))             ; 一行可用的像素宽度（左右各留 8px）
+;; 设计基准值（320x240 + 12px 正文字号下的实测版面，见文件头的比例表）
+(define D_PX 12)                         ; 基准正文字号
+(define D_BAR_H 19)                      ; 基准高亮条高
+
+(define TEXT_MAXW (- SW 16))             ; 一行可用的像素宽度（左右各留 TM）
 
 ;; ---- 键盘表（行优先，6 列 x 5 行）----------------------------------------
 ;; 键面文字同时是动作的依据（见 press_key）：
@@ -110,6 +118,114 @@
   "0"  "."   "√"  "exp" "^"   "="))
 
 (define KEY_N 30)
+
+;; ===========================================================================
+;; 版面：设计基准（320x240 / 12px）→ 任意分辨率 + 任意字号
+;;
+;; 所有几何都由 layout_init 从一个字号比例 KS 与画布宽高现算：基准分辨率上每个
+;; 表达式都化简回原值（PX=12、KS=1、LP=14、DISP_H=98、KEY_W=53、KEY_H=28…），
+;; 所以 320x240 的版面与改造前逐像素一致（等价于改造前「按过任一键之后」的稳态帧）；
+;; 高分辨率/大字号则等比摊开。
+;; ===========================================================================
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 第 i 个键的标签
+(define key_label (lambda (i) (get_item KEY_LABELS i)))
+
+;; 全部键面标签在字号 f 下的最大像素宽（键面字放不下时据此缩小 KF）
+(define label_maxw
+  (lambda (f) {
+    (define i 0)
+    (define w 0)
+    (define w1 0)
+    (while (< i KEY_N) {
+      (set! w1 (Gfx.text_width_px f (key_label i)))
+      (if (> w1 w) (set! w w1) #f)
+      (set! i (+ i 1))
+    })
+    w
+  }))
+
+;; 按当前的 HIST_N 算一次纵向版面（写 BAR_Y / DISP_H / KEY_Y0 / KEY_H），返回键高
+(define layout_column
+  (lambda () {
+    (set! BAR_Y (+ TOPY (+ (* HIST_N LP) BOR)))
+    (set! DISP_H (+ BAR_Y (+ BAR_H (+ BOR BOTP))))
+    (set! KEY_Y0 (+ DISP_H (Math.round (* 2.0 KS))))
+    (set! KEY_H (Math.floor (/ (- SH KEY_Y0) ROWS)))
+    KEY_H
+  }))
+
+;; 现算全部版面量。幂等：启动、从设置页/后台恢复、换分辨率时都可重调。
+(define layout_init
+  (lambda () {
+    (define fi #null)
+    (define minh 0)
+    (define avail 0)
+    (define lw 0)
+    (set! SW (Gfx.width))
+    (set! SH (Gfx.height))
+    (if (< SW 1) (set! SW 320) #f)
+    (if (< SH 1) (set! SH 240) #f)
+    ;; ① 字号与字号比例（宿主「中号」档位；钳到字体系统允许的 8..48px）
+    (set! PX (clampv (Math.round (Gfx.font_role_px 1)) 8 48))
+    (set! KS (/ PX D_PX))
+    ;; ② 行高（宿主度量；取不到时按 12px 字模的 15px 等比外推）与行距
+    (set! fi (Gfx.font_info_px PX))
+    (set! LH (if (list? fi) (max2 1 (get_item fi 2)) (Math.round (* 15.0 KS))))
+    (set! LP (max2 1 (Math.round (- LH KS))))
+    ;; ③ 间距量：基准 1 / 6 / 8 / 19 px × KS（首行顶、底部留白、文本边距、高亮条高）
+    (set! TOPY (max2 0 (Math.round KS)))
+    (set! BOR (max2 1 (Math.round KS)))
+    (set! BOTP (max2 0 (Math.round (* 6.0 KS))))
+    (set! TM (max2 1 (Math.round (* 8.0 KS))))
+    (set! TEXT_MAXW (max2 8 (- SW (* 2 TM))))
+    (set! BAR_H (max2 (Math.round (* D_BAR_H KS)) (+ LH (Math.round (* 2.0 KS)))))
+    (set! KINS (max2 1 (Math.round KS)))
+    (set! EK (max2 1.0 (min2 (/ (* 1.0 SW) 320.0) (/ (* 1.0 SH) 240.0))))
+    ;; ④ 横向：6 列等分，余数留在右侧（基准 320 = 6×53 + 2）
+    (set! KEY_W (max2 1 (Math.floor (/ SW COLS))))
+    ;; ⑤ 纵向：键区吃掉剩余高度；连一行字都装不下就逐条减少**显示**的历史行
+    (set! minh (+ LH (Math.round (* 2.0 KS))))
+    (set! HIST_N HIST_MAX)
+    (layout_column)
+    (while (and (> HIST_N 0) (< KEY_H minh))
+      {
+        (set! HIST_N (- HIST_N 1))
+        (layout_column)
+      })
+    (if (< KEY_H 1) (set! KEY_H 1) #f)
+    ;; ⑥ 键面字号：标签实测宽 / 键高放不下就缩小（下限 8px，与字体系统一致）
+    (set! KF PX)
+    (set! avail (max2 8 (- KEY_W (* 2 (max2 1 (Math.round (* 3.0 KS)))))))
+    (set! lw (label_maxw PX))
+    (if (and (> lw 0) (> lw avail))
+        {
+          (set! KF (clampv (Math.floor (* PX (/ avail lw))) 8 PX))
+          (set! lw (label_maxw KF))
+          (if (and (> lw avail) (> KF 8)) (set! KF (- KF 1)) #f)
+        }
+        #f)
+    ;; 极端情形（字号远大于屏幕档位）：键高连一行字都装不下时再按高度收口，
+    ;; 否则键面字会被上下裁掉（480x360 + 中号 48px 实测键高 48 / 行高 60）。
+    (set! avail (max2 8 (- KEY_H (* 2 (max2 1 (Math.round (* 2.0 KS)))))))
+    (if (> KF avail) (set! KF (clampv avail 8 PX)) #f)
+    (set! KDY (max2 0 (Math.round (/ (- KEY_H KF) 2))))
+    ;; 诊断行（e2e 判据来源，与其它 App 的 "[app] layout …" 同风格）
+    (display "[calculator] layout screen=") (display SW) (display "x") (display SH)
+    (display " font=") (display PX) (display " lh=") (display LH)
+    (display " pitch=") (display LP) (display " disp=") (display DISP_H)
+    (display " bar=") (display BAR_Y) (display ",") (display BAR_H)
+    (display " key=") (display KEY_W) (display "x") (display KEY_H)
+    (display " keyy=") (display KEY_Y0) (display " kf=") (display KF)
+    (display " kdy=") (display KDY) (display " tm=") (display TM)
+    (display " hist=") (display HIST_N)
+    (display " ek=") (display (Math.to_fixed EK 3))
+    (newline)
+  }))
 
 ;; ---- 状态 -----------------------------------------------------------------
 
@@ -139,6 +255,28 @@
 (define rep_t 0)            ; 上一次连发动作的时刻（ms）
 (define repeated 0)         ; 本次按下已进入长按连发（松手时不再重复一次）
 
+;; 版面（由 layout_init 现算；下面的初值是 320x240 + 12px 的基准版面，
+;; 使 (Gfx.width/height) 读取失败等退化情形也有一份可用的静态版面）
+(define PX 12)              ; 正文字号（宿主中号档位）
+(define LH 15)              ; 正文行高（宿主度量）
+(define KS 1.0)             ; 字号比例 = PX/12
+(define LP 14)              ; 显示区行距（= 行高 − KS）
+(define TOPY 1)             ; 首行文本顶端
+(define BOR 1)              ; 高亮条上下描边粗细
+(define BAR_H 19)           ; 当前计算行的高亮条高
+(define BAR_Y 72)           ; 高亮条顶端
+(define DISP_H 98)          ; 显示区高度（键区从它下面起）
+(define BOTP 6)             ; 显示区底部留白
+(define HIST_N 5)           ; **实际显示**的历史行数（空间不足时下调，内存仍留 5 条）
+(define KEY_Y0 100)         ; 键区顶端
+(define KEY_W 53)           ; 键宽（= 屏宽/6）
+(define KEY_H 28)           ; 键高（= 键区高/5）
+(define KINS 1)             ; 键底色块内缩（留出 1px 间隙）
+(define KF 12)              ; 键面字号（放不下时 < PX）
+(define KDY 8)              ; 键面文字顶端相对键顶的偏移（= (键高 − 键面字号)/2）
+(define TM 8)               ; 文本左右边距
+(define EK 1.0)             ; 退出按钮位置的比例（= min(W/320, H/240)，≥1）
+
 ;; 模块级临时量（该解释器对块内 define 的槽位布局敏感，热路径一律 define 在此）
 (define kr 0)               ; 键底色
 (define kg 0)
@@ -158,39 +296,27 @@
     (and (>= cc 48) (<= cc 57))
   }))
 
-;; 单字符显示宽度：CJK/全角 12px，其余 7px
-(define char_w
-  (lambda (ch)
-    ;; 11904 = U+2E80（CJK 部首区起始）：此码点以上按全角宽度计
-    (if (>= (String.charCodeAt 0 ch) 11904) CJK_W CHAR_W)))
+;; 一行文本的像素宽度（正文字号 PX；480x360 起宿主用矢量字体，步进不等宽，
+;; 不能再用「半角 7 / 全角 12」的假设，一律实测）
+(define text_width (lambda (s) (Gfx.text_width_px PX s)))
 
-;; 一行文本的像素宽度
-(define text_width
-  (lambda (s) {
-    (define n (String.length s))
-    (define i 0)
-    (define w 0)
-    (while (< i n) {
-      (set! w (+ w (char_w (String.charAt s i))))
-      (set! i (+ i 1))
-    })
-    w
-  }))
-
-;; 从左侧裁剪以适配 maxw 像素（保留尾部；一行放不下时用）
-(define tail_to_fit
-  (lambda (s maxw) {
+;; 从左侧裁剪以适配 maxw 像素（保留尾部；一行放不下时用），字号 f
+(define tail_to_fit_px
+  (lambda (f s maxw) {
     (define n (String.length s))
     (define i (- n 1))
     (define w 0)
     (define start n)
     (while (>= i 0) {
-      (set! w (+ w (char_w (String.charAt s i))))
+      (set! w (+ w (Gfx.text_width_px f (String.charAt s i))))
       (if (<= w maxw) (set! start i) { (set! i -1) })
       (set! i (- i 1))
     })
     (if (== start n) "" (String.slice s start n))
   }))
+
+;; 同上，正文字号 PX（历史行用）
+(define tail_to_fit (lambda (s maxw) (tail_to_fit_px PX s maxw)))
 
 ;; 展示用美化：* → ×、/ → ÷（只影响显示，表达式本体保持 ASCII 供解析器使用）
 (define pretty
@@ -240,28 +366,29 @@
 ;; 绘制：历史记录行 + 当前计算行 + 矩形按键
 ;; ===========================================================================
 
-;; 第 i 行文本的顶端 y
-(define line_y (lambda (i) (+ LINE_Y0 (* i LINE_H))))
+;; 第 i 行历史文本的顶端 y（i 从 0 = 屏上最旧的一行算）
+(define line_y (lambda (i) (+ TOPY (* i LP))))
 
-;; 居中一行键面文字
+;; 居中一行键面文字（按**实测宽**居中，字号 KF）
 (define text_center
   (lambda (s x y w r g b) {
-    (define len (String.length s))
-    (define ox (Math.floor (/ (- w (* CHAR_W len)) 2)))
-    (Gfx.draw_text s (+ x ox) y r g b)
+    (define ox (Math.floor (/ (- w (Gfx.text_width_px KF s)) 2)))
+    (Gfx.draw_text_px KF s (+ x ox) y r g b)
   }))
 
-;; 历史记录：行 0..4，最旧在上、最新在下（紧贴当前计算行），灰字
+;; 历史记录：屏上最旧在上、最新在下（紧贴当前计算行），灰字。
+;; 空间不足时 HIST_N < 5：只显示**最新**的 HIST_N 条（hist_get 的尾部）。
 (define draw_history
   (lambda () {
     (define i 0)
     (define w 0)
-    (while (< i HIST_MAX) {
-      (set! cw (tail_to_fit (hist_get i) TEXT_MAXW))
+    (define off (- HIST_MAX HIST_N))
+    (while (< i HIST_N) {
+      (set! cw (tail_to_fit (hist_get (+ off i)) TEXT_MAXW))
       (if (> (String.length cw) 0)
           {
             (set! w (text_width cw))
-            (Gfx.draw_text cw (- (- SW 8) w) (line_y i) 108 122 140)
+            (Gfx.draw_text_px PX cw (- (- SW TM) w) (line_y i) 108 122 140)
           }
           #f)
       (set! i (+ i 1))
@@ -272,8 +399,10 @@
 (define draw_current
   (lambda () {
     (define wl 0)
-    (define wr (text_width line_r))
+    (define wr 0)
     (define x0 0)
+    (define ty 0)
+    (define cf PX)
     (define r 236)
     (define g 244)
     (define b 252)
@@ -281,18 +410,30 @@
           ((== line_kind 2) { (set! r 255) (set! g 124) (set! b 104) })   ; 错误
           ((== line_kind 3) { (set! r 128) (set! g 142) (set! b 160) })   ; 提示
           (else #f))
-    ;; 高亮条与上下描边（当前计算所在行）
-    (Gfx.fill_rect 0 (- CUR_BAR_Y 1) SW 1 46 66 92)
-    (Gfx.fill_rect 0 CUR_BAR_Y SW CUR_BAR_H 30 45 64)
-    (Gfx.fill_rect 0 (+ CUR_BAR_Y CUR_BAR_H) SW 1 46 66 92)
+    ;; 高亮条与上下描边（当前计算所在行；描边/留白随字号缩放）
+    (Gfx.fill_rect 0 (- BAR_Y BOR) SW BOR 46 66 92)
+    (Gfx.fill_rect 0 BAR_Y SW BAR_H 30 45 64)
+    (Gfx.fill_rect 0 (+ BAR_Y BAR_H) SW BOR 46 66 92)
+    ;; 值/提示自身就超出可用宽（字号远大于屏幕档位的极端情形）：把本行字号收口到放得下，
+    ;; 否则右侧会被屏缘硬裁（实测 480x360 + 中号 48px 的提示行两端都被切掉）。
+    (set! cf PX)
+    (set! wr (Gfx.text_width_px cf line_r))
+    (if (> wr TEXT_MAXW)
+        {
+          (set! cf (max2 8 (Math.floor (* cf (/ TEXT_MAXW wr)))))
+          (set! wr (Gfx.text_width_px cf line_r))
+        }
+        #f)
+    ;; 行内文字垂直居中（基准：条高 19、字 12 → 顶端偏移 4）
+    (set! ty (+ BAR_Y (Math.round (/ (- BAR_H cf) 2))))
     ;; 表达式过长时只留尾部，确保右侧的值/提示始终可见
-    (set! cw (tail_to_fit line_l (- TEXT_MAXW wr)))
-    (set! wl (text_width cw))
-    (set! x0 (- (- SW 8) (+ wl wr)))
-    (if (< x0 8) (set! x0 8) #f)
-    (if (> (String.length cw) 0) (Gfx.draw_text cw x0 (+ CUR_BAR_Y 4) 238 245 252) #f)
+    (set! cw (tail_to_fit_px cf line_l (- TEXT_MAXW wr)))
+    (set! wl (Gfx.text_width_px cf cw))
+    (set! x0 (- (- SW TM) (+ wl wr)))
+    (if (< x0 TM) (set! x0 TM) #f)
+    (if (> (String.length cw) 0) (Gfx.draw_text_px cf cw x0 ty 238 245 252) #f)
     (if (> (String.length line_r) 0)
-        (Gfx.draw_text line_r (+ x0 wl) (+ CUR_BAR_Y 4) r g b)
+        (Gfx.draw_text_px cf line_r (+ x0 wl) ty r g b)
         #f)
   }))
 
@@ -313,7 +454,7 @@
           ((String.equals lab "Ans") { (set! kr 62) (set! kg 74) (set! kb 98) })
           (else { (set! kr 44) (set! kg 50) (set! kb 60) }))))
 
-;; 画一个矩形键（1px 间隙、无圆角）
+;; 画一个矩形键（KINS px 间隙、无圆角；键面字号 KF、按实测宽居中）
 (define draw_key
   (lambda (k) {
     (define lab (get_item KEY_LABELS k))
@@ -332,8 +473,8 @@
     (if (or (String.equals lab "AC") (String.equals lab "DEL") (String.equals lab "="))
         { (set! fg_r 255) (set! fg_g 255) (set! fg_b 255) }
         #f)
-    (Gfx.fill_rect (+ x 1) (+ y 1) (- KEY_W 2) (- KEY_H 2) kr kg kb)
-    (text_center lab x (+ y 8) KEY_W fg_r fg_g fg_b)
+    (Gfx.fill_rect (+ x KINS) (+ y KINS) (- KEY_W (* 2 KINS)) (- KEY_H (* 2 KINS)) kr kg kb)
+    (text_center lab x (+ y KDY) KEY_W fg_r fg_g fg_b)
   }))
 
 ;; 整屏重绘（只在状态变化时调用）
@@ -349,7 +490,8 @@
       (draw_key i)
       (set! i (+ i 1))
     })
-      (EX.draw_button_at 2 2)   ; 顶部整块是显示区：按钮放左上角（表达式右对齐，很少顶到左边）
+      (EX.draw_button_at (Math.round (* 2.0 EK)) (Math.round (* 2.0 EK)))
+                               ; 顶部整块是显示区：按钮放左上角（表达式右对齐，很少顶到左边）
       (Gfx.refresh)
     (set! dirty 0)
   }))
@@ -647,10 +789,24 @@
 ;; 启动
 ;; ===========================================================================
 
+;; 从设置页改完字号 / 从后台或别的 App 回来：重排 + 重绘（由 (EX.on_resume) 调用）
+(define relayout_resume
+  (lambda () {
+    (layout_init)
+    (set! dirty 1)
+    (redraw)
+  }))
+
+(layout_init)
 (refresh_line 0)
-(redraw)
-(System.set_interval TICK_MS tick)
 
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 redraw 擦掉对话框残影）
+;;  必须**先**装：install 时按分辨率给退出按钮定尺寸（scale_geom），否则首帧会用
+;;  46x16 的基准几何画在大屏上（960x720 实测标签被裁成空白圆角块），而本 App 是
+;;  「有状态才重绘」，不会自己补画一次。
 (EX.install_with redraw)
+(EX.on_resume relayout_resume)
+
+(redraw)
+(System.set_interval TICK_MS tick)
