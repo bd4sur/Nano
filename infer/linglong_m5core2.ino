@@ -18,7 +18,7 @@
 #include "hal_tab5kbd.h"
 #include "ui_app.h"
 #include "platform.h"
-#include "celestial.h"
+#include "ll_scene.h"
 #include "nongli.h"
 
 // M5GFX display;

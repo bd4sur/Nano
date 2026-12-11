@@ -59,9 +59,12 @@ $(BIN_DIR)/nano_pod: $(ANIMAC_SRCS) \
                         hal_touch_evdev_linux.c \
                         hal_power_coremp135.c \
                         hal_misc_linux.c \
-                        celestial.c \
-                        celestial_ocean.c \
-                        cloud.c \
+                        ll_core.c \
+                        ll_astro.c \
+                        ll_atmo.c \
+                        ll_cloud.c \
+                        ll_land.c \
+                        ll_scene.c \
                         ephemeris.c \
                         flip.c \
                         gfx_font_12.c \
@@ -123,9 +126,12 @@ $(BIN_DIR)/nano_tty: $(ANIMAC_SRCS) \
                         hal_touch_evdev_linux.c \
                         hal_key_ncurses_linux.c \
                         vsop87c_milli.c \
-                        celestial.c \
-                        celestial_ocean.c \
-                        cloud.c \
+                        ll_core.c \
+                        ll_astro.c \
+                        ll_atmo.c \
+                        ll_cloud.c \
+                        ll_land.c \
+                        ll_scene.c \
                         ephemeris.c \
                         nongli.c \
                         flip.c \

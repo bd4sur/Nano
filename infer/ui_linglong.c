@@ -28,12 +28,10 @@
 #include "hal_display.h"   // display_hal_get_color_depth：低色深时的抖动
 #include "hal_key.h"
 #include "platform.h"
-#include "cloud.h"   // linglong_cloud_coverage_level_num/name：云量档位名（设置界面显示）
 #include "ui_color.h"
 #include "ui_linglong_ctrl.h"
 
-#include "celestial.h"        // render_sky / linglong_free / fisheye_*
-#include "celestial_ocean.h"  // linglong_ocean_*
+#include "ll_scene.h"        // render_sky / linglong_init/free / 各模块档位表与 API
 #include "ephemeris.h"        // 日月位置 / 月相 / 日出日落
 
 #ifdef IMU_ENABLED

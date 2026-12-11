@@ -1,20 +1,11 @@
 // ===============================================================================
-// 实时海洋 + 海洋天空（web-ocean 移植）
+// ll_land —— 地景模块（实现）
 //
-// 本文件是 linglong.html 中 === [WebOcean] === 一节（JS 参考实现）到 C 的逐式移植，
-// 保留原变量名（wo_ 前缀）与注释结构，便于与参考实现对照。参考实现的编号：
-//   · 大气常数 / wo_medium / wo_raySphere …… 第 10686~10840 行
-//   · 透射率 / 多重散射 / 天空视图 LUT …… 第 10861~11036 行
-//   · AgX 色调映射 / scatter_model_6 …… 第 11073~11135 行
-//   · 波列级数（JONSWAP 谱、分层抽样、烘焙）…… 第 11135~11480 行
-//   · 海面求交 / 逐像素着色 / 地景绘制 …… 第 13064~13460 行
-//
-// 数值约定：
-//   · LUT 构建与波场烘焙用 double（原实现是 JS Number，即 double）；
-//   · 逐像素着色用 double 以保证与参考实现同量级的精度（软件渲染，性能暂不优化）；
-//   · LUT / 波场以 float32 存储（原实现为 float32 + f16 上传量化，见文件头说明）。
+//   内容：贴图地景（鱼眼照片 / 平面卫星图）+ 实时海洋（波场 / 海面着色）+
+//         随机岛屿地形。地景与大气/天空的唯一接口是 ll_atmo.h 的只读环境
+//         （Ll_Atmo_Env / ll_atmo_sky_radiance / ll_atmo_night_eval）——单向依赖。
+//   说明：本文件由 celestial_ocean.c 逐段迁移，海面/地形着色语句逐字保留。
 // ===============================================================================
-
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,11 +13,10 @@
 
 #include "platform.h"
 #include "graphics.h"
-#include "celestial.h"
-#include "celestial_ocean.h"
-#include "celestial_night.h"
+#include "ll_core.h"
+#include "ll_atmo.h"
+#include "ll_land.h"
 
-// ---- 设置界面档位表（单一真源：档位序号 → 显示名 + 物理量）----
 // 观察高度档位：海洋天空/实时海洋与体积云（sky_model==4）共用同一张表。
 // 云区 3.0~11.0 km，故 1000 m 仍在云下、4000 m 起进入低层云带、12000/20000 m 在云顶之上
 // （用于“观察者漂浮在云上”的俯视视角；是否在云上由 linglong_cloud_lowest_layer_base_km 判定）。
@@ -72,65 +62,13 @@ const Linglong_Ocean_Option *linglong_ocean_swell_len_options(int32_t *count) {
     return S_OCEAN_SWELL_LEN_OPTIONS;
 }
 
-#if LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
 
-// ===============================================================================
-// 常量
-// ===============================================================================
 
-#define WO_PI            (3.14159265358979323846)
+#if LL_ENABLE_LAND_OCEAN
 
-// ---- 大气常数（与 web-ocean common.js ATMO_CORE_WGSL 一致）----
-#define WO_RG            (6360.0)      // 地球半径 km
-#define WO_RT            (6460.0)      // 大气顶半径 km
-static const double WO_RAY_S[3] = { 5.802e-3, 13.558e-3, 33.1e-3 };
-#define WO_MIE_S         (3.996e-3)
-#define WO_MIE_E         (4.40e-3)
-static const double WO_OZO_A[3] = { 0.650e-3, 1.881e-3, 0.085e-3 };
-#define WO_SUN_SCALE     (14.0)        // 太阳辐照定标（web-ocean sunDir.w）
-
-// LUT 分辨率
-#define WO_TRANS_W       (256)
-#define WO_TRANS_H       (64)
-#define WO_MS_SIZE       (32)
-#define WO_SKY_W         (256)
-#define WO_SKY_H         (144)
-
-// 夜天光水体环境光提升：夜间「水体上涌 = 水反照率(约 2%) × 夜天光(≈0.0075)」≈ 1.5e-4，
-// 任何色调映射下都是 8bit 全黑（真实月夜海面肉眼也近乎全黑，只剩掠射角的天空反射）。
-// 「夜海不至漆黑一片」需要把水体/泡沫的环境光按暗视觉等效亮度抬升：
-//   kAmb = 1 + WO_NIGHT_AMB_GAIN * night
-// 只作用于环境光（hemi / 天光散射）项，不碰直射太阳与天空反射，所以日间/晨昏零影响，
-// 夜间浪形仍由坡度与菲涅尔调制（不是一块均匀灰板）。
-#define WO_NIGHT_AMB_GAIN (30.0)
-
-// ---- 海况常量 ----
-#define WO_SWELL_SPREAD  (48.0)        // cos^2s 方向分布指数
-#define WO_HMAX          (2.2)         // 波场最大高程估计（射线步进起点）
-#define WO_MARCH_FAR     (900.0)       // 超过该距离直接取平均海平面
-#define WO_ISL_DEEP      (70.0)        // 无岛屿时的海底深度 m（原实现 isl_on=0 分支）
-
-// web-ocean 着色常数（main.js writeFrame）
-#define WO_UNRES         (0.0024)      // 未解析坡度方差基线
+// 常量数组（只被地景使用；#define 常量见 ll_atmo.h 的「web-ocean 参考常量」段）
 static const double WO_SSS_COL[3] = { 0.035, 0.120, 0.085 };
-#define WO_SSS_K         (2.6)
 static const double WO_SHALLOW_COL[3] = { 0.055, 0.190, 0.150 };
-
-// 夜天光标定量（见 celestial_night.h）：天空视图 LUT 只含「散射太阳光」，太阳落到
-// 地平线以下就逐像素归零（物理正确，但画面全黑）。真实夜空另有气辉 + 星光 + 黄道光：
-// 天顶 ≈ 21.8 mag/arcsec² ≈ 1.5e-4 cd/m²，约为本模型白天晴天顶（≈0.15，模型单位）
-// 的 3e-8。直接按真值叠加在任何色调映射下都是 8bit 全黑，故这里按「暗适应后等效
-// 亮度」标定：0.15（白天晴天顶）× 3e-8（物理比）× 1.6e6（≈ +20.6 EV 的暗适应增益）
-// ≈ 7e-3。该值经 AgX 后落在 8~14/255 的微光区间（天顶偏暗、地平略亮）。
-#define WO_NIGHT_RAD    (7.0e-3)
-#define WO_FOAM_J_THRESH (0.36 + 0.12 * 1.0)   // 雅可比白帽阈值
-#define WO_FOAM_J_GAIN   (2.5)
-
-#define WO_FOAM_N        (256)
-
-// 表面重力波色散
-#define WO_GRAV          (9.81)
-#define WO_SURF          (7.4e-5)
 
 // 波场级联（可平铺纹理）：L=patch 尺寸 m；n∈[nMin,nMax] 为整数波数模长（波长 L/n）
 typedef struct {
@@ -150,38 +88,15 @@ static const Wo_Tile WO_TILES[2] = {
 };
 
 // ===============================================================================
-// 状态
+// 状态（只含地景侧的量；大气/天空环境量在天景的 Ll_Atmo_Env 里）
 // ===============================================================================
 
 typedef struct {
-    // LUT（RGB 交错；float32 存储）
-    float  *trans_lut;              // WO_TRANS_W * WO_TRANS_H * 3
-    float  *ms_lut;                 // WO_MS_SIZE * WO_MS_SIZE * 3
-    float  *sky_lut;                // WO_SKY_W * WO_SKY_H * 3
-    double  sun_dir[3];             // 海洋系太阳方向（y 上）
-    double  sun_alt;                // 天空视图 LUT 缓存对应的太阳高度角
-                                    // （该 LUT 与方位角无关，见 linglong_ocean_prepare）
-    double  sky_cam_y;              // 天空视图 LUT 缓存对应的观察高度（m，漫游时连续变化）
-    int32_t have_sun;
-
-    double  last_now;               // 上次 prepare 的时刻 ms
-    double  app_time;               // 海面动画时间 s
-    double  pix_ang;                // 每像素角尺寸 rad
-
-    // 每帧常量（阶段1：原本在逐像素路径里重复计算的天空环境量，现由 prepare 算一次）
-    double  sky_up[3];              // 天顶辐亮度 wo_sky_atmo(0,1,0)
-    double  hemi[3];                // 半球平均辐亮度（天顶 + 4 个斜方向）
-    double  sun_e[3];               // 太阳辐照（透射率 LUT × WO_SUN_SCALE）
-    double  night_vis;              // 夜天光可见度 0..1（太阳高度角单值，prepare 每帧算一次）
-
     int32_t waves_ready;
     float  *wave_data[2];           // 每级联 N*N*4：h, sx, sz, jtrace
     int32_t wave_list_n[2];         // 每级联波列数
     double  cov[3];                 // 坡度协方差 (cxx, czz, cxz)
     uint8_t *foam_tex;              // WO_FOAM_N^2 * 4 程序化泡沫纹理
-
-    // 上一帧配置快照（用于检测参数变更）
-    int32_t cfg_valid;
 } Wo_State;
 
 static Wo_State s_state;
@@ -189,609 +104,11 @@ static Wo_State s_state;
 static Linglong_Ocean_Config s_cfg;
 static int32_t s_cfg_init = 0;
 
-// 夜天光的仰角表（见 celestial_night.h）：太阳相关部分每帧算一次，逐像素只做插值。
-static Linglong_Night_Sky s_night;
-
-// 派生量（由 wo_update_derived_params 重算）
 static double s_water_col[3];
 static double s_fog_ext[3];
 static double s_wind_vx = 0.0, s_wind_vz = 0.0;
 static double s_swell_vx = 0.0, s_swell_vz = 0.0;
 static double s_scroll1[2], s_scroll2[2];
-
-// ===============================================================================
-// 小工具
-// ===============================================================================
-
-static inline double wo_saturate(double x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
-static inline double wo_clamp(double x, double a, double b) { return x < a ? a : (x > b ? b : x); }
-static inline double wo_mix(double a, double b, double t) { return a + (b - a) * t; }
-static inline double wo_smoothstep(double e0, double e1, double x) {
-    double t = wo_saturate((x - e0) / (e1 - e0));
-    return t * t * (3.0 - 2.0 * t);
-}
-static inline double wo_max(double a, double b) { return a > b ? a : b; }
-static inline double wo_min(double a, double b) { return a < b ? a : b; }
-
-// ===============================================================================
-// 大气介质（web-ocean medium()）
-// ===============================================================================
-
-typedef struct {
-    double ray_s[3];
-    double mie_s;
-    double ext[3];
-} Wo_Medium;
-
-static void wo_medium(double h, Wo_Medium *m) {
-    double hh = wo_max(h, 0.0);
-    double dR = exp(-hh / 8.0);
-    // 气溶胶：常规 1.2km 层 + 浓密海洋边界层
-    double dM = exp(-hh / 1.2);
-    double dO = wo_max(0.0, 1.0 - fabs(hh - 25.0) / 15.0);
-    double haze = (double)s_cfg.haze;
-    for (int32_t c = 0; c < 3; c++) {
-        m->ray_s[c] = WO_RAY_S[c] * dR;
-        m->ext[c] = m->ray_s[c] + WO_MIE_E * dM * haze + WO_OZO_A[c] * dO;
-    }
-    m->mie_s = WO_MIE_S * dM * haze;
-}
-
-static void wo_ray_sphere(double ox, double oy, double oz,
-                          double dx, double dy, double dz, double R,
-                          double *t0, double *t1) {
-    double l = sqrt(ox * ox + oy * oy + oz * oz);
-    double b = ox * dx + oy * dy + oz * dz;
-    double c = (l - R) * (l + R);
-    double d = b * b - c;
-    if (d < 0.0) {
-        *t0 = -1.0;
-        *t1 = -1.0;
-        return;
-    }
-    double s = sqrt(d);
-    *t0 = -b - s;
-    *t1 = -b + s;
-}
-
-static inline double wo_rho_of(double r) {
-    double v = (r - WO_RG) * (r + WO_RG);
-    return sqrt(wo_max(v, 0.0));
-}
-
-static void wo_trans_rmu_to_uv(double r, double mu, double *u, double *v) {
-    double H = sqrt(WO_RT * WO_RT - WO_RG * WO_RG);
-    double rho = wo_rho_of(r);
-    double disc = r * r * (mu * mu - 1.0) + WO_RT * WO_RT;
-    double d = wo_max(0.0, -r * mu + sqrt(wo_max(disc, 0.0)));
-    double dmin = WO_RT - r;
-    double dmax = rho + H;
-    *u = (d - dmin) / (dmax - dmin);
-    *v = rho / H;
-}
-
-static void wo_trans_uv_to_rmu(double u, double v, double *r, double *mu) {
-    double H = sqrt(WO_RT * WO_RT - WO_RG * WO_RG);
-    double rho = H * v;
-    double rr = sqrt(rho * rho + WO_RG * WO_RG);
-    double dmin = WO_RT - rr;
-    double dmax = rho + H;
-    double d = dmin + u * (dmax - dmin);
-    double m = 1.0;
-    if (d > 0.0) m = (H * H - rho * rho - d * d) / (2.0 * rr * d);
-    *r = rr;
-    *mu = wo_clamp(m, -1.0, 1.0);
-}
-
-static inline double wo_from_unit_to_sub_uvs(double u, double res) {
-    return (u + 0.5 / res) * (res / (res + 1.0));
-}
-static inline double wo_from_sub_uvs_to_unit(double u, double res) {
-    return (u - 0.5 / res) * (res / (res - 1.0));
-}
-
-static inline double wo_phase_rayleigh(double c) {
-    return 3.0 / (16.0 * WO_PI) * (1.0 + c * c);
-}
-static inline double wo_phase_mie(double c, double g) {
-    double g2 = g * g;
-    return 3.0 / (8.0 * WO_PI) * ((1.0 - g2) * (1.0 + c * c)) /
-        ((2.0 + g2) * pow(wo_max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
-}
-
-// 观测点 r 处太阳是否低于几何地平
-static inline int32_t wo_sun_below_horizon(double r, double mu) {
-    return mu < -wo_rho_of(r) / r;
-}
-
-// ---- 纹理中心双线性采样（与 GLSL LINEAR 采样约定一致）----
-static void wo_bilinear3(const float *lut, int32_t w, int32_t h, double u, double v, double *out) {
-    double x = u * w - 0.5, y = v * h - 0.5;
-    double fx0 = floor(x), fy0 = floor(y);
-    double fx = x - fx0, fy = y - fy0;
-    int32_t x0 = (int32_t)fx0, y0 = (int32_t)fy0;
-    int32_t x0c = (int32_t)wo_clamp(x0, 0, w - 1), x1c = (int32_t)wo_clamp(x0 + 1, 0, w - 1);
-    int32_t y0c = (int32_t)wo_clamp(y0, 0, h - 1), y1c = (int32_t)wo_clamp(y0 + 1, 0, h - 1);
-    int32_t i00 = (y0c * w + x0c) * 3, i10 = (y0c * w + x1c) * 3;
-    int32_t i01 = (y1c * w + x0c) * 3, i11 = (y1c * w + x1c) * 3;
-    double w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy);
-    double w01 = (1 - fx) * fy, w11 = fx * fy;
-    for (int32_t c = 0; c < 3; c++) {
-        out[c] = (double)lut[i00 + c] * w00 + (double)lut[i10 + c] * w10
-               + (double)lut[i01 + c] * w01 + (double)lut[i11 + c] * w11;
-    }
-}
-
-static void wo_sample_trans_lut(double r, double mu, double *out) {
-    if (s_state.trans_lut == NULL) {
-        out[0] = 0.0; out[1] = 0.0; out[2] = 0.0;
-        return;
-    }
-    double u = 0.0, v = 0.0;
-    wo_trans_rmu_to_uv(r, mu, &u, &v);
-    wo_bilinear3(s_state.trans_lut, WO_TRANS_W, WO_TRANS_H,
-                 wo_clamp(u, 0.0, 1.0), wo_clamp(v, 0.0, 1.0), out);
-}
-
-// ===============================================================================
-// 透射率 LUT（web-ocean TRANS_LUT）
-// ===============================================================================
-
-static int32_t wo_build_trans_lut(void) {
-    const int32_t STEPS = 64;
-    float *lut = (float *)platform_calloc((size_t)WO_TRANS_W * WO_TRANS_H * 3, sizeof(float));
-    if (lut == NULL) return 0;
-    if (s_state.trans_lut != NULL) free(s_state.trans_lut);
-    s_state.trans_lut = lut;
-
-    #pragma omp parallel for schedule(static)
-    for (int32_t y = 0; y < WO_TRANS_H; y++) {
-        for (int32_t x = 0; x < WO_TRANS_W; x++) {
-            double u = (x + 0.5) / (double)WO_TRANS_W;
-            double v = (y + 0.5) / (double)WO_TRANS_H;
-            double r = 0.0, mu = 0.0;
-            wo_trans_uv_to_rmu(u, v, &r, &mu);
-            double ro[3] = { 0.0, r, 0.0 };
-            double rd[3] = { sqrt(wo_max(1.0 - mu * mu, 0.0)), mu, 0.0 };
-            double t0 = 0.0, t1 = 0.0;
-            wo_ray_sphere(ro[0], ro[1], ro[2], rd[0], rd[1], rd[2], WO_RT, &t0, &t1);
-            double t_max = t1;
-            double od[3] = { 0.0, 0.0, 0.0 };
-            double dt = t_max / STEPS;
-            for (int32_t i = 0; i < STEPS; i++) {
-                double t = (i + 0.5) * dt;
-                double px = ro[0] + rd[0] * t;
-                double py = ro[1] + rd[1] * t;
-                double pz = ro[2] + rd[2] * t;
-                Wo_Medium m;
-                wo_medium(sqrt(px * px + py * py + pz * pz) - WO_RG, &m);
-                od[0] += m.ext[0] * dt;
-                od[1] += m.ext[1] * dt;
-                od[2] += m.ext[2] * dt;
-            }
-            int32_t idx = (y * WO_TRANS_W + x) * 3;
-            lut[idx + 0] = (float)exp(-od[0]);
-            lut[idx + 1] = (float)exp(-od[1]);
-            lut[idx + 2] = (float)exp(-od[2]);
-        }
-    }
-    return 1;
-}
-
-// ===============================================================================
-// 多重散射 LUT（web-ocean MS_LUT）
-// ===============================================================================
-
-static int32_t wo_build_ms_lut(void) {
-    const int32_t SQ = 8, STEPS = 20;
-    float *lut = (float *)platform_calloc((size_t)WO_MS_SIZE * WO_MS_SIZE * 3, sizeof(float));
-    if (lut == NULL) return 0;
-    if (s_state.ms_lut != NULL) free(s_state.ms_lut);
-    s_state.ms_lut = lut;
-
-    #pragma omp parallel for schedule(static)
-    for (int32_t y = 0; y < WO_MS_SIZE; y++) {
-        for (int32_t x = 0; x < WO_MS_SIZE; x++) {
-            double uvx = wo_from_sub_uvs_to_unit((x + 0.5) / (double)WO_MS_SIZE, WO_MS_SIZE);
-            double uvy = wo_from_sub_uvs_to_unit((y + 0.5) / (double)WO_MS_SIZE, WO_MS_SIZE);
-            double cos_sun = uvx * 2.0 - 1.0;
-            double h = wo_max(uvy * (WO_RT - WO_RG), 0.01);
-            double r = WO_RG + h;
-            double ro[3] = { 0.0, r, 0.0 };
-            double sun[3] = { sqrt(wo_max(1.0 - cos_sun * cos_sun, 0.0)), cos_sun, 0.0 };
-            double Lsum[3] = { 0.0, 0.0, 0.0 }, Fsum[3] = { 0.0, 0.0, 0.0 };
-
-            for (int32_t a = 0; a < SQ; a++) {
-                for (int32_t b = 0; b < SQ; b++) {
-                    double th = acos(1.0 - 2.0 * (b + 0.5) / SQ);
-                    double ph = 2.0 * WO_PI * (a + 0.5) / SQ;
-                    double rd[3] = {
-                        sin(th) * cos(ph), cos(th), sin(th) * sin(ph)
-                    };
-                    double t_top0 = 0.0, t_top1 = 0.0, t_gr0 = 0.0, t_gr1 = 0.0;
-                    wo_ray_sphere(ro[0], ro[1], ro[2], rd[0], rd[1], rd[2], WO_RT, &t_top0, &t_top1);
-                    wo_ray_sphere(ro[0], ro[1], ro[2], rd[0], rd[1], rd[2], WO_RG, &t_gr0, &t_gr1);
-                    double t_max = t_top1;
-                    int32_t hit_g = (t_gr0 > 0.0);
-                    if (hit_g) t_max = t_gr0;
-                    double dt = t_max / STEPS;
-                    double T[3] = { 1.0, 1.0, 1.0 };
-                    double L[3] = { 0.0, 0.0, 0.0 };
-                    double Fms[3] = { 0.0, 0.0, 0.0 };
-                    for (int32_t s = 0; s < STEPS; s++) {
-                        double t = (s + 0.5) * dt;
-                        double px = ro[0] + rd[0] * t;
-                        double py = ro[1] + rd[1] * t;
-                        double pz = ro[2] + rd[2] * t;
-                        double pr = sqrt(px * px + py * py + pz * pz);
-                        Wo_Medium m;
-                        wo_medium(pr - WO_RG, &m);
-                        double scat[3] = {
-                            m.ray_s[0] + m.mie_s, m.ray_s[1] + m.mie_s, m.ray_s[2] + m.mie_s
-                        };
-                        double Ts[3] = {
-                            exp(-m.ext[0] * dt), exp(-m.ext[1] * dt), exp(-m.ext[2] * dt)
-                        };
-                        double smu = (px * sun[0] + py * sun[1] + pz * sun[2]) / pr;
-                        double sunT[3];
-                        wo_sample_trans_lut(pr, smu, sunT);
-                        if (wo_sun_below_horizon(pr, smu)) {
-                            sunT[0] = 0.0; sunT[1] = 0.0; sunT[2] = 0.0;
-                        }
-                        for (int32_t c = 0; c < 3; c++) {
-                            double ext = wo_max(m.ext[c], 1e-9);
-                            double S = scat[c] * sunT[c] / (4.0 * WO_PI);
-                            L[c] += T[c] * (S - S * Ts[c]) / ext;
-                            Fms[c] += T[c] * (scat[c] - scat[c] * Ts[c]) / ext;
-                            T[c] *= Ts[c];
-                        }
-                    }
-                    if (hit_g) {
-                        double pgx = ro[0] + rd[0] * t_max;
-                        double pgy = ro[1] + rd[1] * t_max;
-                        double pgz = ro[2] + rd[2] * t_max;
-                        double ng = 1.0 / sqrt(pgx * pgx + pgy * pgy + pgz * pgz);
-                        double smu = (pgx * sun[0] + pgy * sun[1] + pgz * sun[2]) * ng;
-                        double transTmp[3];
-                        wo_sample_trans_lut(WO_RG, smu, transTmp);
-                        double g_wgt = wo_max(smu, 0.0) * 0.06 / WO_PI;
-                        for (int32_t c = 0; c < 3; c++) L[c] += T[c] * transTmp[c] * g_wgt;
-                    }
-                    for (int32_t c = 0; c < 3; c++) {
-                        Lsum[c] += L[c];
-                        Fsum[c] += Fms[c];
-                    }
-                }
-            }
-
-            double inv_n = 1.0 / (SQ * SQ);
-            int32_t idx = (y * WO_MS_SIZE + x) * 3;
-            for (int32_t c = 0; c < 3; c++) {
-                double L2 = Lsum[c] * inv_n;
-                double fms = Fsum[c] * inv_n;
-                lut[idx + c] = (float)(L2 / (1.0 - fms));
-            }
-        }
-    }
-    return 1;
-}
-
-// ===============================================================================
-// 天空视图 LUT（web-ocean SKYVIEW_LUT，太阳变化时重算）
-// ===============================================================================
-
-static int32_t wo_build_sky_lut(void) {
-    const int32_t STEPS = 48;
-    if (s_state.trans_lut == NULL || s_state.ms_lut == NULL) return 0;
-
-    float *lut = (float *)platform_calloc((size_t)WO_SKY_W * WO_SKY_H * 3, sizeof(float));
-    if (lut == NULL) return 0;
-    if (s_state.sky_lut != NULL) free(s_state.sky_lut);
-    s_state.sky_lut = lut;
-
-    const double smu = s_state.sun_dir[1];
-    const double sun[3] = { sqrt(wo_max(1.0 - smu * smu, 0.0)), smu, 0.0 };
-    const double r = WO_RG + (double)s_cfg.cam_y / 1000.0;
-    const double v_horizon = wo_rho_of(r);
-    const double cos_beta = v_horizon / r;
-    const double beta = acos(wo_clamp(cos_beta, -1.0, 1.0));
-    const double zha = WO_PI - beta;
-
-    #pragma omp parallel for schedule(static)
-    for (int32_t y = 0; y < WO_SKY_H; y++) {
-        for (int32_t x = 0; x < WO_SKY_W; x++) {
-            double uvx = wo_from_sub_uvs_to_unit((x + 0.5) / (double)WO_SKY_W, WO_SKY_W);
-            double uvy = wo_from_sub_uvs_to_unit((y + 0.5) / (double)WO_SKY_H, WO_SKY_H);
-            double vza;
-            if (uvy < 0.5) {
-                double coord = 2.0 * uvy;
-                coord = 1.0 - coord;
-                coord *= coord;
-                coord = 1.0 - coord;
-                vza = zha * coord;
-            }
-            else {
-                double coord = uvy * 2.0 - 1.0;
-                coord *= coord;
-                vza = zha + beta * coord;
-            }
-            double vzc = cos(vza), vzs = sin(vza);
-            double cx = uvx * uvx;
-            double lvc = -(cx * 2.0 - 1.0);
-            double lvs = sqrt(wo_max(1.0 - lvc * lvc, 0.0));
-            double rd[3] = { vzs * lvc, vzc, vzs * lvs };
-            double ro[3] = { 0.0, r, 0.0 };
-            double t_top0 = 0.0, t_top1 = 0.0, t_gr0 = 0.0, t_gr1 = 0.0;
-            wo_ray_sphere(ro[0], ro[1], ro[2], rd[0], rd[1], rd[2], WO_RT, &t_top0, &t_top1);
-            wo_ray_sphere(ro[0], ro[1], ro[2], rd[0], rd[1], rd[2], WO_RG, &t_gr0, &t_gr1);
-            double t_max = t_top1;
-            if (t_gr0 > 0.0) t_max = t_gr0;
-            double cos_t = rd[0] * sun[0] + rd[1] * sun[1] + rd[2] * sun[2];
-            double pR = wo_phase_rayleigh(cos_t);
-            double pM = wo_phase_mie(cos_t, 0.84);
-            double L[3] = { 0.0, 0.0, 0.0 };
-            double T[3] = { 1.0, 1.0, 1.0 };
-            double t_prev = 0.0;
-            for (int32_t i = 0; i < STEPS; i++) {
-                double fa = (i + 1.0) / STEPS;
-                double tn = t_max * fa * fa;
-                double dt = tn - t_prev;
-                double t = t_prev + dt * 0.3;
-                t_prev = tn;
-                double px = ro[0] + rd[0] * t;
-                double py = ro[1] + rd[1] * t;
-                double pz = ro[2] + rd[2] * t;
-                double pr = sqrt(px * px + py * py + pz * pz);
-                double h = pr - WO_RG;
-                Wo_Medium m;
-                wo_medium(h, &m);
-                double pmu = (px * sun[0] + py * sun[1] + pz * sun[2]) / pr;
-                double sunT[3];
-                wo_sample_trans_lut(pr, pmu, sunT);
-                if (wo_sun_below_horizon(pr, pmu)) {
-                    sunT[0] = 0.0; sunT[1] = 0.0; sunT[2] = 0.0;
-                }
-                double msu = wo_from_unit_to_sub_uvs(pmu * 0.5 + 0.5, WO_MS_SIZE);
-                double msv = wo_from_unit_to_sub_uvs(wo_clamp(h / (WO_RT - WO_RG), 0.0, 1.0), WO_MS_SIZE);
-                double ms[3];
-                wo_bilinear3(s_state.ms_lut, WO_MS_SIZE, WO_MS_SIZE, msu, msv, ms);
-                double Ts[3] = {
-                    exp(-m.ext[0] * dt), exp(-m.ext[1] * dt), exp(-m.ext[2] * dt)
-                };
-                for (int32_t c = 0; c < 3; c++) {
-                    double ext = wo_max(m.ext[c], 1e-9);
-                    double S = sunT[c] * (m.ray_s[c] * pR + m.mie_s * pM)
-                             + ms[c] * (m.ray_s[c] + m.mie_s);
-                    L[c] += T[c] * (S - S * Ts[c]) / ext;
-                    T[c] *= Ts[c];
-                }
-            }
-            int32_t idx = (y * WO_SKY_W + x) * 3;
-            lut[idx + 0] = (float)L[0];
-            lut[idx + 1] = (float)L[1];
-            lut[idx + 2] = (float)L[2];
-        }
-    }
-    return 1;
-}
-
-// ---- 天空视图 LUT 查询（web-ocean skyViewUV / skyAtmo）----
-// 阶段2：cos_beta / beta / zha 只依赖观察高度（r = RG + cam_y），原实现每次查询都要
-// 重算一遍 acos + sqrt（每次查询 38ns 里占相当一部分，而每像素要查 2 次）；
-// 现由 wo_sky_view_uv_params() 在 prepare 里算好，逐像素只读。
-static double s_uv_cos_beta = 1.0, s_uv_beta = 0.0, s_uv_zha = WO_PI;
-
-static void wo_sky_view_uv_params(void) {
-    double r = WO_RG + (double)s_cfg.cam_y / 1000.0;
-    s_uv_cos_beta = wo_rho_of(r) / r;
-    s_uv_beta = acos(wo_clamp(s_uv_cos_beta, -1.0, 1.0));
-    s_uv_zha = WO_PI - s_uv_beta;
-}
-
-// 快速 acos（性能专项 A5）：sqrt(1-x)·P(x)（P 为 [0,1] 上的 7 次 minimax 多项式，
-// x<0 用 acos(x)=π−acos(−x) 折叠）。实测全区间最大绝对误差 2.2e-8 rad，已在 float
-// 精度以内。wo_sky_view_uv 每次调用一次 acos（海面每像素 3 次、海洋天空每像素 1 次），
-// 库 acos 是 double 的 fdlibm 路径（含范围归约与多分支），是这两条路径的固定大头。
-static inline double wo_acos_poly(double x) {
-    double s = sqrt(1.0 - x);
-    double p = -0.0012624911;
-    p = p * x + 0.0066700901;
-    p = p * x - 0.0170881256;
-    p = p * x + 0.0308918810;
-    p = p * x - 0.0501743046;
-    p = p * x + 0.0889789874;
-    p = p * x - 0.2145988016;
-    p = p * x + 1.5707963050;
-    return s * p;
-}
-static inline double wo_fast_acos(double x) {
-    if (x >= 1.0) return 0.0;
-    if (x <= -1.0) return WO_PI;
-    if (x < 0.0) return WO_PI - wo_acos_poly(-x);
-    return wo_acos_poly(x);
-}
-
-static void wo_sky_view_uv(double dx, double dy, double dz, double *u, double *v) {
-    const double cos_beta = s_uv_cos_beta;
-    const double beta = s_uv_beta;
-    const double zha = s_uv_zha;
-    double vzc = wo_clamp(dy, -1.0, 1.0);
-    double uv_y;
-    if (vzc >= -cos_beta) {
-        double coord = wo_fast_acos(vzc) / zha;
-        coord = 1.0 - coord;
-        coord = sqrt(wo_max(coord, 0.0));
-        coord = 1.0 - coord;
-        uv_y = coord * 0.5;
-    }
-    else {
-        double coord = (wo_fast_acos(vzc) - zha) / beta;
-        coord = sqrt(wo_max(coord, 0.0));
-        uv_y = coord * 0.5 + 0.5;
-    }
-    double dl = sqrt(dx * dx + dz * dz);
-    const double *s = s_state.sun_dir;
-    double sl = sqrt(s[0] * s[0] + s[2] * s[2]);
-    double lvc = 1.0;
-    if (dl > 1e-6 && sl > 1e-6) lvc = wo_clamp((dx * s[0] + dz * s[2]) / (dl * sl), -1.0, 1.0);
-    double uv_x = sqrt(wo_max(-lvc * 0.5 + 0.5, 0.0));
-    *u = wo_from_unit_to_sub_uvs(uv_x, WO_SKY_W);
-    *v = wo_from_unit_to_sub_uvs(uv_y, WO_SKY_H);
-}
-
-static void wo_sky_atmo(double dx, double dy, double dz, double *out) {
-    if (s_state.sky_lut == NULL) {
-        out[0] = 0.0; out[1] = 0.0; out[2] = 0.0;
-        return;
-    }
-    double u = 0.0, v = 0.0;
-    wo_sky_view_uv(dx, dy, dz, &u, &v);
-    wo_bilinear3(s_state.sky_lut, WO_SKY_W, WO_SKY_H,
-                 wo_clamp(u, 0.0, 1.0), wo_clamp(v, 0.0, 1.0), out);
-    out[0] *= WO_SUN_SCALE;
-    out[1] *= WO_SUN_SCALE;
-    out[2] *= WO_SUN_SCALE;
-
-    // 夜天光（无月：气辉 + 积分星光 + 黄道光，见 celestial_night.h）。在这里叠加的好处是
-    // **一处生效、全局一致**：海洋天空像素、海面天空反射、水体/泡沫的环境光（sky_up/hemi）、
-    // 大气透视的地平色都从同一份辐亮度取值，夜间不会出现「天空有微光但海面仍全黑」。
-    double nw[3];
-    linglong_night_sky_eval(&s_night, dx, dy, dz, nw);
-    out[0] += nw[0] * WO_NIGHT_RAD;
-    out[1] += nw[1] * WO_NIGHT_RAD;
-    out[2] += nw[2] * WO_NIGHT_RAD;
-}
-
-// ===============================================================================
-// AgX 色调映射（web-ocean COMPOSITE，去除 bloom/暗角/抖动）
-// ===============================================================================
-
-// ---- 快速超越函数（阶段2）----
-// AgX 原本每像素调 3 次 log2 + 3 次 pow（实测 58ns/次调用，占整幅约 8%）。
-// 这里用「拆阶码 + 多项式」的常用做法，精度足以覆盖 8bit 量化：
-//   wo_fast_log2: 相对误差 < 1.5e-6（log2 单位，6 次多项式）
-//   wo_fast_exp2: 相对误差 < 2.5e-7（5 次多项式 + 阶码拼接，指数部分精确）
-// 两者均为确定性无表实现（不引入 LUT 缓存行开销），且无参数变大时的误差放大
-// （exp2 的整数部分由位拼接给出，多项式只在 [-0.5,0.5] 上作用）。
-
-static inline double wo_fast_log2(double x) {
-    union { double d; uint64_t u; } v;
-    v.d = x;
-    int32_t e = (int32_t)((v.u >> 52) & 0x7ffu) - 1023;
-    v.u = (v.u & 0x000fffffffffffffull) | 0x3ff0000000000000ull;   // m ∈ [1,2)
-    double m = v.d;
-    if (m > 1.4142135623730951) { m *= 0.5; e += 1; }              // m ∈ [0.7071,1.4142)
-    double u = m - 1.0;                                           // |u| ≤ 0.4143
-    double p = 0.17001604029869127;
-    p = p * u - 0.26626508770316887;
-    p = p * u + 0.29510991069280823;
-    p = p * u - 0.35965643173979306;
-    p = p * u + 0.48067613580330931;
-    p = p * u - 0.72135813570393226;
-    p = p * u + 1.4426960473682768;
-    return (double)e + u * p;
-}
-
-static inline double wo_fast_exp2(double x) {
-    double t = floor(x + 0.5);          // 最近整数（多项式区间取 [-0.5,0.5]）
-    double f = x - t;
-    double p = 0.00015465314751714857;
-    p = p * f + 0.0013395282274223199;
-    p = p * f + 0.0096180399388676365;
-    p = p * f + 0.05550340675121699;
-    p = p * f + 0.24022651101359899;
-    p = p * f + 0.69314720006502339;
-    p = p * f + 0.99999999997183853;    // 2^f，相对误差 < 7e-9
-    int32_t n = (int32_t)t;
-    if (n > 1023) return 1e300;         // 溢出不返回 inf，避免下游 inf-inf 产 NaN
-    if (n < -1022) return 0.0;          // 2^-1022 以下对 8bit 输出等价 0
-    union { double d; uint64_t u; } v;
-    v.u = (uint64_t)(n + 1023) << 52;
-    return p * v.d;
-}
-
-static inline double wo_fast_exp(double x) { return wo_fast_exp2(x * 1.4426950408889634); }
-
-// x^1.06（AgX look 的幂项）；x ≤ 0 时返回 0（与原 pow(max(x,0),1.06) 一致）
-static inline double wo_fast_pow106(double x) {
-    if (x <= 0.0) return 0.0;
-    if (x < 1e-300) return 0.0;         // 下溢（pow 的结果早已小于 double 最小正数）
-    return wo_fast_exp2(1.06 * wo_fast_log2(x));
-}
-
-static inline double wo_agx_contrast(double x) {
-    double x2 = x * x;
-    double x4 = x2 * x2;
-    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
-         + 0.4298 * x2 + 0.1191 * x - 0.00232;
-}
-
-static void wo_agx_tonemap(double r, double g, double b, double *out) {
-    // 曝光（web-ocean 默认 1.35）
-    double c0 = r * 1.35, c1 = g * 1.35, c2 = b * 1.35;
-    // 白平衡（compData[6] = -0.19）
-    c0 *= 0.81;
-    c2 *= 1.19;
-    // 胶片型高光去饱和：极亮耀斑与太阳趋向白色
-    double lum = 0.2126 * c0 + 0.7152 * c1 + 0.0722 * c2;
-    double ds = wo_smoothstep(0.7, 6.0, lum) * 0.55;
-    c0 = wo_mix(c0, lum, ds);
-    c1 = wo_mix(c1, lum, ds);
-    c2 = wo_mix(c2, lum, ds);
-    // AgX 编码（注意：WGSL/GLSL mat 为列主序，此处按 m*v 的实际作用转写）
-    const double min_ev = -12.47393, max_ev = 4.026069;
-    double x0 = wo_max(c0, 1e-10), x1 = wo_max(c1, 1e-10), x2 = wo_max(c2, 1e-10);
-    double y0 = 0.842479062253094 * x0 + 0.0784335999999992 * x1 + 0.0792237451477643 * x2;
-    double y1 = 0.0423282422610123 * x0 + 0.878468636469772 * x1 + 0.0791661274605434 * x2;
-    double y2 = 0.0423756549057051 * x0 + 0.0784336 * x1 + 0.879142973793104 * x2;
-    y0 = wo_clamp(wo_fast_log2(y0), min_ev, max_ev);
-    y1 = wo_clamp(wo_fast_log2(y1), min_ev, max_ev);
-    y2 = wo_clamp(wo_fast_log2(y2), min_ev, max_ev);
-    y0 = (y0 - min_ev) / (max_ev - min_ev);
-    y1 = (y1 - min_ev) / (max_ev - min_ev);
-    y2 = (y2 - min_ev) / (max_ev - min_ev);
-    y0 = wo_agx_contrast(y0);
-    y1 = wo_agx_contrast(y1);
-    y2 = wo_agx_contrast(y2);
-    // look：sat=1.05，power=1.06
-    double l = 0.2126 * y0 + 0.7152 * y1 + 0.0722 * y2;
-    double o0 = l + 1.05 * (wo_fast_pow106(y0) - l);
-    double o1 = l + 1.05 * (wo_fast_pow106(y1) - l);
-    double o2 = l + 1.05 * (wo_fast_pow106(y2) - l);
-    // AgX 解码（Eotf，列主序转写）
-    double e0 = 1.19687900512017 * o0 - 0.0980208811401368 * o1 - 0.0990297440797205 * o2;
-    double e1 = -0.0528968517574562 * o0 + 1.15190312990417 * o1 - 0.0989611768448433 * o2;
-    double e2 = -0.0529716355144438 * o0 - 0.0980434501171241 * o1 + 1.15107367264116 * o2;
-    out[0] = wo_clamp(e0, 0.0, 1.0);
-    out[1] = wo_clamp(e1, 0.0, 1.0);
-    out[2] = wo_clamp(e2, 0.0, 1.0);
-}
-
-// ===============================================================================
-// 海洋天空（散射模型 5，逐像素入口）
-// ray_x/y/z 为页面地平坐标系（z 轴向上）向量，输出 0..1（已色调映射）
-// ===============================================================================
-
-void linglong_ocean_sky_pixel(float ray_x, float ray_y, float ray_z,
-                               float *red, float *green, float *blue) {
-    *red = 0.0f; *green = 0.0f; *blue = 0.0f;
-    if (s_state.sky_lut == NULL) return;
-    double rx = ray_x, ry = ray_y, rz = ray_z;
-    double rl = sqrt(rx * rx + ry * ry + rz * rz);
-    if (rl < 1e-10) return;
-    // 换算到海洋系（x东, y上, z北）并按 skyRadiance 约束仰角
-    double dx = rx / rl, dy = rz / rl, dz = ry / rl;
-    if (dy < 0.0005) dy = 0.0005;
-    double inl = 1.0 / sqrt(dx * dx + dy * dy + dz * dz);
-    dx *= inl; dy *= inl; dz *= inl;
-    double c[3];
-    wo_sky_atmo(dx, dy, dz, c);
-    double o[3];
-    wo_agx_tonemap(c[0], c[1], c[2], o);
-    *red = (float)o[0];
-    *green = (float)o[1];
-    *blue = (float)o[2];
-}
 
 // ===============================================================================
 // 海浪：JONSWAP 风浪谱（Donelan-Banner 方向分布）+ 窄涌浪（web-ocean sim.js）
@@ -1125,6 +442,7 @@ static uint8_t *wo_bake_foam(void) {
     }
     return data;
 }
+
 
 // ===============================================================================
 // === [Terrain] 随机岛屿地形（参考 linglong.html 的 === [Islands] ===）
@@ -1702,7 +1020,7 @@ static void wo_isl_shade(double dx, double dy, double dz, double t_hit, double *
     const double pz = s_obs[2] + dz * t_hit;
 
     // 法线：差分步长随像素足迹放大（远处等效 mip，避免近处噪点、远处锯齿）
-    double e = t_hit * s_state.pix_ang * 1.3;
+    double e = t_hit * ll_atmo_env()->pix_ang * 1.3;
     if (e < s_isl.texel) e = s_isl.texel;
     if (e > 200.0) e = 200.0;
     const double hx = (wo_isl_height(px + e, pz) - wo_isl_height(px - e, pz)) / (2.0 * e);
@@ -1741,16 +1059,16 @@ static void wo_isl_shade(double dx, double dy, double dz, double t_hit, double *
     a2 = wo_mix(a2, 0.270, sand);
 
     // 太阳辐照与天空环境（每帧常量，与海面共用）
-    const double sun_e0 = s_state.sun_e[0], sun_e1 = s_state.sun_e[1], sun_e2 = s_state.sun_e[2];
-    const double hemi0 = s_state.hemi[0], hemi1 = s_state.hemi[1], hemi2 = s_state.hemi[2];
+    const double sun_e0 = ll_atmo_env()->sun_e[0], sun_e1 = ll_atmo_env()->sun_e[1], sun_e2 = ll_atmo_env()->sun_e[2];
+    const double hemi0 = ll_atmo_env()->hemi[0], hemi1 = ll_atmo_env()->hemi[1], hemi2 = ll_atmo_env()->hemi[2];
     double sky_tmp[3];
-    wo_sky_atmo(nx, ny, nz, sky_tmp);
+    ll_atmo_sky_radiance(nx, ny, nz, sky_tmp);
     const double sky_n0 = sky_tmp[0], sky_n1 = sky_tmp[1], sky_n2 = sky_tmp[2];
-    const double ldx = s_state.sun_dir[0], ldy = s_state.sun_dir[1], ldz = s_state.sun_dir[2];
+    const double ldx = ll_atmo_env()->sun_dir[0], ldy = ll_atmo_env()->sun_dir[1], ldz = ll_atmo_env()->sun_dir[2];
     const double ndl = wo_max(nx * ldx + ny * ldy + nz * ldz, 0.0);
     // 天空环境光先向亮度去饱和再压低，否则蓝天的高蓝光会把草地染成青灰
     // 夜间环境光与海面同倍提升（WO_NIGHT_AMB_GAIN），否则夜里的岛屿会变成比海面更黑的剪影。
-    const double kAmb = 1.0 + WO_NIGHT_AMB_GAIN * s_state.night_vis;
+    const double kAmb = 1.0 + WO_NIGHT_AMB_GAIN * ll_atmo_env()->night_vis;
     const double amb0 = hemi0 + sky_n0 * 0.35, amb1 = hemi1 + sky_n1 * 0.35, amb2 = hemi2 + sky_n2 * 0.35;
     const double amb_l = 0.2126 * amb0 + 0.7152 * amb1 + 0.0722 * amb2;
     const double e0 = wo_mix(amb0, amb_l, 0.40) * 0.90 * kAmb;
@@ -1763,7 +1081,7 @@ static void wo_isl_shade(double dx, double dy, double dz, double t_hit, double *
     // 大气透视（与海面同一条雾）
     const double td = wo_fast_exp(-(double)s_cfg.fog_floor * t_hit);
     const double hzl = 1.0 / sqrt(dx * dx + 0.002 * 0.002 + dz * dz);
-    wo_sky_atmo(dx * hzl, 0.002, dz * hzl, sky_tmp);
+    ll_atmo_sky_radiance(dx * hzl, 0.002, dz * hzl, sky_tmp);
     col0 = col0 * td + sky_tmp[0] * (1.0 - td);
     col1 = col1 * td + sky_tmp[1] * (1.0 - td);
     col2 = col2 * td + sky_tmp[2] * (1.0 - td);
@@ -2189,7 +1507,7 @@ static void wo_rebuild_waves(void) {
     if (s_state.foam_tex == NULL) s_state.foam_tex = wo_bake_foam();
     s_state.waves_ready = (s_state.wave_data[0] != NULL && s_state.wave_data[1] != NULL
                         && s_state.foam_tex != NULL) ? 1 : 0;
-    s_state.last_now = -1.0;   // 避免重烘焙期间累计大步长
+    ll_atmo_reset_dt();        // 避免重烘焙期间累计大步长（帧时钟在天景侧）
 }
 
 static void wo_ensure_waves(void) {
@@ -2222,6 +1540,7 @@ static void wo_update_derived_params(void) {
     s_scroll2[0] = s_wind_vx * WO_TILES[1].cgroup;
     s_scroll2[1] = s_wind_vz * WO_TILES[1].cgroup;
 }
+
 
 // ===============================================================================
 // 参数
@@ -2272,15 +1591,11 @@ void linglong_ocean_configure(const Linglong_Ocean_Config *cfg) {
     s_cfg = *cfg;
     s_cfg_init = 1;
     wo_update_derived_params();
-    wo_sky_view_uv_params();   // 天空视图 UV 的帧常量（只依赖 cam_y）
 
     if (!had) {
-        // 首次配置：全部作废，由 prepare 统一构建
-        if (s_state.sky_lut != NULL) { free(s_state.sky_lut); s_state.sky_lut = NULL; }
-        if (s_state.ms_lut != NULL) { free(s_state.ms_lut); s_state.ms_lut = NULL; }
-        if (s_state.trans_lut != NULL) { free(s_state.trans_lut); s_state.trans_lut = NULL; }
+        // 首次配置：全部作废，由 prepare 统一构建（三张大气 LUT 由天景侧持有）
+        ll_atmo_invalidate_luts();
         s_state.waves_ready = 0;
-        s_state.have_sun = 0;
         return;
     }
 
@@ -2293,11 +1608,8 @@ void linglong_ocean_configure(const Linglong_Ocean_Config *cfg) {
                                || old.swell_len != s_cfg.swell_len) ? 1 : 0;
 
     if (haze_changed) {
-        // 霾进介质：三张 LUT 都要重算（prepare 里按 NULL 重建）
-        if (s_state.sky_lut != NULL) { free(s_state.sky_lut); s_state.sky_lut = NULL; }
-        if (s_state.ms_lut != NULL) { free(s_state.ms_lut); s_state.ms_lut = NULL; }
-        if (s_state.trans_lut != NULL) { free(s_state.trans_lut); s_state.trans_lut = NULL; }
-        s_state.have_sun = 0;
+        // 霾进介质：三张 LUT 都要重算（天景侧 prepare 里按 NULL 重建）
+        ll_atmo_invalidate_luts();
     }
 
     if (wave_changed) {
@@ -2306,15 +1618,11 @@ void linglong_ocean_configure(const Linglong_Ocean_Config *cfg) {
 }
 
 void linglong_ocean_free(void) {
-    if (s_state.trans_lut != NULL) { free(s_state.trans_lut); s_state.trans_lut = NULL; }
-    if (s_state.ms_lut != NULL) { free(s_state.ms_lut); s_state.ms_lut = NULL; }
-    if (s_state.sky_lut != NULL) { free(s_state.sky_lut); s_state.sky_lut = NULL; }
     for (int32_t c = 0; c < 2; c++) {
         if (s_state.wave_data[c] != NULL) { free(s_state.wave_data[c]); s_state.wave_data[c] = NULL; }
     }
     if (s_state.foam_tex != NULL) { free(s_state.foam_tex); s_state.foam_tex = NULL; }
     memset(&s_state, 0, sizeof(s_state));
-    memset(&s_night, 0, sizeof(s_night));
     wo_isl_free_data();
     if (s_layer.color != NULL) { free(s_layer.color); s_layer.color = NULL; s_layer.cap_color = 0; }
     if (s_layer.hit != NULL) { free(s_layer.hit); s_layer.hit = NULL; s_layer.cap_hit = 0; }
@@ -2323,98 +1631,30 @@ void linglong_ocean_free(void) {
     s_terr_cover = 0.0;
 }
 
+
 // ===============================================================================
 // 每帧预处理：时间推进 / 太阳方向 / LUT 构建 / 波场烘焙
 // ===============================================================================
 
-void linglong_ocean_prepare(float sun_alt, float sun_azi, float view_f, float sky_radius, int32_t projection) {
+void ll_land_prepare_config(void) {
     if (!s_cfg_init) {
         Linglong_Ocean_Config c;
         linglong_ocean_config_default(&c);
         linglong_ocean_configure(&c);
     }
+}
 
-    double now = (double)get_timestamp_in_ms();
-    if (s_state.last_now > 0.0) {
-        double dt = (now - s_state.last_now) / 1000.0;
-        if (dt < 0.0) dt = 0.0;
-        if (dt > 0.1) dt = 0.1;
-        s_state.app_time += dt;
-    }
-    s_state.last_now = now;
-
-    // 每像素角尺寸（鱼眼：r = f·2R/π·θ；透视：θ ≈ r/(f·R)）
-    double f = (view_f > 1e-3f) ? (double)view_f : 1e-3;
-    double R = (sky_radius > 1e-3f) ? (double)sky_radius : 1e-3;
-    s_state.pix_ang = (projection == 0) ? (WO_PI / (2.0 * f * R)) : (1.0 / (f * R));
-
-    // 太阳方向（海洋系 y 上）
-    double e = (double)sun_alt * WO_PI / 180.0;
-    double a = (double)sun_azi * WO_PI / 180.0;
-    s_state.sun_dir[0] = cos(e) * sin(a);
-    s_state.sun_dir[1] = sin(e);
-    s_state.sun_dir[2] = cos(e) * cos(a);
-
-    // 夜天光：仰角表（只依赖太阳方向）+ 水体环境光提升用的可见度，每帧算一次
-    linglong_night_sky_init(&s_night, s_state.sun_dir[0], s_state.sun_dir[1], s_state.sun_dir[2]);
-    s_state.night_vis = linglong_night_visibility(s_state.sun_dir[1]);
-
-    double d_alt = s_state.have_sun ? fabs((double)sun_alt - s_state.sun_alt) : 1e9;
-
-    if (s_state.trans_lut == NULL) {
-        wo_build_trans_lut();
-        wo_build_ms_lut();
-    }
-    // 阈值 0.25°（与原实现一致）：太阳高度角变化超过该量才重建天空视图 LUT。
-    // 注：天空视图 LUT 只依赖太阳高度角（构建时太阳被旋转到 x-y 平面，方位角信息
-    // 全部落在 wo_sky_view_uv 的横向坐标里），**与太阳方位角无关**（实测：仅改方位角
-    // 160°，LUT 逐元素差异 0/110592）。原实现还拿 dAzi>0.25 做触发条件，等于把重建
-    // 频率提高到 ~2.5 倍（实测太阳速率中位 0.0024°/s 高度 + 0.0035°/s 方位，重建间隔
-    // 42s → 104s），每次都是 100ms 级卡顿，故此处只看高度角。
-    //
-    // 观察高度（漫游）：LUT 依赖 r = RG + obs_y/1000，而漫游时高度是连续量，不能靠
-    // “参数变了”触发。取相对阈值 Δy > max(25 m, 0.5%·y)：低空缓慢升降时几乎不重建，
-    // 高空巡航时阈值自动放大；水平移动对天空零影响（无限平面大气无视差）。
-    double d_cam = s_state.have_sun ? fabs(s_obs[1] - s_state.sky_cam_y) : 1e9;
-    const double cam_eps = wo_max(25.0, 0.005 * s_obs[1]);
-    if (s_state.sky_lut == NULL || d_alt > 0.25 || d_cam > cam_eps) {
-        if (wo_build_sky_lut()) {
-            s_state.sun_alt = (double)sun_alt;
-            s_state.sky_cam_y = s_obs[1];
-            s_state.have_sun = 1;
-            wo_sky_view_uv_params();   // 天空视图 UV 的帧常量（只依赖观察高度）
-        }
-    }
+void ll_land_prepare_frames(void) {
     wo_ensure_waves();
     wo_isl_step();          // 地形：渐进生成（每帧最多 WO_ISL_GEN_BUDGET_MS）
+}
 
-    // 每帧常量：天顶辐亮度 / 半球平均辐亮度 / 太阳辐照。
-    // 这些量只随太阳与观察高度变化，原本在 wo_ocean_pixel 里每像素重算一遍
-    // （5 次天空视图 LUT 查询 + 1 次透射率查询，实测占整幅耗时 15%）。
-    // 计算顺序与逐像素版本逐一对应，保证结果逐位相同。
-    if (s_state.sky_lut != NULL && s_state.trans_lut != NULL) {
-        double t[3];
-        wo_sky_atmo(0.0, 1.0, 0.0, t);
-        s_state.sky_up[0] = t[0];
-        s_state.sky_up[1] = t[1];
-        s_state.sky_up[2] = t[2];
-        s_state.hemi[0] = t[0] * 0.4;
-        s_state.hemi[1] = t[1] * 0.4;
-        s_state.hemi[2] = t[2] * 0.4;
-        static const double OB[4][3] = {
-            { 0.94, 0.34, 0.0 }, { -0.94, 0.34, 0.0 }, { 0.0, 0.34, 0.94 }, { 0.0, 0.34, -0.94 }
-        };
-        for (int32_t i = 0; i < 4; i++) {
-            wo_sky_atmo(OB[i][0], OB[i][1], OB[i][2], t);
-            s_state.hemi[0] += t[0] * 0.15;
-            s_state.hemi[1] += t[1] * 0.15;
-            s_state.hemi[2] += t[2] * 0.15;
-        }
-        wo_sample_trans_lut(WO_RG + s_obs[1] / 1000.0, s_state.sun_dir[1], t);
-        s_state.sun_e[0] = t[0] * WO_SUN_SCALE;
-        s_state.sun_e[1] = t[1] * WO_SUN_SCALE;
-        s_state.sun_e[2] = t[2] * WO_SUN_SCALE;
-    }
+// 兼容入口（阶段 3~4 由 celestial.c 调用；阶段 5 起由 ll_scene 按两模块调度）
+void linglong_ocean_prepare(float sun_alt, float sun_azi, float view_f, float sky_radius, int32_t projection) {
+    ll_land_prepare_config();
+    ll_atmo_prepare_ocean(sun_alt, sun_azi, view_f, sky_radius, projection,
+                          s_cfg.cam_y, s_obs[1], (double)s_cfg.haze);
+    ll_land_prepare_frames();
 }
 
 // ===============================================================================
@@ -2444,7 +1684,7 @@ static inline double wo_fresnel_water(double c) {
 // ---- 海面求交（射线步进；返回最近海面距离 t，未命中返回 -1）----
 static double wo_ocean_march(double dx, double dy, double dz, double max_dist) {
     if (dy >= -1e-4) return -1.0;
-    const double t = s_state.app_time;
+    const double t = ll_atmo_env()->app_time;
     const double cam_y = s_obs[1];
     const double cam_x = s_obs[0];
     const double cam_z = s_obs[2];
@@ -2489,7 +1729,7 @@ static double wo_ocean_march(double dx, double dy, double dz, double max_dist) {
 
 // ---- 海洋逐像素着色（web-ocean ocean.js fs 移植）；t_hit 由 wo_ocean_march 给出 ----
 static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double *out) {
-    const double t = s_state.app_time;
+    const double t = ll_atmo_env()->app_time;
 
     const double dist = t_hit;
     // 世界坐标（相机可移动：波场/泡沫/海底高程均锚定在世界空间，故浪会从身边流过）
@@ -2516,7 +1756,7 @@ static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double
     czz += unres;
     // 镜面抗锯齿：像素足迹内坡度变化展宽瓣宽（以足迹差分代替屏幕空间导数）
     {
-        const double pf = wo_max(dist * s_state.pix_ang / wo_max(-Vy, 0.05), 1e-4);
+        const double pf = wo_max(dist * ll_atmo_env()->pix_ang / wo_max(-Vy, 0.05), 1e-4);
         double a1[4], a2[4], b1[4], b2[4];
         wo_tile_sample(s_state.wave_data[0], WO_TILES[0].N, WO_TILES[0].L,
                        px + pf - s_scroll1[0] * t, pz - s_scroll1[1] * t, a1);
@@ -2544,21 +1784,21 @@ static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double
     const double inl = 1.0 / sqrt(slx * slx + 1.0 + slz * slz);
     const double nrmX = -slx * inl, nrmY = inl, nrmZ = -slz * inl;
     // 夜间环境光提升系数（见 WO_NIGHT_AMB_GAIN 注释）：太阳落下后才生效，白天恒为 1
-    const double night = s_state.night_vis;
+    const double night = ll_atmo_env()->night_vis;
     const double kAmb = 1.0 + WO_NIGHT_AMB_GAIN * night;
 
     // ---- 太阳辐照与天空环境（均由 LUT 得出；每帧常量已由 prepare 算好）----
-    const double sunE0 = s_state.sun_e[0];
-    const double sunE1 = s_state.sun_e[1];
-    const double sunE2 = s_state.sun_e[2];
-    const double skyUp0 = s_state.sky_up[0], skyUp1 = s_state.sky_up[1], skyUp2 = s_state.sky_up[2];
-    const double hemi0 = s_state.hemi[0], hemi1 = s_state.hemi[1], hemi2 = s_state.hemi[2];
+    const double sunE0 = ll_atmo_env()->sun_e[0];
+    const double sunE1 = ll_atmo_env()->sun_e[1];
+    const double sunE2 = ll_atmo_env()->sun_e[2];
+    const double skyUp0 = ll_atmo_env()->sky_up[0], skyUp1 = ll_atmo_env()->sky_up[1], skyUp2 = ll_atmo_env()->sky_up[2];
+    const double hemi0 = ll_atmo_env()->hemi[0], hemi1 = ll_atmo_env()->hemi[1], hemi2 = ll_atmo_env()->hemi[2];
 
     double sky_tmp[3];
     // skyN（沿波面法向的天光）只服务泡沫项（白帽气泡/受光）——默认配置泡沫为 0、
     // 无岛屿浅滩，这一路的求值是死算。改为在泡沫段开头按需求值（见下文），
     // 逐像素省一次天空 LUT 查询（夜间还省一次夜天光取值），白天输出逐位不变。
-    const double Ldx = s_state.sun_dir[0], Ldy = s_state.sun_dir[1], Ldz = s_state.sun_dir[2];
+    const double Ldx = ll_atmo_env()->sun_dir[0], Ldy = ll_atmo_env()->sun_dir[1], Ldz = ll_atmo_env()->sun_dir[2];
 
     // ---- 太阳耀光：各向异性高斯坡度分布 ----
     double Hvx = Vx + Ldx, Hvy = Vy + Ldy, Hvz = Vz + Ldz;
@@ -2601,7 +1841,7 @@ static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double
     const double Rl = 1.0 / sqrt(Rx * Rx + Ry * Ry + Rz * Rz);
     Rx *= Rl; Ry *= Rl; Rz *= Rl;
     const double envLod = wo_clamp(log2(wo_max(2.0 * sig * (256.0 / 1.5708), 1.0)), 0.0, 8.0);
-    wo_sky_atmo(Rx, Ry, Rz, sky_tmp);
+    ll_atmo_sky_radiance(Rx, Ry, Rz, sky_tmp);
     const double rough = envLod / 8.0 * 0.65;
     const double refl0 = wo_mix(sky_tmp[0], hemi0, rough);
     const double refl1 = wo_mix(sky_tmp[1], hemi1, rough);
@@ -2678,7 +1918,7 @@ static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double
     double skyN0 = 0.0, skyN1 = 0.0, skyN2 = 0.0;
     double amb0 = 0.0, amb1 = 0.0, amb2 = 0.0;
     if ((cover > 1e-6) || (depth < 3.4 && near_isl > 0.0)) {
-        wo_sky_atmo(nrmX, nrmY, nrmZ, sky_tmp);
+        ll_atmo_sky_radiance(nrmX, nrmY, nrmZ, sky_tmp);
         skyN0 = sky_tmp[0]; skyN1 = sky_tmp[1]; skyN2 = sky_tmp[2];
         amb0 = skyUp0 * 1.3 * kAmb + skyN0 * 0.5 * kAmb;
         amb1 = skyUp1 * 1.3 * kAmb + skyN1 * 0.5 * kAmb;
@@ -2756,13 +1996,14 @@ static void wo_ocean_pixel(double dx, double dy, double dz, double t_hit, double
     // ---- 大气透视 ----
     const double Td = wo_fast_exp(-(double)s_cfg.fog_floor * dist);
     const double hzl = 1.0 / sqrt(Vx * Vx + 0.002 * 0.002 + Vz * Vz);
-    wo_sky_atmo(-Vx * hzl, 0.002, -Vz * hzl, sky_tmp);
+    ll_atmo_sky_radiance(-Vx * hzl, 0.002, -Vz * hzl, sky_tmp);
     col0 = col0 * Td + sky_tmp[0] * (1.0 - Td);
     col1 = col1 * Td + sky_tmp[1] * (1.0 - Td);
     col2 = col2 * Td + sky_tmp[2] * (1.0 - Td);
 
     wo_agx_tonemap(col0, col1, col2, out);
 }
+
 
 // ===============================================================================
 // 实时海洋地景绘制（地平线以下像素）
@@ -2774,7 +2015,7 @@ void linglong_ocean_draw_landscape(
     float view_alt, float view_azi, float view_roll, float f, int32_t projection
 ) {
     if (gfx == NULL) return;
-    if (!s_state.waves_ready || s_state.sky_lut == NULL || s_state.trans_lut == NULL) return;
+    if (!s_state.waves_ready || ll_atmo_env()->sky_lut == NULL || ll_atmo_env()->trans_lut == NULL) return;
 
     const int32_t fb_width = (int32_t)gfx->width;
     const int32_t fb_height = (int32_t)gfx->height;
@@ -2834,15 +2075,28 @@ void linglong_ocean_draw_landscape(
                  view_alt, view_azi, view_roll, f, projection);
 }
 
-#else  // !LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+
+#else  // !LL_ENABLE_LAND_OCEAN
 
 // 内存紧缺平台（M5Stack 等）：动态地景关闭，海洋模块退化为空实现
+void ll_land_prepare_config(void) {}
+void ll_land_prepare_frames(void) {}
+void linglong_ocean_prepare(float sun_alt, float sun_azi, float view_f, float sky_radius, int32_t projection) {
+    (void)sun_alt; (void)sun_azi; (void)view_f; (void)sky_radius; (void)projection;
+}
 void linglong_ocean_config_default(Linglong_Ocean_Config *cfg) { (void)cfg; }
 void linglong_ocean_configure(const Linglong_Ocean_Config *cfg) { (void)cfg; }
 void linglong_ocean_set_levels(int32_t swell_hs_level, int32_t swell_len_level) {
     (void)swell_hs_level; (void)swell_len_level;
 }
 void linglong_ocean_free(void) {}
+void linglong_ocean_draw_landscape(
+    Nano_GFX *gfx,
+    float sky_radius, float center_x, float center_y,
+    float view_alt, float view_azi, float view_roll, float f, int32_t projection) {
+    (void)gfx; (void)sky_radius; (void)center_x; (void)center_y;
+    (void)view_alt; (void)view_azi; (void)view_roll; (void)f; (void)projection;
+}
 void linglong_ocean_set_observer(double x, double y, double z) { (void)x; (void)y; (void)z; }
 void linglong_ocean_get_observer(double *x, double *y, double *z) {
     if (x) *x = 0.0;
@@ -2859,4 +2113,248 @@ int32_t linglong_ocean_terrain_progress(void) { return 100; }
 int32_t linglong_ocean_terrain_ready(void) { return 0; }
 void linglong_ocean_terrain_regenerate(uint32_t seed) { (void)seed; }
 
-#endif  // LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+#endif  // LL_ENABLE_LAND_OCEAN
+
+
+// ===============================================================================
+// 贴图地景（鱼眼照片 / 平面卫星图）—— 与实时海洋同属地景模块
+// ===============================================================================
+
+// 地景贴图（600x600；平面贴图经 to_fisheye 转换后放在 buffer 里）
+static uint32_t landscape_texture_width = 600;
+static uint32_t landscape_texture_height = 600;
+static uint8_t *landscape_texture_rgb = NULL;
+
+#if LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+static uint8_t *landscape_buffer_rgb = NULL;
+#endif
+
+void ll_land_init(void) {
+#if LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+    landscape_buffer_rgb = (uint8_t *)platform_calloc(landscape_texture_width * landscape_texture_height * 3, sizeof(uint8_t));
+#endif
+}
+
+void ll_land_free_textures(void) {
+#if LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+    if (landscape_buffer_rgb != NULL) { free(landscape_buffer_rgb); landscape_buffer_rgb = NULL; }
+#endif
+    landscape_texture_rgb = NULL;
+}
+
+/**
+ * 将正方形平面图像映射为圆形鱼眼图像
+ * @param {Uint8ClampedArray} inputBuffer - 输入图像数据 (RGB888)
+ * @param {Uint8ClampedArray} outputBuffer - 输出图像数据 (RGB888)
+ * @param {number} input_width - 图像宽度 (假设宽高相等)
+ * @param {number} input_height - 图像高度 (假设宽高相等)
+ * @param {number} fovFactor - 鱼眼视场角因子 (0.5 ~ 1.56即pi/2), 越大畸变越强
+ */
+void to_fisheye(uint8_t *inputBuffer, uint8_t *outputBuffer, uint32_t input_width, uint32_t input_height, float fovFactor) {
+    float centerX = input_width / 2.0f;
+    float centerY = input_height / 2.0f;
+    float maxRadius = input_width / 2.0f;
+    
+    // 输入图像的最大半径 (半对角线), 确保正方形角点映射到圆边缘
+    float inputMaxRadius = maxRadius; // Math.sqrt(centerX * centerX + centerY * centerY);
+    
+    // 预计算 tan(fovFactor), 避免循环内重复计算
+    float tanFov = tanf(fovFactor);
+    
+    // 遍历输出图像的每一个像素 (逆向映射)
+    for (uint32_t y = 0; y < input_height; y++) {
+        for (uint32_t x = 0; x < input_width; x++) {
+            float dx = (float)(x - centerX);
+            float dy = (float)(y - centerY);
+            float rOut = sqrtf(dx * dx + dy * dy);
+            
+            // 如果在输出圆外，设为黑色
+            if (rOut > maxRadius) {
+                uint32_t idx = (y * input_width + x) * 3;
+                outputBuffer[idx + 0] = 0;
+                outputBuffer[idx + 1] = 64;
+                outputBuffer[idx + 2] = 0;
+                continue;
+            }
+
+            // 归一化半径 (0 ~ 1)
+            float rNorm = rOut / maxRadius;
+
+            // 计算角度
+            float theta = atan2f(dy, dx);
+
+            // 鱼眼映射核心公式 (正切投影)
+            float rIn = 0.0f;
+            if (fovFactor >= M_PI / 2.0f - 0.001f) {
+                // 防止 tan 无穷大，退化处理
+                rIn = rNorm * inputMaxRadius;
+            }
+            else {
+                rIn = inputMaxRadius * tanf(rNorm * fovFactor) / tanFov;
+            }
+
+            // 计算输入图像的坐标
+            uint32_t srcX = (uint32_t)(centerX + rIn * cosf(theta));
+            uint32_t srcY = (uint32_t)(centerY + rIn * sinf(theta));
+
+            // 双线性插值获取颜色
+            float red = 0.0f;
+            float green = 0.0f;
+            float blue = 0.0f;
+            bilinear_sample(inputBuffer, input_width, input_height, srcX, srcY, &red, &green, &blue);
+
+            // 写入输出像素
+            uint32_t outIdx = (y * input_width + x) * 3;
+            outputBuffer[outIdx + 0] = MIN(255, roundf(red));
+            outputBuffer[outIdx + 1] = MIN(255, roundf(green));
+            outputBuffer[outIdx + 2] = MIN(255, roundf(blue));
+        }
+    }
+}
+
+// ===============================================================================
+// 绘制地景
+// ===============================================================================
+
+
+static inline uint8_t get_pixel_channel(const uint8_t *tex, int32_t width, int32_t height, int32_t x, int32_t y, int32_t c) {
+    if (x < 0 || x >= width || y < 0 || y >= height) return 0;
+    return tex[((y * width + x) * 3) + c];
+}
+
+// 绘制地景
+void draw_horizon(
+    Nano_GFX *gfx,
+    float sky_radius, float center_x, float center_y,
+    float view_alt, float view_azi, float view_roll, float f, int32_t projection,
+    float view_height, float sun_alt, int32_t landscape_index,
+    int32_t enable_atmosphere_scattering, uint8_t atmo_r, uint8_t atmo_g, uint8_t atmo_b
+) {
+    uint32_t fb_width = gfx->width;
+    uint32_t fb_height = gfx->height;
+
+    float margin = LINGLONG_HORIZON_BLUR_MARGIN;
+    // float k = MAX(0.2f, sinf(to_rad_float(sun_alt)) * 1.5f);
+    float k = (1.0f / M_PI) * atanf((sun_alt - 6.0f) / 6.0f) + 0.5f + 0.1f;
+    float max_scattering_depth = 0.8;
+    float hx = 0.0f;
+    float hy = 0.0f;
+    float hz = 0.0f;
+    // 性能专项 A2：基向量每帧（每次调用）只建一次，逐像素只做点积
+    Sky_Basis basis;
+    sky_basis_build(&basis, sky_radius, center_x, center_y, view_alt, view_azi, view_roll, f, projection);
+    for (int32_t y = 0; y < fb_height; y++) {
+        for (int32_t x = 0; x < fb_width; x++) {
+            fisheye_unproject_basis(&basis, (float)x, (float)y, &hx, &hy, &hz);
+            if (hz < 0) {
+                if (landscape_index == 0) {
+                    uint8_t r = 0, g = 0, b = 0;
+                    // 地景边缘抗锯齿：在地平线附近与天空背景平滑过渡
+                    float edge_margin = 2.0f;
+                    if (!enable_atmosphere_scattering && hz > -edge_margin) {
+                        uint8_t bg_r8 = 0;
+                        uint8_t bg_g8 = 0;
+                        uint8_t bg_b8 = 0;
+                        gfx_get_pixel(gfx, x, y, &bg_r8, &bg_g8, &bg_b8);
+                        float t = powf((edge_margin + hz) / edge_margin, 0.5f);
+                        r = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)r + t * (float)bg_r8));
+                        g = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)g + t * (float)bg_g8));
+                        b = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)b + t * (float)bg_b8));
+                    }
+                    gfx_set_pixel(gfx, x, y, r, g, b);
+                }
+                else {
+                    // 反解此处的xyz坐标，转为地平坐标
+                    float alt = 0.0f;
+                    float azi = 0.0f;
+                    float rr = 0.0f;
+                    xyz_to_horizontal(hx, hy, hz, &azi, &alt, &rr);
+
+                    // 再转为地面贴图上的xy坐标
+                    float tx = 0.0f;
+                    float ty = 0.0f;
+                    horizontal_to_screen_xy(-azi, -alt, landscape_texture_width/2, landscape_texture_width/2, landscape_texture_height/2, view_height, &tx, &ty); // R略小于地面贴图的半径，注意修改其中的center_x/y
+
+                    uint8_t r = get_pixel_channel(landscape_texture_rgb, landscape_texture_width, landscape_texture_height, floorf(tx), floorf(ty), 0);
+                    uint8_t g = get_pixel_channel(landscape_texture_rgb, landscape_texture_width, landscape_texture_height, floorf(tx), floorf(ty), 1);
+                    uint8_t b = get_pixel_channel(landscape_texture_rgb, landscape_texture_width, landscape_texture_height, floorf(tx), floorf(ty), 2);
+
+                    // 模拟近地大气散射
+                    float scattered_r = 1.0f;
+                    float scattered_g = 1.0f;
+                    float scattered_b = 1.0f;
+                    if (enable_atmosphere_scattering) {
+                        float depth = sqrtf(hx * hx + hy * hy) / rr;
+                        depth = MIN(1.0, depth * depth) * max_scattering_depth;
+                        scattered_r = (1 - depth) * (float)r + (float)atmo_r * depth;
+                        scattered_g = (1 - depth) * (float)g + (float)atmo_g * depth;
+                        scattered_b = (1 - depth) * (float)b + (float)atmo_b * depth;
+                    }
+                    else {
+                        scattered_r = (float)r;
+                        scattered_g = (float)g;
+                        scattered_b = (float)b;
+                    }
+
+                    r = (uint8_t)MIN(255.0f, (scattered_r * k));
+                    g = (uint8_t)MIN(255.0f, (scattered_g * k));
+                    b = (uint8_t)MIN(255.0f, (scattered_b * k));
+
+                    // 地景边缘抗锯齿：在地平线附近与天空背景平滑过渡
+                    float edge_margin = 2.0f;
+                    if (!enable_atmosphere_scattering && hz > -edge_margin) {
+                        uint8_t bg_r8 = 0;
+                        uint8_t bg_g8 = 0;
+                        uint8_t bg_b8 = 0;
+                        gfx_get_pixel(gfx, x, y, &bg_r8, &bg_g8, &bg_b8);
+                        float t = powf((edge_margin + hz) / edge_margin, 0.5f);
+                        r = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)r + t * (float)bg_r8));
+                        g = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)g + t * (float)bg_g8));
+                        b = (uint8_t)MIN(255.0f, ((1.0f - t) * (float)b + t * (float)bg_b8));
+                    }
+
+                    gfx_set_pixel(gfx, x, y, r, g, b);
+                }
+            }
+            else if (enable_atmosphere_scattering && hz <= margin && hz >= 0.0f) {
+                float cr = (float)atmo_r * k;
+                float cg = (float)atmo_g * k;
+                float cb = (float)atmo_b * k;
+                float t = powf(hz / margin, 0.5f);
+
+                uint8_t bg_r8 = 0;
+                uint8_t bg_g8 = 0;
+                uint8_t bg_b8 = 0;
+                gfx_get_pixel(gfx, x, y, &bg_r8, &bg_g8, &bg_b8);
+                gfx_set_pixel(gfx, x, y,
+                    (uint8_t)MIN(255.0f,((1.0f - t) * cr + t * (float)bg_r8)),
+                    (uint8_t)MIN(255.0f,((1.0f - t) * cg + t * (float)bg_g8)),
+                    (uint8_t)MIN(255.0f,((1.0f - t) * cb + t * (float)bg_b8))
+                );
+            }
+        }
+    }
+}
+
+// 刷新地景
+//   landscape_source - 地景纹理（可能是鱼眼贴图、平面贴图、平面的算法生成地景等）
+//   is_flat - 0:贴图本身就是鱼眼，无需转鱼眼  1-贴图是平面的，需要使用fov参数转鱼眼
+void update_landscape(uint8_t *landscape_source, uint32_t width, uint32_t height, int32_t is_flat, float fov) {
+    if (is_flat) {
+#if LINGLONG_ENABLE_DYNAMIC_LANDSCAPE
+        landscape_texture_width = width;
+        landscape_texture_height = height;
+        to_fisheye(landscape_source, landscape_buffer_rgb, width, height, fov);
+        landscape_texture_rgb = landscape_buffer_rgb;
+#else
+        landscape_texture_width = width;
+        landscape_texture_height = height;
+        landscape_texture_rgb = landscape_source;
+#endif
+    }
+    else {
+        landscape_texture_width = width;
+        landscape_texture_height = height;
+        landscape_texture_rgb = landscape_source;
+    }
+}

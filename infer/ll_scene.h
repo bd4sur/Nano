@@ -1,38 +1,17 @@
-#ifndef __NANO_CELESTIAL_H__
-#define __NANO_CELESTIAL_H__
+#ifndef __NANO_LL_SCENE_H__
+#define __NANO_LL_SCENE_H__
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #include "graphics.h"
+#include "ll_core.h"
+#include "ll_atmo.h"
+#include "ll_astro.h"
+#include "ll_cloud.h"
+#include "ll_land.h"
 
-// 若干视觉参数
-#define LINGLONG_STAR_BURST_RADIUS        (60)
-#define LINGLONG_STAR_BURST_DECAY         (0.94f)
-#define LINGLONG_HORIZON_BLUR_MARGIN      (10.0f)
-#define LINGLONG_CELESTIAL_CIRCLE_POINTS  (180)
-#define LINGLONG_HORIZONTAL_CIRCLE_POINTS (180)
-#define LINGLONG_ECLIPTIC_CIRCLE_POINTS   (360)
-#define LINGLONG_SUN_RADIUS_MIN           (3.0f)
-#define LINGLONG_SUN_GLOW_RADIUS          (4)
-#define LINGLONG_MOON_RADIUS_MIN          (16.0f)
-#define LINGLONG_STAR_GLOW_RADIUS         (0)
-// 是否开启动态地景：动态地景需动态分配大量堆内存，若内存紧张，可关闭。同时关闭透视转鱼眼功能，详见代码。
-// M5Core2/CoreS3（ESP32）：固件分区 6.5MB 约束 + 堆内存紧张，关闭（与 linglong_m5core2
-// 仓库验证过的固件行为一致；该平台的 128x128 鱼眼纹理头亦不含 FLAT 纹理）
-#if NANO_IS_M5ESP
-    #define LINGLONG_ENABLE_DYNAMIC_LANDSCAPE (0)
-#else
-    #define LINGLONG_ENABLE_DYNAMIC_LANDSCAPE (1)
-#endif
-
-// 二次散射模型相关参数
-#define LINGLONG_SCATTER_MARCHRAY_NV  (36)
-#define LINGLONG_SCATTER_MARCHRAY_NL  (1)
-#define LINGLONG_SCATTER_MARCHRAY_V2  (3)
-#define LINGLONG_SCATTER_MARCHRAY_NV2 (2)
-#define LINGLONG_SCATTER_MARCHRAY_NL2 (2)
 
 typedef struct Linglong_Config {
     int32_t fb_width;
@@ -80,7 +59,7 @@ typedef struct Linglong_Config {
     int32_t cloud_precision_level;   // 云精度档位 0-2（高/中/低：内部渲染降采样倍数 + ray-march 步距）
 
     // 海洋/观察高度参数（观察高度对 sky_model==4/5 或 landscape_index==3 均有效；
-    // 档位表见 celestial_ocean.h）。体积云用它决定相机海拔（天空+云层 ray-march 同一来源）。
+    // 档位表见 ll_land.h）。体积云用它决定相机海拔（天空+云层 ray-march 同一来源）。
     // 其余海况（风/泡沫/浑浊度/霾/能见度）按需求固定为模块默认值，不开放给用户。
     int32_t ocean_height_level;      // 观察高度快捷档位 0-7（5m/50m/200m/1000m/4000m/8000m/12000m/20000m）
     int32_t ocean_swell_hs_level;    // 涌浪波高档位 0-5（无/0.5/1.0/1.8/2.5/3.5 m；默认 3=1.8m）
@@ -125,33 +104,8 @@ typedef struct {
 const Linglong_Cloud_Option *linglong_cloud_layer_options(int32_t *count);
 const Linglong_Cloud_Option *linglong_cloud_precision_options(int32_t *count);
 
-// 鱼眼/透视投影（屏幕坐标 ← 地平天球方向）；celestial_ocean.c 复用（岛屿屏幕包围盒）
-void fisheye_project(
-    float azimuth_deg, float altitude_deg, float radius,
-    float center_x, float center_y,
-    float view_alt, float view_azi, float view_roll, float f,
-    int32_t projection,
-    float *scr_x, float *scr_y
-);
-
-// 鱼眼/透视投影互为逆运算（屏幕坐标 ↔ 地平天球笛卡尔坐标）；celestial_ocean.c 复用
-void fisheye_unproject(
-    float scr_x, float scr_y,
-    float radius, float center_x, float center_y,
-    float view_alt, float view_azi, float view_roll, float f, int32_t projection,
-    float *x, float *y, float *z
-);
-
-// 屏幕方向图（celestial.c 内缓存：每个屏幕像素 → 地平系方向）：视角不变时完全可复用。
-// refresh 按需重建（参数未变时立即返回），ready 校验尺寸与有效性（宽高不符返回 0）。
-void    fisheye_dir_map_refresh(
-    uint32_t width, uint32_t height,
-    float sky_radius, float center_x, float center_y,
-    float view_alt, float view_azi, float view_roll, float f, int32_t projection
-);
-int32_t fisheye_dir_map_ready(int32_t width, int32_t height);
-void    fisheye_dir_map_get(int32_t x, int32_t y, float *rx, float *ry, float *rz);
-
+// 一帧渲染入口（编排层）：构帧 → 天景分遍（底/云/天体/后处理/HUD）→ 地景 → 回读观察者。
+// 注：投影/方向图（fisheye_*）已移到 ll_core.h，本头不再重复声明。
 void render_sky(Nano_GFX *gfx,
     float sky_radius, float center_x, float center_y,
     float view_alt, float view_azi, float view_roll, float f,

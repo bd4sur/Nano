@@ -104,9 +104,12 @@ $(BIN): $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
                         hal_touch_evdev_linux.c \
                         hal_power_coremp135.c \
                         hal_misc_linux.c \
-                        celestial.c \
-                        celestial_ocean.c \
-                        cloud.c \
+                        ll_core.c \
+                        ll_astro.c \
+                        ll_atmo.c \
+                        ll_cloud.c \
+                        ll_land.c \
+                        ll_scene.c \
                         ephemeris.c \
                         flip.c \
                         gfx_font_12.c \

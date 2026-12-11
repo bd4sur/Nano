@@ -1,11 +1,11 @@
-#ifndef __NANO_CLOUD_H__
-#define __NANO_CLOUD_H__
+#ifndef __NANO_LL_CLOUD_H__
+#define __NANO_LL_CLOUD_H__
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include "ui.h"
+#include "graphics.h"
 
 // ===============================================================================
 // 体积云与天空仿真 —— **纯渲染库**（port of flower 引擎体积云/大气渲染核心）
@@ -19,7 +19,7 @@ extern "C" {
 //   HG/Rayleigh 相位大气单次散射 + 多重散射 LUT 的天空模型。
 //
 // **命名**：模块名 = cloud（纯库，不带 ui_ 前缀，避免被当成“面向用户的 UI 功能”）；
-// 对外 API 统一 linglong_cloud_*（与 celestial.h 的 linglong_* 家族一致），宏统一
+// 对外 API 统一 linglong_cloud_*（与 ll_atmo.h / ll_land.h 的 linglong_* 家族一致），宏统一
 // LINGLONG_CLOUD_*，参数结构体 Linglong_Cloud_Render_Params。
 //
 // **本模块是纯库**：不含任何 UI / 交互 / App 状态，也不依赖 ui_app.h。
