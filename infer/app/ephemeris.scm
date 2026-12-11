@@ -1,6 +1,6 @@
 ;@id=ephemeris
 ;@title=玲珑星历
-;@version=2026-12-07
+;@version=2026-12-11
 ;; ============================================================================
 ;; 星历 · 农历（Ephemeris / Nongli）—— 灵机应用程序（单页布局）
 ;;
@@ -11,10 +11,14 @@
 ;; 本 App 是**薄壳**：全部天文计算来自共享模块 app/lib/ephem.scm（纯计算库），
 ;; 这里只负责「读系统时间 → 驱动库 → 用 Gfx 绘制文字与天空页背景」。
 
-;; 天空页背景（2026-12-07）：来自 app/lib/atmos.scm 的大气散射算法库。
+;; 天空页背景（2026-12-07，2026-12-11 改为固定半径计算）：来自 app/lib/atmos.scm
+;; 的大气散射算法库。
 ;;   · 默认 bg_model=2（「模型3/5」Nishita多次）；按 6px 粗采样 + 双线性放大，
 ;;     只画在天空圆盘内，保持全亮度（不加暗遮罩）；循环里还可选「散射关」
 ;;     （不调 Atmos，圆盘内画暗蓝底，只留网格/日月/轨迹）；
+;;   · 底色**固定按半径 60px 的天盘计算**（Atmos.setup 的 radius 恒为 60，粗表
+;;     22x22），绘制时按像素比例双线性放大到实际天空盘（半径 = 0.27·屏宽/0.45·内容区高）。
+;;     这样背景计算量与分辨率无关：960x720 与 320x240 付同样的代价。
 ;;   · 坐标网格用加色方式叠加，颜色 (8,16,32)，参照 celestial.c 赤道网格；
 ;;   · 底栏（数据页/天空页共用，无边框按钮同 app/waterpool.scm）：
 ;;     [模型n/5][设定时间][日轨迹][实时] 手动?   [数据][天空]；
@@ -35,32 +39,41 @@
 ;;   昂贵绘制前有视觉提示：整幅天空重绘前顶栏蓝条「正在计算...」；轨迹分拍建表中
 ;;   左列显示「轨迹推算中」（见 busy_show / draw_sky_info）。
 ;;
-;; ---- 单页排版（320x240，12px 平滑字模：全角 12px / 半角 7px / 行高 15px）------
+;; ---- 单页排版（320x240 设计基准 → 任意分辨率 / 任意字号，见下节「版面度量」）--
 ;;
-;;   y=3   玲珑仪简版 · 南京 119.0°E 32.0°N            [退出 36x16 @ x=280]
-;;   y=19  2026-10-20 10:00:03 UTC+8
-;;   y=36  ───── 分组分隔线 ─────
-;;   y=44  太阳   高度 +40.34°   方位 143.82°
-;;   y=62  月亮   高度 -49.56°   方位  80.96°
-;;   y=79  ─────
-;;   y=87  月相   相位角 74.5°  照亮 63.4%  上弦月
+;; 320x240 / 12px 中号字模 / 中号行高 15px 下**现在**的基准版面：
+;;
+;;   顶栏 y=0..24（高 = 1.6×行高）
+;;   y=7   玲珑仪简版 · 南京 119.0°E 32.0°N            [退出 46x17 @ 右上角]
+;;   ── 内容区 y=24..216（高 192 = 屏高 − 两栏）──────────────────────────────
+;;   y=24  2026-10-20 10:00:03 UTC+8
+;;   y=40  ───── 分组分隔线 ─────
+;;   y=48  太阳   高度 +40.34°   方位 143.82°
+;;   y=65  月亮   高度 -49.56°   方位  80.96°
+;;   y=81  ─────
+;;   y=88  月相   相位角 74.5°  照亮 63.4%  上弦月
 ;;   y=105 月盘   亮肢 253.3°   倾斜 215.6°  北向 18.9°
-;;   y=122 ─────
-;;   y=130 农历   丙午马  九月十一
-;;   y=148 干支   丙午年 戊戌月 丁卯日
-;;   y=166 中气   霜降 10-23 17:36
-;;   y=184 节气   霜降 10-23 17:36   下朔 11-09 15:04
-;;   y=201 ─────
-;;   y=207 VSOP87 黄经 206.703°   日地 0.9959 AU
-;;   y=221 [模型n/5][设定时间][日轨迹][实时] 手动?   [数据][天空]
+;;   y=121 ─────
+;;   y=129 农历   丙午马  九月十一
+;;   y=146 干支   丙午年 戊戌月 丁卯日
+;;   y=163 中气   霜降 10-23 17:36
+;;   y=180 节气   霜降 10-23 17:36   下朔 11-09 15:04
+;;   y=195 ─────
+;;   y=202 VSOP87 黄经 206.703°   日地 0.9959 AU
+;;   ── 底栏 y=216..240（高 = 1.6×行高）────────────────────────────────────
+;;   y=220 [模型n/5][设定时间][日轨迹][实时] 手动?   [数据][天空]
 ;;
-;; 排版约定：
-;;   · 标签列固定在 x=6（暗灰蓝），字段名（高度/方位/…）中灰，数值按主题着色；
-;;   · 数值列左边界对齐（x=44 起；月相/月盘/VSOP 组的数值列按字段名宽度顺延），
+;; 与改造前的差别只有一处：顶栏/底栏按需求固定为 1.6×行高（旧版没有顶栏、底栏 16px），
+;; 于是行块从 203 压到 192 高，各行 y 相应上移/微压；**行与列的相对比例保持不变**
+;; （设计值 DH_* 就是旧 y 减 19，(sxf/syf) 按度量换算，见下文「设计基准行位置」）。
+;;
+;; 排版约定（下面每条都已改成相对量）：
+;;   · 标签列固定在设计 x=6（暗灰蓝），字段名（高度/方位/…）中灰，数值按主题着色；
+;;   · 数值列左边界对齐（设计 x=44 起；月相/月盘/VSOP 组的数值列按字段名宽度顺延），
 ;;     数值、日期、时刻一律**分片绘制**（符号/整数/小数/单位各一片，降垃圾量），见下；
-;;   · 分组用 1px 暗分隔线，行距 18px；数据行占满 y=3..220（无留白）；
-;;     底部 y=221..237 是底栏（与页签同高），数据页/天空页共用；
-;;   · 右上角 280..316 / 2..18 留给「退出」按钮（app/lib/exit.scm），标题宽 219px 不冲突。
+;;   · 分组用 1px 暗分隔线；数据行按内容区等比分布，底栏贴屏幕底沿；
+;;   · 顶栏（标题）与底栏（按钮/页签）高度都是 **1.6 × 中号行高**（需求）；
+;;     右上角的「退出/返回」按钮由 app/lib/exit.scm 画在顶栏内（(EX.set_bar_h)）。
 ;;
 ;; ---- 与合并前的关系 --------------------------------------------------------
 ;;   · 字段一个都没丢，只是把两个 App 各自的「小标题 + 若干行」压成「标签 + 一行」：
@@ -99,31 +112,105 @@
 (import BTN "app/lib/button.scm") ; 底栏/模态框按钮控件
 
 ;; ============================================================================
-;; 排版常量
+;; 版面度量：320x240 设计基准 → 任意逻辑分辨率 / 任意字号
 ;; ============================================================================
+;;
+;; 设计基准（320x240；中号 12px 抗锯齿字模：半角步进 7px / 全角步进 12px / 行高 15px）：
+;;   · 横向：设计 x 乘 XS（= max(全角步进/12, 屏宽/320)）—— 正常搭配下两者相等，
+;;     字号偏小时按屏宽铺开、偏大时按字宽（宁可右侧略裁也不压字）；
+;;   · 纵向：内容区各行的设计 y 乘 YS = 内容区高 / 203 —— 行块按比例填满内容区；
+;;   · 数字/半角分片用**实测数字步进 AD**（基准 7px）推算单元格，不再写死 7；
+;;   · 顶栏 / 底栏高度 = 1.6 × 中号行高（需求）；内容区 = 屏幕余下的全部高度；
+;;   · 天空盘：圆心 = 内容区中心，半径 = min(0.27·屏宽, 0.45·内容区高)（基准 86px）。
+;;
+;; 为什么按字模度量而不是按分辨率：中号字号由宿主的语义档位决定（320x240→12px、
+;; 480x360/480x480→18px、640x480→24px、960x720→36px；用户还能在设置页改），而字模的
+;; 行高/步进与字号并不严格线性（烧录字模行高表 15/23/30/45）。全部写成相对量后，任何
+;; 「分辨率 × 字号」组合下版面比例都与 320x240 基准一致：文字不互相压叠、也不被裁掉。
+;;
+;; 版面度量在 layout_init 里算（模块加载时调一次；从后台恢复时经 (EX.on_resume)
+;; 重算一次，以便用户改过字号后返回仍是对的）。
 
-;; 文字行（y_top；行高 15px，组内行距 18px）
-(define Y_TITLE 3)
-(define Y_CLOCK 19)
-(define Y_SUN 44)
-(define Y_MOON 62)
-(define Y_PHASE 87)
-(define Y_DISC 105)
-(define Y_LUNAR 130)
-(define Y_GANZHI 148)
-(define Y_TERM 166)
-(define Y_TERM2 184)
-(define Y_VSOP 207)
+;; 设计基准宽（只作为「相对比例」的来源，不再直接当像素用；竖向比例用 DCH）
+(define DW 320.0)
 
-;; 分组分隔线
-(define Y_SEP1 36)
-(define Y_SEP2 79)
-(define Y_SEP3 122)
-(define Y_SEP4 200)
+;; 内容区各行的设计位置（相对内容区顶 = 旧版面 y 减 19）
+(define DH_CLOCK 0)
+(define DH_SEP1 17)
+(define DH_SUN 25)
+(define DH_MOON 43)
+(define DH_SEP2 60)
+(define DH_PHASE 68)
+(define DH_DISC 86)
+(define DH_SEP3 103)
+(define DH_LUNAR 111)
+(define DH_GANZHI 129)
+(define DH_TERM 147)
+(define DH_TERM2 165)
+(define DH_SEP4 181)
+(define DH_VSOP 188)
+(define DCH 203.0)              ; 基准内容区高（旧 y=19..222 的行块）
 
-;; 列：标签列 6；字段值列 44（月相/月盘/VSOP 组按字段名宽度顺延，见各行）
-(define LX 6)
-(define VX 44)
+;; ---- 运行时度量（下面的值是 320x240 基准值；layout_init 按实际屏/字号重算）----
+(define PW 320)                 ; 屏幕宽（帧缓冲像素）
+(define PH 240)                 ; 屏幕高
+(define FM 12)                  ; 中号字号（px）
+(define LH 15)                  ; 中号行高（px）
+(define FW 12)                  ; 全角步进（px）
+(define AD 7)                   ; 数字/半角步进（px）
+(define ASC 10)                 ; CJK 墨迹上高（px；栏内文字垂直居中用）
+(define XS 1.0)                 ; 设计 x → 屏幕 x
+(define YS 1.0)                 ; 设计行位置 → 屏幕
+(define TOPBAR_H 24)            ; 顶栏高 = 1.6 × 中号行高
+(define BOTBAR_H 24)            ; 底栏高 = 1.6 × 中号行高
+(define CTOP 24)                ; 内容区顶（= 顶栏高）
+(define CH 192)                 ; 内容区高
+(define TITLE_Y 7)              ; 顶栏标题墨迹顶
+(define BAR_Y 216)              ; 底栏顶
+(define BH 16)                  ; 底栏按钮/页签高
+(define BR 7)                   ; 按钮圆角
+(define SKY_CX 160)             ; 天空盘圆心
+(define SKY_CY 120)
+(define SKY_R 86)               ; 天空盘半径（高度 0° 地平圈）
+(define SKS 1.0)                ; 天空图元比例（= SKY_R / 86）
+
+;; 右上角「退出/返回」按钮的矩形（与 app/lib/exit.scm 的 (EX) 同口径；见 layout_init）
+(define EX_W 46) (define EX_H 17) (define EX_X 270) (define EX_Y 3)
+
+;; 底栏按钮矩形（屏幕像素；BTN 的命中直接用触屏坐标比对，故这里就是最终矩形）
+(define MODEL_X 4) (define MODEL_W 53)
+(define TIME_X 61) (define TIME_W 56)
+(define TRACK_X 121) (define TRACK_W 44)
+(define LIVE_X 169) (define LIVE_W 32)
+(define MANUAL_X 205) (define MANUAL_Y 223)
+(define TAB_Y 221) (define TAB_W 36) (define TAB_H 16)
+(define TAB_X0 244)             ; 「数据」
+(define TAB_X1 280)             ; 「天空」
+
+;; 模态框（屏幕像素；面板按字号等比缩放后整块居中）
+(define MOD_X 8) (define MOD_Y 8) (define MOD_W 304) (define MOD_H 224)
+(define MSX 1.0) (define MSY 1.0)   ; 面板内设计坐标缩放（= 面板尺寸 / 304,224）
+(define MCOL_N 5)
+(define MCOL_X0 10) (define MCOL_W 56) (define MCOL_GAP 5)
+(define MCOL_LBL_CY 60) (define MCOL_UP_Y 74) (define MCOL_VAL_Y 96)
+(define MCOL_DN_Y 124) (define MSTEP_H 20) (define MVAL_H 26)
+(define MACT_Y 152) (define MACT_W 88) (define MACT_H 24)
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+
+;; ---- 设计坐标 → 屏幕像素的助手 -------------------------------------------
+;; x 乘 XS；内容区的行先加内容区顶再乘 YS；长度按 XS 缩放（>0 时至少 1px）。
+(define sxf (lambda (x) (Math.round (* x XS))))
+(define syf (lambda (y) (+ CTOP (Math.round (* y YS)))))
+(define ssz (lambda (v) (if (<= v 0.0) 0 (max2 1 (Math.round (* v XS))))))
+;; 天空页角块：内容区顶往下 k 行 / 内容区底往上 k 行（行高 = 中号行高）
+(define skyrow (lambda (k) (+ CTOP (* k LH))))
+(define skybot (lambda (k) (- (+ CTOP CH) (* k LH))))
+;; 模态框内：设计坐标（面板左上角 8,8 为原点）→ 屏幕像素
+(define mdx (lambda (x) (+ MOD_X (Math.round (* (- x 8.0) MSX)))))
+(define mdy (lambda (y) (+ MOD_Y (Math.round (* (- y 8.0) MSY)))))
+(define mcol_x (lambda (c) (+ MCOL_X0 (* c (+ MCOL_W MCOL_GAP)))))
 
 ;; 标题（数据页与天空页共用）
 (define TITLE "玲珑仪简版 · 南京 119.0°E 32.0°N")
@@ -131,11 +218,132 @@
 ;; 页签（两页共用，右下角）：[数据][天空]
 (define page 0)                 ; 0 = 数据页（文字），1 = 天空页（地平坐标图）
 (define page_dirty 0)           ; 1 = 换页后本拍需要重绘
-(define TAB_Y 221)
-(define TAB_W 36)
-(define TAB_H 16)
-(define TAB_X0 244)             ; 「数据」
-(define TAB_X1 280)             ; 「天空」
+
+;; ---- 版面度量 ------------------------------------------------------------
+(define layout_init
+  (lambda () {
+    (set! PW (Gfx.width))
+    (set! PH (Gfx.height))
+    (if (< PW 1) (set! PW 320) #f)
+    (if (< PH 1) (set! PH 240) #f)
+    ;; ---- 中号字模度量（字号由宿主语义档位给，行高/步进按实际字模量）----
+    (set! FM (Math.round (Gfx.font_role_px 1)))
+    (if (< FM 8) (set! FM 12) #f)
+    (if (> FM 48) (set! FM 48) #f)
+    (define fi (Gfx.font_info_px FM))
+    (set! FW (if (list? fi) (get_item fi 1) FM))
+    (set! LH (if (list? fi) (get_item fi 2) (Math.round (* 1.25 FM))))
+    (if (< FW 4) (set! FW 12) #f)
+    (if (< LH 4) (set! LH 15) #f)
+    (set! AD (Math.round (/ (Gfx.text_width_px FM "00") 2.0)))
+    (if (< AD 3) (set! AD (Math.round (/ (* FW 7.0) 12.0))) #f)
+    (if (< AD 3) (set! AD 7) #f)
+    (define gm (Gfx.glyph_metrics FM 20013))      ; 「中」= 0x4E2D（CJK 墨迹上高）
+    (set! ASC (if (list? gm) (get_item gm 1) (Math.round (* 0.66 LH))))
+    (if (< ASC 4) (set! ASC (Math.round (* 0.66 LH))) #f)
+    ;; ---- 顶栏 / 底栏 = 1.6 × 中号行高；内容区 = 其余全部高度 ----
+    (set! TOPBAR_H (Math.round (* 1.6 LH)))
+    (set! BOTBAR_H TOPBAR_H)
+    (set! CTOP TOPBAR_H)
+    (set! CH (- PH (* 2 BOTBAR_H)))
+    (if (< CH 24) (set! CH 24) #f)
+    ;; ---- 横/纵比例 ----
+    ;; 横向取「字宽比例」与「屏宽比例」的较大者：
+    ;;   · 正常搭配（宿主字号档位随分辨率走）两者相等，版面与 320x240 基准严格同比例；
+    ;;   · 用户把字号调得比分辨率档位**小**时按屏宽铺开（字距变大，仍不重叠，占满屏宽）；
+    ;;   · 调得比档位**大**时按字宽（XS > 屏宽比例）—— 没有任何折行机制，宁可右侧略裁，
+    ;;     也不能让数值压到下一个字段名上。
+    (set! XS (max2 (/ (* 1.0 FW) 12.0) (/ (* 1.0 PW) DW)))
+    (set! YS (/ (* 1.0 CH) DCH))
+    (set! TITLE_Y (max2 0 (Math.round (/ (- TOPBAR_H ASC) 2.0))))
+    ;; ---- 天空盘：内容区中心 + 相对半径 ----
+    (set! SKY_CX (Math.floor (/ PW 2.0)))
+    (set! SKY_CY (+ CTOP (Math.floor (/ CH 2.0))))
+    (set! SKY_R (Math.round (min2 (* 0.27 PW) (* 0.45 CH))))
+    (if (< SKY_R 12) (set! SKY_R 12) #f)
+    (set! SKS (/ (* 1.0 SKY_R) 86.0))
+    ;; ---- 底栏：按钮高/圆角/内边距/宽度都按字号实测 ---------------------------------
+    (set! BH (max2 8 (Math.round (* LH 1.0666667))))     ; 基准 16px（= 16/15 行高）
+    (set! BAR_Y (- PH BOTBAR_H))
+    (set! BR (max2 2 (Math.round (* 7.0 XS))))           ; 基准圆角 7px
+    (define pad (max2 2 (Math.round (* 4.0 XS))))        ; 标签两侧内边距（基准 4px）
+    (define gap (max2 1 (Math.round (* 4.0 XS))))        ; 按钮间距（基准 4px）
+    (define by (+ BAR_Y (Math.floor (/ (- BOTBAR_H BH) 2.0))))
+    ;; 模型按钮按**最宽标签**（「模型5/5」/「散射关」）定宽：切模型时按钮不抖动
+    (set! MODEL_W (+ (+ (max2 (Gfx.text_width_px FM "模型5/5")
+                              (Gfx.text_width_px FM "散射关")) pad) pad))
+    (set! TIME_W (+ (+ (Gfx.text_width_px FM "设定时间") pad) pad))
+    (set! TRACK_W (+ (+ (Gfx.text_width_px FM "日轨迹") pad) pad))
+    (set! LIVE_W (+ (+ (Gfx.text_width_px FM "实时") pad) pad))
+    (set! MODEL_X (max2 1 (Math.round (* 4.0 XS))))
+    (set! TIME_X (+ (+ MODEL_X MODEL_W) gap))
+    (set! TRACK_X (+ (+ TIME_X TIME_W) gap))
+    (set! LIVE_X (+ (+ TRACK_X TRACK_W) gap))
+    (set! MANUAL_X (+ (+ LIVE_X LIVE_W) gap))
+    (set! MANUAL_Y (+ by (Math.floor (/ (- BH ASC) 2.0))))
+    ;; 右上角「退出/返回」按钮的几何（与 app/lib/exit.scm 的 scale_geom 一致）：
+    ;; k = min(W/320, H/240)，宽 ≥46k 且装得下「退出」两字 + 两侧 4k，高 ≥16k 且容一行中号字，
+    ;; 在顶栏内垂直居中。缓存下来：本地电平兜底判定每拍都要用，不能每拍重新量字宽。
+    (define k (max2 1.0 (min2 (/ (* 1.0 PW) 320.0) (/ (* 1.0 PH) 240.0))))
+    (set! EX_W (max2 (Math.round (* 46.0 k))
+                     (+ (Gfx.text_width_px FM "退出") (Math.round (* 8.0 k)))))
+    (set! EX_H (max2 (Math.round (* 16.0 k)) (+ LH (Math.round (* 2.0 k)))))
+    (set! EX_X (- (- PW (Math.round (* 4.0 k))) EX_W))
+    (set! EX_Y (max2 0 (Math.floor (/ (- TOPBAR_H EX_H) 2.0))))
+    ;; 页签贴右下角（基准：两枚 36x16 紧邻，右边距 4）
+    (define tpad (max2 2 (Math.round (* 6.0 XS))))
+    (set! TAB_W (+ (+ (Gfx.text_width_px FM "数据") tpad) tpad))
+    (set! TAB_X1 (- (- PW (max2 1 (Math.round (* 4.0 XS)))) TAB_W))
+    (set! TAB_X0 (- TAB_X1 TAB_W))
+    (set! TAB_Y by)
+    (set! TAB_H BH)
+    ;; ---- 模态框：面板按字号等比缩放，整块居中（小屏时钳到屏内留 2px 边）----
+    (define msx (/ (* 1.0 FW) 12.0))
+    (define msy (/ (* 1.0 LH) 15.0))
+    (define pw2 (min2 (Math.round (* 304.0 msx)) (- PW 4)))
+    (define ph2 (min2 (Math.round (* 224.0 msy)) (- PH 4)))
+    (set! MOD_W pw2) (set! MOD_H ph2)
+    (set! MOD_X (Math.floor (/ (- PW pw2) 2.0)))
+    (set! MOD_Y (Math.floor (/ (- PH ph2) 2.0)))
+    (set! MSX (/ (* 1.0 pw2) 304.0))
+    (set! MSY (/ (* 1.0 ph2) 224.0))
+    (set! MCOL_X0 (mdx 10))
+    (set! MCOL_W (Math.round (* 56.0 MSX)))
+    (set! MCOL_GAP (Math.round (* 5.0 MSX)))
+    (set! MCOL_LBL_CY (mdy 60))
+    (set! MCOL_UP_Y (mdy 74))
+    (set! MCOL_VAL_Y (mdy 96))
+    (set! MCOL_DN_Y (mdy 124))
+    (set! MSTEP_H (Math.round (* 20.0 MSY)))
+    (set! MVAL_H (Math.round (* 26.0 MSY)))
+    (set! MACT_Y (mdy 152))
+    (set! MACT_W (Math.round (* 88.0 MSX)))
+    (set! MACT_H (Math.round (* 24.0 MSY)))
+    ;; 诊断行：分辨率/字号/比例，供端到端回归断言（与 [bridge] screen= 同风格）
+    (display "[ephemeris] screen=") (display PW) (display "x") (display PH)
+    (display " font=") (display FM) (display " lh=") (display LH)
+    (display " bar=") (display TOPBAR_H)
+    (display " xs=") (display (Math.to_fixed XS 3))
+    (display " ys=") (display (Math.to_fixed YS 3))
+    (display " skyR=") (display SKY_R)
+    (display " panel=") (display MOD_X) (display ",") (display MOD_Y)
+    (display ",") (display MOD_W) (display ",") (display MOD_H)
+    ;; 底栏控件矩形（端到端回归据此点按，不用猜标签宽度）
+    (display " model=") (display MODEL_X) (display ",") (display MODEL_W)
+    (display " time=") (display TIME_X) (display ",") (display TIME_W)
+    (display " track=") (display TRACK_X) (display ",") (display TRACK_W)
+    (display " live=") (display LIVE_X) (display ",") (display LIVE_W)
+    (display " tabs=") (display TAB_X0) (display ",") (display TAB_W)
+    (display " btnY=") (display BAR_Y) (display ",") (display BH)
+    (newline)
+  }))
+
+;; 中号字一行（y = 墨迹顶，与旧版 (Gfx.draw_text) 的 y 语义一致，但字号显式给定：
+;; 不依赖宿主 (Gfx.set_font) 的单例状态，跨 App 不串扰）。
+(define txt (lambda (s x y r g b) (Gfx.draw_text_px FM s x y r g b)))
+(define txtc (lambda (s cx cy r g b) (Gfx.draw_text_centered_px FM s cx cy r g b 1)))
+
+(layout_init)
 
 ;; ============================================================================
 ;; 通用格式化（两页共用）
@@ -770,13 +978,16 @@
 ;; 绘制（单页）
 ;; ============================================================================
 
-;; 分组分隔线（1px 暗色，只做视觉分块，不抢视线）
-(define sep (lambda (y) (Gfx.fill_rect 6 y 308 1 44 48 58)))
+;; 分组分隔线（1px 暗色，只做视觉分块，不抢视线；横跨满可用宽度，随屏宽伸展）
+(define sep
+  (lambda (dy) {
+    (define x0 (sxf 6))
+    (Gfx.fill_rect x0 (syf dy) (- PW (* 2 x0)) (max2 1 (Math.round XS)) 44 48 58)
+  }))
 
-;; 标签列（暗灰蓝）与中灰的字段名
-(define lbl (lambda (y s) (Gfx.draw_text s LX y 150 158 172)))
-(define mfd (lambda (y x s) (Gfx.draw_text s x y 205 210 220)))
-
+;; 标签列（暗灰蓝）与中灰的字段名；y 为屏幕墨迹顶、x 为屏幕像素；返回实测末端 x
+(define lbl (lambda (y s) (piece s (sxf 6) y 150 158 172)))
+(define mfd (lambda (y x s) (piece s x y 205 210 220)))
 ;; ---- 分片数值绘制（降低每秒垃圾量）----------------------------------------
 ;;
 ;; **背景（已由上游修复，此处保留为历史与性能考虑）**：旧解释器把运行期生成的 ≤32 字符
@@ -786,11 +997,10 @@
 ;; 按轮次戳扫尾 + 表压缩），同一写法已能连跑 12 h；本 App **仍保留**分片绘制，因为每秒少
 ;; 生成上百个中间串意味着更少的 GC 轮次与更小的 WASM 端停顿（属优化，不再是正确性必需）。
 ;;
-;; 分片的依据：12px 平滑字模的**半角步进恒为 7px**（数字、./-/+、°、%、空格一致），
-;; 全角 12px，所以位置可精确算出。把会变的文本拆成"符号 / 整数 / . / 小数 / 单位"几片，
-;; 每片取值有限（整数几十种、两位小数 100 种、时分秒各 60 种），驻留表很快饱和。
-
-(define HW 7)                   ; 半角步进（px）
+;; 分片的依据：数字/半角字符的步进为 **AD**（运行时实测：`(Gfx.text_width_px FM "00")/2`，
+;; 12px 烧录字模上恰为 7px），全角为 FW。把会变的文本拆成"符号 / 整数 / . / 小数 / 单位"
+;; 几片，每片取值有限（整数几十种、两位小数 100 种、时分秒各 60 种），驻留表很快饱和。
+;; 单元格位置一律用 AD 推算（= 旧版面 7px 单元格的等比形式），换字号/换字模都不错位。
 
 ;; 分片绘制时的当前颜色（避免把 r/g/b 一路传参）
 (define ink_r 255)
@@ -798,7 +1008,24 @@
 (define ink_b 255)
 (define set_ink (lambda (r g b) { (set! ink_r r) (set! ink_g g) (set! ink_b b) }))
 
-;; 非负定点数的"数字部分"：整数右对齐到 iw 个半角位、小数 dgt 位；返回下一个可用 x。
+;; 文本宽度（宿侧量测；返回立即值，不进堆）
+(define tw (lambda (s) (Gfx.text_width_px FM s)))
+
+;; 画一片文本并返回**实测**末端 x（比例字模下每片宽度不等，逐片累加才不会压字/露缝）
+(define piece
+  (lambda (s x y r g b) {
+    (txt s x y r g b)
+    (+ x (tw s))
+  }))
+
+;; 列位：设计列位与「前一片实测末端 + 间隙」取较大者。
+;; 320x240 的等宽 12px 字模上两者相等（版面与旧版逐像素一致）；换到更大字号/比例字模
+;; （MiSans 的数字比等宽字模宽）后自动右移，避免数值压到下一个字段名上。
+(define col_at
+  (lambda (design_x prev_end)
+    (max2 (sxf design_x) (+ prev_end (max2 1 (Math.round (* 4.0 XS)))))))
+
+;; 非负定点数的"数字部分"：整数右对齐到 iw 个数字格、小数 dgt 位；返回实测末端 x。
 ;; 取整方式与旧版 fixed() 一致（×10^dgt 后四舍五入），避免尾差。
 (define draw_num
   (lambda (y x v dgt iw) {
@@ -811,15 +1038,12 @@
     (define ni (String.length istr))
     (define nx x)
     (define k ni)
-    (while (< k iw) { (set! k (+ k 1)) (set! nx (+ nx HW)) })   ; 左补空白，使整数右对齐
-    (Gfx.draw_text istr nx y ink_r ink_g ink_b)
-    (set! nx (+ nx (* HW ni)))
+    (while (< k iw) { (set! k (+ k 1)) (set! nx (+ nx AD)) })   ; 左补空白，使整数右对齐
+    (set! nx (piece istr nx y ink_r ink_g ink_b))
     (if (> dgt 0)
         {
-          (Gfx.draw_text "." nx y ink_r ink_g ink_b)
-          (set! nx (+ nx HW))
-          (Gfx.draw_text fstr nx y ink_r ink_g ink_b)
-          (set! nx (+ nx (* HW (String.length fstr))))
+          (set! nx (piece "." nx y ink_r ink_g ink_b))
+          (set! nx (piece fstr nx y ink_r ink_g ink_b))
         }
         #f)
     nx
@@ -829,18 +1053,17 @@
 (define draw_fix
   (lambda (y x v dgt iw unit) {
     (define nx (draw_num y x v dgt iw))
-    (Gfx.draw_text unit nx y ink_r ink_g ink_b)
-    (+ nx (* HW (String.length unit)))
+    (piece unit nx y ink_r ink_g ink_b)
   }))
 
 ;; 有符号定点数 + 单位
 (define draw_fix_signed
   (lambda (y x v dgt iw unit) {
-    (Gfx.draw_text (if (>= v 0.0) "+" "-") x y ink_r ink_g ink_b)
-    (draw_fix y (+ x HW) (absv v) dgt iw unit)
+    (define nx (piece (if (>= v 0.0) "+" "-") x y ink_r ink_g ink_b))
+    (draw_fix y nx (absv v) dgt iw unit)
   }))
 
-;; (dn, sod) → 分片绘制北京时间 "MM-DD HH:MM"（各片：pad2 的两位数字 + 字面量分隔符）
+;; (dn, sod) → 分片绘制北京时间 "MM-DD HH:MM"（片间按实测宽度推进，自然成串）
 (define draw_time_bj
   (lambda (y x dn sod) {
     (define ldays dn)
@@ -849,22 +1072,18 @@
     (Ephem.civil ldays)
     (define hn (Math.floor (/ lsod 3600.0)))
     (define mn (Math.floor (/ (- lsod (* hn 3600.0)) 60.0)))
-    (Gfx.draw_text (pad2 (Ephem.get_civ_m)) x y ink_r ink_g ink_b)
-    (Gfx.draw_text "-" (+ x (* HW 2)) y ink_r ink_g ink_b)
-    (Gfx.draw_text (pad2 (Ephem.get_civ_d)) (+ x (* HW 3)) y ink_r ink_g ink_b)
-    (Gfx.draw_text (pad2 hn) (+ x (* HW 6)) y ink_r ink_g ink_b)
-    (Gfx.draw_text ":" (+ x (* HW 8)) y ink_r ink_g ink_b)
-    (Gfx.draw_text (pad2 mn) (+ x (* HW 9)) y ink_r ink_g ink_b)
+    (define nx (piece (pad2 (Ephem.get_civ_m)) x y ink_r ink_g ink_b))
+    (set! nx (piece "-" nx y ink_r ink_g ink_b))
+    (set! nx (piece (pad2 (Ephem.get_civ_d)) nx y ink_r ink_g ink_b))
+    (set! nx (piece " " nx y ink_r ink_g ink_b))
+    (set! nx (piece (pad2 hn) nx y ink_r ink_g ink_b))
+    (set! nx (piece ":" nx y ink_r ink_g ink_b))
+    (piece (pad2 mn) nx y ink_r ink_g ink_b)
   }))
 
 ;; ---- 公历时刻行（分片：日期串每日才变，时分秒用 pad2，分隔符为字面量）--------
-(define X_CLK_DATE LX)          ; "YYYY-MM-DD" 10 字符 = 70px
-(define X_CLK_H   83)           ; 时（2 位）
-(define X_CLK_C1  97)           ; ":"
-(define X_CLK_MI  104)          ; 分（2 位）
-(define X_CLK_C2  118)          ; ":"
-(define X_CLK_S   125)          ; 秒（2 位）
-(define X_CLK_TZ  139)          ; " UTC+8"
+;; 各列的**单元格**位置：旧版面是 7px 等宽字符网格（"YYYY-MM-DD" 10 格 + 1 空格 + HH + ':' +
+;; MM + ':' + SS），所以这里一律用 «基位 + n×AD» 现算（换字号/换宽字模都不错位）。
 
 (define clock_date
   (lambda () (String.concat
@@ -873,13 +1092,15 @@
 
 (define draw_clock
   (lambda () {
-    (Gfx.draw_text (clock_date) X_CLK_DATE Y_CLOCK 130 200 255)
-    (Gfx.draw_text (pad2 v_h) X_CLK_H Y_CLOCK 130 200 255)
-    (Gfx.draw_text ":" X_CLK_C1 Y_CLOCK 130 200 255)
-    (Gfx.draw_text (pad2 v_mi) X_CLK_MI Y_CLOCK 130 200 255)
-    (Gfx.draw_text ":" X_CLK_C2 Y_CLOCK 130 200 255)
-    (Gfx.draw_text (pad2 v_s) X_CLK_S Y_CLOCK 130 200 255)
-    (Gfx.draw_text " UTC+8" X_CLK_TZ Y_CLOCK 130 200 255)
+    (define y (syf DH_CLOCK))
+    (define nx (piece (clock_date) (sxf 6) y 130 200 255))
+    (set! nx (piece " " nx y 130 200 255))
+    (set! nx (piece (pad2 v_h) nx y 130 200 255))
+    (set! nx (piece ":" nx y 130 200 255))
+    (set! nx (piece (pad2 v_mi) nx y 130 200 255))
+    (set! nx (piece ":" nx y 130 200 255))
+    (set! nx (piece (pad2 v_s) nx y 130 200 255))
+    (piece " UTC+8" nx y 130 200 255)
   }))
 
 ;; 农历组：年表未就绪时显示推算进度 / 结果超出年表范围时的提示
@@ -887,99 +1108,110 @@
   (lambda ()
     (if (== tbl_ready 0)
         {
-          (Gfx.draw_text "推算农历年表中…" LX Y_LUNAR 255 220 120)
-          (Gfx.draw_text (String.concat
-                           (String.concat (if (== build_kind 0) "朔表 " "中气表 ")
-                             (String.concat (String.atom_to_string build_i)
-                               (if (== build_kind 0) " / ~26" " / 24")))
-                           (String.concat "    覆盖公历年 "
-                             (String.atom_to_string build_year)))
-                         LX Y_GANZHI 170 176 188)
+          (lbl (syf DH_LUNAR) "推算农历年表中…")
+          (txt (String.concat
+                 (String.concat (if (== build_kind 0) "朔表 " "中气表 ")
+                   (String.concat (String.atom_to_string build_i)
+                     (if (== build_kind 0) " / ~26" " / 24")))
+                 (String.concat "    覆盖公历年 "
+                   (String.atom_to_string build_year)))
+               (sxf 6) (syf DH_GANZHI) 170 176 188)
         }
         {
           (if (== out_ok 1)
               {
-                (lbl Y_LUNAR "农历")
-                (Gfx.draw_text (String.concat out_ystr out_zodiac) VX Y_LUNAR 255 232 140)
-                (Gfx.draw_text (String.concat out_mname out_dname) 96 Y_LUNAR 255 232 140)
-                (lbl Y_GANZHI "干支")
-                (Gfx.draw_text (String.concat out_ystr
-                                 (String.concat "年 " (String.concat out_mgz
-                                   (String.concat "月 " (String.concat out_dgz "日")))))
-                               VX Y_GANZHI 235 235 170)
-                (lbl Y_TERM "中气")
-                (Gfx.draw_text (String.concat out_termname (String.concat "  " out_termtime))
-                               VX Y_TERM 150 210 255)
-                (lbl Y_TERM2 "节气")
-                (Gfx.draw_text (get_item term24_names next_term_idx) VX Y_TERM2 150 210 255)
+                (define y1 (syf DH_LUNAR))
+                (define y2 (syf DH_GANZHI))
+                (define y3 (syf DH_TERM))
+                (define y4 (syf DH_TERM2))
+                (define e 0)
+                (lbl y1 "农历")
+                (set! e (piece (String.concat out_ystr out_zodiac) (sxf 44) y1 255 232 140))
+                (piece (String.concat out_mname out_dname) (col_at 96 e) y1 255 232 140)
+                (lbl y2 "干支")
+                (piece (String.concat out_ystr
+                         (String.concat "年 " (String.concat out_mgz
+                           (String.concat "月 " (String.concat out_dgz "日")))))
+                       (sxf 44) y2 235 235 170)
+                (lbl y3 "中气")
+                (piece (String.concat out_termname (String.concat "  " out_termtime))
+                       (sxf 44) y3 150 210 255)
+                (lbl y4 "节气")
+                (set! e (piece (get_item term24_names next_term_idx) (sxf 44) y4 150 210 255))
                 (set_ink 150 210 255)
-                (draw_time_bj Y_TERM2 86 next_term_dn next_term_sod)
-                (mfd Y_TERM2 170 "下朔")
+                (set! e (draw_time_bj y4 (col_at 86 e) next_term_dn next_term_sod))
+                (set! e (col_at 170 e))
+                (set! e (mfd y4 e "下朔"))
                 (set_ink 150 210 255)
                 (if (== next_nm_ok 1)
-                    (draw_time_bj Y_TERM2 198 next_nm_dn next_nm_sod)
-                    (Gfx.draw_text "—" 198 Y_TERM2 150 210 255))
+                    (draw_time_bj y4 (col_at 198 e) next_nm_dn next_nm_sod)
+                    (txt "—" (col_at 198 e) y4 150 210 255))
               }
-              { (Gfx.draw_text "（本日不在年表范围内）" LX Y_LUNAR 255 120 120) })
+              { (txt "（本日不在年表范围内）" (sxf 6) (syf DH_LUNAR) 255 120 120) })
         })
   ))
 
 (define draw_data
   (lambda () {
     (Gfx.clear)
-    ;; ---- 标题与公历时刻 ----
-    (Gfx.draw_text TITLE LX Y_TITLE 255 255 255)
+    ;; ---- 标题（顶栏）与公历时刻 ----
+    (txt TITLE (sxf 6) TITLE_Y 255 255 255)
     (draw_clock)
-    (sep Y_SEP1)
+    (sep DH_SEP1)
     ;; ---- 太阳 ----
-    (lbl Y_SUN "太阳")
-    (mfd Y_SUN VX "高度")
+    (define ysun (syf DH_SUN))
+    (lbl ysun "太阳")
+    (define e (mfd ysun (sxf 44) "高度"))
     (set_ink 255 232 140)
-    (draw_fix_signed Y_SUN 72 v_sun_alt 2 2 "°")
-    (mfd Y_SUN 140 "方位")
+    (set! e (draw_fix_signed ysun (col_at 72 e) v_sun_alt 2 2 "°"))
+    (set! e (mfd ysun (col_at 140 e) "方位"))
     (set_ink 255 232 140)
-    (draw_fix Y_SUN 168 v_sun_az 2 3 "°")
+    (draw_fix ysun (col_at 168 e) v_sun_az 2 3 "°")
     ;; ---- 月亮 ----
-    (lbl Y_MOON "月亮")
-    (mfd Y_MOON VX "高度")
+    (define ymoon (syf DH_MOON))
+    (lbl ymoon "月亮")
+    (set! e (mfd ymoon (sxf 44) "高度"))
     (set_ink 180 220 255)
-    (draw_fix_signed Y_MOON 72 v_moon_alt 2 2 "°")
-    (mfd Y_MOON 140 "方位")
+    (set! e (draw_fix_signed ymoon (col_at 72 e) v_moon_alt 2 2 "°"))
+    (set! e (mfd ymoon (col_at 140 e) "方位"))
     (set_ink 180 220 255)
-    (draw_fix Y_MOON 168 v_moon_az 2 3 "°")
-    (sep Y_SEP2)
+    (draw_fix ymoon (col_at 168 e) v_moon_az 2 3 "°")
+    (sep DH_SEP2)
     ;; ---- 月相 ----
-    (lbl Y_PHASE "月相")
-    (mfd Y_PHASE VX "相位角")
+    (define yphase (syf DH_PHASE))
+    (lbl yphase "月相")
+    (set! e (mfd yphase (sxf 44) "相位角"))
     (set_ink 235 235 235)
-    (draw_fix Y_PHASE 84 v_phase 1 3 "°")
-    (mfd Y_PHASE 140 "照亮")
+    (set! e (draw_fix yphase (col_at 84 e) v_phase 1 3 "°"))
+    (set! e (mfd yphase (col_at 140 e) "照亮"))
     (set_ink 235 235 235)
-    (draw_fix Y_PHASE 168 (* 100.0 v_k) 1 3 "%")
-    (Gfx.draw_text (phase_name v_elong) 220 Y_PHASE 235 235 160)
+    (set! e (draw_fix yphase (col_at 168 e) (* 100.0 v_k) 1 3 "%"))
+    (txt (phase_name v_elong) (col_at 220 e) yphase 235 235 160)
     ;; ---- 月盘 ----
-    (lbl Y_DISC "月盘")
-    (mfd Y_DISC VX "亮肢")
+    (define ydisc (syf DH_DISC))
+    (lbl ydisc "月盘")
+    (set! e (mfd ydisc (sxf 44) "亮肢"))
     (set_ink 200 220 255)
-    (draw_fix Y_DISC 72 (Ephem.norm360 v_bright_pa) 1 3 "°")
-    (mfd Y_DISC 128 "倾斜")
+    (set! e (draw_fix ydisc (col_at 72 e) (Ephem.norm360 v_bright_pa) 1 3 "°"))
+    (set! e (mfd ydisc (col_at 128 e) "倾斜"))
     (set_ink 200 220 255)
-    (draw_fix Y_DISC 156 v_tilt 1 3 "°")
-    (mfd Y_DISC 206 "北向")
+    (set! e (draw_fix ydisc (col_at 156 e) v_tilt 1 3 "°"))
+    (set! e (mfd ydisc (col_at 206 e) "北向"))
     (set_ink 200 220 255)
-    (draw_fix Y_DISC 234 v_north 1 3 "°")
-    (sep Y_SEP3)
+    (draw_fix ydisc (col_at 234 e) v_north 1 3 "°")
+    (sep DH_SEP3)
     ;; ---- 农历（年表未就绪时显示进度）----
     (draw_lunar_rows)
-    (sep Y_SEP4)
+    (sep DH_SEP4)
     ;; ---- 页脚：VSOP87 校对与年表覆盖 ----
-    (lbl Y_VSOP "VSOP87")
-    (mfd Y_VSOP 52 "黄经")
+    (define yvsop (syf DH_VSOP))
+    (set! e (lbl yvsop "VSOP87"))
+    (set! e (mfd yvsop (col_at 52 e) "黄经"))
     (set_ink 150 160 170)
-    (draw_fix Y_VSOP 80 v_vsop_lon 3 3 "°")
-    (mfd Y_VSOP 146 "日地")
+    (set! e (draw_fix yvsop (col_at 80 e) v_vsop_lon 3 3 "°"))
+    (set! e (mfd yvsop (col_at 146 e) "日地"))
     (set_ink 150 160 170)
-    (draw_fix Y_VSOP 174 v_vsop_r 4 1 " AU")
+    (draw_fix yvsop (col_at 174 e) v_vsop_r 4 1 " AU")
     (draw_ep_buttons)
     (draw_tabs)
   }))
@@ -995,18 +1227,26 @@
 ;;   方位按**人抬头看天**的视角：北在上、南在下、东在左、西在右
 ;;   （与"从天上往下看"的星图左右相反；也正好是躺下头朝北看天的样子）。
 ;;   两条正交轴就是天球子午圈方向（北-天顶-南）与卯酉圈方向（东-天顶-西）。
-
-(define SKY_CX 160)
-(define SKY_CY 124)
-(define SKY_R  86)
-(define SKY_R60 29)               ; R/3（高度 60° 圈）
-(define SKY_R30 57)               ; 2R/3（高度 30° 圈）
+;;
+;; 天空盘几何（SKY_CX / SKY_CY / SKY_R 见「版面度量」，由 layout_init 按内容区算出；
+;; 圆内的所有图元——标记半径、升落标注偏移——都乘 SKS = SKY_R/86）。
+;; 等高圈半径：60° = R/3、30° = 2R/3（函数形式：R 是运行时值）。
+(define sky_r60 (lambda () (/ (* 1.0 SKY_R) 3.0)))
+(define sky_r30 (lambda () (/ (* 2.0 SKY_R) 3.0)))
 
 ;; 天空页背景：Atmos 算法库的粗采样网格（双线性放大；圆外钳到地平线）
 (define BG_OFF 5)                 ; bg_model=5：关闭大气散射（圆盘内画暗底）
 (define bg_model 2)               ; 0..4 = 5 种 Atmos 模型；5 = 关闭（默认「模型3/5」）
 (define sun_track 1)              ; 1 = 显示太阳周日轨迹（含升落标记与时刻）
-(define BG_SS 6)                  ; 背景采样步长（px）
+;; **固定计算半径 60px**（需求）：大气散射只在半径 60 的「标准天盘」上按 6px 粗采样，
+;; 与屏幕分辨率无关；绘制时把 60 盘的双线性插值结果**按像素比例放大**到实际天空盘。
+;; 于是 960x720 与 320x240 的背景计算量完全相同（22x22 个样本，Atmos.shade 只跑这些），
+;; 分辨率只影响最后的放大插值（逐像素双线性，见 bg_draw_atmos）。
+(define ATM_R 60.0)               ; 背景计算固定半径（px）
+(define BG_SS 6)                  ; 60 盘上的采样步长（px）
+(define BG_NX (+ 2 (Math.floor (/ (* 2 ATM_R) BG_SS))))
+(define BG_NY (+ 2 (Math.floor (/ (* 2 ATM_R) BG_SS))))
+(define BG_N (* BG_NX BG_NY))
 ;; 太阳移动多少才值得重建背景粗表：白天放宽（1.5° ≈ 6 分钟），
 ;; 近地平线（黎明/黄昏）收紧（0.5° ≈ 2 分钟）——那一段颜色变化最快。
 (define bg_eps
@@ -1021,18 +1261,12 @@
 ;; 上一次整幅重绘时日月标记的屏幕坐标：天空页 20s 重算后据此判断“要不要整幅重画”
 (define sky_sun_x -9999) (define sky_sun_y -9999)
 (define sky_moon_x -9999) (define sky_moon_y -9999)
-(define BG_NX (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
-(define BG_NY (+ 2 (Math.floor (/ (* 2 SKY_R) BG_SS))))
-(define BG_N (* BG_NX BG_NY))
 
 ;; 底栏（两页共用；无边框按钮，样式同 app/waterpool.scm 的控件栏）：
 ;;   [模型n/5][设定时间][日轨迹][实时]  手动?          [数据][天空]
-;; y=221..237，按钮高 16、圆角 7、无描边：常态 34/46/62，选中（实时/日轨迹/页签）
-;; 28/104/92，按下 116/172/226（见 draw_flat_btn）。
-(define BAR_Y 221)
-(define BAR_H 16)
-(define BAR_TXT_Y 223)            ; 12px 字模墨迹顶（仅「手动」文字用）
-(define BAR_MANUAL_X 205)         ; 「手动」标记（24px，到 229；页签从 244 起）
+;; 高度 = 1.6 × 中号行高（同顶栏），按钮高 ≈ 1.07 行高、圆角 7（按 XS 缩放）、无描边：
+;; 常态 34/46/62，选中（实时/日轨迹/页签） 28/104/92，按下 116/172/226（见 draw_flat_btn）。
+;; 具体矩形由 layout_init 算出（MODEL_X/MODEL_W/… 等，见「版面度量」）。
 
 (define modal_open 0)
 (define modal_scrim_dirty 0)      ; 1 = 刚打开模态框：补画一次遮罩+面板+退出按钮
@@ -1063,28 +1297,31 @@
 (define SKY_ASTRO_SEC 20)         ; 天空页日月位置的重算间隔（秒）
 (define sky_astro_s -999999)      ; 上次天空重算的 UTC 当日秒
 
-;; 底栏四枚按钮宽度 = 12px 字模的文本步进宽 + 两侧各 4px（互不重叠、也无模型名标签）
-(define model_btn (BTN.make "模型3/5" 4 BAR_Y 53 BAR_H))
-(define time_btn (BTN.make "设定时间" 61 BAR_Y 56 BAR_H))
-(define track_btn (BTN.make "日轨迹" 121 BAR_Y 44 BAR_H))
-(define live_btn (BTN.make "实时" 169 BAR_Y 32 BAR_H))
+;; 底栏四枚按钮与两枚页签：矩形由 layout_init 算出（宽度 = 实测标签宽 + 两侧内边距，
+;; 互不重叠、也无模型名标签）；这里直接用最终屏幕矩形建控件。
+(define model_btn (BTN.make "模型3/5" MODEL_X BAR_Y MODEL_W BH))
+(define time_btn (BTN.make "设定时间" TIME_X BAR_Y TIME_W BH))
+(define track_btn (BTN.make "日轨迹" TRACK_X BAR_Y TRACK_W BH))
+(define live_btn (BTN.make "实时" LIVE_X BAR_Y LIVE_W BH))
 (define tab_data_btn (BTN.make "数据" TAB_X0 TAB_Y TAB_W TAB_H))
 (define tab_sky_btn (BTN.make "天空" TAB_X1 TAB_Y TAB_W TAB_H))
 
 ;; ---- 无边框按钮（水球控件栏同款三态）--------------------------------------
-;; BTN 只负责命中/按住/点按记账；绘制统一走这里：不画描边，圆角 7。
+;; BTN 只负责命中/按住/点按记账；绘制统一走这里：不画描边，圆角 BR（按 XS 缩放）。
 ;;   draw_flat_btn      底栏（纯黑底）用**不透明**的三态色 27/36/49、22/82/72、
 ;;                      109/162/213（= 原来 alpha 200/240 叠在纯黑上的实测值）。
 ;;                      不透明才能“只重画按钮矩形”而不与旧像素二次混合（按下高亮局部刷新）。
 ;;   draw_flat_btn_blend 模态框内用（面板每次整块重画，半透明水球色视觉一致）。
+;; 标签用**中号字号**画（txtc），不用 (BTN.clip_label)：按钮宽度本身就是按实测标签宽
+;; 算的，永远装得下；换字号后也不会被旧字号的裁剪度量误截断。
 (define draw_flat_btn_paint
   (lambda (b cr cg cb cm) {
     (Gfx.rounded_rect (BTN.x_of b) (BTN.y_of b) (BTN.w_of b) (BTN.h_of b)
-                      7 7 7 7 cr cg cb cm)
-    (Gfx.draw_text_centered 1 (BTN.clip_label b)
+                      BR BR BR BR cr cg cb cm)
+    (txtc (BTN.label_of b)
       (+ (BTN.x_of b) (Math.floor (/ (BTN.w_of b) 2)))
       (+ (BTN.y_of b) (Math.floor (/ (BTN.h_of b) 2)))
-      240 246 255 1)
+      240 246 255)
   }))
 
 (define draw_flat_btn
@@ -1108,22 +1345,11 @@
   }))
 
 ;; 模态框步进器布局：五列（年/月/日/时/分），每列 [列名] / [+] / [值] / [−]。
-(define MCOL_N 5)
-(define MCOL_X0 10)
-(define MCOL_GAP 5)
-(define MCOL_W 56)
-(define MCOL_LBL_Y 60)            ; 列名（12px 字模墨迹顶）
-(define MCOL_UP_Y 74)
-(define MCOL_VAL_Y 96)
-(define MCOL_DN_Y 124)
-(define MSTEP_H 20)
-(define MVAL_H 26)
-(define MACT_Y 152)
-(define MACT_W 88)
-(define MACT_H 24)
+;; MCOL_* / MACT_* 是**屏幕像素**，由 layout_init 按字号与面板尺寸算出（见「版面度量」）；
+;; 列宽 56、列距 5、列名 y=60、+ 按钮 y=74、值框 y=96、− 按钮 y=124、动作行 y=152
+;; 都是 320x240 设计值，经 MSX/MSY 映射到当前面板。
 
 (define col_labels '("年" "月" "日" "时" "分"))
-(define mcol_x (lambda (c) (+ MCOL_X0 (* c (+ MCOL_W MCOL_GAP)))))
 
 ;; 按钮表：0..9 = 五列 × (上+, 下−)，10..12 = (此刻, 取消, 确认)
 (define make_modal_buttons
@@ -1143,7 +1369,7 @@
     (define j 0)
     (while (< j 3) {
       (define b2 (BTN.make (get_item acts j)
-                   (get_item axs j) MACT_Y MACT_W MACT_H))
+                   (mdx (get_item axs j)) MACT_Y MACT_W MACT_H))
       (push out b2)
       (set! j (+ j 1))
     })
@@ -1151,6 +1377,34 @@
   }))
 
 (define modal_btns (make_modal_buttons))
+
+;; 按**当前**版面几何重新摆放所有控件（模块加载时一次；从后台恢复/改字号后经
+;; relayout 再跑一次）。平移量就地改描述表，不产生每次分配。
+(define place_widgets
+  (lambda () {
+    (BTN.set_rect model_btn MODEL_X BAR_Y MODEL_W BH)
+    (BTN.set_rect time_btn TIME_X BAR_Y TIME_W BH)
+    (BTN.set_rect track_btn TRACK_X BAR_Y TRACK_W BH)
+    (BTN.set_rect live_btn LIVE_X BAR_Y LIVE_W BH)
+    (BTN.set_rect tab_data_btn TAB_X0 TAB_Y TAB_W TAB_H)
+    (BTN.set_rect tab_sky_btn TAB_X1 TAB_Y TAB_W TAB_H)
+    (define c 0)
+    (while (< c MCOL_N) {
+      (define x (mcol_x c))
+      (BTN.set_rect (get_item modal_btns (* c 2)) x MCOL_UP_Y MCOL_W MSTEP_H)
+      (BTN.set_rect (get_item modal_btns (+ (* c 2) 1)) x MCOL_DN_Y MCOL_W MSTEP_H)
+      (set! c (+ c 1))
+    })
+    (define axs '(16 112 208))
+    (define j 0)
+    (while (< j 3) {
+      (BTN.set_rect (get_item modal_btns (+ 10 j))
+                    (mdx (get_item axs j)) MACT_Y MACT_W MACT_H)
+      (set! j (+ j 1))
+    })
+  }))
+
+(place_widgets)
 
 (define sky_radius (lambda (alt) (/ (* SKY_R (- 90.0 alt)) 90.0)))
 (define sky_x (lambda (az alt) (- SKY_CX (* (sky_radius alt) (Math.sin (Ephem.to_rad az))))))
@@ -1285,7 +1539,7 @@
     (if (not (== bg_last_model bg_model)) (set! need 1) #f)
     (if (== (bg_stale) 1) (set! need 1) #f)
     (if (== need 1)
-        { (Atmos.setup bg_model SKY_R bg_sun_x bg_sun_y bg_sun_z v_sun_alt)
+        { (Atmos.setup bg_model ATM_R bg_sun_x bg_sun_y bg_sun_z v_sun_alt)
           (bg_fill)
           (set! bg_last_model bg_model)
           (set! bg_last_alt v_sun_alt)
@@ -1298,15 +1552,15 @@
   (lambda () {
     (define bg_iy 0)
     (while (< bg_iy BG_NY) {
-      (define bg_dy0 (- (* bg_iy BG_SS) SKY_R))
+      (define bg_dy0 (- (* bg_iy BG_SS) ATM_R))
       (define bg_ix 0)
       (while (< bg_ix BG_NX) {
-        (define bg_dx (- (* bg_ix BG_SS) SKY_R))
+        (define bg_dx (- (* bg_ix BG_SS) ATM_R))
         (define bg_rr (Math.sqrt (+ (* bg_dx bg_dx) (* bg_dy0 bg_dy0))))
         (define bg_ux bg_dx)
         (define bg_uy bg_dy0)
-        (if (> bg_rr SKY_R)
-            { (define bg_ss (/ SKY_R bg_rr))
+        (if (> bg_rr ATM_R)
+            { (define bg_ss (/ ATM_R bg_rr))
               (set! bg_ux (* bg_dx bg_ss))
               (set! bg_uy (* bg_dy0 bg_ss)) }
             #f)
@@ -1325,6 +1579,8 @@
 (define bg_draw_atmos
   (lambda () {
     (bg_check)
+    ;; 60 盘 → 实际盘的放大系数：屏幕偏移乘它即得 60 盘上的偏移（需求：按像素比例插值放大）
+    (define bg_k (/ ATM_R (* 1.0 SKY_R)))
     (define bg_py (- SKY_CY SKY_R))
     (while (< bg_py (+ SKY_CY SKY_R)) {
       (define bg_dy2 (- (+ bg_py 0.5) SKY_CY))
@@ -1333,8 +1589,8 @@
         (define bg_dx2 (- (+ bg_px 0.5) SKY_CX))
         (if (<= (+ (* bg_dx2 bg_dx2) (* bg_dy2 bg_dy2)) (* SKY_R SKY_R))
             {
-              (define bg_u (/ (+ bg_dx2 SKY_R) BG_SS))
-              (define bg_v (/ (+ bg_dy2 SKY_R) BG_SS))
+              (define bg_u (/ (+ (* bg_dx2 bg_k) ATM_R) BG_SS))
+              (define bg_v (/ (+ (* bg_dy2 bg_k) ATM_R) BG_SS))
               (define bg_i0 (Math.floor bg_u))
               (define bg_j0 (Math.floor bg_v))
               (define bg_tx (- bg_u bg_i0))
@@ -1492,21 +1748,24 @@
 ;; 等高圈 + 两条正交轴 + 方位/高度标注；网格用加色叠加到天空背景上
 (define sky_grid
   (lambda () {
-    (draw_add_circle SKY_CX SKY_CY SKY_R60 GRID_R GRID_G GRID_B)
-    (draw_add_circle SKY_CX SKY_CY SKY_R30 GRID_R GRID_G GRID_B)
+    (draw_add_circle SKY_CX SKY_CY (sky_r60) GRID_R GRID_G GRID_B)
+    (draw_add_circle SKY_CX SKY_CY (sky_r30) GRID_R GRID_G GRID_B)
     (draw_add_circle SKY_CX SKY_CY SKY_R GRID_R GRID_G GRID_B)
     (Gfx.draw_line_aa_mode SKY_CX (- SKY_CY SKY_R) SKY_CX (+ SKY_CY SKY_R)
       1.0 GRID_R GRID_G GRID_B 3)
     (Gfx.draw_line_aa_mode (- SKY_CX SKY_R) SKY_CY (+ SKY_CX SKY_R) SKY_CY
       1.0 GRID_R GRID_G GRID_B 3)
-    ;; 四正方向（圈外；算术恒二参数，故多层嵌套而不写三参）
-    (Gfx.draw_text "北" (- SKY_CX 6) (- (- SKY_CY SKY_R) 15) 200 205 255)
-    (Gfx.draw_text "南" (- SKY_CX 6) (+ (+ SKY_CY SKY_R) 3) 200 205 255)
-    (Gfx.draw_text "东" (- (- SKY_CX SKY_R) 18) (- SKY_CY 6) 200 205 255)
-    (Gfx.draw_text "西" (+ (+ SKY_CX SKY_R) 6) (- SKY_CY 6) 200 205 255)
+    ;; 四正方向（圈外；偏移量按字号/半径缩放：半字宽与行高）
+    (define hw (Math.round (/ FW 2.0)))
+    (define out (Math.round (* 6.0 SKS)))
+    (txt "北" (- SKY_CX hw) (- (- SKY_CY SKY_R) LH) 200 205 255)
+    (txt "南" (- SKY_CX hw)
+         (min2 (+ (+ SKY_CY SKY_R) out) (- (- PH BOTBAR_H) ASC)) 200 205 255)
+    (txt "东" (- (- (- SKY_CX SKY_R) FW) out) (- SKY_CY (Math.round (/ ASC 2.0))) 200 205 255)
+    (txt "西" (+ (+ SKY_CX SKY_R) out) (- SKY_CY (Math.round (/ ASC 2.0))) 200 205 255)
     ;; 高度标注：放在**上半部分**（沿北向轴线、各圈内侧）
-    (Gfx.draw_text "60°" (+ SKY_CX 5) (- (- SKY_CY SKY_R60) 12) 185 190 245)
-    (Gfx.draw_text "30°" (+ SKY_CX 5) (- (- SKY_CY SKY_R30) 12) 185 190 245)
+    (txt "60°" (+ SKY_CX out) (- (- SKY_CY (sky_r60)) LH) 185 190 245)
+    (txt "30°" (+ SKY_CX out) (- (- SKY_CY (sky_r30)) LH) 185 190 245)
   }))
 
 ;; 太阳周日轨迹（地平以上部分，暖色细线）
@@ -1538,19 +1797,23 @@
 
 ;; 日出/日落标记 + 时刻（写在地平圈外侧、标记附近；越界时夹回屏内）
 (define draw_rise_set
-  (lambda (az txt r g b) {
+  (lambda (az s r g b) {
     (define hx (sky_x az 0.0))
     (define hy (sky_y az 0.0))
-    (define ox (* 16.0 (- 0.0 (Math.sin (Ephem.to_rad az)))))
-    (define oy (* 16.0 (- 0.0 (Math.cos (Ephem.to_rad az)))))
-    (define tx (- (+ hx ox) 17.0))
-    (define ty (- (+ hy oy) 6.0))
-    (if (< tx 2.0) (set! tx 2.0) #f)
-    (if (> tx 283.0) (set! tx 283.0) #f)
-    (if (< ty 22.0) (set! ty 22.0) #f)
-    (if (> ty 222.0) (set! ty 222.0) #f)
-    (Gfx.fill_circle (Math.round hx) (Math.round hy) 2 r g b)
-    (Gfx.draw_text txt (Math.round tx) (Math.round ty) r g b)
+    ;; 标注推离地平圈 16px（按 SKS 缩放），文字宽约 5 个数字格（HH:MM）
+    (define off (* 16.0 SKS))
+    (define ox (* off (- 0.0 (Math.sin (Ephem.to_rad az)))))
+    (define oy (* off (- 0.0 (Math.cos (Ephem.to_rad az)))))
+    (define tx (- (+ hx ox) (* 2.5 AD)))
+    (define ty (- (+ hy oy) (* 0.4 LH)))
+    (define tx_max (- PW (* 5.5 AD)))
+    (if (< tx (Math.round (* 2.0 SKS))) (set! tx (Math.round (* 2.0 SKS))) #f)
+    (if (> tx tx_max) (set! tx tx_max) #f)
+    (if (< ty CTOP) (set! ty CTOP) #f)
+    (if (> ty (- (+ CTOP CH) LH)) (set! ty (- (+ CTOP CH) LH)) #f)
+    (Gfx.fill_circle (Math.round hx) (Math.round hy)
+                     (max2 1 (Math.round (* 2.0 SKS))) r g b)
+    (txt s (Math.round tx) (Math.round ty) r g b)
   }))
 
 ;; 太阳：地平以上画红色圆面；以下在对应方位的地平圈上画空心标记
@@ -1570,13 +1833,16 @@
 
 (define draw_sun
   (lambda () {
+    (define r5 (max2 2 (Math.round (* 5.0 SKS))))
+    (define r7 (max2 3 (Math.round (* 7.0 SKS))))
+    (define r4 (max2 2 (Math.round (* 4.0 SKS))))
     (if (>= v_sun_alt 0.0)
         {
-          (Gfx.fill_circle (sun_marker_x) (sun_marker_y) 5 240 76 52)
-          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) 7 150 62 48)
+          (Gfx.fill_circle (sun_marker_x) (sun_marker_y) r5 240 76 52)
+          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) r7 150 62 48)
         }
         {
-          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) 4 146 78 62)
+          (Gfx.draw_circle (sun_marker_x) (sun_marker_y) r4 146 78 62)
         })
   }))
 
@@ -1649,9 +1915,11 @@
 (define draw_moon
   (lambda () {
     (if (>= v_moon_alt 0.0)
-        (draw_moon_disc (moon_marker_x) (moon_marker_y) 7)
+        (draw_moon_disc (moon_marker_x) (moon_marker_y)
+                        (max2 3 (Math.round (* 7.0 SKS))))
         {
-          (Gfx.draw_circle (moon_marker_x) (moon_marker_y) 4 104 106 118)
+          (Gfx.draw_circle (moon_marker_x) (moon_marker_y)
+                           (max2 2 (Math.round (* 4.0 SKS))) 104 106 118)
         })
   }))
 
@@ -1698,95 +1966,120 @@
     (draw_flat_btn track_btn (== sun_track 1))
     (draw_flat_btn live_btn (== manual 0))
     (if (== manual 1)
-        { (Gfx.draw_text "手动" BAR_MANUAL_X BAR_TXT_Y 255 224 128) }
+        { (txt "手动" MANUAL_X MANUAL_Y 255 224 128) }
         #f)
   }))
 
 ;; 指标栏（要求：太阳高/方在左下、月亮高/方在右下、月亮相位在右上；至少含当前时间）
 ;; 天空页的信息栏拆成四块，便于“只擦这一块再画”：
-;;   · 时钟块（左上 y=22..51）—— 1 Hz 局部更新；
-;;   · 月相块（右上 y=20..113）、太阳块（左下 y=176..219）、月亮块（右下 y=176..219）
-;;     —— 随天空重算（10~30s）局部更新。
-;; 这些块都在圆盘外（纯黑底）上，所以擦除就是 fill_rect 黑底，不需要保存背景。
+;;   · 时钟块（左上，内容区顶往下 0/1 行）—— 1 Hz 局部更新；
+;;   · 月相块（右上，内容区顶往下 0..5 行）、太阳块（左下，内容区底往上 1..3 行）、
+;;     月亮块（右下，同左）—— 随天空重算（10~30s）局部更新。
+;; 块的位置全部相对**内容区**与**屏宽**给出（设计值：左 3 / 右 250 = 屏宽−70、行距 = 行高），
+;; 于是任何分辨率/字号下四块都贴在四角、不会压到天空盘。这些块都在圆盘外（纯黑底）上，
+;; 所以擦除就是 fill_rect 黑底，不需要保存背景。
+
+;; 天空页左右两块栏位的左边界（设计 x=3 / 320−70）
+(define skyl_x (lambda () (sxf 3)))
+(define skyr_x (lambda () (- PW (sxf 70))))
+(define skyval_dx (lambda () (sxf 20)))      ; 角块里数值相对栏位左边界的偏移（设计 20px）
+
 (define draw_sky_clock_text
   (lambda () {
-    (Gfx.draw_text (clock_date) 3 24 130 200 255)
-    (Gfx.draw_text (pad2 v_h) 3 38 205 225 245)
-    (Gfx.draw_text ":" 17 38 205 225 245)
-    (Gfx.draw_text (pad2 v_mi) 24 38 205 225 245)
-    (Gfx.draw_text ":" 38 38 205 225 245)
-    (Gfx.draw_text (pad2 v_s) 45 38 205 225 245)
+    (define x0 (skyl_x))
+    (define y1 (skyrow 1))
+    (define nx (piece (clock_date) x0 (skyrow 0) 130 200 255))
+    (set! nx (piece (pad2 v_h) x0 y1 205 225 245))
+    (set! nx (piece ":" nx y1 205 225 245))
+    (set! nx (piece (pad2 v_mi) nx y1 205 225 245))
+    (set! nx (piece ":" nx y1 205 225 245))
+    (piece (pad2 v_s) nx y1 205 225 245)
   }))
 
 (define draw_sky_clock
   (lambda () {
-    (Gfx.fill_rect 0 22 100 30 0 0 0)
+    (define pad (Math.round (* 2.0 XS)))
+    (define wclk (min2 (Math.round (* 100.0 XS)) (- SKY_CX (sxf 4))))
+    (Gfx.fill_rect 0 (- CTOP pad) wclk (+ (* 2 LH) (* 2 pad)) 0 0 0)
     (draw_sky_clock_text)
   }))
 
 (define draw_sky_phase_text
   (lambda () {
-    (Gfx.draw_text "月相" 250 24 150 158 172)
-    (Gfx.draw_text "照亮" 250 38 150 158 172)
+    (define x0 (skyr_x))
+    (txt "月相" x0 (skyrow 0) 150 158 172)
+    (txt "照亮" x0 (skyrow 1) 150 158 172)
     (set_ink 235 235 235)
-    (draw_fix 52 250 (* 100.0 v_k) 1 3 "%")
-    (Gfx.draw_text "相位角" 250 68 150 158 172)
+    (draw_fix (skyrow 2) x0 (* 100.0 v_k) 1 3 "%")
+    (txt "相位角" x0 (skyrow 3) 150 158 172)
     (set_ink 235 235 235)
-    (draw_fix 82 250 v_phase 1 3 "°")
-    (Gfx.draw_text (phase_name v_elong) 250 98 235 235 160)
+    (draw_fix (skyrow 4) x0 v_phase 1 3 "°")
+    (txt (phase_name v_elong) x0 (skyrow 5) 235 235 160)
   }))
 
 (define draw_sky_phase
   (lambda () {
-    (Gfx.fill_rect 246 20 74 94 0 0 0)
+    (define pad (Math.round (* 4.0 XS)))
+    (define x0 (- (skyr_x) pad))
+    (Gfx.fill_rect x0 (- CTOP pad) (- PW x0) (+ (* 6 LH) (* 2 pad)) 0 0 0)
     (draw_sky_phase_text)
   }))
 
 (define draw_sky_sun_text
   (lambda () {
-    (Gfx.draw_text "太阳" 3 180 255 205 70)
-    (Gfx.draw_text "高" 3 194 150 158 172)
+    (define x0 (skyl_x))
+    (define vx (+ x0 (skyval_dx)))
+    (txt "太阳" x0 (skybot 3) 255 205 70)
+    (txt "高" x0 (skybot 2) 150 158 172)
     (set_ink 255 232 140)
-    (draw_fix_signed 194 23 v_sun_alt 1 2 "°")
-    (Gfx.draw_text "方" 3 208 150 158 172)
+    (draw_fix_signed (skybot 2) vx v_sun_alt 1 2 "°")
+    (txt "方" x0 (skybot 1) 150 158 172)
     (set_ink 255 232 140)
-    (draw_fix 208 23 v_sun_az 1 3 "°")
+    (draw_fix (skybot 1) vx v_sun_az 1 3 "°")
   }))
 
 (define draw_sky_sun
   (lambda () {
-    (Gfx.fill_rect 0 176 76 44 0 0 0)
+    (define pad (Math.round (* 2.0 XS)))
+    (Gfx.fill_rect 0 (- (skybot 3) pad) (Math.round (* 76.0 XS)) (+ (* 3 LH) (* 2 pad)) 0 0 0)
     (draw_sky_sun_text)
   }))
 
 (define draw_sky_moon_text
   (lambda () {
-    (Gfx.draw_text "月亮" 250 180 130 200 255)
-    (Gfx.draw_text "高" 250 194 150 158 172)
+    (define x0 (skyr_x))
+    (define vx (+ x0 (skyval_dx)))
+    (txt "月亮" x0 (skybot 3) 130 200 255)
+    (txt "高" x0 (skybot 2) 150 158 172)
     (set_ink 180 220 255)
-    (draw_fix_signed 194 270 v_moon_alt 1 2 "°")
-    (Gfx.draw_text "方" 250 208 150 158 172)
+    (draw_fix_signed (skybot 2) vx v_moon_alt 1 2 "°")
+    (txt "方" x0 (skybot 1) 150 158 172)
     (set_ink 180 220 255)
-    (draw_fix 208 270 v_moon_az 1 3 "°")
+    (draw_fix (skybot 1) vx v_moon_az 1 3 "°")
   }))
 
 (define draw_sky_moon
   (lambda () {
-    (Gfx.fill_rect 246 176 74 44 0 0 0)
+    (define pad (Math.round (* 4.0 XS)))
+    (define x0 (- (skyr_x) pad))
+    (Gfx.fill_rect x0 (- (skybot 3) pad) (- PW x0) (+ (* 3 LH) (* 2 pad)) 0 0 0)
     (draw_sky_moon_text)
   }))
 
 ;; 整幅重绘时的信息栏（一次画全）
 (define draw_sky_info
   (lambda () {
-    (Gfx.draw_text TITLE LX Y_TITLE 255 255 255)
+    (define x0 (skyl_x))
+    (txt TITLE (sxf 6) TITLE_Y 255 255 255)
     (draw_sky_clock_text)
-    (Gfx.draw_text "UTC+8" 3 52 118 136 160)
-    (if (== trk_polar 1) { (Gfx.draw_text "极昼" 3 66 150 158 172) } #f)
-    (if (== trk_polar 2) { (Gfx.draw_text "极夜" 3 66 150 158 172) } #f)
+    (txt "UTC+8" x0 (skyrow 2) 118 136 160)
+    (if (== trk_polar 1)
+        { (txt "极昼" x0 (skyrow 3) 150 158 172) } #f)
+    (if (== trk_polar 2)
+        { (txt "极夜" x0 (skyrow 3) 150 158 172) } #f)
     ;; 周日轨迹还在分拍推算：给个常驻提示（随整幅重绘刷新，建完自动消失）
     (if (and (== trk_building 1) (== sun_track 1))
-        { (Gfx.draw_text "轨迹推算中" 3 66 255 220 120) }
+        { (txt "轨迹推算中" x0 (skyrow 3) 255 220 120) }
         #f)
     (draw_sky_phase_text)
     (draw_sky_sun_text)
@@ -2054,13 +2347,16 @@
     a
   }))
 
-;; 右上角「退出」按钮（app/lib/exit.scm 默认 46x16 @ (320-50, 2) = 270..316 / 2..18）
+;; 右上角「退出/返回」按钮的**本地电平**兜底判定（宿主热区不可用时的老路径；
+;; 正常路径由 (EX.draw_button) 把矩形登记给宿主、按触摸边沿判定）。
+;; 几何必须与 app/lib/exit.scm 的 (EX) 一致：它按 k = min(W/320, H/240) 等比放大，
+;; 宽度至少装得下 2 个中号字 + 两侧各 4k，高度至少一行中号字 + 2k，并在顶栏内居中。
 (define exit_armed_now
   (lambda () {
     (define tx (Touch.x))
     (define ty (Touch.y))
     (if (Touch.is_pressed)
-        (if (and (>= tx 270) (and (< tx 316) (and (>= ty 2) (< ty 18)))) 1 0)
+        (if (and (>= tx EX_X) (and (< tx (+ EX_X EX_W)) (and (>= ty EX_Y) (< ty (+ EX_Y EX_H))))) 1 0)
         0)
   }))
 
@@ -2098,29 +2394,48 @@
     (Touch.take_release)
   }))
 
-;; 加减号（矢量绘制，与 C 版设置页同一手法；按钮标签留空）
+;; 加减号（矢量绘制，与 C 版设置页同一手法；按钮标签留空）：臂长 5px、笔宽 2px（设计值，
+;; 按 XS 缩放）
 (define draw_step_glyph
   (lambda (b plus) {
     (define cx (+ (BTN.x_of b) (Math.floor (/ (BTN.w_of b) 2))))
     (define cy (+ (BTN.y_of b) (Math.floor (/ (BTN.h_of b) 2))))
-    (Gfx.fill_rect (- cx 5) (- cy 1) 11 2 235 240 255)
-    (if plus (Gfx.fill_rect (- cx 1) (- cy 5) 2 11 235 240 255) #f)
+    (define hw (max2 2 (Math.round (* 5.0 XS))))
+    (define th (max2 1 (Math.round (* 2.0 XS))))
+    (Gfx.fill_rect (- cx hw) (- cy (Math.floor (/ th 2)))
+                   (+ (* 2 hw) 1) th 235 240 255)
+    (if plus
+        (Gfx.fill_rect (- cx (Math.floor (/ th 2))) (- cy hw)
+                       th (+ (* 2 hw) 1) 235 240 255)
+        #f)
   }))
 
 ;; 全屏暗遮罩：只在“整幅重绘”时画一次；面板局部刷新时保留它。
 (define draw_modal_scrim
-  (lambda () (Gfx.rounded_rect 0 0 320 240 0 0 0 0 4 6 10 210)))
+  (lambda () (Gfx.rounded_rect 0 0 PW PH 0 0 0 0 4 6 10 210)))
 
 ;; 模态框面板（不透明）：局部刷新只重画这块，天空与遮罩原样保留。
+;; 面板几何全部相对 MOD_X/MOD_Y/MOD_W/MOD_H（按字号缩放后整块居中，见 layout_init）；
+;; 内部按设计坐标经 mdx/mdy 映射，所以面板放大后五列/预览框/动作行都跟着同比例放大。
 (define draw_modal_panel
   (lambda () {
-    (Gfx.rounded_rect 8 8 304 224 10 10 10 10 36 44 62 1)
-    (Gfx.rounded_rect 9 9 302 222 9 9 9 9 22 28 40 1)
-    (Gfx.draw_text "设定时间" 20 16 235 240 255)
-    (Gfx.draw_text "UTC+8" 264 16 130 150 180)
+    (define rr (max2 2 (Math.round (* 10.0 MSX))))
+    (define rr2 (max2 1 (- rr 1)))
+    (define pvx (mdx 16))
+    (define pvy (mdy 34))
+    (define pvw (Math.round (* 288.0 MSX)))
+    (define pvh (Math.round (* 20.0 MSY)))
+    (define brd (max2 2 (Math.round (* 5.0 MSX))))
+    (define brd2 (max2 1 (- brd 1)))
+    (Gfx.rounded_rect MOD_X MOD_Y MOD_W MOD_H rr rr rr rr 36 44 62 1)
+    (Gfx.rounded_rect (+ MOD_X 1) (+ MOD_Y 1) (- MOD_W 2) (- MOD_H 2)
+                      rr2 rr2 rr2 rr2 22 28 40 1)
+    (txt "设定时间" (mdx 20) (mdy 16) 235 240 255)
+    (txt "UTC+8" (mdx 264) (mdy 16) 130 150 180)
     ;; 预览：完整日期 + 时分
-    (Gfx.rounded_rect 16 34 288 20 5 5 5 5 12 16 26 1)
-    (Gfx.draw_text_centered 1 (modal_time_text) 160 44 235 240 255 1)
+    (Gfx.rounded_rect pvx pvy pvw pvh brd brd brd brd 12 16 26 1)
+    (txtc (modal_time_text) (+ pvx (Math.floor (/ pvw 2)))
+          (+ pvy (Math.floor (/ pvh 2))) 235 240 255)
     ;; 五列步进器：列名 / + / 值 / −
     (define c 0)
     (while (< c MCOL_N) {
@@ -2128,13 +2443,13 @@
       (define cx (+ x (Math.floor (/ MCOL_W 2))))
       (define bup (get_item modal_btns (* c 2)))
       (define bdn (get_item modal_btns (+ (* c 2) 1)))
-      (Gfx.draw_text_centered 1 (get_item col_labels c) cx MCOL_LBL_Y 150 158 172 1)
+      (txtc (get_item col_labels c) cx MCOL_LBL_CY 150 158 172)
       (draw_flat_btn_blend bup #f)
       (draw_step_glyph bup #t)
-      (Gfx.rounded_rect x MCOL_VAL_Y MCOL_W MVAL_H 5 5 5 5 52 64 86 1)
+      (Gfx.rounded_rect x MCOL_VAL_Y MCOL_W MVAL_H brd brd brd brd 52 64 86 1)
       (Gfx.rounded_rect (+ x 1) (+ MCOL_VAL_Y 1) (- MCOL_W 2) (- MVAL_H 2)
-                        4 4 4 4 18 22 32 1)
-      (Gfx.draw_text_centered 2 (modal_col_text c) cx (+ MCOL_VAL_Y 13) 245 248 255 1)
+                        brd2 brd2 brd2 brd2 18 22 32 1)
+      (txtc (modal_col_text c) cx (+ MCOL_VAL_Y (Math.round (* 13.0 MSY))) 245 248 255)
       (draw_flat_btn_blend bdn #f)
       (draw_step_glyph bdn #f)
       (set! c (+ c 1))
@@ -2146,7 +2461,7 @@
       (draw_flat_btn_blend ba (== a 2))
       (set! a (+ a 1))
     })
-    (Gfx.draw_text_centered 1 "长按加减号可连续调整" 160 194 130 150 180 1)
+    (txtc "长按加减号可连续调整" (Math.floor (/ PW 2)) (mdy 194) 130 150 180)
   }))
 
 (define ui_poll
@@ -2190,8 +2505,11 @@
 ;; 只用于“事件触发的整幅天空重绘”；轨迹分拍推进时不显示，避免每拍闪一下。
 (define busy_show
   (lambda () {
-    (Gfx.fill_rect 110 0 100 14 17 85 238)
-    (Gfx.draw_text_centered 1 "正在计算..." 160 7 255 255 255 1)
+    (define bw (min2 (Math.round (* 100.0 XS)) (- PW 4)))
+    (define bh (min2 (- TOPBAR_H 2) (max2 8 (Math.round (* 0.95 LH)))))
+    (Gfx.fill_rect (Math.floor (/ (- PW bw) 2)) (Math.floor (/ (- TOPBAR_H bh) 2))
+                   bw bh 17 85 238)
+    (txtc "正在计算..." (Math.floor (/ PW 2)) (Math.floor (/ TOPBAR_H 2)) 255 255 255)
     (Gfx.refresh)
   }))
 
@@ -2326,6 +2644,22 @@
 
 ;; ---- 启动 ----------------------------------------------------------------
 
+;; 从后台/挂起恢复（含从别的 App 返回）：字号/分辨率可能已被设置页改过，
+;; 先按当前度量重算版面 + 重摆控件，再整屏重绘（替代 EX 的默认重绘）。
+(define relayout_resume
+  (lambda () {
+    (layout_init)
+    (place_widgets)
+    (EX.set_bar_h TOPBAR_H)
+    (set! sky_sun_x -9999) (set! sky_sun_y -9999)
+    (set! sky_moon_x -9999) (set! sky_moon_y -9999)
+    (set! bg_valid 0)
+    (set! trk_day -999999)
+    (set! time_dirty 1)
+    (astro_compute)
+    (redraw_all_busy)
+  }))
+
 (define ud0 (Time.utc_days))
 (define us0 (Time.utc_sod))
 (build_begin (year_start_of ud0 us0))   ; 农历年表在后台分拍推进
@@ -2339,3 +2673,6 @@
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 redraw_all 擦掉对话框残影）
 (EX.install_with redraw_all_busy)
+(EX.on_resume relayout_resume)
+;; 「退出/返回」按钮在顶栏内垂直居中（顶栏高 = 1.6 × 中号行高）
+(EX.set_bar_h TOPBAR_H)
