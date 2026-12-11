@@ -169,10 +169,11 @@
 (define TXT_STEP_VIS 12)
 (define TXT_LINES_VIS 4)
 (define TXT_BOT 148)                     ; 文本区下边界（状态行之上）
-;; 右侧「候选词元概率图」：6 根竖柱（柱高∝采样概率），选中那根上方有指针 ▼
+;; 右侧「候选词元概率图」：6 根竖柱（柱高∝采样概率），**本次采样选中的那根画成橙色**
+;; （其余蓝色）—— 颜色就是"谁被选中"的唯一标记，不再画指针
 (define CH_X 152)
 (define CH_W 166)
-(define CH_PTR_Y 56)
+(define CH_TOP 56)                            ; 图表区上沿（柱顶上限）
 (define CH_BASE 96)
 (define CH_MAXH 30)
 (define CH_LBL_Y 98)
@@ -420,8 +421,8 @@
     (set! CH_PCT_Y (- (+ TXT_TOP cap) IHM))                  ; 百分比行（墨迹顶）
     (set! CH_LBL_Y (- CH_PCT_Y CH_LBL_STEP))
     (set! CH_BASE (- CH_LBL_Y (max2 1 (sx 2))))
-    (set! CH_PTR_Y (+ TXT_TOP (max2 1 (sx 1))))
-    (set! CH_MAXH (max2 (sx 4) (- CH_BASE CH_PTR_Y)))
+    (set! CH_TOP (+ TXT_TOP (max2 1 (sx 1))))
+    (set! CH_MAXH (max2 (sx 4) (- (- CH_BASE CH_TOP) (max2 1 (sx 2)))))
     (set! TXT_TOP_VIS (+ (+ TXT_TOP cap) (max2 1 (sx 2))))
     (set! TXT_LINES_VIS (max2 1 (Math.floor (/ (- TXT_BOT TXT_TOP_VIS) TXT_STEP_VIS))))
     (set! TXT_LINES (max2 1 (Math.floor (/ (- TXT_BOT TXT_TOP) TXT_STEP))))
@@ -525,6 +526,8 @@
     (dkv "exy" EX.btn_y)
     (dkv "exm" EX.btn_margin)
     (dkv "chkr" CHK_R)
+    (dkv "chb" CH_BASE)
+    (dkv "chl" CH_LBL_Y)
     (log diag_s)
     #t))
 
@@ -1288,7 +1291,7 @@
         {
           (set! gen_next (sample_token blogits vocab_size T_GEN))
           (set! gen_n (+ gen_n 1))
-          ;; 记下"本次采样选中了谁 + 它的概率"（概率图上的指针用它）
+          ;; 记下"本次采样选中了谁 + 它的概率"（概率图上的橙色柱用它）
           (set! obs_pick gen_next)
           (if (== vis_on 1) (set! obs_pick_p (prob_of gen_next)) (set! obs_pick_p 0.0))
         })
@@ -1644,7 +1647,7 @@
       (set! i (+ i 1))
     })
     ;; 采样概率：p_i = exp((v_i - max)/T) / Σ_j exp((v_j - max)/T)（全词表归一，
-    ;; 与 sample_token 的分布一致，因此"指针指的那根柱"就是本次采样的真实概率）
+    ;; 与 sample_token 的分布一致，因此"橙色那根柱"就是本次采样的真实概率）
     (set! obs_temp (if (> T_GEN 0) T_GEN 1.0))
     (if (> (length obs_vals) 0)
         {
@@ -2303,20 +2306,10 @@
 ;; ---------------- 右侧「候选词元概率图」（可视化开时）----------------
 ;;
 ;; 6 根竖柱：柱高 ∝ 候选词元的**采样概率**（温度 softmax，全词表归一，见 top6_scan）；
-;; 柱下是词元文本与整数百分比；**本次采样选中的那根**用橙色 + 上方小三角指针标出
-;; （若采到的词元不在 top-6 内，则指针不出现，概率写在状态行里）。
-(define draw_pointer
-  (lambda (cx ytop)
-    (define u (max2 1 (sx 1)))
-    (define i 0)
-    (while (< i 5) {
-      (Gfx.fill_rect (- cx (* (- 4 i) u)) (+ ytop (* (* 2 i) u))
-                     (+ 1 (* 2 (- 4 i))) (* 2 u) 255 170 60)
-      (set! i (+ i 1))
-    })
-    #t))
-
-
+;; 柱下是词元文本与整数百分比。**选中的那根用橙色画**（其余蓝色），词元文本与百分比
+;; 也一并变橙 —— 只有颜色一个信号，图上方不再画指示三角（当初的三角在高分屏上会被
+;; 图表区上沿裁掉半截，而且与"橙色柱"重复）。若采到的词元不在 top-6 内，会补画一列
+;; 橙色柱把它表示出来（否则图上看不出选的是谁）。
 (define draw_prob_chart
   (lambda ()
     (define n (length obs_probs))
@@ -2335,14 +2328,14 @@
     (define pct 0)
     (define extra #f)
     (define cbot 0)
-    ;; 采样选中的词元有可能不在 top-6 里（温度采样从全词表抽），那时追加一列把它画出来，
-    ;; 这样"指针"永远指着本次真正选中的那个词元，图与事实一致。
+    ;; 采样选中的词元有可能不在 top-6 里（温度采样从全词表抽），那时追加一列把它画出来
+    ;; （橙色），图与事实一致：图上的橙色柱永远是本次真正选中的那个词元。
     (set! extra (if (> obs_pick -1) (not (in_obs_ids obs_pick)) #f))
     (set! cbot (+ CH_PCT_Y (+ IHM (max2 1 (sx 2)))))
-    (Gfx.fill_rect CH_X CH_PTR_Y CH_W (- cbot CH_PTR_Y) 14 16 22)
+    (Gfx.fill_rect CH_X CH_TOP CH_W (- cbot CH_TOP) 14 16 22)
     (cond ((== n 0)
            (Gfx.draw_text_px FPX (fit_text "候选概率：等待首次分类…" FPX (- CH_W (* 2 PADX)))
-                             CH_X (+ CH_PTR_Y (max2 1 (sx 2))) 120 130 140))
+                             CH_X (+ CH_TOP (max2 1 (sx 2))) 120 130 140))
           (else
            {
              (set! m (if extra (+ n 1) n))
@@ -2376,11 +2369,9 @@
                (set! cx (+ x (Math.floor (/ colw 2))))
                (set! h (Math.floor (* (/ p pmax) CH_MAXH)))
                (if (< h (max2 2 (sx 2))) (set! h (max2 2 (sx 2))) #f)
+               ;; 选中的那根 = 橙色（唯一标记）；其余蓝色
                (if sel
-                   {
-                     (Gfx.fill_rect (+ x PADX) (- CH_BASE h) bw h 255 170 60)
-                     (draw_pointer cx (+ CH_PTR_Y 1))
-                   }
+                   (Gfx.fill_rect (+ x PADX) (- CH_BASE h) bw h 255 170 60)
                    (Gfx.fill_rect (+ x PADX) (- CH_BASE h) bw h 72 128 208))
                (Gfx.draw_text_px FPX s (- cx (Math.floor (/ (TWp FPX s) 2))) CH_LBL_Y
                               (if sel 255 240 170) (if sel 220 240 190) (if sel 120 160 230))
