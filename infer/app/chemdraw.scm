@@ -1,6 +1,6 @@
 ;@id=chemdraw
 ;@title=分子绘图
-;@version=2026-12-05
+;@version=2026-12-11
 ;; ============================================================================
 ;; 分子绘图（ChemDraw）—— 灵机应用程序：化学结构式的绘制、编辑与三维可视化
 ;;
@@ -74,13 +74,18 @@
 ;;        下次进入本 App 时若该文件存在就自动载入。
 ;;
 ;; ---------------------------------------------------------------------------
-;; 布局（按 320x240 设计；SW/SH 与右/下边界在 boot 里按 (Gfx.width)/(Gfx.height) 刷新，
-;; 画布随屏幕伸缩）：
-;;   顶栏 y 0..17 | 左栏 x 0..43 | 画布 x 44..275, y 18..195 | 右栏 x 276..319
-;;   左栏自上而下：8 个原子按钮（2 列 x 4 行）→「周期表」→ 单/双/三/选择/删除
-;;   底栏 y 196..239（第一行按钮 197..215，第二行状态 220..232）
-;;   3D 视图下画布扩到整宽（0..319），底栏按钮换成 球棍 / 比例 / 填充 / 返回。
-;; 默认键长 30px、原子圆半径 8px、成键吸附半径 20px、画布平移上限 ±800px。
+;; 布局：**任意分辨率 / 任意字号**（基准 320x240 + 中号 12px 行高 15）
+;;   全部几何量都由 layout_init 在启动时（以及从后台恢复时）现算：
+;;     · 厚度量（线宽 / 内边距 / 按钮间距 / 命中半径 / 分子几何）跟
+;;       SC = min(W/320, H/240) 走；
+;;     · 竖向带高与按钮高跟**宿主字号行高**（LH = (Gfx.font_info_px PX) 的行高）走；
+;;     · 栏宽由实测文本宽（Gfx.text_width_px）定下限，周期表格子均分可用宽高。
+;;   320x240 基准值（与原固定版面逐像素一致）：顶栏 y 0..17 | 左栏 x 0..43 |
+;;   画布 x 44..275, y 18..195 | 右栏 x 276..319 | 底栏 y 196..239；左栏自上而下
+;;   8 个原子按钮（2 列 x 4 行）→「周期表」→ 单/双/三/选择/删除；底栏第一行按钮、
+;;   第二行状态。3D 视图下画布扩到整宽，底栏按钮换成 球棍 / 比例 / 填充 / 返回。
+;;   基准几何：默认键长 30px、原子圆半径 8px、成键吸附半径 20px、平移上限 ±800px，
+;;   均按 SC 缩放。启动时打一条 `[chem] layout=…` 诊断行（e2e 探针用）。
 ;; 键盘：1/2/3 键级、h/c/n/o/p/l 元素、e 周期表、0 选择、d 删除、s 保存、u 撤销、
 ;;       x 清空、v 切三维、方向键转视角（键盘只是便利，触屏是主通道）。
 ;;
@@ -111,20 +116,49 @@
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC + 右上角按钮 → 宿主全局退出确认框
 
 ;; ============================================================================
-;; 布局常量
+;; 布局（任意分辨率 / 任意字号）
+;;
+;;   下面全部几何量都由 layout_init 在启动时（以及从后台恢复时）**现算**：
+;;     · 厚度量（线宽 / 内边距 / 按钮间距 / 命中半径 / 分子几何）跟
+;;       SC = min(W/320, H/240) 走；
+;;     · 竖向带高与按钮高跟**宿主字号行高**（LH）走，所以换字号会自动重排；
+;;     · 栏宽 / 格子 / 周期表由屏尺寸与**实测文本宽**（Gfx.text_width_px）推出来。
+;;   等号右侧的初值 = 320x240 + 中号 12px（行高 15）基准下的实际值，便于对照。
+;;   量出来的相对比例见 doc/AGENTS.md 的 2026-12-11 条目。
 ;; ============================================================================
 
-(define SW 320)
-(define SH 240)
-(define TOP_H 18)          ; 顶栏高度
+;; ---- 屏尺寸 / 字号（layout_apply 现算；初始值 = 320x240 基准）--------------
+(define SW 320)            ; 屏宽（px）
+(define SH 240)            ; 屏高（px）
+(define SC 1.0)            ; 厚度比例 = min(W/320, H/240)：线宽/边距/分子几何/命中区
+(define PX 12)             ; 界面字体 px（中号档位；所有文字都用它显式绘制）
+(define LH 15)             ; 界面字体行高（竖向带高全部由它推出来）
+(define INK 2)             ; 行框顶 → 墨迹顶（Gfx.draw_text 的 y 是墨迹顶）
+(define FS 1.0)            ; 文本比例 = LH / 15（不为整数时也有意义）
+(define ROLE 1)            ; 界面字号档位：0 = 小号、1 = 中号（极端字号时自动降档）
+(define PXM 12)            ; 中号 px（右上角「退出」按钮的字号：exit.scm 固定用中号）
+(define LHM 15)            ; 中号行高（退出按钮高度的下限依据）
+(define T 1)               ; 线宽 / 描边粗
+(define PAD 2)             ; 栏内边距
+(define GAP 1)             ; 行距 / 按钮间距
+(define XTXT 4)            ; 文字左缘（顶栏标题 / 底栏状态）
+(define LAY_FIT 1)         ; 本次版面是否放得下（0 = 内容超高，仅极端字号会触发）
+
+;; ---- 五分区（基准：顶栏 18 / 左栏 44 / 右栏 44 / 底栏 44）----------------
+(define BOT_H 44)          ; 底栏总高
 (define BOT_Y 196)         ; 底栏起始 y
+(define TOP_H 18)          ; 顶栏高度
+(define TITLE_Y 3)         ; 顶栏文字的墨迹顶
+(define STATUS_Y 220)      ; 底栏状态行的墨迹顶
 (define LEFT_W 44)         ; 左栏宽度
 (define RIGHT_X 276)       ; 右栏起始 x
+(define RGT_LIM 264)       ; 顶栏右对齐文字的右缘（让开右上角「退出」按钮）
 (define CV_X0 44)          ; 画布区（编辑视图）
 (define CV_Y0 18)
 (define CV_X1 276)
 (define CV_Y1 196)
 
+;; ---- 分子几何 / 命中区（随 SC 缩放）--------------------------------------
 (define BOND_LEN 30)       ; 默认键长（px）
 (define ANG_GAIN 0.20)     ; 键角约束的松弛增益（大→快但易震荡）
 (define ATOM_R 8)          ; 二维原子圆半径
@@ -132,41 +166,54 @@
 (define HIT_ATOM 13)       ; 点选原子的命中半径
 (define HIT_BOND 7)        ; 点选键线的命中距离
 (define GAP_LEN 30)        ; 基团接枝时的键长
+(define GRID_X 56)         ; 画布网格起点
+(define GRID_Y 30)
+(define GRID_STEP 23)      ; 网格步长
 
-;; 底栏按钮（第一行 4 枚）
+;; ---- 底栏按钮（第一行 4 枚，均分屏宽）------------------------------------
 (define BTN_Y 197)
 (define BTN_H 18)
 (define BTN_W 76)
 (define BTN_X0 3)
 (define BTN_DX 79)
 
-;; 左栏原子按钮（2 列 x 4 行，阅读顺序：H C / N O / S P / Cl Br）
+;; ---- 左栏原子按钮（2 列 x 4 行，阅读顺序：H C / N O / S P / Cl Br）-------
+(define AW 20)             ; 按钮宽（由文本宽定下限）
+(define AH 17)             ; 按钮高 = 行高 + 2 间距
+(define CW 40)             ; 单列按钮宽（周期表 / 工具 / 基团共用）
 (define LA_X0 2)
-(define LA_X1 21)
+(define LA_X1 21)          ; 第 2 列相对第 1 列的 x 偏移
 (define LA_Y0 20)
 (define LA_W 20)
 (define LA_H 17)
 (define LA_DY 18)
 
-;; 左栏「周期表」按钮（选更多元素）
+;; ---- 左栏「周期表」按钮（选更多元素）------------------------------------
 (define PTB_X 2)
 (define PTB_Y 93)
 (define PTB_W 40)
 (define PTB_H 15)
 
-;; 左栏工具按钮（1 列 5 个：单/双/三/选择/删除）
+;; ---- 左栏工具按钮（1 列 5 个：单/双/三/选择/删除）------------------------
 (define LT_X 2)
 (define LT_W 40)
 (define LT_H 15)
 (define LT_Y0 110)
 (define LT_DY 16)
 
-;; 右栏基团按钮
+;; ---- 右栏基团按钮 ---------------------------------------------------------
 (define RG_X 278)
 (define RG_W 40)
 (define RG_H 18)
 (define RG_Y0 20)
 (define RG_DY 21)
+
+;; ---- 周期表弹窗（18 族 x 8 行，格子按可用宽高均分）----------------------
+(define PT_X0 6)
+(define PT_Y0 25)
+(define PT_CW 17)
+(define PT_CH 20)
+(define PTC_PX 12)         ; 格子里元素符号的字号（格子太小自动降）
 
 ;; ============================================================================
 ;; 配色（深色主题，与仓库其它 App 同一色系）
@@ -367,33 +414,229 @@
   (lambda (x1 y1 x2 y2 r g b)
     (Gfx.draw_line (clx (rnd x1)) (cly (rnd y1)) (clx (rnd x2)) (cly (rnd y2)) r g b)))
 
-;; 字符串像素宽度：CJK/全角 12px、ASCII 7px（12px 字模的实测步进）
-(define tw
-  (lambda (s)
-    (define i 0)
-    (define n (String.length s))
-    (define w 0)
-    (begin
-      (while (< i n)
-        (begin
-          (if (< (String.charCodeAt i s) 11904)
-              (set! w (+ w 7))
-              (set! w (+ w 12)))
-          (set! i (+ i 1))))
-      w)))
+;; 文本像素宽：**问宿主**（Gfx.text_width_px），不再假设「ASCII 7px / CJK 12px」——
+;; 矢量字体下 'W' 与 'i' 步进差数倍，等宽估算会越界或提前截断。
+(define tw (lambda (s) (Gfx.text_width_px PX s)))
 
-;; 12px 文本（左上角锚点）
-(define dt (lambda (s x y r g b) (Gfx.draw_text s (rnd x) (rnd y) r g b)))
+;; 界面文本（左上角锚点：y = 墨迹顶）
+(define dt (lambda (s x y r g b) (Gfx.draw_text_px PX s (rnd x) (rnd y) r g b)))
 
-;; 12px 文本（居中锚点）
+;; 界面文本（居中锚点：cx,cy = 行框中心）
 (define dtc
   (lambda (s cx cy r g b)
-    (Gfx.draw_text_centered 1 s (rnd cx) (rnd cy) r g b 1)))
+    (Gfx.draw_text_centered_px PX s (rnd cx) (rnd cy) r g b 1)))
 
 ;; 右对齐文本
 (define dtr
   (lambda (s xr y r g b)
-    (Gfx.draw_text s (rnd (- xr (tw s))) (rnd y) r g b)))
+    (dt s (- xr (tw s)) y r g b)))
+
+;; ============================================================================
+;; 版面计算（屏尺寸 + 宿主字号 → 全部几何量）
+;; ============================================================================
+
+;; 行框顶 → 墨迹顶 = 字模基线 − CJK「中」的基线上高（与 am_native_Gfx.c 的
+;; native_text_top_gap 完全同口径；取不到度量时退化 0）。
+(define ink_gap
+  (lambda (role)
+    (define fi (Gfx.font_info (+ 256 role)))
+    (define gm (Gfx.glyph_metrics (+ 256 role) 20013))   ;; 20013 = U+4E2D「中」
+    (define g 0.0)
+    (begin
+      (if (if (list? fi) (list? gm) #f)
+          (set! g (- (get_item fi 3) (get_item gm 1)))
+          (set! g 0.0))
+      (if (< g 0.0) (set! g 0.0) #f)
+      (rnd g))))
+
+;; 用给定字号档位算一遍版面（写好全部版面变量），返回面板内容的溢出量
+;; （<= 0 表示放得下）。字号一律走宿主**语义档位**（0=小 1=中 2=大）。
+(define layout_apply
+  (lambda (role)
+    (define fi 0)
+    (define k 1.0)
+    (define exw 0)
+    (define exh 0)
+    (define bgap 1)
+    (define brm 1)
+    (define avail 0)
+    (define need 0)
+    (define free 0)
+    (define per 0.0)
+    (define rgap 1)
+    (define rfree 0)
+    (define rper 0.0)
+    (begin
+      (set! ROLE role)
+      (Gfx.set_font_role role)
+      (set! PX (max2 (rnd (Gfx.font_role_px role)) 1))
+      (set! fi (Gfx.font_info_px PX))
+      (set! LH (if (list? fi) (max2 (rnd (get_item fi 2)) 1) 15))
+      (set! INK (ink_gap role))
+      (set! FS (/ (* 1.0 LH) 15.0))
+      (set! PXM (max2 (rnd (Gfx.font_role_px 1)) 1))
+      (set! LHM (role_lh 1))
+      (set! T (max2 (rnd SC) 1))
+      (set! PAD (max2 (rnd (* 2.0 SC)) 1))
+      (set! GAP (max2 (rnd (* 0.8 SC)) 1))
+      (set! XTXT (max2 (rnd (* 4.0 SC)) 1))
+      ;; ---- 右上角「退出」按钮（几何与 app/lib/exit.scm 同口径；标签恒为中号字）----
+      (set! k (max2 SC 1.0))
+      (set! exw (max2 (rnd (* 46.0 k)) (+ (Gfx.text_width_px PXM "退出") (rnd (* 8.0 k)))))
+      (set! exh (max2 (rnd (* 16.0 k)) (+ LHM (rnd (* 2.0 k)))))
+      (set! RGT_LIM (- SW (+ (+ exw (rnd (* 4.0 k))) (rnd (* 6.0 k)))))
+      ;; ---- 顶栏：1.2 × 界面行高；下限「退出按钮在栏内放得下」----
+      (set! TOP_H (max2 (rnd (* 1.2 LH)) exh))
+      (set! TITLE_Y (+ (Math.floor (/ (- TOP_H LH) 2.0)) INK))
+      ;; ---- 底栏：线 + 按钮行 + 间隔 + 状态行 + 下边距 ----
+      (set! BTN_H (+ LH (* 3 T)))
+      (set! bgap (max2 (rnd (* 5.0 SC)) 1))          ; 按钮行 → 状态行 / 状态行 → 屏底
+      (set! BOT_H (+ (+ (+ T BTN_H) bgap) (+ LH bgap)))
+      (set! BOT_Y (- SH BOT_H))
+      (set! BTN_Y (+ BOT_Y T))
+      (set! STATUS_Y (+ (+ BTN_Y BTN_H) bgap))
+      (set! BTN_X0 (max2 (rnd (* 3.0 SC)) 1))
+      (set! brm (max2 (rnd (* 4.0 SC)) 1))
+      (set! bgap (max2 (rnd (* 3.0 SC)) 1))          ; 按钮之间的横向间距
+      (set! BTN_W (Math.floor (/ (* 1.0 (- (- (- SW BTN_X0) brm) (* 3 bgap))) 4.0)))
+      (set! BTN_DX (+ BTN_W bgap))
+      ;; ---- 左右栏宽：2 列原子按钮 + 内边距（按钮宽按实测文本宽兜底）----
+      (set! AW (max2 (rnd (* 20.0 FS)) (+ (tw "Br") (* 2 PAD))))
+      (set! AH (+ LH (* 2 GAP)))
+      (set! LEFT_W (+ (+ (+ PAD (* 2 AW)) GAP) T))
+      (set! RIGHT_X (- SW LEFT_W))
+      (set! CW (- (+ (* 2 AW) GAP) T))
+      (set! CV_X0 LEFT_W)
+      (set! CV_X1 RIGHT_X)
+      (set! CV_Y0 TOP_H)
+      (set! CV_Y1 BOT_Y)
+      ;; ---- 左栏：原子按钮 2x4 → 周期表 → 工具 1x5 ----
+      (set! LA_X0 PAD)
+      (set! LA_X1 (+ AW GAP))
+      (set! LA_Y0 (+ TOP_H PAD))
+      (set! LA_W AW)
+      (set! LA_H AH)
+      (set! PTB_X PAD)
+      (set! PTB_W CW)
+      (set! PTB_H LH)
+      (set! LT_X PAD)
+      (set! LT_W CW)
+      (set! LT_H LH)
+      ;; 竖向：字号部分固定，多出来的高度按行距均摊（基准分辨率下余量为 0，
+      ;; 与原 320x240 版面逐像素一致）；放不下时先压缩行距（最小 1px），
+      ;; 压缩到 1 仍放不下才算 LAY_FIT = 0（触发整屏降档）。
+      (set! avail (- BOT_Y TOP_H))
+      (set! need (+ (+ (+ (+ PAD (* 4 AH)) LH) (* 5 LH)) (* 11 GAP)))
+      (if (> need avail)
+          (begin
+            (set! GAP (max2 (Math.floor (/ (* 1.0 (- avail (+ (+ PAD (* 4 AH)) (* 6 LH))))
+                                          11.0))
+                            1))
+            (set! need (+ (+ (+ (+ PAD (* 4 AH)) LH) (* 5 LH)) (* 11 GAP))))
+          #f)
+      (set! free (- avail need))
+      (set! per 0.0)
+      (if (> (- free (rnd (* 7.0 SC))) 0)
+          (set! per (min2 (/ (* 1.0 (- free (rnd (* 7.0 SC)))) 10.0) (* 1.0 LH)))
+          #f)
+      (set! LA_X1 (+ AW GAP))
+      (set! LA_DY (rnd (+ (+ AH GAP) per)))
+      (set! PTB_Y (rnd (+ (+ (+ LA_Y0 (* 3 LA_DY)) AH) (+ (* 2 GAP) per))))
+      (set! LT_Y0 (rnd (+ (+ PTB_Y LH) (+ (* 2 GAP) per))))
+      (set! LT_DY (rnd (+ (+ LH GAP) per)))
+      ;; ---- 右栏：8 个基团按钮 ----
+      (set! RG_H (+ LH (* 3 T)))
+      (set! rgap (max2 (rnd (* 3.0 SC)) 1))
+      (set! RG_X (+ RIGHT_X PAD))
+      (set! RG_W CW)
+      (set! RG_Y0 (+ TOP_H PAD))
+      (if (> (+ (+ PAD (* 8 RG_H)) (* 7 rgap)) avail)
+          (set! rgap (max2 (Math.floor (/ (* 1.0 (- avail (+ PAD (* 8 RG_H)))) 7.0)) 1))
+          #f)
+      (set! rfree (- avail (+ (+ PAD (* 8 RG_H)) (* 7 rgap))))
+      (set! rper 0.0)
+      (if (> (- rfree (rnd (* 11.0 SC))) 0)
+          (set! rper (min2 (/ (* 1.0 (- rfree (rnd (* 11.0 SC)))) 7.0) (* 1.0 LH)))
+          #f)
+      (set! RG_DY (rnd (+ (+ RG_H rgap) rper)))
+      ;; ---- 画布网格 / 分子几何 ----
+      (set! GRID_X (+ CV_X0 (max2 (rnd (* 12.0 SC)) 2)))
+      (set! GRID_Y (+ CV_Y0 (max2 (rnd (* 12.0 SC)) 2)))
+      (set! GRID_STEP (max2 (rnd (* 23.0 SC)) 3))
+      (set! BOND_LEN (max2 (rnd (* 30.0 SC)) 2))
+      (set! ATOM_R (max2 (rnd (* 8.0 SC)) 2))
+      (set! SNAP_R (max2 (rnd (* 20.0 SC)) 4))
+      (set! HIT_ATOM (max2 (rnd (* 13.0 SC)) 3))
+      (set! HIT_BOND (max2 (rnd (* 7.0 SC)) 2))
+      (set! GAP_LEN (max2 (rnd (* 30.0 SC)) 2))
+      ;; ---- 周期表弹窗：18 列 x 8 行，格子均分可用区域 ----
+      (set! PT_X0 (max2 (rnd (* 6.0 SC)) 1))
+      (set! PT_Y0 (+ TOP_H (max2 (rnd (* 7.0 SC)) 2)))
+      (set! PT_CW (max2 (Math.floor (/ (* 1.0 (- SW (* 2 PT_X0))) 18.0)) 4))
+      (set! PT_CH (max2 (Math.floor (/ (* 1.0 (- (- BOT_Y PT_Y0) (rnd (* 10.0 SC)))) 8.0)) 4))
+      (set! PTC_PX (min2 PX (max2 (- PT_CW (* 2 T)) 6)))
+      ;; 两字母符号（Cl/Br/Na/Mg…）不能撑破格子：按实测文本宽逐步收小字号
+      (while (and (> PTC_PX 6) (> (Gfx.text_width_px PTC_PX "Mg") (- PT_CW T)))
+        (set! PTC_PX (- PTC_PX 1)))
+      (set! LAY_FIT (if (if (< free 0) #t (< rfree 0)) 0 1))
+      free)))
+
+;; 某字号档位对应行高
+(define role_lh
+  (lambda (role)
+    (define fi (Gfx.font_info_px (max2 (rnd (Gfx.font_role_px role)) 1)))
+    (if (list? fi) (max2 (rnd (get_item fi 2)) 1) 15)))
+
+;; 版面重算：屏尺寸 / 字号档位 / 全部几何量。
+;; 极端字号兜底：中号连最小间距都排不下、而小号确实更小时，整屏降为小号重排
+;; （正常预设字号永远停在第一档）。
+(define layout_init
+  (lambda ()
+    (begin
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! SC (max2 (min2 (/ (* 1.0 SW) 320.0) (/ (* 1.0 SH) 240.0)) 0.05))
+      (layout_apply 1)
+      (if (== LAY_FIT 0)
+          (if (< (role_lh 0) (role_lh 1))
+              (layout_apply 0)
+              #f)
+          #f)
+      (layout_log)
+      #t)))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda ()
+    (begin
+      (display "[chem] layout=") (display SW) (display "x") (display SH)
+      (display " role=") (display ROLE)
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " px=") (display PX) (display " lh=") (display LH)
+      (display " pad=") (display PAD) (display " gap=") (display GAP)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_Y)
+      (display " left=") (display LEFT_W) (display " right=") (display RIGHT_X)
+      (display " cv=") (display CV_X0) (display ",") (display CV_Y0)
+      (display ",") (display CV_X1) (display ",") (display CV_Y1)
+      (display " atom=") (display ATOM_R) (display " bond=") (display BOND_LEN)
+      (display " abtn=") (display LA_W) (display "x") (display LA_H)
+      (display " btn=") (display BTN_W) (display "x") (display BTN_H)
+      (display " pt=") (display PT_CW) (display "x") (display PT_CH)
+      (display " ptx=") (display PT_X0) (display " pty=") (display PT_Y0)
+      (display " rgt=") (display RGT_LIM)
+      (display " fit=") (display LAY_FIT)
+      (display " lx=") (display LA_X0) (display " ly=") (display LA_Y0)
+      (display " lw=") (display LA_W) (display " lah=") (display LA_H)
+      (display " cw=") (display CW)
+      (display " ldx=") (display LA_X1) (display " ldy=") (display (Math.to_fixed LA_DY 2))
+      (display " ptb=") (display PTB_Y)
+      (display " lt0=") (display LT_Y0) (display " ltd=") (display (Math.to_fixed LT_DY 2))
+      (display " rgx=") (display RG_X) (display " rgy=") (display RG_Y0)
+      (display " rgw=") (display RG_W) (display " rgh=") (display RG_H)
+      (display " rgd=") (display (Math.to_fixed RG_DY 2))
+      (display " btny=") (display BTN_Y)
+      (display " btnx=") (display BTN_X0) (display " btnd=") (display BTN_DX)
+      (newline))))
 
 ;; 一枚按钮（底板 + 描边 + 居中标签；on = 当前工具高亮）
 (define draw_btn
@@ -431,7 +674,7 @@
 (define status "就绪")        ; 底栏状态文本
 (define ttx 0)                ; 本拍触点
 (define tty 0)
-(define last_cx 160)          ; 最后一次点按画布的位置（基团落点）
+(define last_cx 160)          ; 最后一次点按画布的位置（基团落点；boot 里改为画布中心）
 (define last_cy 107)
 (define touch_dn 0)           ; 手指是否在被跟踪（1/0）
 (define hist (new_list))      ; 撤销栈（每项是整个结构的一份深拷贝）
@@ -974,7 +1217,7 @@
     (define bn #f)
     (begin
       (push_undo)
-      (set! attach (nearest_atom x y 26))
+      (set! attach (nearest_atom x y (max2 (rnd (* 26.0 SC)) 4)))
       (if (< attach 0)
           (begin (set! ox (* 1.0 x)) (set! oy (* 1.0 y)))
           (begin
@@ -990,7 +1233,7 @@
             ;; 落点已有原子（在同一个位置连放两个基团）→ 沿同方向再退一格，
             ;; 免得两套基团叠在一起（叠在一起三维里会互相顶着，几何全乱）
             (set! q 0)
-            (while (and (< q 4) (>= (nearest_atom ox oy 20) 0))
+            (while (and (< q 4) (>= (nearest_atom ox oy (max2 (rnd (* 20.0 SC)) 4)) 0))
               (begin
                 (set! ox (+ ox (* (/ dx d) GAP_LEN)))
                 (set! oy (+ oy (* (/ dy d) GAP_LEN)))
@@ -1002,8 +1245,8 @@
         (begin
           (set! bn (get_item bl i))
           (push ids (add_atom (elem_index (get_item bn 0))
-                              (+ ox (get_item bn 1))
-                              (+ oy (get_item bn 2))))
+                              (+ ox (* (get_item bn 1) SC))
+                              (+ oy (* (get_item bn 2) SC))))
           (set! i (+ i 1))))
       ;; 建内部键
       (set! bl (get_item (get_item groups gi) 2))
@@ -1033,7 +1276,7 @@
 ;; 二维绘制（编辑视图）
 ;; ============================================================================
 
-;; 画布底：深色 + 淡点阵网格
+;; 画布底：深色 + 淡点阵网格（网格步长随 SC 缩放）
 (define draw_canvas_bg
   (lambda ()
     (define i 0)
@@ -1041,15 +1284,15 @@
     (begin
       (Gfx.fill_rect CV_X0 CV_Y0 (- CV_X1 CV_X0) (- CV_Y1 CV_Y0)
                      C_CANVAS_R C_CANVAS_G C_CANVAS_B)
-      (set! i (+ CV_X0 12))
+      (set! i GRID_X)
       (while (< i CV_X1)
         (begin
-          (set! j (+ CV_Y0 12))
+          (set! j GRID_Y)
           (while (< j CV_Y1)
             (begin
               (Gfx.set_pixel i j C_GRID_R C_GRID_G C_GRID_B)
-              (set! j (+ j 23)))
-          (set! i (+ i 23))))))))
+              (set! j (+ j GRID_STEP)))
+          (set! i (+ i GRID_STEP))))))))
 
 ;; 一根键（按键级画 1~3 条平行线，两端按原子半径留空）
 (define draw_bond2d
@@ -1073,26 +1316,26 @@
             (set! uy (/ dy d))
             (set! nx (- 0.0 uy))          ; 法线（垂直方向）
             (set! ny ux)
-            (set! ax (+ x1 (* ux 9.0)))   ; 起点（留出原子半径）
-            (set! ay (+ y1 (* uy 9.0)))
-            (set! bx (- x2 (* ux 9.0)))   ; 终点
-            (set! by (- y2 (* uy 9.0)))
+            (set! ax (+ x1 (* ux (* 9.0 SC))))   ; 起点（留出原子半径）
+            (set! ay (+ y1 (* uy (* 9.0 SC))))
+            (set! bx (- x2 (* ux (* 9.0 SC))))   ; 终点
+            (set! by (- y2 (* uy (* 9.0 SC))))
             (if (== order 2)
                 (begin
-                  (line (+ ax (* nx -2.5)) (+ ay (* ny -2.5))
-                        (+ bx (* nx -2.5)) (+ by (* ny -2.5))
+                  (line (+ ax (* nx (* -2.5 SC))) (+ ay (* ny (* -2.5 SC)))
+                        (+ bx (* nx (* -2.5 SC))) (+ by (* ny (* -2.5 SC)))
                         C_BOND_R C_BOND_G C_BOND_B)
-                  (line (+ ax (* nx 2.5)) (+ ay (* ny 2.5))
-                        (+ bx (* nx 2.5)) (+ by (* ny 2.5))
+                  (line (+ ax (* nx (* 2.5 SC))) (+ ay (* ny (* 2.5 SC)))
+                        (+ bx (* nx (* 2.5 SC))) (+ by (* ny (* 2.5 SC)))
                         C_BOND_R C_BOND_G C_BOND_B))
                 (if (== order 3)
                     (begin
                       (line ax ay bx by C_BOND_R C_BOND_G C_BOND_B)
-                      (line (+ ax (* nx -3.5)) (+ ay (* ny -3.5))
-                            (+ bx (* nx -3.5)) (+ by (* ny -3.5))
+                      (line (+ ax (* nx (* -3.5 SC))) (+ ay (* ny (* -3.5 SC)))
+                            (+ bx (* nx (* -3.5 SC))) (+ by (* ny (* -3.5 SC)))
                             C_BOND_R C_BOND_G C_BOND_B)
-                      (line (+ ax (* nx 3.5)) (+ ay (* ny 3.5))
-                            (+ bx (* nx 3.5)) (+ by (* ny 3.5))
+                      (line (+ ax (* nx (* 3.5 SC))) (+ ay (* ny (* 3.5 SC)))
+                            (+ bx (* nx (* 3.5 SC))) (+ by (* ny (* 3.5 SC)))
                             C_BOND_R C_BOND_G C_BOND_B))
                     (line ax ay bx by C_BOND_R C_BOND_G C_BOND_B))))
             #t))))
@@ -1138,22 +1381,27 @@
     (define cb (e_rb ei))
     (define v 0)
     (define lum 0)
+    (define r2 (max2 (rnd (* 2.0 SC)) 1))
+    (define r3 (max2 (rnd (* 3.0 SC)) 1))
+    (define ri (max2 (- ATOM_R r2) 1))
+    (define dx (max2 (rnd SC) 1))
+    (define dy (max2 (rnd (* 2.0 SC)) 1))
     (begin
       (if (== (a_id a) sel_id)
-          (Gfx.draw_circle px py (+ ATOM_R 2) C_ACC_R C_ACC_G C_ACC_B)
+          (Gfx.draw_circle px py (+ ATOM_R r2) C_ACC_R C_ACC_G C_ACC_B)
           #f)
       ;; 球体（两层同心圆，模拟一点明暗）
       (Gfx.fill_circle_aa px py ATOM_R
                           (rnd (* cr 0.55)) (rnd (* cg 0.55)) (rnd (* cb 0.55)) 1)
-      (Gfx.fill_circle_aa (- px 1) (- py 2) (- ATOM_R 2) cr cg cb 1)
+      (Gfx.fill_circle_aa (- px dx) (- py dy) ri cr cg cb 1)
       ;; 元素符号（深色原子用亮字，浅色原子用深字）
       (set! lum (rnd (+ (* cr 0.3) (+ (* cg 0.59) (* cb 0.11)))))
       (if (> lum 150)
-          (dtc (e_sym ei) px (+ py 1) 24 28 36)
-          (dtc (e_sym ei) px (+ py 1) 238 242 250))
+          (dtc (e_sym ei) px (+ py (max2 (rnd SC) 1)) 24 28 36)
+          (dtc (e_sym ei) px (+ py (max2 (rnd SC) 1)) 238 242 250))
       ;; 超价（画错了）用一圈琥珀色描边提示；**不显示价态数字**
       (if (over_valent ei (valence_idx i))
-          (Gfx.draw_circle px py (+ ATOM_R 3) C_BAD_R C_BAD_G C_BAD_B)
+          (Gfx.draw_circle px py (+ ATOM_R r3) C_BAD_R C_BAD_G C_BAD_B)
           #f))))
 
 ;; 价态数字用字符串（预置，避免每帧 String.atom_to_string 制造垃圾）
@@ -1170,16 +1418,19 @@
           (draw_atom2d i)
           (set! i (+ i 1)))))))
 
-;; 顶栏：标题 + 工具徽标 + 原子数（右侧 46x16 归退出按钮，故计数止于 x=264）
+;; 顶栏：标题 + 工具徽标 + 原子数（右侧让开退出按钮，故计数止于 RGT_LIM）
 (define draw_top
   (lambda ()
     (define badge "选择")
     (define badn 0)
     (define cnt "")
     (define bs "")
+    (define bh 0)
+    (define by 0)
+    (define bx 0)
     (begin
       (Gfx.fill_rect 0 0 SW TOP_H C_TOP_R C_TOP_G C_TOP_B)
-      (dt "分子绘图" 4 3 C_TXT_R C_TXT_G C_TXT_B)
+      (dt "分子绘图" XTXT TITLE_Y C_TXT_R C_TXT_G C_TXT_B)
       (if (== view 1)
           (begin
             (if (== style 0) (set! badge "球棍模型") #f)
@@ -1190,16 +1441,23 @@
             (if (== mode 1) (set! badge (String.concat "原子 " (e_sym cur_ei))) #f)
             (if (== mode 2) (set! badge (String.concat "键 " (get_item dstr cur_order))) #f)
             (if (== mode 3) (set! badge "删除") #f)))
-      (Gfx.fill_rect 56 2 (+ (tw badge) 8) 14 44 56 76)
-      (dt badge 60 3 C_ACC_R C_ACC_G C_ACC_B)
+      (set! bx (+ (+ XTXT (tw "分子绘图")) (max2 (rnd (* 4.0 SC)) 1)))
+      (set! bh (max2 (- LH T) (* 2 T)))
+      (set! by (Math.floor (/ (- TOP_H bh) 2.0)))
+      (Gfx.fill_rect bx by (+ (tw badge) (* 2 (max2 (rnd (* 4.0 SC)) 1))) bh 44 56 76)
+      (dt badge
+          (+ bx (max2 (rnd (* 4.0 SC)) 1))
+          (+ by (+ (Math.floor (/ (- bh LH) 2.0)) INK))
+          C_ACC_R C_ACC_G C_ACC_B)
       (set! badn (bad_valence_count))
       (set! cnt (String.concat (String.atom_to_string (length atoms)) "原子"))
       (if (> badn 0)
           (begin
             (set! bs (String.concat (String.atom_to_string badn) "价异"))
-            (dtr bs 264 3 C_BAD_R C_BAD_G C_BAD_B)
-            (dtr cnt (- 264 (+ (tw bs) 6)) 3 C_DIM_R C_DIM_G C_DIM_B))
-          (dtr cnt 264 3 C_DIM_R C_DIM_G C_DIM_B)))))
+            (dtr bs RGT_LIM TITLE_Y C_BAD_R C_BAD_G C_BAD_B)
+            (dtr cnt (- RGT_LIM (+ (tw bs) (max2 (rnd (* 6.0 SC)) 2))) TITLE_Y
+                 C_DIM_R C_DIM_G C_DIM_B))
+          (dtr cnt RGT_LIM TITLE_Y C_DIM_R C_DIM_G C_DIM_B)))))
 
 ;; 左栏：8 个原子按钮 + 周期表 + 单/双/三 + 选择/删除
 (define draw_left
@@ -1211,7 +1469,7 @@
     (define y 0)
     (begin
       (Gfx.fill_rect 0 TOP_H LEFT_W (- BOT_Y TOP_H) C_PANEL_R C_PANEL_G C_PANEL_B)
-      (Gfx.fill_rect LEFT_W TOP_H 1 (- BOT_Y TOP_H) 44 52 68)
+      (Gfx.fill_rect LEFT_W TOP_H T (- BOT_Y TOP_H) 44 52 68)
       (while (< i 8)
         (begin
           (set! col (Math.floor (/ i 2.0)))
@@ -1238,7 +1496,7 @@
     (begin
       (Gfx.fill_rect RIGHT_X TOP_H (- SW RIGHT_X) (- BOT_Y TOP_H)
                      C_PANEL_R C_PANEL_G C_PANEL_B)
-      (Gfx.fill_rect (- RIGHT_X 1) TOP_H 1 (- BOT_Y TOP_H) 44 52 68)
+      (Gfx.fill_rect (- RIGHT_X T) TOP_H T (- BOT_Y TOP_H) 44 52 68)
       (while (< i n)
         (begin
           (draw_btn RG_X (+ RG_Y0 (* RG_DY i)) RG_W RG_H
@@ -1282,10 +1540,13 @@
                     #f))
               #f)
           #f)
-      (if (> (tw s) (- SW 8))
-          (set! s (String.concat (String.slice s 0 26) "…"))
+      (if (> (tw s) (- SW (* 2 XTXT)))
+          (set! s (String.concat
+                   (String.slice s 0 (max2 4 (Math.floor (/ (* 1.0 (- SW (* 2 XTXT)))
+                                                          (* 0.85 PX)))))
+                   "…"))
           #f)
-      (dt s 4 (+ BOT_Y 24) C_DIM_R C_DIM_G C_DIM_B))))
+      (dt s XTXT STATUS_Y C_DIM_R C_DIM_G C_DIM_B))))
 
 ;; 编辑视图整屏
 (define draw_editor
@@ -1309,8 +1570,10 @@
           #f)
       (if (== (length atoms) 0)
           (begin
-            (dtc "点左侧原子，再点这里放置" 160 92 C_DIM_R C_DIM_G C_DIM_B)
-            (dtc "选键级后可拖拽成键" 160 110 C_DIM_R C_DIM_G C_DIM_B))
+            (dtc "点左侧原子，再点这里放置" (/ (+ CV_X0 CV_X1) 2.0)
+                 (+ CV_Y0 (* 0.416 (- CV_Y1 CV_Y0))) C_DIM_R C_DIM_G C_DIM_B)
+            (dtc "选键级后可拖拽成键" (/ (+ CV_X0 CV_X1) 2.0)
+                 (+ CV_Y0 (* 0.517 (- CV_Y1 CV_Y0))) C_DIM_R C_DIM_G C_DIM_B))
           #f)
       (draw_top)
       (draw_left)
@@ -2787,8 +3050,8 @@
                        (+ (Math.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) rf)))
           (set! i (+ i 1))))
       (set! m_rmax (max2 0.6 rmax))
-      (set! m_scale (min2 (/ (- (/ SW 2.0) 14.0) rmax)
-                          (/ (- (/ (- BOT_Y TOP_H) 2.0) 12.0) rmax)))
+      (set! m_scale (min2 (/ (- (/ SW 2.0) (max2 (rnd (* 14.0 SC)) 2)) rmax)
+                          (/ (- (/ (- BOT_Y TOP_H) 2.0) (max2 (rnd (* 12.0 SC)) 2)) rmax)))
       (set! m_valid 1)
       #t)))
 
@@ -2991,7 +3254,7 @@
                               (rnd rr)
                               (rnd (* cr f)) (rnd (* cg f)) (rnd (* cb f)) 1)
           (set! k (+ k 1))))
-      (if (> r 4.0)
+      (if (> r (* 4.0 SC))
           (Gfx.fill_circle_aa (rnd (- px (* r 0.34))) (rnd (- py (* r 0.34)))
                               (rnd (* r 0.22))
                               (rnd (+ 150.0 (* cr 0.35)))
@@ -3119,21 +3382,24 @@
 ;; 参考系：左下角坐标轴三叉（不带背景网格 —— 用户反馈网格干扰读分子）
 (define draw_ref3d
   (lambda (c1 s1 c2 s2)
-    (define ox 28.0)
-    (define oy (- BOT_Y 24.0))
-    (define len 20.0)
+    (define ox (* 28.0 SC))
+    (define oy (- BOT_Y (* 24.0 SC)))
+    (define len (* 20.0 SC))
+    (define dot (max2 (rnd (* 2.0 SC)) 1))
+    (define lgap (* len 0.35))
+    (define ygap (max2 (rnd (* 8.0 SC)) 2))
     (begin
       (line ox oy (+ ox (* c1 len)) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
       (line ox oy ox (- oy (* c2 len)) 110 212 140)
       (line ox oy (+ ox (* s1 len)) (+ oy (* (* c1 s2) len)) 120 170 255)
-      (Gfx.fill_circle_aa (rnd (+ ox (* c1 len))) (rnd (+ oy (- 0.0 (* (* s1 s2) len)))) 2
-                          226 96 96 1)
-      (Gfx.fill_circle_aa (rnd ox) (rnd (- oy (* c2 len))) 2 110 212 140 1)
-      (Gfx.fill_circle_aa (rnd (+ ox (* s1 len))) (rnd (+ oy (* (* c1 s2) len))) 2
-                          120 170 255 1)
-      (dtc "x" (+ ox (* c1 (+ len 7.0))) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
-      (dtc "y" ox (- (+ oy (* c2 (+ len 7.0))) 8.0) 110 212 140)
-      (dtc "z" (+ ox (* s1 (+ len 7.0))) (+ oy (* (* c1 s2) (+ len 7.0))) 120 170 255)
+      (Gfx.fill_circle_aa (rnd (+ ox (* c1 len))) (rnd (+ oy (- 0.0 (* (* s1 s2) len))))
+                          dot 226 96 96 1)
+      (Gfx.fill_circle_aa (rnd ox) (rnd (- oy (* c2 len))) dot 110 212 140 1)
+      (Gfx.fill_circle_aa (rnd (+ ox (* s1 len))) (rnd (+ oy (* (* c1 s2) len)))
+                          dot 120 170 255 1)
+      (dtc "x" (+ ox (* c1 (+ len lgap))) (+ oy (- 0.0 (* (* s1 s2) len))) 226 96 96)
+      (dtc "y" ox (- (+ oy (* c2 (+ len lgap))) ygap) 110 212 140)
+      (dtc "z" (+ ox (* s1 (+ len lgap))) (+ oy (* (* c1 s2) (+ len lgap))) 120 170 255)
       #t)))
 
 ;; 三维构型计算前的一帧提示（计算是阻塞的：先推屏，用户才看得到"正在计算"）
@@ -3143,7 +3409,8 @@
       (Gfx.fill_rect 0 0 SW SH C_PAGE_R C_PAGE_G C_PAGE_B)
       (Gfx.fill_rect 0 TOP_H SW (- BOT_Y TOP_H) 10 12 18)
       (dtc "正在计算分子构型…" (/ SW 2.0) (/ (+ TOP_H BOT_Y) 2.0) C_ACC_R C_ACC_G C_ACC_B)
-      (dtc "键长 / 键角 / 立体构型" (/ SW 2.0) (+ (/ (+ TOP_H BOT_Y) 2.0) 18)
+      (dtc "键长 / 键角 / 立体构型" (/ SW 2.0)
+           (+ (/ (+ TOP_H BOT_Y) 2.0) (max2 (rnd (* 18.0 SC)) 6))
            C_DIM_R C_DIM_G C_DIM_B)
       (draw_top)
       (Gfx.refresh)
@@ -3232,7 +3499,7 @@
                   (set! px (+ k 0.5))
                   (set! py (+ dy 0.5))
                   (set! dd (pt_seg_dist px py x1 y1 x2 y2))
-                  (if (<= dd 1.9)
+                  (if (<= dd (* 1.9 SC))
                       (begin
                         (set! vis #t)
                         (set! s 0)
@@ -3263,27 +3530,28 @@
   (lambda (pk)
     (define bn (get_item bonds3 (get_item pk 2)))
     (define ord (get_item bn 2))
+    (define u (* 1.0 SC))
     (begin
-      ;; 每根键画成 ~2px 粗的实体棍（三条平行细线），多键再加偏移
+      ;; 每根键画成 ~2px 粗的实体棍（三条平行细线，按 SC 缩放），多键再加偏移
       (if (== ord 2)
           (begin
-            (draw_bond3d_seg pk -1.9)
-            (draw_bond3d_seg pk -1.3)
-            (draw_bond3d_seg pk 1.3)
-            (draw_bond3d_seg pk 1.9))
+            (draw_bond3d_seg pk (* -1.9 u))
+            (draw_bond3d_seg pk (* -1.3 u))
+            (draw_bond3d_seg pk (* 1.3 u))
+            (draw_bond3d_seg pk (* 1.9 u)))
           (if (== ord 3)
               (begin
                 (draw_bond3d_seg pk 0.0)
-                (draw_bond3d_seg pk -0.6)
-                (draw_bond3d_seg pk 0.6)
-                (draw_bond3d_seg pk -2.6)
-                (draw_bond3d_seg pk -2.0)
-                (draw_bond3d_seg pk 2.0)
-                (draw_bond3d_seg pk 2.6))
+                (draw_bond3d_seg pk (* -0.6 u))
+                (draw_bond3d_seg pk (* 0.6 u))
+                (draw_bond3d_seg pk (* -2.6 u))
+                (draw_bond3d_seg pk (* -2.0 u))
+                (draw_bond3d_seg pk (* 2.0 u))
+                (draw_bond3d_seg pk (* 2.6 u)))
               (begin
                 (draw_bond3d_seg pk 0.0)
-                (draw_bond3d_seg pk -0.6)
-                (draw_bond3d_seg pk 0.6))))
+                (draw_bond3d_seg pk (* -0.6 u))
+                (draw_bond3d_seg pk (* 0.6 u)))))
       #t)))
 
 ;; 三维视图整屏
@@ -3412,15 +3680,11 @@
 ;; ============================================================================
 ;; 元素周期表弹窗（左栏「周期表」按钮打开）
 ;;
-;;   18 族 x 7 周期，格子 17x20（320 宽刚好塞下 306px），镧系单独一行放在最下面。
+;;   18 族 x 8 行（周期 1..7 + 镧系单独一行），格子宽高由「可用宽高 / 18 x 8」均分，
+;;   所以 320x240 以外的分辨率与字号下也能塞满屏宽（320 基准：格子 17x20）。
 ;;   表里只画元素表里有的元素（86 种，H..Rn + 镧系），没有的格子留空。
 ;;   点任一格子 = 选中该元素、切到「放置」模式并关掉弹窗；点空白/底栏「关闭」= 直接关。
 ;; ============================================================================
-
-(define PT_X0 6)
-(define PT_Y0 25)
-(define PT_CW 17)
-(define PT_CH 20)
 
 ;; 格子的行号（周期 8 = 镧系那一行，放在第 8 行）
 (define pt_row (lambda (p) (if (== p 8) 7 (- p 1))))
@@ -3432,19 +3696,24 @@
   (lambda (i)
     (define cx (pt_cx (e_grp i)))
     (define cy (pt_cy (e_per i)))
+    (define cw (- PT_CW T))
+    (define chh (- PT_CH (max2 (rnd (* 2.0 SC)) 1)))
     (define cr (e_rr i))
     (define cg (e_rg i))
     (define cb (e_rb i))
     (define lum 0)
     (begin
-      (Gfx.fill_rect cx cy (- PT_CW 1) (- PT_CH 2) cr cg cb)
+      (Gfx.fill_rect cx cy cw chh cr cg cb)
       (if (== i cur_ei)
-          (Gfx.draw_rect (- cx 1) (- cy 1) PT_CW (+ PT_CH 1) C_ACC_R C_ACC_G C_ACC_B)
-          (Gfx.draw_rect cx cy (- PT_CW 1) (- PT_CH 2) 40 46 58))
+          (Gfx.draw_rect (- cx T) (- cy T) PT_CW (+ PT_CH T)
+                         C_ACC_R C_ACC_G C_ACC_B)
+          (Gfx.draw_rect cx cy cw chh 40 46 58))
       (set! lum (rnd (+ (* cr 0.3) (+ (* cg 0.59) (* cb 0.11)))))
       (if (> lum 150)
-          (dtc (e_sym i) (+ cx 8) (+ cy 9) 20 24 30)
-          (dtc (e_sym i) (+ cx 8) (+ cy 9) 240 244 250)))))
+          (Gfx.draw_text_centered_px PTC_PX (e_sym i) (+ cx (/ cw 2.0))
+                                     (+ cy (/ chh 2.0)) 20 24 30 1)
+          (Gfx.draw_text_centered_px PTC_PX (e_sym i) (+ cx (/ cw 2.0))
+                                     (+ cy (/ chh 2.0)) 240 244 250 1)))))
 
 ;; 命中：返回元素下标，没有则 -1
 (define pt_hit
@@ -3474,8 +3743,8 @@
     (begin
       (Gfx.fill_rect 0 0 SW SH C_PAGE_R C_PAGE_G C_PAGE_B)
       (Gfx.fill_rect 0 0 SW TOP_H C_TOP_R C_TOP_G C_TOP_B)
-      (dt "元素周期表" 4 3 C_TXT_R C_TXT_G C_TXT_B)
-      (dtr "点格子选择" 264 3 C_DIM_R C_DIM_G C_DIM_B)
+      (dt "元素周期表" XTXT TITLE_Y C_TXT_R C_TXT_G C_TXT_B)
+      (dtr "点格子选择" RGT_LIM TITLE_Y C_DIM_R C_DIM_G C_DIM_B)
       (while (< i n)
         (begin
           (draw_pt_cell i)
@@ -3483,9 +3752,9 @@
       (Gfx.fill_rect 0 BOT_Y SW (- SH BOT_Y) C_BOT_R C_BOT_G C_BOT_B)
       (set! cur (get_item elems cur_ei))
       (dt (String.concat "当前 " (e_sym cur_ei))
-          4 (+ BOT_Y 4) C_TXT_R C_TXT_G C_TXT_B)
+          XTXT (+ BOT_Y (max2 (rnd (* 4.0 SC)) 1)) C_TXT_R C_TXT_G C_TXT_B)
       (dt "点元素=选中并返回画布；点空白=关闭"
-          4 (+ BOT_Y 24) C_DIM_R C_DIM_G C_DIM_B)
+          XTXT (+ BOT_Y (max2 (rnd (* 24.0 SC)) 1)) C_DIM_R C_DIM_G C_DIM_B)
       (EX.draw_button)
       (Gfx.refresh))))
 
@@ -3774,8 +4043,8 @@
       (if (== view 1)
           (if (== rot_on 1)
               (begin
-                (set! yaw (+ yaw (* (- x rot_x) 0.012)))
-                (set! pitch (+ pitch (* (- y rot_y) 0.012)))
+                (set! yaw (+ yaw (* (/ (- x rot_x) (* 1.0 PX)) 0.144)))
+                (set! pitch (+ pitch (* (/ (- y rot_y) (* 1.0 PX)) 0.144)))
                 (if (< pitch -1.35) (set! pitch -1.35) #f)
                 (if (> pitch 1.35) (set! pitch 1.35) #f)
                 (set! rot_x x)
@@ -3796,8 +4065,8 @@
                     #f))
               (if (== pan_on 1)
                   (begin
-                    (set! pan_x (min2 800.0 (max2 -800.0 (+ pan_x (- x pan_lx)))))
-                    (set! pan_y (min2 800.0 (max2 -800.0 (+ pan_y (- y pan_ly)))))
+                    (set! pan_x (min2 (* 800.0 SC) (max2 (* -800.0 SC) (+ pan_x (- x pan_lx)))))
+                    (set! pan_y (min2 (* 800.0 SC) (max2 (* -800.0 SC) (+ pan_y (- y pan_ly)))))
                     (set! pan_lx x)
                     (set! pan_ly y)
                     (set! status "拖动空白平移画布；选择模式点原子可移动"))
@@ -3817,7 +4086,7 @@
                 (begin
                   (set! d (Math.sqrt (+ (* (- x press_x) (- x press_x))
                                         (* (- y press_y) (- y press_y)))))
-                  (if (> d 10.0)
+                  (if (> d (* 10.0 SC))
                       (begin
                         (set! hit (nearest_atom x y SNAP_R))
                         (if (>= hit 0)
@@ -3988,12 +4257,8 @@
 (define boot
   (lambda ()
     (begin
-      (set! SW (rnd (Gfx.width)))
-      (set! SH (rnd (Gfx.height)))
-      (set! BOT_Y (- SH 44))
-      (set! CV_Y1 BOT_Y)
-      (set! RIGHT_X (- SW 44))
-      (set! CV_X1 RIGHT_X)
+      (layout_init)                 ; 屏尺寸 + 宿主字号 → 全部几何量
+      (EX.set_bar_h TOP_H)          ; 右上角「退出」按钮在顶栏内垂直居中
       (set! last_cx (rnd (/ (+ CV_X0 CV_X1) 2.0)))
       (set! last_cy (rnd (/ (+ CV_Y0 CV_Y1) 2.0)))
       (load_file)
@@ -4006,6 +4271,19 @@
 
 (boot)
 
+;; 从后台/挂起恢复（含从别的 App 返回）：屏尺寸不会变，但宿主字号档位可能被设置页
+;; 改过 —— 重算版面（错误时保持旧版面）再重绘。
+(define relayout
+  (lambda ()
+    (begin
+      (layout_init)
+      (EX.set_bar_h TOP_H)
+      (if (== pt_open 1)
+          (draw_periodic)
+          (if (== view 0) (draw_editor) (draw_3d)))
+      #t)))
+
 ;; 退出：硬 A/ESC / 右上角按钮 → 宿主全局确认框（确认后本帧末销毁实例）。
 ;; 「留下」之后调 draw_editor 擦掉对话框残影。
 (EX.install_with draw_editor)
+(EX.on_resume relayout)
