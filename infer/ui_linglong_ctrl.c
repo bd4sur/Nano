@@ -12,26 +12,27 @@
 // 玲珑天象仪主界面显式触屏控件
 //
 // 布局（320x240 逻辑屏；位置按 SCREEN_WIDTH/HEIGHT 推导，按钮尺寸取适合掌机的固定触控尺寸）：
-//   顶部靠右：控制 退出（2 个按钮）
+//   顶部靠右（4 个按钮，按"可见者"右对齐排布）：
+//     设置 漫游 控制 退出 —— 其中「控制」是控制面板显隐开关，**永远可见**；
+//     「设置」「漫游」只在控制面板展开时才出现（收起时整行只剩 控制 / 退出）。
 //   “控制”同显同隐的控件：
 //     底部四分之一区域（让出最底部状态栏）：<< 实时 运行/暂停 >>
 //     画面中央：3x3 半透明视角九宫格（对应十六键数字键 1~9）
-//     九宫格左侧竖排：云量 / 云类 / 云精度（与九宫格三行齐平，不改动已有按钮位置）
-//     九宫格右上角空位（“右转”右侧）：设置
+//     九宫格左右两列：投影算法/赤道坐标/地平坐标、体积云/大气散射/地景
 //
 // 绘制与命中判定共用下方几何常量，保证“看得见的一定点得到”。
 // ===============================================================================
 
 // ---- 顶部按钮栏 -----------------------------------------------------------
-// 控制 / 漫游 / 退出：漫游开启后底部行换成 6 键移动 pad（长按连续移动）
-#define LL_TOP_COUNT      (3)
+// 设置 / 漫游 / 控制 / 退出：漫游开启后底部行换成 6 键移动 pad（长按连续移动）
+#define LL_TOP_COUNT      (4)
 #define LL_TOP_BTN_W      (52)
 #define LL_TOP_BTN_H      (22)
 #define LL_TOP_GAP        (4)
 #define LL_TOP_MARGIN     (4)
 #define LL_TOP_Y          (4)
-#define LL_TOP_TOTAL_W    (LL_TOP_COUNT * LL_TOP_BTN_W + (LL_TOP_COUNT - 1) * LL_TOP_GAP)
-#define LL_TOP_X0         (SCREEN_WIDTH - LL_TOP_MARGIN - LL_TOP_TOTAL_W)
+// 注意：整行按"当前可见的按钮"右对齐排布（见 ll_top_x_of），故不再有固定的整行 X0/总宽：
+// 面板收起时只剩「控制 / 退出」两枚，展开时四枚，两者都不留空洞。
 
 // ---- 时间控制按钮（底部四分之一区域，底部让出状态栏）-----------------------
 #define LL_TIME_COUNT     (4)
@@ -72,15 +73,16 @@
 #define LL_OPT_BTN_H      (LL_VIEW_BTN_H)
 #define LL_OPT_GAP_X      (6)
 #define LL_OPT_LEFT_X0    (LL_VIEW_X0 - LL_OPT_GAP_X - LL_OPT_BTN_W)
-#define LL_OPT_RIGHT_X0   (LL_SETTINGS_BTN_X)
+#define LL_OPT_RIGHT_X0   (LL_CLOUD_BTN_X)
 #define LL_OPT_ROW_H      (LL_VIEW_BTN_H + LL_VIEW_GAP)
 #define LL_OPT_Y(i)       (LL_VIEW_Y0 + (i) * LL_OPT_ROW_H)
 
-// ---- “设置”按钮（控制面板右上角空位，即“右转”右侧；与面板同显同隐）------
-#define LL_SETTINGS_BTN_X (LL_VIEW_X0 + LL_VIEW_TOTAL_W + LL_VIEW_GAP)
-#define LL_SETTINGS_BTN_Y (LL_VIEW_Y0)
-#define LL_SETTINGS_BTN_W (LL_VIEW_BTN_W)
-#define LL_SETTINGS_BTN_H (LL_VIEW_BTN_H)
+// ---- 「体积云」开关（控制面板右上角空位，即“右转”右侧；与面板同显同隐）------
+// （原为「设置」按钮：设置入口已挪到顶部按钮栏，这里改成体积云层开关）
+#define LL_CLOUD_BTN_X (LL_VIEW_X0 + LL_VIEW_TOTAL_W + LL_VIEW_GAP)
+#define LL_CLOUD_BTN_Y (LL_VIEW_Y0)
+#define LL_CLOUD_BTN_W (LL_VIEW_BTN_W)
+#define LL_CLOUD_BTN_H (LL_VIEW_BTN_H)
 
 // ---- 设置界面（5x4 显式按钮；标题在第一行按钮上方）--------------------------
 #define LL_SET_COLS        (UI_LL_SETTING_COLS)
@@ -136,11 +138,34 @@ static int32_t s_setting_pressed = -1;
 
 // 顶部按钮从左到右的动作
 static const int32_t S_TOP_ACTION[LL_TOP_COUNT] = {
-    UI_LL_CTRL_CONTROLS, UI_LL_CTRL_ROAM, UI_LL_CTRL_EXIT,
+    UI_LL_CTRL_SETTINGS, UI_LL_CTRL_ROAM, UI_LL_CTRL_CONTROLS, UI_LL_CTRL_EXIT,
 };
 static const wchar_t *S_TOP_LABEL[LL_TOP_COUNT] = {
-    L"控制", L"漫游", L"退出",
+    L"设置", L"漫游", L"控制", L"退出",
 };
+
+// 顶部按钮可见性：「控制」是面板显隐开关，永远可见；「退出」同理。
+// 「设置」「漫游」属于面板内的功能，只在控制面板展开时出现（收起时不给用户
+// 一个"点了会打开看不到的面板里的东西"的入口）。
+static int32_t ll_top_visible(int32_t i) {
+    int32_t a = S_TOP_ACTION[i];
+    if (a == UI_LL_CTRL_CONTROLS || a == UI_LL_CTRL_EXIT) return 1;
+    return s_controls_visible ? 1 : 0;
+}
+
+// 可见按钮数（用于右对齐排布：收起时不留空洞）
+static int32_t ll_top_visible_count(void) {
+    int32_t n = 0;
+    for (int32_t i = 0; i < LL_TOP_COUNT; i++) if (ll_top_visible(i)) n++;
+    return n;
+}
+
+// 第 k 个可见按钮的 x（k 从 0 起，按"可见者"右对齐）
+static int32_t ll_top_x_of(int32_t k) {
+    int32_t n = ll_top_visible_count();
+    int32_t x0 = SCREEN_WIDTH - LL_TOP_MARGIN - (n * LL_TOP_BTN_W + (n - 1) * LL_TOP_GAP);
+    return x0 + k * (LL_TOP_BTN_W + LL_TOP_GAP);
+}
 
 // 漫游移动 pad：动作、标签与方向位
 static const int32_t S_ROAM_ACTION[LL_ROAM_COUNT] = {
@@ -210,20 +235,21 @@ static int32_t ll_rect_hit(int32_t x, int32_t y, int32_t w, int32_t h,
 
 // 命中判定：返回对应动作，未命中返回 NONE
 static int32_t ll_hit_test(int32_t x, int32_t y) {
-    // 顶部按钮
-    if (ll_in_rect(x, y, LL_TOP_X0, LL_TOP_Y, LL_TOP_TOTAL_W, LL_TOP_BTN_H)) {
+    // 顶部按钮（只对当前可见的做命中；布局按"可见者"右对齐，与绘制同源）
+    {
+        int32_t k = 0;
         for (int32_t i = 0; i < LL_TOP_COUNT; i++) {
-            int32_t bx = LL_TOP_X0 + i * (LL_TOP_BTN_W + LL_TOP_GAP);
+            if (!ll_top_visible(i)) continue;
+            int32_t bx = ll_top_x_of(k++);
             if (ll_rect_hit(bx, LL_TOP_Y, LL_TOP_BTN_W, LL_TOP_BTN_H, x, y)) {
                 return S_TOP_ACTION[i];
             }
         }
-        return UI_LL_CTRL_NONE;
     }
 
-    // “设置”按钮（控制面板右上角空位，仅面板可见时）
-    if (s_controls_visible && ll_rect_hit(LL_SETTINGS_BTN_X, LL_SETTINGS_BTN_Y, LL_SETTINGS_BTN_W, LL_SETTINGS_BTN_H, x, y)) {
-        return UI_LL_CTRL_SETTINGS;
+    // 「体积云」开关（控制面板右上角空位，仅面板可见时）
+    if (s_controls_visible && ll_rect_hit(LL_CLOUD_BTN_X, LL_CLOUD_BTN_Y, LL_CLOUD_BTN_W, LL_CLOUD_BTN_H, x, y)) {
+        return UI_LL_CTRL_CLOUD_LAYER;
     }
 
     // 漫游移动 pad（仅“控制”面板可见、且漫游开启时；位置与时间按钮行相同）
@@ -574,8 +600,10 @@ static void ll_draw_button(Nano_GFX *gfx, int32_t x, int32_t y, int32_t w, int32
 }
 
 static void ll_draw_top(Nano_GFX *gfx) {
+    int32_t k = 0;
     for (int32_t i = 0; i < LL_TOP_COUNT; i++) {
-        int32_t x = LL_TOP_X0 + i * (LL_TOP_BTN_W + LL_TOP_GAP);
+        if (!ll_top_visible(i)) continue;
+        int32_t x = ll_top_x_of(k++);
         int32_t active = (S_TOP_ACTION[i] == UI_LL_CTRL_CONTROLS && s_controls_visible)
                       || (S_TOP_ACTION[i] == UI_LL_CTRL_ROAM && s_roam_enable);
         int32_t pressed = (s_pressed == S_TOP_ACTION[i]);
@@ -711,12 +739,13 @@ static void ll_draw_control_options(Nano_GFX *gfx, const UiLinglongCtrlState *st
     }
 }
 
-// 控制面板右上角的“设置”按钮（与视角按钮同一半透明样式）
-static void ll_draw_settings_button(Nano_GFX *gfx) {
+// 控制面板右上角的「体积云」开关（两行：名称 + 开/关，与左右两列设置按钮同款）
+static void ll_draw_cloud_button(Nano_GFX *gfx, const UiLinglongCtrlState *st) {
     if (!s_controls_visible) return;
-    int32_t pressed = (s_pressed == UI_LL_CTRL_SETTINGS);
-    ll_draw_button(gfx, LL_SETTINGS_BTN_X, LL_SETTINGS_BTN_Y, LL_SETTINGS_BTN_W, LL_SETTINGS_BTN_H,
-        L"设置", 0, pressed, pressed ? 180 : LL_ALPHA_VIEW);
+    const wchar_t *value = st->cloud_enable ? L"开" : L"关";
+    int32_t pressed = (s_pressed == UI_LL_CTRL_CLOUD_LAYER);
+    ll_draw_option_button(gfx, LL_CLOUD_BTN_X, LL_CLOUD_BTN_Y, LL_CLOUD_BTN_W, LL_CLOUD_BTN_H,
+        L"体积云", value, pressed, 1);
 }
 
 // 设置界面的单个按钮：圆角半透明底 + 标签/现值两行；返回按钮用特殊配色与单行大字。
@@ -807,5 +836,5 @@ void ui_linglong_ctrl_draw(Nano_GFX *gfx, const UiLinglongCtrlState *st) {
     else ll_draw_time(gfx, st->running_state, st->speed);
     ll_draw_view(gfx);
     ll_draw_control_options(gfx, st);
-    ll_draw_settings_button(gfx);
+    ll_draw_cloud_button(gfx, st);
 }

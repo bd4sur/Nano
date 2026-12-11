@@ -107,6 +107,12 @@ typedef struct {
 const Linglong_Cloud_Option *linglong_cloud_layer_options(int32_t *count);
 const Linglong_Cloud_Option *linglong_cloud_precision_options(int32_t *count);
 
+// 体积云层"当前是否生效"的唯一判定（渲染与 UI 共用）：
+//   cloud_enable >= 0 时按它（0=关 / 非 0=开）；否则沿用历史行为（仅天空模型 4 叠云）。
+static inline int32_t ll_cloud_layer_enabled(int32_t cloud_enable, int32_t sky_model) {
+    return (cloud_enable >= 0) ? (cloud_enable != 0) : (sky_model == 4);
+}
+
 // 一帧渲染入口（编排层）：构帧 → 天景分遍（底/云/天体/后处理/HUD）→ 地景 → 回读观察者。
 // 注：投影/方向图（fisheye_*）已移到 ll_core.h，本头不再重复声明。
 // 一帧渲染入口（显式版本）：cloud_enable 与 sky_model 解耦，0=关云层 1=开 其它=自动（仅模型 4）。

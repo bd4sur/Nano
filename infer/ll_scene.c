@@ -335,7 +335,7 @@ void render_sky_ex(Nano_GFX *gfx,
     float cloud_cam_alt_km = 0.0f;
 
     const int32_t bg_cloud_atmo = (sky_model == 4);
-    const int32_t want_cloud   = (cloud_enable >= 0) ? (cloud_enable != 0) : bg_cloud_atmo;
+    const int32_t want_cloud   = ll_cloud_layer_enabled(cloud_enable, sky_model);
 
     if (bg_cloud_atmo || want_cloud) {
         // 云内核参数（光源/相机/云量/精度）。背景为模型 4 时它同时驱动天空遍；

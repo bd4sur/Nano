@@ -153,8 +153,7 @@ static void ui_linglong_setting_fill_cells(Global_State *global_state, UiLinglon
     // 云参数在"当前是否有体积云层"时影响画面（云层与散射模型已解耦：cloud_enable 为 1
     // 时任意散射模型都叠云；为自动（负值）时沿用历史行为——仅天空模型 4 叠云）。
     // 不吃参数时现值画灰但可预调（与旧控制面板云参数按钮的语义一致）。
-    const int32_t cloud_active = (cfg->cloud_enable >= 0) ? (cfg->cloud_enable != 0)
-                                                          : (cfg->sky_model == 4);
+    const int32_t cloud_active = ll_cloud_layer_enabled(cfg->cloud_enable, cfg->sky_model);
     const uint8_t cloud_r = cloud_active ? 0 : 168;
     const uint8_t cloud_g = cloud_active ? 255 : 176;
     const uint8_t cloud_b = cloud_active ? 255 : 190;
@@ -713,6 +712,8 @@ void ui_linglong_render_frame(Key_Event *key_event, Global_State *global_state) 
         ctrl_state.landscape_index = global_state->linglong_cfg->landscape_index;
         ctrl_state.roam_enable = global_state->linglong_cfg->roam_enable;
         ctrl_state.roam_speed_level = global_state->linglong_cfg->roam_speed_level;
+        ctrl_state.cloud_enable = ll_cloud_layer_enabled(global_state->linglong_cfg->cloud_enable,
+                                                        global_state->linglong_cfg->sky_model);
         ui_linglong_ctrl_draw(global_state->llgfx, &ctrl_state);
     }
 
@@ -953,8 +954,16 @@ void ui_linglong_event_handler(Key_Event *key_event, Global_State *global_state)
                     global_state->linglong_cfg->landscape_index =
                         (global_state->linglong_cfg->landscape_index + 1) % 4;
                     break;
+                case UI_LL_CTRL_CLOUD_LAYER: {
+                    // 体积云层开关（控制面板右上角）：开 ↔ 关。首次点按会把"自动"固化成显式值，
+                    // 之后不再回到自动——用户一旦手动切过，就以他的选择为准。
+                    Linglong_Config *cc = global_state->linglong_cfg;
+                    int32_t on = ll_cloud_layer_enabled(cc->cloud_enable, cc->sky_model);
+                    cc->cloud_enable = on ? 0 : 1;
+                    break;
+                }
                 case UI_LL_CTRL_ROAM:
-                    // 漫游模式开关（顶部第三枚按钮）：开启后底部行换成 6 键移动 pad
+                    // 漫游模式开关（顶部按钮，仅控制面板展开时可见）：开启后底部行换成 6 键移动 pad
                     global_state->linglong_cfg->roam_enable =
                         (global_state->linglong_cfg->roam_enable != 0) ? 0 : 1;
                     if (global_state->linglong_cfg->roam_enable) {
