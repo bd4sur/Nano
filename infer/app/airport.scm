@@ -1,18 +1,26 @@
 ;@id=airport
 ;@title=机场调度
-;@version=2026-12-01
+;@version=2026-12-11
 ;; ============================================================================
 ;; 机场调度（Airport）—— 灵机（Animac）Scheme App（单文件）
 ;;
 ;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Math / String / System / Touch / Diag
-;;           本地库；编译目标 Nano-WASM-GUI（浏览器内，帧缓冲 320x240）。
-;;           版面（跑道 / 机库 / HUD）按 320x240 的**绝对像素**排布，与其它只在
-;;           WASM 目标上提供的 App 同一取舍；HUD 右侧 54x18 留给统一的「退出」按钮。
+;;           本地库；编译目标 Nano-WASM-GUI（浏览器内）。
 ;;
-;; 画面是一张机场俯视图：中部一条**横向跑道**（y≈148..170），其**左端是绿色的
+;; **任意分辨率 / 任意字号**（2026-12-11 改造，见下方「画布与自适应版面」）：
+;;   版面以 320x240 + 12px 正文为设计基准，运行时按等比因子 RS = min(W/320, H/240)
+;;   换算；设计坐标系里的**屏宽/屏高** SW×SH（≥320×240）决定「多出来的空间怎么用」：
+;;   多出来的高度全给上方空域（跑道/滑行道/机库贴着底部，即地面带高度恒定），
+;;   多出来的宽度变成更长的跑道与更疏的机库。字号取宿主「中号」档位
+;;   （(Gfx.font_role_px 1)：320x240→12、480x360/480x480→18、640x480→24、960x720→36；
+;;   用户可在设置里改），HUD 高度随行高撑开，其余文字位置按行高现算。
+;;   HUD 右侧留出统一「退出」按钮的实测几何（(EX.btn_w) 等，320x240 上仍是 54x18）。
+;;
+;; 画面是一张机场俯视图：中部一条**横向跑道**（设计坐标 y≈148..170），其**左端是绿色的
 ;; 「着陆区」（接地区域）**——像现实里的跑道入口一样，飞机只能从这一小段接地、
 ;; 并且只能朝一个方向（向右）落地滑跑；跑道下方一条滑行道与四个**机库**；
-;; 上方空域画着雷达同心圆参考线。
+;; 上方空域画着雷达同心圆参考线。下方「玩法」里的一切尺寸/距离都是**设计 px**
+;; （基准分辨率 320x240 上与屏幕 px 同值，高分辨率下乘以 RS）。
 ;;
 ;; 玩法（参考 Flight Control 的手感，只做**降落**、不做起飞）：
 ;;   · 飞机从画面左 / 右 / 上三边的随机位置飞入，速度大致相同（27~33 px/s），
@@ -63,39 +71,81 @@
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 宿主全局退出确认框 + 右上角「退出」按钮
 
 ;; ============================================================================
-;; 画布与节奏
+;; 画布与自适应版面
+;; ----------------------------------------------------------------------------
+;; 口径（与 app/album.scm、app/angrybirds.scm、app/benchmark.scm 同一套）：
+;;   · 所有版面数字仍是 **320x240 设计坐标系**里的值；
+;;     RS = min(W/320, H/240) 把设计 px 等比映射到逻辑像素（无偏置，原点即屏幕原点）。
+;;   · 设计坐标下的屏宽/屏高 SW = W/RS ≥ 320、SH = H/RS ≥ 240：
+;;       - 宽屏（SW > 320）→ 跑道更长、机库更疏（左右边距按比例走）；
+;;       - 高屏（SH > 240）→ 多出来的高度全给上方空域：跑道/滑行道/机库整体下移
+;;         （GY = SH − 240），地面带高度因此与基准分辨率完全一致。
+;;   · 物理量与玩法阈值（速度/半径/相撞距离/采样步长）也一律是设计 px，随 RS 等比
+;;     放大 —— 于是「同一套手感」在任何分辨率下都成立（基准分辨率上 RS = 1，
+;;     设计与像素同值，版面与改造前逐像素同构）。
+;;   · 字号**不写死**：正文取宿主「中号」档位（(Gfx.font_role_px 1)），行高/度量问
+;;     宿主（(Gfx.font_info_px)），HUD 高度 = max(18×RS, 行高 + 2×RS)。
+;;     文本一律走 (Gfx.draw_text_px)/(Gfx.draw_text_centered_px) 显式给字号，
+;;     不依赖 (Gfx.set_font) 的宿主单例状态。
 ;; ============================================================================
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define HUD_H 18)
+(define W (Gfx.width))          ; 逻辑画布宽（屏幕 px）
+(define H (Gfx.height))         ; 逻辑画布高（屏幕 px）
+(define DW 320.0)               ; 设计基准宽
+(define DH 240.0)               ; 设计基准高
+(define RS 1.0)                 ; 设计 px → 屏幕 px 的等比缩放（layout_canvas）
+(define SW 320.0)               ; 设计坐标下的屏宽（≥ 320）
+(define SH 240.0)               ; 设计坐标下的屏高（≥ 240）
+(define GY 0.0)                 ; 竖直余量 = SH − 240（全部给上方空域）
+(define KX 1.0)                 ; 横向伸展因子 = SW/320（屏幕级：边距/装饰尺寸）
+(define KW 1.0)                 ; 跑道伸展因子 = 跑道宽/248（跑道内的标记间距）
 
-(define TICK_MS 33)             ; 一拍 ≈ 30fps（飞机速度 ~30px/s → 每拍位移 1px）
-(define DT_MAX_MS 60)           ; 单拍最多认领的流逝时间（切后台回来不"补课"）
+;; ---- 字号与 HUD（屏幕 px；layout_font 里算）----
+(define FM 12)                  ; 正文字号（宿主中号档位的 px）
+(define LHP 15.0)               ; 正文行高（屏幕 px）
+(define LHD 15.0)               ; 正文行高（设计 px，= LHP/RS）
+(define HDP 18)                 ; HUD 高（屏幕 px）
+(define HUD_H 18.0)             ; HUD 高（设计 px）
+(define HUD_HTY 2)              ; HUD 文本行框顶（屏幕 px，按 HUD 字号在栏内居中）
+(define HX1 4) (define HX2 96) (define HX3 178)   ; HUD 三列左缘（屏幕 px）
+(define HP1 92) (define HP2 82)   ; HUD 栏距（屏幕 px；大字号下改为紧凑栏距，见 hud_update）
+(define HUF 12)                ; HUD 字号（屏幕 px；三栏放不下时按比例缩小，见 hud_update）
+(define HFN 12)                ; 操作提示字号（屏幕 px；提示比屏宽长时按比例缩小）
+(define EXR 54.0)               ; 右上角「退出」按钮 + 边距的占位（设计 px）
 
-;; ---- 跑道几何（横向；**左端是接地区域**，着陆后沿中线滑到右端再进机库）----
-(define RX0 36)
-(define RX1 284)
-(define RY0 148)
-(define RY1 170)
+;; ---- 跑道几何（设计坐标；**左端是接地区域**，着陆后沿中线滑到右端再进机库）----
+(define RX0 36) (define RX1 284) (define RW 248)
+(define RY0 148) (define RY1 170)
 (define RY_MID 159.0)
 (define ROLL_X1 278.0)
 ;; 接地区域（touchdown zone）：跑道**左端**的一小段，只有航线的终点落在它里面才算
 ;; "引导到跑道下降"（对应现实里跑道入口的接地区标记）。与跑道同宽（y 上留 4px 容差）。
-(define TDZ_X0 58)
-(define TDZ_X1 126)
-(define TDZ_Y0 144)
-(define TDZ_Y1 174)
+(define TDZ_X0 58) (define TDZ_X1 126)
+(define TDZ_Y0 144) (define TDZ_Y1 174)
 
 ;; ---- 机库几何（四个，横排在跑道下方）-------------------------------------
 (define HG_N 4)
-(define HG_W 64)
+(define HG_W 64) (define HG_GAP 10) (define HG_STEP 74)
 (define HG_H 34)
 (define HG_X0 19)
-(define HG_STEP 74)
 (define HG_Y 196)
 (define HG_HALF 32)
 (define HG_CY 208.0)
+
+;; ---- 滑行道 / 雷达参考圆（设计坐标）----
+(define TX0 10) (define TXW 300) (define TY0 174) (define TH 10)
+(define RCX 160.0) (define RCY 92.0)
+(define RR1 32) (define RR2 60) (define RR3 88)
+
+;; ---- 结束面板（设计坐标；layout_overlay 按文字实测宽高现算）----
+(define OVF 12) (define OHL 15.0)   ; 结束面板字号（屏幕 px）与其行高（设计 px）
+(define OVP 20) (define OVPAD 6) (define OVN 0)   ; 面板行距/内边距/迭代计数（设计 px）
+(define OV_X 34) (define OV_Y 77) (define OV_W 252) (define OV_H 86)
+(define OV_R1 83) (define OV_R2 103) (define OV_R3 123) (define OV_R4 143)
+
+;; ---- 节奏 ----
+(define TICK_MS 33)             ; 一拍 ≈ 30fps（飞机速度 ~30px/s → 每拍位移 1px）
+(define DT_MAX_MS 60)           ; 单拍最多认领的流逝时间（切后台回来不"补课"）
 
 ;; ---- 飞机与航线参数 -------------------------------------------------------
 (define NP 8)                   ; 飞机槽位数（同时在空中的上限见 max_air）
@@ -117,6 +167,38 @@
 (define SPD_VAR 6.0)
 (define ROLL_SPD 64.0)          ; 跑道上滑行速度
 (define TAXI_SPD 72.0)          ; 滑行道速度
+
+;; ============================================================================
+;; 设计坐标 → 屏幕坐标 与 文字助手
+;; ============================================================================
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define cl0 (lambda (v) (if (< v 0) 0 v)))   ; 线段端点的非负钳位（Gfx.draw_line 吃 uint32）
+
+;; 设计 px → 屏幕 px（浮点版给抗锯齿图元，sxi/syi 取整给整型图元）
+(define sxf (lambda (x) (* x RS)))
+(define syf (lambda (y) (* y RS)))
+(define sxi (lambda (x) (Math.round (* x RS))))
+(define syi (lambda (y) (Math.round (* y RS))))
+;; 尺寸换算：下限 1（否则高 DPI 下 1 设计 px 的细节会整条消失；0 仍保持 0）
+(define ssz
+  (lambda (v)
+    (if (<= v 0) 0 (max2 1 (Math.round (* v RS))))))
+(define ssp (lambda (v) (max2 1.0 (* v RS))))
+
+;; 直线（设计坐标入口；端点先钳到 ≥0 再换算——负值会被 draw_line 当成天文数字）
+(define dln
+  (lambda (x1 y1 x2 y2 r g b)
+    (Gfx.draw_line (sxi (cl0 x1)) (syi (cl0 y1))
+                   (sxi (cl0 x2)) (syi (cl0 y2)) r g b)))
+
+;; 文字（设计坐标入口；(x,y) 是行框左上角 / 中心）
+(define dtxt (lambda (s x y r g b) (Gfx.draw_text_px FM s (sxi x) (syi y) r g b)))
+(define dtxtp (lambda (f s x y r g b) (Gfx.draw_text_px f s (sxi x) (syi y) r g b)))
+(define dtxtc
+  (lambda (s cx cy r g b) (Gfx.draw_text_centered_px FM s (sxi cx) (syi cy) r g b 1)))
 
 ;; ---- 飞机状态 -------------------------------------------------------------
 (define ST_FLY 0)               ; 直线飞行（未受控 / 航线飞完）
@@ -143,8 +225,8 @@
 (define p_st (mklist NP))        ;; 状态（-1 = 空槽）
 (define p_x (mklist NP))
 (define p_y (mklist NP))
-(define p_h (mklist NP))         ;; 航向（弧度，屏幕坐标系：x 右、y 下）
-(define p_sp (mklist NP))        ;; 速度 px/s
+(define p_h (mklist NP))         ;; 航向（弧度，设计坐标系：x 右、y 下）
+(define p_sp (mklist NP))        ;; 速度（设计 px/s，屏幕速度 = ×RS）
 (define p_rn (mklist NP))        ;; 本机航路点数
 (define p_ri (mklist NP))        ;; 正在追的航路点下标
 (define p_lp (mklist NP))        ;; 1 = 闭环盘旋
@@ -235,12 +317,260 @@
     (if (== c 2) { (set! pc_r 110) (set! pc_g 220) (set! pc_b 235) } #f)
     (if (== c 3) { (set! pc_r 250) (set! pc_g 132) (set! pc_b 168) } #f)))
 
+;; HUD 文本 + 三栏左缘 + 字号（屏幕 px）。
+;;   栏距：**基准栏距**（92·RS / 82·RS，与改造前的三栏位置一致）优先；大字号下基准栏距
+;;   放不进「屏宽 − 退出按钮」时退化为**紧凑栏距**（上一栏实测宽 + 24·RS），并把 HUD
+;;   字号按比例缩小到放得下（不低于 8px）。只缩 HUD，正文与玩法字号不受影响。
 (define hud_update
   (lambda ()
+    (define w1 0)
+    (define w2 0)
+    (define w3 0)
+    (define gap 0)
+    (define avail 0)
+    (define need 0)
+    (define compact 0)
     {
       (set! txt_score (String.concat "得分 " (String.atom_to_string score)))
       (set! txt_land (String.concat "着陆 " (String.atom_to_string landed)))
       (set! txt_air (String.concat "空中 " (String.atom_to_string air_n)))
+      (set! HX1 (Math.round (* 4.0 RS)))
+      (set! gap (Math.round (* 24.0 RS)))
+      (set! HUF FM)
+      (set! w1 (Gfx.text_width_px HUF txt_score))
+      (set! w2 (Gfx.text_width_px HUF txt_land))
+      (set! w3 (Gfx.text_width_px HUF txt_air))
+      ;; 可用宽 = 屏宽 − HUD 左内边距 − 右上角「退出」按钮（含两侧边距）
+      (set! avail (- (- W HX1) (+ (* 1.0 EX.btn_w) (* 2.0 EX.btn_margin))))
+      (if (< avail 16) (set! avail 16) #f)
+      ;; 栏距：① **基准栏距**（92·RS / 82·RS，与改造前的三栏位置一致），但一栏放不下自己的
+      ;; 文字时按「实测宽 + 24·RS」撑开；② 放不进可用宽时退化为**紧凑栏距**，并把 HUD
+      ;; 字号按比例缩小（不低于 8px）直到放得下。只缩 HUD，正文与玩法字号不受影响。
+      (set! HP1 (max2 (Math.round (* 92.0 RS)) (+ w1 gap)))
+      (set! HP2 (max2 (Math.round (* 82.0 RS)) (+ w2 gap)))
+      (set! need (+ (+ HP1 HP2) w3))
+      (if (> need avail)
+          {
+            (set! compact 1)
+            (set! need (+ (+ (+ w1 w2) w3) (* 2 gap)))
+            (while (and (> need avail) (> HUF 8))
+              {
+                (set! HUF (Math.floor (* HUF (/ avail need))))
+                (if (< HUF 8) (set! HUF 8) #f)
+                (set! w1 (Gfx.text_width_px HUF txt_score))
+                (set! w2 (Gfx.text_width_px HUF txt_land))
+                (set! w3 (Gfx.text_width_px HUF txt_air))
+                (set! need (+ (+ (+ w1 w2) w3) (* 2 gap)))
+              })
+            (set! HP1 (+ w1 gap))
+            (set! HP2 (+ w2 gap))
+          }
+          #f)
+      ;; HUD 文本行框顶：按（最终）HUD 字号的行高在栏内垂直居中
+      (set! HUD_HTY (Math.round (* 0.5 (- HDP (get_item (Gfx.font_info_px HUF) 2)))))
+      (if (< HUD_HTY 0) (set! HUD_HTY 0) #f)
+      (set! HX2 (+ HX1 HP1))
+      (set! HX3 (+ HX2 HP2))
+    }))
+
+;; ============================================================================
+;; 版面计算（启动一次 + 每次从设置/后台回来重算：字号码可能变了）
+;; ============================================================================
+
+;; ① 缩放因子与设计坐标系下的屏宽/屏高
+(define layout_canvas
+  (lambda ()
+    (define fk 0.0)
+    (define fy 0.0)
+    {
+      (set! fk (/ (* 1.0 W) DW))
+      (set! fy (/ (* 1.0 H) DH))
+      (set! RS (min2 fk fy))
+      (if (< RS 0.05) (set! RS 0.05) #f)      ; 退化分辨率也能画
+      (set! SW (/ (* 1.0 W) RS))
+      (set! SH (/ (* 1.0 H) RS))
+      (set! GY (- SH DH))
+      (if (< GY 0.0) (set! GY 0.0) #f)
+      (set! KX (/ SW 320.0))
+    }))
+
+;; ② 字号（宿主语义中号档位）与 HUD 高度
+;;    HUD 高 = max(18×RS, 行高 + 2×RS)：基准分辨率上是 18（与原版面一致），
+;;    字号调大时自动抽出足够的高度给一行正文 + 上下 1×RS 的呼吸空间。
+(define layout_font
+  (lambda ()
+    (define fi #null)
+    (define hw 0)
+    (define hw2 0)
+    {
+      (set! FM (Math.round (Gfx.font_role_px 1)))
+      (set! FM (clampv FM 8 48))
+      (set! fi (Gfx.font_info_px FM))
+      (set! LHP 15.0)
+      (if (list? fi) (set! LHP (get_item fi 2)) #f)
+      (if (< LHP 1.0) (set! LHP (* 15.0 RS)) #f)
+      (set! LHD (/ LHP RS))
+      (set! HDP (max2 (Math.round (* 18.0 RS)) (+ LHP (Math.round (* 2.0 RS)))))
+      (set! HUD_H (/ (* 1.0 HDP) RS))
+      ;; 操作提示的宽度上限 = 屏宽 − 两侧各 6 设计 px（基准 308px）：超了就按比例缩小字号，
+      ;; 免得大字号下提示被屏幕右缘硬生生截断（与 HUD 同一套“放不下就缩这一行”的兜底）。
+      (set! HFN FM)
+      (set! hw (Gfx.text_width_px HFN "拖出航线，终点落在跑道左端「着陆区」"))
+      (set! hw2 (Gfx.text_width_px HFN "航线画成闭环 = 盘旋等待"))
+      (if (> hw2 hw) (set! hw hw2) #f)
+      (set! hw2 (- W (Math.round (* 12.0 RS))))
+      (if (< hw2 16) (set! hw2 16) #f)
+      (if (> hw hw2)
+          {
+            (set! HFN (Math.floor (* HFN (/ hw2 hw))))
+            (if (< HFN 8) (set! HFN 8) #f)
+          }
+          #f)
+    }))
+
+;; ③ 跑道 / 接地区 / 机库 / 滑行道 / 雷达圆
+(define layout_field
+  (lambda ()
+    (define m 0)
+    {
+      ;; 跑道：左右边距 = 36/320 屏宽（基准 36），因此宽屏上跑道更长
+      (set! m (Math.round (* 36.0 KX)))
+      (set! RX0 m)
+      (set! RX1 (Math.round (- SW m)))
+      (set! RW (- RX1 RX0))
+      (if (< RW 40) { (set! RX0 4) (set! RX1 (- (Math.round SW) 4)) (set! RW (- RX1 RX0)) } #f)
+      (set! KW (/ (* 1.0 RW) 248.0))
+      ;; 竖直：地面带（跑道→机库）高度恒定，多出来的高度全给上方空域
+      (set! RY0 (+ 148.0 GY))
+      (set! RY1 (+ 170.0 GY))
+      (set! RY_MID (+ 159.0 GY))
+      (set! ROLL_X1 (- RX1 (* 6.0 KX)))
+      ;; 接地区域：跑道左端起 22 + 宽 68（按跑道长等比）
+      (set! TDZ_X0 (+ RX0 (Math.round (* RW 0.08871))))
+      (set! TDZ_X1 (+ RX0 (Math.round (* RW 0.36290))))
+      (set! TDZ_Y0 (- RY0 4.0))
+      (set! TDZ_Y1 (+ RY1 4.0))
+      ;; 机库：宽/高/间距都按屏宽等比（基准 64 / 34 / 74）
+      (set! HG_W (Math.round (* 64.0 KX)))
+      (set! HG_GAP (Math.round (* 10.0 KX)))
+      (set! HG_STEP (+ HG_W HG_GAP))
+      (set! HG_X0 (Math.round (* 19.0 KX)))
+      (set! HG_H (Math.round (* 34.0 KX)))
+      (set! HG_HALF (Math.round (* 0.5 HG_W)))
+      (set! HG_Y (+ 196.0 GY))
+      (set! HG_CY (+ HG_Y (Math.round (* 0.35294 HG_H))))   ; 门厅中线 12/34
+      ;; 滑行道
+      (set! TX0 (Math.round (* 10.0 KX)))
+      (set! TXW (Math.round (- SW (* 2.0 TX0))))
+      (set! TY0 (+ RY1 4.0))
+      (set! TH (Math.round (* 10.0 KX)))
+      ;; 雷达参考圆：圆心 = 空域竖直中点略偏下（基准 92），半径按屏宽等比
+      (set! RCX (* 0.5 SW))
+      (set! RCY (+ HUD_H (* 0.57 (- RY0 HUD_H))))
+      (set! RR1 (Math.round (* 32.0 KX)))
+      (set! RR2 (Math.round (* 60.0 KX)))
+      (set! RR3 (Math.round (* 88.0 KX)))
+    }))
+
+;; ④ 结束面板：字号先取正文号，横向（放得进屏宽 − 24 设计 px）或纵向（放得进 HUD 以下的
+;;    区域）任一放不下就按比例缩小（不低于 8px），再据行高算行距/内边距/面板尺寸。
+(define ov_widest
+  (lambda ()
+    (define wm 0)
+    (define w 0)
+    {
+      (set! wm (Gfx.text_width_px OVF "点按屏幕重新开始"))
+      (set! w (Gfx.text_width_px OVF over_txt))
+      (if (> w wm) (set! wm w) #f)
+      (set! w (Gfx.text_width_px OVF txt_over_score))
+      (if (> w wm) (set! wm w) #f)
+      (set! w (Gfx.text_width_px OVF txt_over_land))
+      (if (> w wm) (set! wm w) #f)
+      wm }))
+
+(define layout_overlay
+  (lambda ()
+    (define fl #null)
+    (define hl 15.0)
+    (define fit 1.0)
+    (define done 0)
+    {
+      (set! OVF FM)
+      (set! OVN 0)
+      (while (and (== done 0) (< OVN 6))
+        {
+          (set! OVN (+ OVN 1))
+          (set! fl (Gfx.font_info_px OVF))
+          (set! hl 15.0)
+          (if (list? fl) (set! hl (* 1.0 (get_item fl 2))) #f)
+          (set! OHL (/ hl RS))
+          (set! OVP (max2 6 (Math.round (* OHL 1.3333))))
+          (set! OVPAD (max2 3 (Math.round (* OHL 0.42))))
+          (set! OV_W (max2 (Math.round (* 252.0 KX))
+                           (Math.round (+ (/ (* 1.0 (ov_widest)) RS) (* 2.0 OVPAD)))))
+          (set! OV_H (Math.round (+ (+ (* 3.0 OVP) OHL) (* 2.0 OVPAD))))
+          ;; 横向 / 纵向两个约束取较小者；>= 1 就算排得下
+          (set! fit 1.0)
+          (if (> OV_W (- SW 4.0))
+              (set! fit (min2 fit (/ (- SW 4.0) (* 1.0 OV_W))))
+              #f)
+          (if (> OV_H (- SH HUD_H))
+              (set! fit (min2 fit (/ (- SH HUD_H) (* 1.0 OV_H))))
+              #f)
+          (if (>= fit 0.999) (set! done 1) #f)
+          (if (<= OVF 8) (set! done 1) #f)
+          (if (== done 0)
+              {
+                (set! OVF (Math.floor (* OVF fit)))
+                (if (< OVF 8) (set! OVF 8) #f)
+              }
+              #f)
+        })
+      (set! OV_X (Math.round (* 0.5 (- SW OV_W))))
+      (set! OV_Y (Math.round (* 0.5 (- SH OV_H))))
+      (if (< OV_X 2) (set! OV_X 2) #f)
+      (if (< OV_Y HUD_H) (set! OV_Y (Math.round HUD_H)) #f)
+      (set! OV_R1 (+ OV_Y OVPAD))
+      (set! OV_R2 (+ OV_R1 OVP))
+      (set! OV_R3 (+ OV_R2 OVP))
+      (set! OV_R4 (+ OV_R3 OVP))
+    }))
+
+;; ⑤ 一次算全部版面 + 打印诊断行（e2e 脚本的判据来源，见 doc/AGENTS.md）
+(define layout_init
+  (lambda ()
+    {
+      (layout_canvas)
+      (layout_font)
+      (layout_field)
+      ;; 右上角「退出」按钮：几何按屏宽/字号重算，并在 HUD 栏内垂直居中
+      (EX.set_bar_h HUD_H)
+      (set! EXR (/ (+ (* 1.0 EX.btn_w) (* 2.0 EX.btn_margin)) RS))
+      (hud_update)
+      (layout_overlay)
+      (display "[airport] layout screen=") (display W) (display "x") (display H)
+      (display " rs=") (display (Math.to_fixed RS 3))
+      (display " design=") (display (Math.round SW)) (display "x") (display (Math.round SH))
+      (display " font=") (display FM) (display " lh=") (display (Math.to_fixed LHP 2))
+      (display " hud=") (display HDP)
+      (display " rwy=") (display (Math.round RX0)) (display ",") (display (Math.round RY0))
+      (display ",") (display (Math.round RX1)) (display ",") (display (Math.round RY1))
+      (display " tdz=") (display (Math.round TDZ_X0)) (display ",") (display (Math.round TDZ_X1))
+      (display ",") (display (Math.round TDZ_Y0)) (display ",") (display (Math.round TDZ_Y1))
+      (display " hg=") (display HG_X0) (display ",") (display HG_STEP)
+      (display ",") (display HG_W) (display ",") (display (Math.round HG_Y))
+      (display " ex=") (display (Math.round EXR))
+      (display " hudf=") (display HUF) (display " hintf=") (display HFN)
+      (display " hudx=") (display HX1) (display ",") (display HX2) (display ",") (display HX3)
+      (newline)
+    }))
+
+;; 从设置页改完字号 / 从后台或别的 App 回来：重排 + 重绘（由 (EX.on_resume) 调用）
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (draw_all)
     }))
 
 ;; 终点是否落在**跑道左端的接地区域**里（只有这里才算"引导到跑道下降"）
@@ -318,6 +648,18 @@
           (set! over_txt txt)
           (set! txt_over_score (String.concat "得分 " (String.atom_to_string score)))
           (set! txt_over_land (String.concat "着陆 " (String.concat (String.atom_to_string landed) " 架")))
+          (layout_overlay)        ; 面板宽高按文字实测宽高 + 行高现算
+          ;; 面板几何（e2e 判据来源）：位置/尺寸/四行文字行框顶/字号，单位都是设计 px
+          (display "[airport] overlay x=") (display (Math.round OV_X))
+          (display " y=") (display (Math.round OV_Y))
+          (display " w=") (display (Math.round OV_W))
+          (display " h=") (display (Math.round OV_H))
+          (display " r=") (display (Math.round OV_R1)) (display ",")
+          (display (Math.round OV_R2)) (display ",")
+          (display (Math.round OV_R3)) (display ",")
+          (display (Math.round OV_R4))
+          (display " font=") (display OVF) (display " lh=") (display (Math.to_fixed OHL 2))
+          (newline)
           (display "[airport] over ") (display txt)
           (display " score=") (display score) (newline)
         }
@@ -383,20 +725,20 @@
               {
                 (set! ed (Math.floor (* (Math.random) 3.0)))
                 (if (== ed 0)
-                    { (set! sx -14.0) (set! sy (+ 24.0 (* (Math.random) (- H 70.0)))) }
+                    { (set! sx -14.0) (set! sy (+ 24.0 (* (Math.random) (- SH 70.0)))) }
                     #f)
                 (if (== ed 1)
-                    { (set! sx (+ W 14.0)) (set! sy (+ 24.0 (* (Math.random) (- H 70.0)))) }
+                    { (set! sx (+ SW 14.0)) (set! sy (+ 24.0 (* (Math.random) (- SH 70.0)))) }
                     #f)
                 (if (== ed 2)
-                    { (set! sx (+ 30.0 (* (Math.random) (- W 60.0)))) (set! sy -14.0) }
+                    { (set! sx (+ 30.0 (* (Math.random) (- SW 60.0)))) (set! sy -14.0) }
                     #f)
                 (if (== (spawn_clear sx sy) 1)
                     (set! tries 8)
                     (set! tries (+ tries 1)))
               })
             ;; 航向：指向空域内随机一点（保证朝画面里飞）
-            (set! ax (+ 50.0 (* (Math.random) (- W 100.0))))
+            (set! ax (+ 50.0 (* (Math.random) (- SW 100.0))))
             (set! ay (+ 40.0 (* (Math.random) 100.0)))
             (set_item! p_x i sx)
             (set_item! p_y i sy)
@@ -682,9 +1024,9 @@
               {
                 (set! n (+ n 1))
                 (if (< (get_item p_x i) -30.0) (set! crash 1) #f)
-                (if (> (get_item p_x i) (+ W 30.0)) (set! crash 1) #f)
+                (if (> (get_item p_x i) (+ SW 30.0)) (set! crash 1) #f)
                 (if (< (get_item p_y i) -30.0) (set! crash 1) #f)
-                (if (> (get_item p_y i) (+ H 30.0)) (set! crash 1) #f)
+                (if (> (get_item p_y i) (+ SH 30.0)) (set! crash 1) #f)
               }
               #f)
           (set! i (+ i 1))
@@ -829,12 +1171,14 @@
     (define pressed 0)
     {
       (set! pressed (if (Touch.is_pressed) 1 0))
-      (set! tx (Touch.x))
-      (set! ty (Touch.y))
+      ;; 触屏坐标是**屏幕 px**，玩法判据是**设计 px**：先除 RS（保留小数，抓取半径
+      ;; 也会随 RS 等比放大，所以判断距离时不需要取整）
+      (set! tx (/ (Touch.x) RS))
+      (set! ty (/ (Touch.y) RS))
       (if (== mode 1)
           (if (and (== pressed 1) (== prev_touch 0))
               ;; 结束态：点按重开（右上角「退出」按钮区域留给 EX）
-              (if (and (< tx (- W 58)) (> ty HUD_H))
+              (if (and (< tx (- SW EXR)) (> ty HUD_H))
                   (reset_game)
                   #f)
               #f)
@@ -868,73 +1212,109 @@
         })
     }))
 
+;; 设计 px 的比例尺助手（跑道内的水平标记间距随跑道长伸缩，基准分辨率上均为原值）
+(define kx (lambda (v) (Math.round (* v KX))))
+(define kw (lambda (v) (Math.round (* v KW))))
+
 (define draw_field
   (lambda ()
     (define k 0)
     (define x 0)
+    (define n 0)
+    (define step 0)
+    (define hs 0.0)
     {
-      ;; 空域底色 + 雷达同心圆
+      ;; 空域底色（整屏）+ 雷达同心圆
       (Gfx.fill_rect 0 0 W H 13 21 25)
-      (Gfx.draw_circle 160 92 32 21 33 37)
-      (Gfx.draw_circle 160 92 60 20 31 35)
-      (Gfx.draw_circle 160 92 88 19 29 33)
+      (Gfx.draw_circle (sxi RCX) (syi RCY) (ssz RR1) 21 33 37)
+      (Gfx.draw_circle (sxi RCX) (syi RCY) (ssz RR2) 20 31 35)
+      (Gfx.draw_circle (sxi RCX) (syi RCY) (ssz RR3) 19 29 33)
       ;; 跑道
-      (Gfx.fill_rect RX0 RY0 (- (+ RX1 1) RX0) (- (+ RY1 1) RY0) 30 33 39)
-      (Gfx.draw_rect RX0 RY0 (- (+ RX1 1) RX0) (- (+ RY1 1) RY0) 108 116 128)
-      ;; 接地区域（跑道左端）：淡绿色带 + 边框 + 三组接地带白条 + 上方标注
-      (Gfx.rounded_rect TDZ_X0 RY0 (+ 1 (- TDZ_X1 TDZ_X0)) (+ 1 (- RY1 RY0)) 2 2 2 2 34 118 88 96)
-      (Gfx.draw_rect TDZ_X0 RY0 (+ 1 (- TDZ_X1 TDZ_X0)) (+ 1 (- RY1 RY0)) 62 172 124)
+      (Gfx.fill_rect (sxi RX0) (syi RY0) (ssz (- (+ RX1 1) RX0)) (ssz (- (+ RY1 1) RY0)) 30 33 39)
+      (Gfx.draw_rect (sxi RX0) (syi RY0) (ssz (- (+ RX1 1) RX0)) (ssz (- (+ RY1 1) RY0)) 108 116 128)
+      ;; 接地区域（跑道左端）：淡绿色带 + 边框 + 接地带白条 + 上方标注
+      (Gfx.rounded_rect (sxi TDZ_X0) (syi RY0) (ssz (+ 1 (- TDZ_X1 TDZ_X0))) (ssz (+ 1 (- RY1 RY0)))
+                        (ssz 2) (ssz 2) (ssz 2) (ssz 2) 34 118 88 96)
+      (Gfx.draw_rect (sxi TDZ_X0) (syi RY0) (ssz (+ 1 (- TDZ_X1 TDZ_X0))) (ssz (+ 1 (- RY1 RY0))) 62 172 124)
+      ;; 接地带白条：宽度 68 的接地区里放得下几组就画几组（基准 2 组，间距 26/宽 16）
+      (set! hs (/ (- TDZ_X1 TDZ_X0) 68.0))
+      (set! step (max2 6 (Math.round (* 26.0 hs))))
+      (set! n (- (- (- TDZ_X1 TDZ_X0) (Math.round (* 9.0 hs))) (Math.round (* 16.0 hs))))
+      (set! n (+ 1 (Math.floor (/ (- n 1) step))))
+      (if (< n 1) (set! n 1) #f)
+      (if (> n 8) (set! n 8) #f)
       (set! k 0)
-      (while (< k 2)
+      (while (< k n)
         {
-          (Gfx.fill_rect (+ (+ TDZ_X0 9) (* k 26)) (+ RY0 4) 16 3 222 230 238)
-          (Gfx.fill_rect (+ (+ TDZ_X0 9) (* k 26)) (+ RY0 15) 16 3 222 230 238)
+          (Gfx.fill_rect (sxi (+ (+ TDZ_X0 (Math.round (* 9.0 hs))) (* k step)))
+                         (syi (+ RY0 4)) (ssz (Math.round (* 16.0 hs))) (ssz 3) 222 230 238)
+          (Gfx.fill_rect (sxi (+ (+ TDZ_X0 (Math.round (* 9.0 hs))) (* k step)))
+                         (syi (+ RY0 15)) (ssz (Math.round (* 16.0 hs))) (ssz 3) 222 230 238)
           (set! k (+ k 1))
         })
-      (Gfx.draw_text "着陆区" TDZ_X0 (- RY0 15) 126 196 156)
+      (dtxt "着陆区" TDZ_X0 (- RY0 LHD) 126 196 156)
       ;; 两端阈值标记（各 4 条）
       (set! k 0)
       (while (< k 4)
         {
-          (Gfx.fill_rect (+ RX0 5) (+ (+ RY0 2) (* k 5)) 12 3 222 228 236)
-          (Gfx.fill_rect (- RX1 17) (+ (+ RY0 2) (* k 5)) 12 3 222 228 236)
+          (Gfx.fill_rect (sxi (+ RX0 (kx 5))) (syi (+ (+ RY0 2) (* k 5))) (ssz (kx 12)) (ssz 3) 222 228 236)
+          (Gfx.fill_rect (sxi (- RX1 (kx 17))) (syi (+ (+ RY0 2) (* k 5))) (ssz (kx 12)) (ssz 3) 222 228 236)
           (set! k (+ k 1))
         })
-      ;; 中线虚线
+      ;; 中线虚线：按跑道长等分（基准分辨率上恰好 8 段，间距 29 / 长 13 / 起于 30）
+      (set! step (max2 4 (kw 29)))
+      (set! n (- (- RW (kw 30)) (kw 13)))
+      (set! n (+ 1 (Math.floor (/ (- n 1) step))))
+      (if (< n 1) (set! n 1) #f)
+      (if (> n 80) (set! n 80) #f)
       (set! k 0)
-      (while (< k 8)
+      (while (< k n)
         {
-          (Gfx.fill_rect (+ (+ RX0 30) (* k 29)) 158 13 2 208 214 224)
+          (Gfx.fill_rect (sxi (+ (+ RX0 (kw 30)) (* k step))) (syi (- RY_MID 1))
+                         (ssz (kw 13)) (ssz 2) 208 214 224)
           (set! k (+ k 1))
         })
-      ;; 接地带标记（两处三联）
+      ;; 接地带标记（两端各三联）
       (set! k 0)
       (while (< k 3)
         {
-          (Gfx.fill_rect (+ (+ RX0 60) (* k 6)) 151 3 6 170 178 190)
-          (Gfx.fill_rect (- RX1 (+ 60 (* k 6))) 151 3 6 170 178 190)
+          (Gfx.fill_rect (sxi (+ (+ RX0 (kx 60)) (* k (kx 6)))) (syi (+ RY0 3)) (ssz (kx 3)) (ssz 6) 170 178 190)
+          (Gfx.fill_rect (sxi (- RX1 (+ (kx 60) (* k (kx 6))))) (syi (+ RY0 3)) (ssz (kx 3)) (ssz 6) 170 178 190)
           (set! k (+ k 1))
         })
-      ;; 滑行道 / 停机坪
-      (Gfx.fill_rect 10 174 300 10 44 50 58)
-      (Gfx.fill_rect (- RX0 2) 171 10 4 44 50 58)
-      (Gfx.fill_rect (- RX1 8) 171 10 4 44 50 58)
-      ;; 机库
+      ;; 滑行道 / 停机坪（两条跑道→滑行道联络道）
+      (Gfx.fill_rect (sxi TX0) (syi TY0) (ssz TXW) (ssz TH) 44 50 58)
+      (Gfx.fill_rect (sxi (- RX0 (kx 2))) (syi (+ RY1 1)) (ssz (kx 10)) (ssz 4) 44 50 58)
+      (Gfx.fill_rect (sxi (- RX1 (kx 8))) (syi (+ RY1 1)) (ssz (kx 10)) (ssz 4) 44 50 58)
+      ;; 机库（内部细节按 HG_W/64 缩放，基准分辨率上与原值一致）
+      (set! hs (/ (* 1.0 HG_W) 64.0))
       (set! k 0)
       (while (< k HG_N)
         {
           (set! x (+ HG_X0 (* k HG_STEP)))
-          (Gfx.fill_rect (- (+ x HG_HALF) 1) 184 3 12 44 50 58)
-          (Gfx.rounded_rect x HG_Y HG_W HG_H 5 5 5 5 58 66 80 1)
-          (Gfx.rounded_rect (+ x 3) (+ HG_Y 3) (- HG_W 6) (- HG_H 6) 3 3 3 3 33 39 49 1)
-          (Gfx.fill_rect (+ x 9) (+ HG_Y 24) (- HG_W 18) 7 74 84 100)
-          (Gfx.draw_text_centered 1 (get_item hg_txt k) (+ (+ x HG_HALF) 0) (+ HG_Y 12) 148 164 186 1)
+          (Gfx.fill_rect (sxi (- (+ x HG_HALF) (max2 1 (Math.round hs))))
+                         (syi (- HG_Y (Math.round (* 12.0 hs))))
+                         (ssz (max2 1 (Math.round (* 3.0 hs)))) (ssz (Math.round (* 12.0 hs))) 44 50 58)
+          (Gfx.rounded_rect (sxi x) (syi HG_Y) (ssz HG_W) (ssz HG_H)
+                            (ssz (Math.round (* 5.0 hs))) (ssz (Math.round (* 5.0 hs)))
+                            (ssz (Math.round (* 5.0 hs))) (ssz (Math.round (* 5.0 hs))) 58 66 80 1)
+          (Gfx.rounded_rect (sxi (+ x (Math.round (* 3.0 hs)))) (syi (+ HG_Y (Math.round (* 3.0 hs))))
+                            (ssz (- HG_W (* 2.0 (Math.round (* 3.0 hs)))))
+                            (ssz (- HG_H (* 2.0 (Math.round (* 3.0 hs)))))
+                            (ssz (Math.round (* 3.0 hs))) (ssz (Math.round (* 3.0 hs)))
+                            (ssz (Math.round (* 3.0 hs))) (ssz (Math.round (* 3.0 hs))) 33 39 49 1)
+          (Gfx.fill_rect (sxi (+ x (Math.round (* 9.0 hs)))) (syi (+ HG_Y (Math.round (* 24.0 hs))))
+                         (ssz (- HG_W (* 2.0 (Math.round (* 9.0 hs))))) (ssz (Math.round (* 7.0 hs))) 74 84 100)
+          (dtxtc (get_item hg_txt k) (+ x HG_HALF) HG_CY 148 164 186)
           ;; 机库占用指示（最多画 3 个绿点）
           (set! mk 0)
           (while (< mk (get_item hg_n k))
             {
               (if (< mk 3)
-                  (Gfx.fill_rect (+ (+ x 5) (* mk 6)) (+ HG_Y 4) 3 3 90 210 130)
+                  (Gfx.fill_rect (sxi (+ (+ x (Math.round (* 5.0 hs))) (* mk (Math.round (* 6.0 hs)))))
+                                 (syi (+ HG_Y (Math.round (* 4.0 hs))))
+                                 (ssz (max2 1 (Math.round (* 3.0 hs))))
+                                 (ssz (max2 1 (Math.round (* 3.0 hs)))) 90 210 130)
                   #f)
               (set! mk (+ mk 1))
             })
@@ -943,8 +1323,8 @@
       ;; 着陆闪光（跑道中线附近的一圈亮线）
       (if (> flash_t 0.0)
           {
-            (Gfx.draw_rect (- (Math.round fl_x) 9) 152 18 15 120 255 170)
-            (Gfx.draw_circle (Math.round fl_x) 159 6 120 255 170)
+            (Gfx.draw_rect (sxi (- fl_x 9)) (syi (+ RY0 4)) (ssz 18) (ssz 15) 120 255 170)
+            (Gfx.draw_circle (sxi fl_x) (syi RY_MID) (ssz 6) 120 255 170)
           }
           #f)
     }))
@@ -971,24 +1351,21 @@
             (set! k ri)
             (while (< k rn)
               {
-                (Gfx.draw_line (Math.round lx) (Math.round ly)
-                               (Math.round (get_item r_x (+ base k)))
-                               (Math.round (get_item r_y (+ base k)))
-                               44 188 184)
+                (dln lx ly (get_item r_x (+ base k)) (get_item r_y (+ base k)) 44 188 184)
                 (set! lx (get_item r_x (+ base k)))
                 (set! ly (get_item r_y (+ base k)))
                 (set! k (+ k 1))
               })
             ;; 终点标记（跑道上的终点画绿圈，其余画灰圈）
             (if (== (in_tdz lx ly) #t)
-                (Gfx.draw_circle (Math.round lx) (Math.round ly) 5 110 250 150)
-                (Gfx.draw_circle (Math.round lx) (Math.round ly) 3 150 176 190))
+                (Gfx.draw_circle (sxi lx) (syi ly) (ssz 5) 110 250 150)
+                (Gfx.draw_circle (sxi lx) (syi ly) (ssz 3) 150 176 190))
             (set! k (+ ri 1))
             (while (< k rn)
               {
                 (if (== (mod k 3) 0)
-                    (Gfx.draw_point (Math.round (get_item r_x (+ base k)))
-                                    (Math.round (get_item r_y (+ base k)))
+                    (Gfx.draw_point (sxi (get_item r_x (+ base k)))
+                                    (syi (get_item r_y (+ base k)))
                                     90 140 140)
                     #f)
                 (set! k (+ k 1))
@@ -1007,17 +1384,18 @@
             (set! k 1)
             (while (< k sn)
               {
-                (Gfx.draw_line_aa_mode (get_item s_x (- k 1)) (get_item s_y (- k 1))
-                                       (get_item s_x k) (get_item s_y k)
-                                       1.6 120 255 130 1)
+                (Gfx.draw_line_aa_mode (cl0 (sxf (get_item s_x (- k 1)))) (cl0 (syf (get_item s_y (- k 1))))
+                                       (cl0 (sxf (get_item s_x k))) (cl0 (syf (get_item s_y k)))
+                                       (ssp 1.6) 120 255 130 1)
                 (set! k (+ k 1))
               })
-            (Gfx.draw_circle (Math.round (get_item s_x 0)) (Math.round (get_item s_y 0)) 4 120 255 130)
-            (Gfx.fill_dot_aa (get_item s_x (- sn 1)) (get_item s_y (- sn 1)) 2.0 120 255 130)
+            (Gfx.draw_circle (sxi (get_item s_x 0)) (syi (get_item s_y 0)) (ssz 4) 120 255 130)
+            (Gfx.fill_dot_aa (sxf (get_item s_x (- sn 1))) (syf (get_item s_y (- sn 1)))
+                             (ssp 2.0) 120 255 130)
             ;; 终点落在跑道上 = 可以着陆（绿圈），否则 = 只会继续直飞（橙圈）
             (if (== (in_tdz (get_item s_x (- sn 1)) (get_item s_y (- sn 1))) #t)
-                (Gfx.draw_circle (Math.round (get_item s_x (- sn 1))) (Math.round (get_item s_y (- sn 1))) 7 110 250 150)
-                (Gfx.draw_circle (Math.round (get_item s_x (- sn 1))) (Math.round (get_item s_y (- sn 1))) 7 235 168 90))
+                (Gfx.draw_circle (sxi (get_item s_x (- sn 1))) (syi (get_item s_y (- sn 1))) (ssz 7) 110 250 150)
+                (Gfx.draw_circle (sxi (get_item s_x (- sn 1))) (syi (get_item s_y (- sn 1))) (ssz 7) 235 168 90))
           }
           #f)
     }))
@@ -1060,29 +1438,30 @@
             (set! t2y (+ (- py (* 6.6 uy)) (* 7.4 vy)))
             (set! t3x (- (- px (* 6.6 ux)) (* 7.4 vx)))
             (set! t3y (- (- py (* 6.6 uy)) (* 7.4 vy)))
-            (Gfx.draw_triangle (+ px (* 11.0 ux)) (+ py (* 11.0 uy))
-                               (+ (- px (* 8.0 ux)) (* 9.0 vx))
-                               (+ (- py (* 8.0 uy)) (* 9.0 vy))
-                               (- (- px (* 8.0 ux)) (* 9.0 vx))
-                               (- (- py (* 8.0 uy)) (* 9.0 vy))
+            (Gfx.draw_triangle (sxf (+ px (* 11.0 ux))) (syf (+ py (* 11.0 uy)))
+                               (sxf (+ (- px (* 8.0 ux)) (* 9.0 vx)))
+                               (syf (+ (- py (* 8.0 uy)) (* 9.0 vy)))
+                               (sxf (- (- px (* 8.0 ux)) (* 9.0 vx)))
+                               (syf (- (- py (* 8.0 uy)) (* 9.0 vy)))
                                0 8 12 16 1)
-            (Gfx.draw_triangle t1x t1y t2x t2y t3x t3y 0 dc_r dc_g dc_b 1)
+            (Gfx.draw_triangle (sxf t1x) (syf t1y) (sxf t2x) (syf t2y) (sxf t3x) (syf t3y)
+                               0 dc_r dc_g dc_b 1)
             ;; 未受控（直线飞行）的飞机：画三段虚线预告"它要往哪飞"；
             ;; 已经贴近画布边缘（快要飞出空域）时虚线转成橙红色报警
             (if (== st ST_FLY)
                 {
-                  (if (or (or (< px 34.0) (> px (- W 34.0)))
-                          (or (< py 30.0) (> py (- H 72.0))))
+                  (if (or (or (< px 34.0) (> px (- SW 34.0)))
+                          (or (< py 30.0) (> py (- SH 72.0))))
                       { (set! dn_r 232) (set! dn_g 116) (set! dn_b 74) }
                       { (set! dn_r 54) (set! dn_g 66) (set! dn_b 78) })
                   (set! dk 0)
                   (while (< dk 3)
                     {
-                      (Gfx.draw_line (Math.round (+ px (* (+ 18.0 (* dk 13.0)) ux)))
-                                     (Math.round (+ py (* (+ 18.0 (* dk 13.0)) uy)))
-                                     (Math.round (+ px (* (+ 24.0 (* dk 13.0)) ux)))
-                                     (Math.round (+ py (* (+ 24.0 (* dk 13.0)) uy)))
-                                     dn_r dn_g dn_b)
+                      (dln (+ px (* (+ 18.0 (* dk 13.0)) ux))
+                           (+ py (* (+ 18.0 (* dk 13.0)) uy))
+                           (+ px (* (+ 24.0 (* dk 13.0)) ux))
+                           (+ py (* (+ 24.0 (* dk 13.0)) uy))
+                           dn_r dn_g dn_b)
                       (set! dk (+ dk 1))
                     })
                 }
@@ -1090,26 +1469,22 @@
             ;; 空中时画一段航向指示线（雷达航迹感）+ 近距告警圈
             (if (< st 2)
                 {
-                  (Gfx.draw_line (Math.round (+ px (* 10.0 ux)))
-                                 (Math.round (+ py (* 10.0 uy)))
-                                 (Math.round (+ px (* 17.0 ux)))
-                                 (Math.round (+ py (* 17.0 uy)))
-                                 (- dc_r 60) (- dc_g 60) (- dc_b 50))
+                  (dln (+ px (* 10.0 ux)) (+ py (* 10.0 uy))
+                       (+ px (* 17.0 ux)) (+ py (* 17.0 uy))
+                       (- dc_r 60) (- dc_g 60) (- dc_b 50))
                   (if (== (get_item p_warn i) 1)
-                      (Gfx.draw_circle (Math.round px) (Math.round py) 10 250 90 80)
+                      (Gfx.draw_circle (sxi px) (syi py) (ssz 10) 250 90 80)
                       #f)
                 }
                 #f)
             ;; 空中时画一段航向指示线（雷达航迹感）+ 近距告警圈
             (if (< st 2)
                 {
-                  (Gfx.draw_line (Math.round (+ px (* 8.0 ux)))
-                                 (Math.round (+ py (* 8.0 uy)))
-                                 (Math.round (+ px (* 16.0 ux)))
-                                 (Math.round (+ py (* 16.0 uy)))
-                                 (- dc_r 60) (- dc_g 60) (- dc_b 50))
+                  (dln (+ px (* 8.0 ux)) (+ py (* 8.0 uy))
+                       (+ px (* 16.0 ux)) (+ py (* 16.0 uy))
+                       (- dc_r 60) (- dc_g 60) (- dc_b 50))
                   (if (== (get_item p_warn i) 1)
-                      (Gfx.draw_circle (Math.round px) (Math.round py) 9 250 90 80)
+                      (Gfx.draw_circle (sxi px) (syi py) (ssz 9) 250 90 80)
                       #f)
                 }
                 #f)
@@ -1124,38 +1499,43 @@
     (if (> boom_t 0.0)
         {
           (set! r (+ 5.0 (* (- 0.9 boom_t) 34.0)))
-          (Gfx.draw_circle (Math.round boom_x) (Math.round boom_y) (Math.round r) 250 140 60)
-          (Gfx.draw_circle (Math.round boom_x) (Math.round boom_y) (Math.round (* r 0.6)) 250 210 120)
+          (Gfx.draw_circle (sxi boom_x) (syi boom_y) (ssz r) 250 140 60)
+          (Gfx.draw_circle (sxi boom_x) (syi boom_y) (ssz (* r 0.6)) 250 210 120)
         }
         #f)))
 
+;; HUD：栏高 HDP（屏幕 px，含字体呼吸空间），三栏左缘由 hud_update 现算；
+;; 右侧是统一「退出」按钮（(EX.draw_button)，在栏内垂直居中）。
 (define draw_hud
   (lambda ()
     {
-      (Gfx.fill_rect 0 0 W HUD_H 8 12 18)
-      (Gfx.draw_line 0 HUD_H (- W 1) HUD_H 30 44 52)
-      (Gfx.draw_text txt_score 4 3 226 232 242)
-      (Gfx.draw_text txt_land 96 3 140 226 156)
-      (Gfx.draw_text txt_air 178 3 180 208 240)
-      ;; 开场操作提示（14 秒后消失）
+      (Gfx.fill_rect 0 0 W HDP 8 12 18)
+      (Gfx.draw_line 0 HDP (- W 1) HDP 30 44 52)
+      (Gfx.draw_text_px HUF txt_score HX1 HUD_HTY 226 232 242)
+      (Gfx.draw_text_px HUF txt_land HX2 HUD_HTY 140 226 156)
+      (Gfx.draw_text_px HUF txt_air HX3 HUD_HTY 180 208 240)
+      ;; 开场操作提示（14 秒后消失）；行距 = 正文行高 × 16/15（基准 16px）
       (if (> hint_t 0.0)
-          (Gfx.draw_text "拖出航线，终点落在跑道左端「着陆区」" 6 26 138 176 170)
+          (dtxtp HFN "拖出航线，终点落在跑道左端「着陆区」" (kx 6) (+ HUD_H (kx 8)) 138 176 170)
           #f)
       (if (> hint2_t 0.0)
-          (Gfx.draw_text "航线画成闭环 = 盘旋等待" 6 42 196 186 128)
+          (dtxtp HFN "航线画成闭环 = 盘旋等待" (kx 6) (+ (+ HUD_H (kx 8)) (Math.round (* LHD 1.0667))) 196 186 128)
           #f)
+      (EX.draw_button)
     }))
 
+;; 结束面板：宽高由内容现算（layout_overlay），四行在面板内均分
 (define draw_overlay
   (lambda ()
     (if (== mode 1)
         {
-          (Gfx.rounded_rect 34 82 252 82 8 8 8 8 8 14 20 232)
-          (Gfx.draw_rect 34 82 252 82 74 102 116)
-          (Gfx.draw_text_centered 1 over_txt 160 100 252 122 110 1)
-          (Gfx.draw_text_centered 1 txt_over_score 160 120 240 216 132 1)
-          (Gfx.draw_text_centered 1 txt_over_land 160 136 172 200 214 1)
-          (Gfx.draw_text_centered 1 "点按屏幕重新开始" 160 154 138 162 174 1)
+          (Gfx.rounded_rect (sxi OV_X) (syi OV_Y) (ssz OV_W) (ssz OV_H)
+                            (ssz 8) (ssz 8) (ssz 8) (ssz 8) 8 14 20 232)
+          (Gfx.draw_rect (sxi OV_X) (syi OV_Y) (ssz OV_W) (ssz OV_H) 74 102 116)
+          (Gfx.draw_text_centered_px OVF over_txt (sxi (+ OV_X (/ OV_W 2.0))) (syi OV_R1) 252 122 110 1)
+          (Gfx.draw_text_centered_px OVF txt_over_score (sxi (+ OV_X (/ OV_W 2.0))) (syi OV_R2) 240 216 132 1)
+          (Gfx.draw_text_centered_px OVF txt_over_land (sxi (+ OV_X (/ OV_W 2.0))) (syi OV_R3) 172 200 214 1)
+          (Gfx.draw_text_centered_px OVF "点按屏幕重新开始" (sxi (+ OV_X (/ OV_W 2.0))) (syi OV_R4) 138 162 174 1)
         }
         #f)))
 
@@ -1271,8 +1651,11 @@
     {
       (init_labels)
       (reset_game)
-      (set! last_ts (System.timestamp))
+      ;; EX 先安装（按钮几何按屏宽/字号算），版面再按 HUD 高把按钮放到栏内居中
       (EX.install_with draw_all)
+      (layout_init)                 ; 同时重算 HUD 列左缘（按真实字号/分辨率）
+      (EX.on_resume relayout)       ; 从设置页/后台回来：字号可能变了 → 重排 + 重绘
+      (set! last_ts (System.timestamp))
       (draw_all)
       (Gfx.refresh)
       (System.set_interval TICK_MS (lambda () (tick)))
