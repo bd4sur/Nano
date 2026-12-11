@@ -26485,3 +26485,28 @@ top-6 内，原有逻辑会补画第 7 列（同样是橙色），因此"哪根�
 top-6 时第 7 列橙色成立）；`probe_llm_res.js` 320×240 / 960×720 共 90 项断言全 PASS；
 `regress_llm.js` 的指针判据改为**橙色柱判据**（橙色像素 > 20 且橙色柱列数恰为 1），
 全流程 39/39 PASS。
+
+------------------------------------
+
+# 2026-12-11（splash 底部时间与农历日期改粗体）
+
+需求：启动画面（splash）下方的时间和农历日期文字改成**粗体**。
+
+改动只在 `infer/ui_app.c` 的 `ui_app_splash_draw()`：
+
+- 新增 `datetime_font` / `nongli_font` 两个局部量，取 `GFX_FONT_BOLD(GFX_FONT_ALPHA_12)`
+  （原来直接写 `GFX_FONT_ALPHA_12`）；四处在绘制调用（时间行的阴影+前景、农历行的阴影+前景）
+  改用它们。
+- 粗体的两条通路都是现成的，不需要新增字体资源：矢量字体有配套 Bold face（
+  `font/MiSans-Bold-subset.ttf`）时走真粗体；没有 Bold face（烧录字模 / 只有 Regular 的 TTF）
+  时由绘制层做 1px 横向膨胀（`graphics.c` 的 `gfx_font_alpha_accessor` + 覆盖率膨胀）。
+- **行高不变**（粗体只改墨迹不改行框），所以底部三行的行框/行距计算（
+  `datetime_center_y` / `nongli_center_y` / 电量行）一个字都不用改，版面位置与改前逐像素相同。
+- 电量信息行保持常规粗细（需求只点了时间与农历）。
+
+验证（WASM-GUI + chrome-headless-shell）：
+- `320x240`（烧录字模 12px + 合成粗体）与 `640x480` / `960x720`（MiSans 真 Bold）三档抓 splash
+  截图：底部两行笔画明显加粗，位置不变；`640x480` 与改动前的产物做同帧对照（把字体 id 改回
+  常规重新构建一次），粗体版本墨迹更厚、行框位置一致。
+- splash → 按任意键进主菜单（state -1 → -2）正常，无 pageerror。
+- `bash build_wasm_gui.sh` 全五档重建通过（ui_app.c 编译无警告新增）。

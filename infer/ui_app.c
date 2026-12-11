@@ -634,8 +634,12 @@ static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state)
         : datetime_center_y;
 
     const wchar_t *weekdays[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
-    // 日期时间行固定使用 12px alpha 平滑字体（窄屏也可完整显示）
-    const uint32_t datetime_font = GFX_FONT_ALPHA_12;
+    // 日期时间行固定使用 12px alpha 平滑字体（窄屏也可完整显示）；底部的时间与农历日期
+    // 一律用**粗体**（GFX_FONT_BOLD）：矢量字体有配套 Bold face 时用真粗体，否则绘制层做
+    // 1px 合成膨胀（见 graphics.c 的 gfx_font_alpha_accessor）。行高与 Regular 相同，
+    // 因此上面的行框/行距计算不变。
+    const uint32_t datetime_font = GFX_FONT_BOLD(GFX_FONT_ALPHA_12);
+    const uint32_t nongli_font = GFX_FONT_BOLD(GFX_FONT_ALPHA_12);
     if (global_state->splash_clock_style == SPLASH_CLOCK_SMALL) {
         // 小样式：日期与 hh:mm:ss 合成一个字符串，整体居中
         swprintf(datetime_wcs_buffer, 33, L"%04d年%02d月%02d日 星期%ls %02d:%02d:%02d",
@@ -655,9 +659,9 @@ static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state)
         LunarDate *nongli = lunar_calculate(year, month, day, hour, minute, second, timezone);
         _mbstowcs(nongli_wcs_buffer, nongli->full_display, 33);
         // 背景（阴影）
-        gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_12, nongli_wcs_buffer, global_state->gfx->width / 2 + 1, nongli_center_y + 1, 0x66, 0x66, 0x66, 1);
+        gfx_font_draw_text_centered(global_state->gfx, nongli_font, nongli_wcs_buffer, global_state->gfx->width / 2 + 1, nongli_center_y + 1, 0x66, 0x66, 0x66, 1);
         // 前景
-        gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_12, nongli_wcs_buffer, global_state->gfx->width / 2, nongli_center_y, nongli_red, nongli_green, nongli_blue, 1);
+        gfx_font_draw_text_centered(global_state->gfx, nongli_font, nongli_wcs_buffer, global_state->gfx->width / 2, nongli_center_y, nongli_red, nongli_green, nongli_blue, 1);
     }
 
     // 七段码时钟（仅“大”样式：绘制在画面中央）
