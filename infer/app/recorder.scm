@@ -1,6 +1,6 @@
 ;@id=recorder
 ;@title=录音机
-;@version=2026-11-24
+;@version=2026-12-11
 ;; ============================================================================
 ;; 录音机（Recorder）—— 灵机应用程序（Scheme App）
 ;;
@@ -17,15 +17,25 @@
 ;;     为什么要 pump 而不是一次到底：wasm 是单线程，编码必须切成小块夹在渲染帧之间，
 ;;     否则录音期间界面会僵住（这正是"尽力实时"的具体做法）。
 ;;
-;; 界面（320x240，自上而下）：
-;;   · 顶栏：红点 + 「录音机」 + 状态（就绪 / 录音中 / 麦克风不可用）+ 右上「退出」；
-;;   · 波形区（64px 高）：最近一帧 1152 个采样的包络（74 列，按 sqrt 幅度映射，
-;;     弱信号也看得见），带中心线与上下刻度参考线；
-;;   · 电平表 + 统计行（已录时长 · 字节 · 帧数 + 右侧「×实时」/「已保存」）；
-;;   · 录音记录：复用 app/lib/menu_list.scm 的通用菜单控件（20px 行高、点行播放、
-;;     拖动滚动、滚动条），条目 = music/ 下 rec-*.mp3（倒序，最新在前）；
-;;   · 底部**加高的录音按钮**：计时数字**画在按钮里**（不放大字号），
-;;     空闲「● 录制」⇄ 录音中「■ 00:12.3」。
+;; 界面（自上而下）：顶栏（红点 + 「录音机」 + 状态 + 右上「退出」）→ 波形区（最近一帧
+;;   1152 采样的包络，按 sqrt 幅度映射）→ 电平表 + 统计行（已录时长 · 字节 · 帧数 +
+;;   右侧「×实时」/「已保存」）→ 录音记录列表（复用 app/lib/menu_list.scm：点行播放、
+;;   拖动滚动、滚动条；条目 = music/ 下 rec-*.mp3，倒序）→ 底部**加高的录音按钮**
+;;   （计时数字画在按钮里：空闲「● 录制」⇄ 录音中「■ 00:12.3」）。
+;;
+;; **任意分辨率 / 任意字号**（2026-12-11 改造）：版面以 **320x240 + 中号 12px / 大号 16px**
+;;   为设计基准，运行时按「现测的屏尺寸 + 宿主字号档位」换算成屏幕 px（见 layout_init）：
+;;     · 设计比例 K = min(max(min(W/320,H/240), 中号px/12, 大号px/16), H/240)，几何一律 ×K；
+;;     · 字号取宿主语义档位（(Gfx.font_role_px 1)/(2)），版面装不下时收小到
+;;       round(12K)/round(16K)；文字一律走 (Gfx.draw_text_px)/(Gfx.text_width_px)，
+;;       不依赖 (Gfx.set_font) 的宿主单例状态；
+;;     · 顶栏高 = **1.6 × 中号字行高**（下限：容得下右上角「退出」按钮），栏内一切
+;;       （标题、状态文字、红点、右上角按钮）按栏中线垂直居中；
+;;     · 统计行 / 标题行 / 列表行高跟字模行高走，多出来的高度给录音记录列表；
+;;       波形区是唯一的弹性垫片（列表放不下整行时从它身上扣，保证至少 3 行可见，
+;;       4:3 各档与改造前的版面逐像素一致）；
+;;     · 录音按钮高跟大号字行高走，标签由控件按**墨迹**在按钮内垂直居中。
+;;   量出来的相对比例与验证记录见 doc/AGENTS.md 的 2026-12-11（四十二）条目。
 ;;
 ;; 落盘与持久化：录音写在 <业务资源根>/music/rec-YYYYMMDD-HHMMSS.mp3。WASM 目标在收尾
 ;;   时经 am_native_fs_on_write 写进浏览器 IndexedDB（nano-store），刷新页面后由
@@ -54,12 +64,14 @@
 (import ML "app/lib/menu_list.scm")   ; 通用滚动菜单列表（高亮 / 拖动滚动 / 滚动条 / 点选）
 
 ;; ============================================================================
-;; 常量：版面（320x240 基准，按实际画布宽高推导）
+;; 常量：版面（**320x240 + 中号 12px / 大号 16px 设计基准** → 任意分辨率 / 任意字号）
+;;
+;; 下面不带前缀的量是 320x240 基准下的像素值（= 改造前写死的版面）；真正的屏幕 px 几何
+;; 由 (layout_init) 在启动时与从后台/设置页返回时按「现测的屏尺寸 + 宿主字号」重算，
+;; 存在同名模块级变量里（单位一律是**屏幕 px**；设计值 × K = 屏幕 px）。
 ;; ============================================================================
 
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-
+;; ---- 音频与节拍（与版面无关）----
 (define TICK_MS 33)          ; 一拍 33ms（30fps）：足够跟上 38.6 帧/秒的音频速率
 (define PUMP_MAX 4)          ; 每拍最多推进的音频帧数（4 帧 ≈ 104ms 音频）
 (define SAMPLE_RATE 44100)   ; 与 (native Rec) 的固定格式一致（(Rec.info) 也会回报）
@@ -68,32 +80,56 @@
 (define KBPS 320)            ; CBR 码率
 (define BYTES_PER_SEC 40000) ; 320kbps / 8
 
-(define TOP_H 22)            ; 顶栏（标题 + 状态 + 右上角「退出」）
+;; ---- 设计基准与字号（layout_init 现算）------------------------------------
+(define DW 320)              ; 设计基准宽
+(define DH 240)              ; 设计基准高
+(define SW 320)              ; 屏宽（px）
+(define SH 240)              ; 屏高（px）
+(define SC 1.0)              ; min(SW/320, SH/240)：共用控件（EX/ML）的装饰缩放口径
+(define K 1.0)               ; 设计 → 屏幕比例（跟字号走，见 layout_init）
+(define PM 12)               ; 中号有效字号（px）
+(define PL 16)               ; 大号有效字号（px）
+(define FIDM 524)            ; 中号字模 id = 512 + PM（GFX_FONT_PX，见 graphics.h）
+(define FIDL 528)            ; 大号字模 id = 512 + PL
+(define LHM 15)              ; 中号行高（px，宿主字模度量）
+(define LHL 18)              ; 大号行高（px）
+(define INKM 12)             ; 中号墨高（基线上高 + 基线下深）
+(define INKL 16)             ; 大号墨高
+(define GAPM 2)              ; 中号「行框顶 → 墨迹顶」空隙
 
-;; 波形区（= "频谱图"）：最近一帧的时域包络。高度 64px（旧版条带只有 18px）
+;; ---- 版面几何（屏幕 px；下列初值 = 320x240 基准，layout_init 会覆盖）-------
+(define TOP_H 24)            ; 顶栏高 = round(1.6 × 中号行高)（下限：容得下「退出」按钮）
+(define TCY 6)               ; 顶栏文字的**墨迹顶**（栏内垂直居中）
+(define TOPCY 12)            ; 顶栏中线（红点/状态点圆心）
+(define EXR 56)              ; 右上角「退出」按钮的占位宽（= EX.btn_w + 10）
+
+;; 波形区（= "频谱图"）：最近一帧的时域包络
 (define VIZ_X 12)
-(define VIZ_Y 26)
-(define VIZ_W (- SW 24))     ; 296
-(define VIZ_H 64)            ; 26..90
-(define WAVE_COLS 74)        ; 每列 4px（3px 柱 + 1px 缝）
+(define VIZ_Y 28)
+(define VIZ_W 296)
+(define VIZ_H 62)            ; 弹性垫片：列表放不下整行时从它身上扣（见 layout_init）
+(define WAVE_COLS 74)        ; 包络列数（每列 WAVE_STEP px：柱 + 缝）
 (define WAVE_STEP 4)
-(define WAVE_BAR 3)
-(define WAVE_PER_BAR 15)     ; 仅注释用：74 列 × 15 采样 ≈ 覆盖一帧 1152 采样
-                             ;（实际分桶在 C 侧 (Rec.peaks 74) 里做，避免逐点原生调用）
+(define WAVE_BAR 3)          ; 实际分桶在 C 侧 (Rec.peaks 列数) 里做，避免逐点原生调用
 
 (define METER_X 12)
 (define METER_Y 94)
-(define METER_W (- SW 24))
+(define METER_W 296)
 (define METER_H 6)
 
-(define STAT_Y 104)          ; 统计行（已录时长 · 字节 · 帧数），12px 行高
+(define STAT_Y 104)          ; 统计行（已录时长 · 字节 · 帧数）
+(define STAT_H 12)
 
 (define LIST_HDR_Y 120)      ; 「录音记录」标题行
-(define LIST_Y 134)          ; 菜单控件视口（134..194）
+(define HDR_H 12)
+(define LIST_Y 134)          ; 菜单控件视口
 (define LIST_H 60)
 (define ROW_H 20)            ; 行高（菜单控件的行高参数；比默认 15px 高）
 
-(define BAR_Y 198)           ; 底部按钮条（198..240）
+(define BAR_Y 198)           ; 底部按钮条（BAR_Y..SH）
+(define BAR_H 42)
+(define REC_BTN_X 50)
+(define REC_BTN_Y 202)
 (define REC_BTN_W 220)
 (define REC_BTN_H 34)        ; 加高：计时数字直接画在按钮里
 
@@ -157,10 +193,66 @@
 
 (define new_list (lambda () (cdr '(0))))
 (define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
 
-(define draw_right
-  (lambda (s right y r g b)
-    (Gfx.draw_text s (- right (FSX.text_w s)) y r g b)))
+;; 设计 px → 屏幕 px（尺寸/厚度用；下限 1，0 仍为 0）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (Math.round (* n K))))))
+
+;; ---- 文本度量与绘制 --------------------------------------------------------
+;; 文字一律用**显式字号**（_px 系列），与 (Gfx.set_font) 的宿主单例状态无关：
+;; 菜单控件 / 「退出」按钮会改那个单例，靠它排版会串扰。
+;; (Gfx.draw_text_px) 的 y 是**墨迹顶**（宿主已把行框顶空隙补偿掉，见 am_native_Gfx.c
+;; 的 native_text_top_gap），因此“在高度 h 的带上垂直居中”就写成 (h − 墨高)/2。
+(define tw (lambda (s) (Gfx.text_width_px PM s)))       ; 中号文本宽（px）
+(define twl (lambda (s) (Gfx.text_width_px PL s)))      ; 大号文本宽（px）
+(define cw1 (lambda (cp) (Gfx.text_width_px PM (String.fromCharCode cp))))  ; 中号单字步进
+
+(define dt (lambda (s x y r g b) (Gfx.draw_text_px PM s x y r g b)))
+(define dtr (lambda (s right y r g b) (dt s (- right (tw s)) y r g b)))
+
+;; 字模度量：行高 / 墨高（基线上高+下深）/ 「行框顶 → 墨迹顶」空隙。
+;; 一律向宿主要，不写死 15/12/2 —— 字号与字体（预置点阵/矢量）变了版面也能跟上。
+(define line_h_of
+  (lambda (fid fb)
+    (define fi (Gfx.font_info fid))
+    (if (list? fi) (max2 (Math.round (get_item fi 2)) 1) fb)))
+(define ink_h_of
+  (lambda (fid fb)
+    (define gm (Gfx.glyph_metrics fid 20013))   ;; U+4E2D「中」
+    (if (list? gm) (max2 (Math.round (+ (get_item gm 1) (get_item gm 2))) 1) fb)))
+(define gap_of
+  (lambda (fid fb)
+    (define fi (Gfx.font_info fid))
+    (define gm (Gfx.glyph_metrics fid 20013))
+    (if (if (list? fi) (list? gm) #f)
+        (max2 (- (Math.round (get_item fi 3)) (Math.round (get_item gm 1))) 0)
+        fb)))
+
+;; 按像素宽裁剪（放得下就原样返回，否则以「…」收尾）：矢量字体下逐字取实测步进
+(define clip_px
+  (lambda (s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define w 0)
+    (define cw 0)
+    (define ell 0)
+    (define stop 0)
+    (define cut -1)
+    (set! ell (tw "…"))
+    (if (<= (tw s) maxw)
+        s
+        {
+          (while (and (< i n) (== stop 0))
+            {
+              (set! cw (tw (String.charAt s i)))
+              (if (> (+ (+ w cw) ell) maxw)
+                  { (set! cut i) (set! stop 1) }
+                  { (set! w (+ w cw)) (set! i (+ i 1)) })
+            })
+          (if (< cut 0)
+              s
+              (if (== cut 0) "…" (String.concat (String.slice s 0 cut) "…")))
+        })))
 
 ;; 以 pre 为前缀（返回 1/0，与 FSX.ends_with 同口径）
 (define starts_with
@@ -214,6 +306,169 @@
     (define a (Math.abs s))
     (set! a (if (> a 32768) 32768 a))
     (Math.floor (* (/ (Math.sqrt a) 181.019336) half))))
+
+;; ============================================================================
+;; 版面计算（屏尺寸 + 宿主字号 → 全部几何量；单位一律是**屏幕 px**）
+;;
+;; 量出来的相对比例（320x240 + 中号 12px/行高 15 基准）：
+;;   顶栏 = 1.6 × 中号行高（基准 24），栏内文字/红点/「退出」按钮一律垂直居中；
+;;   波形区 = 左右边距 12K、宽铺满、高 64K（上下各 4K 间隔）；电平表高 6K；
+;;   统计行 / 「录音记录」标题行 = 行高跟字模墨高走（基准 12）、行间 4K；
+;;   列表视口 = 标题行下 2K 起、到按钮条上方 4K 止（基准 134..194、行高 20K）；
+;;   底部按钮条 = 按钮高 34K + 上下各 4K（贴屏底），按钮宽 220K、高 34K、圆角 8K。
+;; 多出来的纵向空间全部给**录音记录列表**（480x480 → 6 行），横向由文字/控件铺满。
+;; ============================================================================
+
+;; 纵向版面的“栈”：给定波形区高，推出它下面每一段的位置。
+;; 波形区是**唯一的弹性垫片**（它下面每条带的高度都跟字模走，不可挤），列表要放得下
+;; 整行时从它身上扣，见 layout_init 的第 ④ 步。
+(define layout_stack
+  (lambda (vh)
+    {
+      (set! VIZ_H vh)
+      (set! VIZ_Y (+ TOP_H (u 4)))
+      (set! METER_Y (+ (+ VIZ_Y VIZ_H) (u 4)))
+      (set! STAT_Y (+ (+ METER_Y METER_H) (u 4)))
+      (set! LIST_HDR_Y (+ (+ STAT_Y STAT_H) (u 4)))
+      (set! LIST_Y (+ (+ LIST_HDR_Y HDR_H) (u 2)))
+      ;; 视口高 = 到按钮条上方 4K 为止；下限 0（极端字号下宁可只露半行，也不许压到按钮条）
+      (set! LIST_H (max2 (- (- BAR_Y (u 4)) LIST_Y) 0))
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define kf 0.0)
+    (define pxm 12)
+    (define pxl 16)
+    (define fi #null)
+    (define nrows 0)
+    (define deficit 0)
+    {
+      (set! SW (max2 (Math.round (Gfx.width)) 1))
+      (set! SH (max2 (Math.round (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! ky (/ (* 1.0 SH) (* 1.0 DH)))
+      (set! SC (max2 (min2 kx ky) 0.01))
+
+      ;; ---- ① 设计比例 K 与有效字号 ----
+      ;; 宿主语义档位：中号 = 正文，大号 = 录音按钮
+      (set! pxm (max2 (Math.round (Gfx.font_role_px 1)) 8))
+      (set! pxl (max2 (Math.round (Gfx.font_role_px 2)) 8))
+      ;; K：分辨率比例优先；字号比它大时版面跟着字长；但设计高 240 必须放得下（K ≤ SH/240）
+      (set! kf (max2 (/ (* 1.0 pxm) 12.0) (/ (* 1.0 pxl) 16.0)))
+      (set! K (min2 (max2 (min2 kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      ;; 有效字号：宿主字号 ≤ 设计字号 × K 就用宿主的；否则收小到版面装得下
+      (set! PM (min2 pxm (max2 (Math.round (* 12.0 K)) 8)))
+      (set! PL (min2 pxl (max2 (Math.round (* 16.0 K)) 8)))
+      (set! FIDM (+ 512 PM))
+      (set! FIDL (+ 512 PL))
+      (set! LHM (line_h_of FIDM 15))
+      (set! LHL (line_h_of FIDL 18))
+      (set! INKM (ink_h_of FIDM 12))
+      (set! INKL (ink_h_of FIDL 16))
+      (set! GAPM (gap_of FIDM 2))
+
+      ;; ---- ② 顶栏：高 = 1.6 × 中号行高（下限：至少容得下右上角「退出」按钮）----
+      ;; 先 (EX.set_bar_h 0) 让 exit.scm 用**当前字号**重算按钮几何（拿到 btn_h），
+      ;; 再定顶栏高，最后 (EX.set_bar_h TOP_H) 让按钮在栏内垂直居中。
+      (EX.set_bar_h 0)
+      (set! TOP_H (max2 (Math.round (* 1.6 LHM)) EX.btn_h))
+      (EX.set_bar_h TOP_H)
+      (set! EXR (+ EX.btn_w (u 10)))
+      (set! TCY (Math.floor (/ (- TOP_H INKM) 2)))
+      (if (< TCY 0) (set! TCY 0) #f)
+      (set! TOPCY (Math.floor (/ TOP_H 2)))
+
+      ;; ---- ③ 底部按钮条（贴屏底；按钮高跟大号字行高走，基准 34）----
+      (set! REC_BTN_H (max2 (u 34) (+ LHL (u 8))))
+      (set! BAR_H (+ REC_BTN_H (u 8)))
+      (set! BAR_Y (- SH BAR_H))
+
+      ;; ---- ④ 文字带高（统计行/标题行/列表行）与纵向栈 ----
+      (set! ROW_H (max2 (u 20) (+ LHM (u 5))))
+      (set! STAT_H (max2 (u 12) INKM))
+      (set! HDR_H (max2 (u 12) INKM))
+      (set! METER_H (max2 (u 6) 2))
+      (set! VIZ_X (u 12))
+      (set! VIZ_W (max2 (- SW (* 2 VIZ_X)) (u 40)))
+      (set! METER_X VIZ_X)
+      (set! METER_W VIZ_W)
+      (layout_stack (u 64))
+      ;; 列表至少留 3 行（与 320x240 基准一致）：不够就从波形区扣
+      (set! nrows (Math.floor (/ LIST_H ROW_H)))
+      (if (< nrows 3)
+          {
+            (set! deficit (- (* 3 ROW_H) LIST_H))
+            (layout_stack (max2 (u 40) (- (u 64) deficit)))
+          }
+          #f)
+
+      ;; ---- ⑤ 波形区的列（随宽度变化；C 侧按列数分桶，不是逐点原生调用）----
+      (set! WAVE_STEP (max2 (u 4) 2))
+      (set! WAVE_BAR (max2 (- WAVE_STEP (u 1)) 1))
+      (set! WAVE_COLS (max2 (Math.floor (/ VIZ_W WAVE_STEP)) 8))
+
+      ;; ---- ⑥ 录音按钮（宽：设计 220K 与大号标签实测宽取大；不超出屏幕）----
+      (set! REC_BTN_W (max2 (u 220) (+ (twl "■ 00:00.0") (u 16))))
+      (set! REC_BTN_W (min2 REC_BTN_W (- SW (* 2 (u 12)))))
+      (if (< REC_BTN_W (u 40)) (set! REC_BTN_W (min2 (- SW (* 2 (u 12))) (u 40))) #f)
+      (set! REC_BTN_X (Math.floor (/ (- SW REC_BTN_W) 2)))
+      (set! REC_BTN_Y (+ BAR_Y (u 4)))
+      (BTN.set_font b_rec FIDL)
+      (BTN.set_radius b_rec (u 8))
+      (BTN.set_rect b_rec REC_BTN_X REC_BTN_Y REC_BTN_W REC_BTN_H)
+
+      ;; ---- ⑦ 共用控件：菜单列表（几何已是屏幕 px；装饰按 SC 放大；度量喂中号字模）----
+      (ML.set_scale SC)
+      (set! fi (Gfx.font_info FIDM))
+      ;; 度量四件套：半角/全角步进、墨高、**框顶内缩**、行顶→墨迹空隙。
+      ;; 组件算行内 y 时是「行内居中 − 内缩 + 空隙」，而本仓的 (Gfx.draw_text) 已把
+      ;; 「行顶→墨迹」的空隙在原生层补偿掉了（y 即墨迹顶，见 am_native_Gfx.c 的
+      ;; native_text_top_gap），于是内缩给成与空隙相等，两项相消，墨迹正好落在行中线上。
+      (ML.metrics (if (list? fi) (max2 (Math.round (get_item fi 0)) 1) 7)
+                  (if (list? fi) (max2 (Math.round (get_item fi 1)) 1) 12)
+                  INKM GAPM GAPM)
+      (ML.set_measure tw cw1)
+      ;; 全局字模（菜单组件用 (Gfx.draw_text) 画行文本）：显式字号，不用语义档位
+      (Gfx.set_font FIDM)
+      (ML.geom 0 LIST_Y SW LIST_H)
+
+      (layout_log)
+      #t
+    }))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda ()
+    {
+      (display "[recorder] layout=") (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " pm=") (display PM) (display " pl=") (display PL)
+      (display " lhm=") (display LHM) (display " lhl=") (display LHL)
+      (display " inkm=") (display INKM) (display " inkl=") (display INKL)
+      (display " gapm=") (display GAPM)
+      (display " top=") (display TOP_H)
+      (display " tcy=") (display TCY)
+      (display " viz=") (display VIZ_X) (display ",") (display VIZ_Y)
+      (display ",") (display VIZ_W) (display ",") (display VIZ_H)
+      (display " cols=") (display WAVE_COLS)
+      (display " meter=") (display METER_X) (display ",") (display METER_Y)
+      (display ",") (display METER_W) (display ",") (display METER_H)
+      (display " stat=") (display STAT_Y) (display ",") (display STAT_H)
+      (display " hdr=") (display LIST_HDR_Y) (display ",") (display HDR_H)
+      (display " list=") (display LIST_Y) (display ",") (display LIST_H)
+      (display " row=") (display ROW_H)
+      (display " bar=") (display BAR_Y) (display ",") (display BAR_H)
+      (display " btn=") (display REC_BTN_X) (display ",") (display REC_BTN_Y)
+      (display ",") (display REC_BTN_W) (display ",") (display REC_BTN_H)
+      (display " exbtn=") (display EX.btn_w) (display "x") (display EX.btn_h)
+      (newline)
+    }))
 
 ;; ============================================================================
 ;; 录音：开始 / 推进 / 收尾
@@ -430,39 +685,44 @@
 (define draw_top
   (lambda ()
     (define sr 255) (define sg 255) (define sb 255)
+    (define stxt "")
+    (define avail 0)
     (define sx 0)
     (Gfx.fill_rect 0 0 SW TOP_H BG_R BG_G BG_B)
-    (Gfx.fill_rect 0 TOP_H SW 1 EDGE_R EDGE_G EDGE_B)
-    ;; 标志：录音红点（录音中呼吸；空闲为暗红）
+    (Gfx.fill_rect 0 TOP_H SW (u 1) EDGE_R EDGE_G EDGE_B)
+    ;; 标志：录音红点（录音中呼吸；空闲为暗红），圆心 = 栏中线
     (if rec_on
         (if (== (Math.floor (mod (/ now_ms 600.0) 2)) 0)
-            (Gfx.fill_circle_aa 18 11 4 REC_R REC_G REC_B 1)
-            (Gfx.fill_circle_aa 18 11 3 REC_R REC_G REC_B 120))
-        (Gfx.fill_circle_aa 18 11 3 150 88 88 1))
-    (Gfx.draw_text "录音机" 26 5 TXT_R TXT_G TXT_B)
-    ;; 状态文字右对齐到「退出」按钮左侧
+            (Gfx.fill_circle_aa (u 18) TOPCY (u 4) REC_R REC_G REC_B 1)
+            (Gfx.fill_circle_aa (u 18) TOPCY (u 3) REC_R REC_G REC_B 120))
+        (Gfx.fill_circle_aa (u 18) TOPCY (u 3) 150 88 88 1))
+    (dt "录音机" (u 26) TCY TXT_R TXT_G TXT_B)
+    ;; 状态文字右对齐到「退出」按钮左侧；放不下就先按…裁剪，绝不压到按钮上
     (if rec_on
         { (set! sr REC_R) (set! sg REC_G) (set! sb REC_B) }
         (if mic_err
             { (set! sr WRN_R) (set! sg WRN_G) (set! sb WRN_B) }
             { (set! sr DIM_R) (set! sg DIM_G) (set! sb DIM_B) }))
-    (set! sx (- (- SW (+ EX.btn_w 10)) (FSX.text_w status_text)))
-    (Gfx.draw_text status_text sx 5 sr sg sb)
+    (set! avail (- (- (- SW EXR) (+ (u 26) (tw "录音机"))) (u 14)))
+    (if (< avail (tw "…")) (set! avail (tw "…")) #f)
+    (set! stxt (clip_px status_text avail))
+    (set! sx (- (- SW EXR) (tw stxt)))
+    (dt stxt sx TCY sr sg sb)
     ;; 录音中：状态点常亮；无麦克风时呼吸（画面几乎静止，靠它证明"还活着"）
     (if mic_err
         (if (== (Math.floor (mod (/ now_ms 400.0) 2)) 0)
-            (Gfx.fill_circle_aa (- sx 9) 11 3 WRN_R WRN_G WRN_B 1)
-            (Gfx.fill_circle_aa (- sx 9) 11 2 WRN_R WRN_G WRN_B 64))
+            (Gfx.fill_circle_aa (- sx (u 9)) TOPCY (u 3) WRN_R WRN_G WRN_B 1)
+            (Gfx.fill_circle_aa (- sx (u 9)) TOPCY (u 2) WRN_R WRN_G WRN_B 64))
         (if rec_on
-            (Gfx.fill_circle_aa (- sx 9) 11 3 REC_R REC_G REC_B 1)
-            (Gfx.fill_circle_aa (- sx 9) 11 3 ACC_R ACC_G ACC_B 1)))
+            (Gfx.fill_circle_aa (- sx (u 9)) TOPCY (u 3) REC_R REC_G REC_B 1)
+            (Gfx.fill_circle_aa (- sx (u 9)) TOPCY (u 3) ACC_R ACC_G ACC_B 1)))
     (EX.draw_button)))
 
-;; 波形区：最近一帧 1152 采样的**包络**（74 列，每列 15 个采样取最大幅度，上下对称画）。
+;; 波形区：最近一帧 1152 采样的**包络**（列数 = 视区宽 / 4K，320x240 上 74 列；
+;; 每列 15 个采样取最大幅度，上下对称画）。
 ;;
 ;; 为什么用"最大幅度 + 上下对称"而不是"每列 min/max"：一列只覆盖 15 个采样
-;; （0.34ms），对 1kHz 这种周期信号而言还不到半个周期，min/max 会随相位在
-;; "半波/全波"之间跳变，画出来是一排高低不齐的梳齿（实测截图确认）。取该列
+;; （0.34ms），对 1kHz 这种周期信号而言还不到半个周期，min/max 会随相位在;; "半波/全波"之间跳变，画出来是一排高低不齐的梳齿（实测截图确认）。取该列
 ;; 最大 |采样| 画成对称条，得到的才是**幅度包络**——对语音/音乐正是想要的那种
 ;; 录音机电平视图，而且柱高随幅度单调变化。
 (define draw_viz
@@ -475,19 +735,19 @@
     (define bx 0)
     (define wl '())
     (set! cy (+ VIZ_Y (Math.floor (/ VIZ_H 2))))
-    (set! half (- (Math.floor (/ VIZ_H 2)) 2))
+    (set! half (- (Math.floor (/ VIZ_H 2)) (u 2)))
     ;; 底板 + 描边
-    (Gfx.rounded_rect VIZ_X VIZ_Y VIZ_W VIZ_H 8 8 8 8 EDGE_R EDGE_G EDGE_B 1)
+    (Gfx.rounded_rect VIZ_X VIZ_Y VIZ_W VIZ_H (u 8) (u 8) (u 8) (u 8) EDGE_R EDGE_G EDGE_B 1)
     (Gfx.rounded_rect (+ VIZ_X 1) (+ VIZ_Y 1) (- VIZ_W 2) (- VIZ_H 2)
-                      7 7 7 7 8 11 16 1)
+                      (u 7) (u 7) (u 7) (u 7) 8 11 16 1)
     ;; 参考线：上下 ±half/2 各一条（很暗）、中心一条
-    (Gfx.fill_rect (+ VIZ_X 3) (- cy (Math.floor (/ half 2))) (- VIZ_W 6) 1
+    (Gfx.fill_rect (+ VIZ_X (u 3)) (- cy (Math.floor (/ half 2))) (- VIZ_W (* 2 (u 3))) (u 1)
                    GRID_R GRID_G GRID_B)
-    (Gfx.fill_rect (+ VIZ_X 3) (+ cy (Math.floor (/ half 2))) (- VIZ_W 6) 1
+    (Gfx.fill_rect (+ VIZ_X (u 3)) (+ cy (Math.floor (/ half 2))) (- VIZ_W (* 2 (u 3))) (u 1)
                    GRID_R GRID_G GRID_B)
-    (Gfx.fill_rect (+ VIZ_X 3) cy (- VIZ_W 6) 1 20 46 46)
-    ;; 包络柱：峰值由 C 侧一次算好（(Rec.peaks 74)），不要逐点 (Rec.wave)：
-    ;; 74×15 = 1110 次原生调用在单核 RV1106 上要吃掉数毫秒，正好与采集环的余量抢时间。
+    (Gfx.fill_rect (+ VIZ_X (u 3)) cy (- VIZ_W (* 2 (u 3))) (u 1) 20 46 46)
+    ;; 包络柱：峰值由 C 侧一次算好（(Rec.peaks 列数)），不要逐点 (Rec.wave)：
+    ;; 上千次原生调用在单核 RV1106 上要吃掉数毫秒，正好与采集环的余量抢时间。
     (set! wl (Rec.peaks WAVE_COLS))
     (while (< i WAVE_COLS)
       {
@@ -503,57 +763,83 @@
 (define draw_meter
   (lambda ()
     (define fw 0)
-    (Gfx.rounded_rect METER_X METER_Y METER_W METER_H 3 3 3 3 TRK_R TRK_G TRK_B 1)
+    (define rad (max2 (u 3) 1))
+    (Gfx.rounded_rect METER_X METER_Y METER_W METER_H rad rad rad rad TRK_R TRK_G TRK_B 1)
     (set! fw (Math.floor (/ (* METER_W level) 255)))
     (if (> fw 0)
         (if (>= level 236)
-            (Gfx.rounded_rect METER_X METER_Y fw METER_H 3 3 3 3 REC_R REC_G REC_B 1)
-            (Gfx.rounded_rect METER_X METER_Y fw METER_H 3 3 3 3 ACC_R ACC_G ACC_B 1))
+            (Gfx.rounded_rect METER_X METER_Y fw METER_H rad rad rad rad REC_R REC_G REC_B 1)
+            (Gfx.rounded_rect METER_X METER_Y fw METER_H rad rad rad rad ACC_R ACC_G ACC_B 1))
         #f)))
 
 ;; 统计行：已录时长 · 字节 · 帧数（左）+ ×实时 / 已保存（右）；
 ;; 麦克风打不开时整行换成原因提示（左边那串 0.0s · 0 B 毫无意义，还会与提示挤在一起）
 (define draw_stats
   (lambda ()
-    (Gfx.fill_rect 0 STAT_Y SW 12 BG_R BG_G BG_B)
+    (define ty0 0)
+    (define rt "")
+    (define rw 0)
+    (define avail 0)
+    (set! ty0 (+ STAT_Y (Math.floor (/ (- STAT_H INKM) 2))))
+    (Gfx.fill_rect 0 STAT_Y SW STAT_H BG_R BG_G BG_B)
     (if (and mic_err (not rec_on))
-        (Gfx.draw_text "麦克风不可用：需 HTTPS 且允许权限" 12 STAT_Y WRN_R WRN_G WRN_B)
+        (dt (clip_px "麦克风不可用：需 HTTPS 且允许权限" (- SW (* 2 (u 12))))
+            (u 12) ty0 WRN_R WRN_G WRN_B)
         {
-          (Gfx.draw_text stat_text 12 STAT_Y DIM_R DIM_G DIM_B)
-          (if rec_on
-              (draw_right (String.concat (FSX.fixed1 speed_x) "× 实时")
-                          (- SW 12) STAT_Y ACC_R ACC_G ACC_B)
-              (if (== (String.length last_path) 0)
-                  #f
-                  (draw_right "已保存" (- SW 12) STAT_Y WAV_R WAV_G WAV_B)))
+          (set! rt (if rec_on
+                       (String.concat (FSX.fixed1 speed_x) "× 实时")
+                       (if (== (String.length last_path) 0) "" "已保存")))
+          (set! rw (if (== (String.length rt) 0) 0 (tw rt)))
+          (set! avail (- (- SW (* 2 (u 12))) (if (== rw 0) 0 (+ rw (u 8)))))
+          (if (< avail (* 8 (u 1))) (set! avail (* 8 (u 1))) #f)
+          (dt (clip_px stat_text avail) (u 12) ty0 DIM_R DIM_G DIM_B)
+          (if (== (String.length rt) 0)
+              #f
+              (dtr rt (- SW (u 12)) ty0
+                   (if rec_on ACC_R WAV_R)
+                   (if rec_on ACC_G WAV_G)
+                   (if rec_on ACC_B WAV_B)))
         })))
 
 ;; 录音记录：标题行（左：标题 / 右：格式说明）+ 菜单控件视口
 (define draw_list
   (lambda ()
-    (Gfx.fill_rect 0 LIST_HDR_Y SW 12 BG_R BG_G BG_B)
-    (Gfx.draw_text "录音记录" 12 LIST_HDR_Y DIM_R DIM_G DIM_B)
-    (draw_right "320k CBR · 44.1k · 单声道" (- SW 12) LIST_HDR_Y DIM_R DIM_G DIM_B)
+    (define ty0 0)
+    (define avail 0)
+    (define hint "")
+    (set! ty0 (+ LIST_HDR_Y (Math.floor (/ (- HDR_H INKM) 2))))
+    (Gfx.fill_rect 0 LIST_HDR_Y SW HDR_H BG_R BG_G BG_B)
+    (dt "录音记录" (u 12) ty0 DIM_R DIM_G DIM_B)
+    (set! avail (- (- (- SW (* 2 (u 12))) (+ (u 12) (tw "录音记录"))) 0))
+    (if (>= avail (u 24))
+        (dtr (clip_px "320k CBR · 44.1k · 单声道" avail)
+             (- SW (u 12)) ty0 DIM_R DIM_G DIM_B)
+        #f)
     (Gfx.fill_rect 0 LIST_Y SW LIST_H BG_R BG_G BG_B)
     (ML.draw)
     ;; 空列表提示：必须画在控件绘制**之后**（控件不涂空行，但绘制顺序保持"内容在上"）
     (if (== (length files) 0)
-        (Gfx.draw_text_centered 1 "还没有录音：点下方「● 录制」开始"
-                                (Math.floor (/ SW 2)) (+ LIST_Y 24)
-                                DIM_R DIM_G DIM_B 1)
+        {
+          (set! hint (clip_px "还没有录音：点下方「● 录制」开始" (- SW (* 2 (u 12)))))
+          (dt hint (Math.floor (/ (- SW (tw hint)) 2))
+              (+ LIST_Y (Math.floor (/ (- LIST_H INKM) 2)))
+              DIM_R DIM_G DIM_B)
+        }
         #f)))
 
 (define draw_bar
   (lambda ()
     (Gfx.fill_rect 0 BAR_Y SW (- SH BAR_Y) BG_R BG_G BG_B)
-    (Gfx.fill_rect 0 BAR_Y SW 1 EDGE_R EDGE_G EDGE_B)
+    (Gfx.fill_rect 0 BAR_Y SW (u 1) EDGE_R EDGE_G EDGE_B)
     (BTN.draw_state b_rec (BTN.armed b_rec))))
 
 ;; 静态部件（顶栏 / 波形 / 电平 / 统计 / 记录列表 / 底部按钮）
 (define draw_chrome
   (lambda ()
     {
-      (Gfx.set_font 1)               ; 字模是宿主单例状态：本 App 统一 12px 抗锯齿
+      ;; 菜单控件用 (Gfx.draw_text) 画行文字，那个字模是宿主**单例状态**；
+      ;; 本 App 的其余文字全走显式字号（_px 系列），只有这里需要同步一次单例。
+      (Gfx.set_font FIDM)
       (draw_top)
       (draw_viz)
       (draw_meter)
@@ -716,8 +1002,10 @@
       ;; 顺序要紧：App.resumed 是"取走即清零"，须早于 (EX.check)（它也读一次）
       (if (App.resumed)
           {
-            ;; 从后台/音乐盒返回：挂起期间没有执行机会，录音一律收尾（不写坏文件）
+            ;; 从后台/音乐盒/设置页返回：挂起期间没有执行机会，录音一律收尾（不写坏文件）；
+            ;; 重算版面（用户可能刚从设置页改过字号）+ 重扫目录
             (if rec_on (stop_rec) #f)
+            (layout_init)
             (refresh_files)
             (set! dirty #t)
             (set! want_clear #t)
@@ -771,27 +1059,22 @@
       (System.clear_interval timer_id)
     }))
 
-(define b_rec (BTN.make "● 录制" (Math.floor (/ (- SW REC_BTN_W) 2))
-                        (+ BAR_Y 4) REC_BTN_W REC_BTN_H))
-(BTN.set_font b_rec 2)               ; 16px 抗锯齿（宿主第二大固定字模；不缩放）
+;; 底部录音按钮：几何/字号由 (layout_init) 按屏尺寸与字号重算（先给个占位矩形）
+(define b_rec (BTN.make "● 录制" 0 0 10 10))
 (BTN.set_text_color b_rec 236 241 248)
 (BTN.set_bg b_rec SUR_R SUR_G SUR_B)
 (BTN.set_active_bg b_rec 116 172 226)
-(BTN.set_radius b_rec 8)
 (BTN.set_border b_rec EDGE_R EDGE_G EDGE_B)
 
-;; 菜单控件的字模度量（12px 抗锯齿：半角/全角步进取自宿主，墨高 12、框顶内缩 1、行顶空隙 2）
-(define fi (Gfx.font_info 1))
-(if (null? fi)
-    (ML.metrics 7 12 12 1 2)
-    (ML.metrics (get_item fi 0) (get_item fi 1) 12 1 2))
-(ML.geom 0 LIST_Y SW LIST_H)
-(set! menu_ready #t)
-
-;; 启动顺序：先取时间（计时/心跳都依赖 now_ms），再枚举录音记录，最后整屏重绘
+;; 启动顺序：先装退出库（它的按钮几何是顶栏高度的下限），再算版面（字号 + 字模度量 +
+;; 全部几何量 + 菜单控件几何），然后取时间、枚举录音记录，最后整屏重绘。
+(EX.install_with redraw)
+(EX.on_exit on_exit)
 (set! now_ms (System.timestamp))
 (set! blink_ms now_ms)
 (set! last_diag 0)
+(layout_init)
+(set! menu_ready #t)
 (refresh_status)
 (refresh_files)
 (set! last_sel (ML.sel_of))
@@ -800,8 +1083,6 @@
 (set! last_diag 0)
 (draw_all)
 (set! timer_id (System.set_interval TICK_MS tick))
-(EX.install_with redraw)
-(EX.on_exit on_exit)
 (display "[recorder] start rec_info=") (display (Rec.info))
 (display " files=") (display (length files))
 (display " row_h=") (display ROW_H)
