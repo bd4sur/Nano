@@ -1,6 +1,6 @@
 ;@id=llm
 ;@title=语言模型
-;@version=2026-11-17
+;@version=2026-12-11
 ;; ============================================================================
 ;; llm.scm —— 语言模型推理测试台（100% 纯 Scheme，不依赖 (native LLM)）
 ;;
@@ -23,10 +23,19 @@
 ;; 交互与渲染的取舍（灵机 App 的通用约束）：
 ;;   · 每拍（System.set_interval 40ms）只推进一步（读一块模型 / 一次 token 前向），
 ;;     长任务期间界面照常刷新、标签页与退出键可用；
-;;   · 触屏用**按下沿**（Touch.take_press）驱动自绘按钮的命中判定，几何常量集中在
-;;     「布局」一节（tools/e2e/browser/regress_llm.js 按同一组常量点按）；
+;;   · 触屏用**按下沿**（Touch.take_press）驱动自绘按钮的命中判定，几何全部由
+;;     (layout_init) 按**当前分辨率 + 当前字号**现算（见下方「布局」一节；
+;;     tools/e2e/browser/probe_llm_res.js 直接读版面诊断行点按，不写死坐标）；
 ;;   · 输出同时写宿主 stdout（浏览器里是 devtools 控制台），带 [model]/[chk]/[sort]/
-;;     [gen] 前缀的稳定标记，端到端测试据此断言。
+;;     [gen] 前缀的稳定标记，端到端测试据此断言；
+;;   · 启动时打一行 `[llm] layout screen=… k=… font=… head=… …` 版面诊断
+;;     （与 app/airport.scm 同一做法），回归台据此核对几何而不依赖基准坐标。
+;;
+;; **任意分辨率 / 任意字号**（2026-12-11 改造）：版面以 320x240 + 中号 12px（行高 16）
+;; 为设计基准，运行时按 K = min(W/320, H/240) 等比换算几何、按宿主语义档位取字号；
+;; 盒子高度取 max(设计高度×K, 墨迹高+内留白)，竖直富余空间给可伸缩区块（软键盘行高、
+;; 结果行距、右侧文本行数）。顶栏高 = 中号行高 × 1.6，栏内一切文本按钮垂直居中。
+;; 详见「布局」一节的注释与 layout_init。
 ;;
 ;; 模型数据：app/lib/llm/{sort6,psycho}/mNN.b64（base64 分块，tools/gen_llm_model_b64.py
 ;; 生成）+ meta.scm。运行时经 (native Fs) 逐块读入并流式解码，内存峰值只有一个分块
@@ -51,92 +60,473 @@
 (import M6 "app/lib/llm/sort6/meta.scm")
 (import MP "app/lib/llm/psycho/meta.scm")
 
-;; ---------------------------------------------------------------- 布局常量
+;; ============================================================================
+;; 布局：任意逻辑分辨率 / 任意字号（2026-12-11 改造）
+;; ----------------------------------------------------------------------------
+;; 设计基准 = **320x240 + 中号 12px（行高 15=烧录字模 / 16=矢量字模）**，下表里的「设计 px」就是改造前那套
+;; 写死的常量（SLOT_W 40、RES_STEP 12…）。换算口径：
+;;
+;;   · 几何：K = min(W/320, H/240)，设计 px × K = 屏幕 px（字号档位也是按同一个 K
+;;     预置的：320x240→12、480x360/480x480→18、640x480→24、960x720→36，故版面比例
+;;     在每一档上都与基准一致）；
+;;   · 文字：字号一律取宿主语义档位（(Gfx.font_role_px 1) 中号 / 2 大号），行高、
+;;     墨迹高、步进全部问宿主（(Gfx.font_info_px)/(Gfx.glyph_metrics)），不写死 12px；
+;;     盒子高度取 max(设计高度×K, 墨迹高 + 2×内留白) —— 用户把中号调到 24px 时
+;;     按钮/槽位跟着长高，字不会被裁；
+;;   · 竖直方向：顶栏/标签页/模型行/槽位自上而下排，**键盘与结果区贴底**；中间富余的
+;;     空间给可伸缩的区块（键盘行高、结果行距、右侧文本行数），因此 480x480 这种
+;;     高屏不会把内容挤在顶上、也不会留一条空底边。
+;;
+;; 需求约定：**顶栏高 = 中号行高 × 1.6**，顶栏里的一切文本（标题、自检摘要、「框图」
+;; 开关、「退出」按钮）都按行高在栏内垂直居中；所有按钮的标签一律垂直居中。
+;; ============================================================================
 
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-(define FONT_S 1)                        ; 12px 抗锯齿
-(define FONT_L 2)                        ; 16px 抗锯齿（槽位数字）
-(define TICK_MS 40)                      ; 常规节拍（关可视化：一拍一个 token）
-(define TICK_MS_VIS 20)                  ; 开可视化：一相位一帧（≤50 帧/秒，低于 60Hz 合成率，
-                                         ; 保证每一相位都真的被 paint 出来，不跳步）
+(define SW 320)                          ; 逻辑画布宽（屏幕 px；layout_init 里刷新）
+(define SH 240)
+(define K 1.0)                           ; 设计 px → 屏幕 px 的等比因子
+(define FPX 12)                          ; 中号字号（px）
+(define LPX 16)                          ; 大号字号（px；槽位/结果数字）
+(define LHM 16)                          ; 中号行高
+(define LHL 21)                          ; 大号行高
+(define IHM 12)                          ; 中号墨迹高（用于垂直居中）
+(define IHL 16)                          ; 大号墨迹高
+(define FULLW 12)                        ; 全角步进
+(define UH 6)                            ; 半角单位宽（= 全角/2，折行用）
+(define PADT 2)                          ; 按钮内上下留白
+(define PADX 4)                          ; 按钮内左右留白
 
-;; 顶部标题条与两个标签页
-(define HEAD_H 17)
-(define TAB_Y 19)
+;; ---- 顶栏与标签页 ----
+(define HH 26)                           ; 顶栏高 = round(1.6 × LHM)
+(define TITLE_FPX 12)
+(define TITLE_X 6)
+(define TITLE_Y 7)
+(define CHK_FPX 12)                      ; 自检摘要字号
+(define CHK_R 266)                       ; 顶栏右侧可用右边界（自检/开关右对齐处）
+(define TOGGLE_X 0)                      ; 顶栏「框图 开/关」开关
+(define TOGGLE_Y 0)
+(define TOGGLE_W 0)
+(define TOGGLE_H 0)
+(define TOGGLE_FPX 12)
+(define TAB_Y 28)                        ; 两个场景标签页
 (define TAB_H 18)
 (define TAB_W 152)
 (define TAB1_X 4)
 (define TAB2_X 164)
-(define BODY_Y 42)                       ; 正文起点
+(define TAB_FPX 12)
+(define BODY_Y 51)                       ; 正文起点
+(define BODY_B 236)                      ; 正文下边界（底边距之上）
 
-;; 场景 1：6 个数字槽位（40x30，间距 8，整体居中）
-(define SLOT_X0 20)
+;; ---- 场景 1 ----
+(define MODEL_Y 51)                      ; 「模型 …」信息行
+(define SLOT_X0 20)                      ; 6 个数字槽位（与结果六框同几何）
 (define SLOT_STEP 48)
 (define SLOT_W 40)
 (define SLOT_H 30)
-(define SLOT_Y 60)
-
-;; 场景 1：数字软键盘（3 列 × 4 行）
-(define KP_X0 10)
-(define KP_Y0 96)
+(define SLOT_Y 70)
+(define SLOT_GAP 8)
+(define BIG_X0 20)
+(define BIG_STEP 48)
+(define BIG_W 40)
+(define BIG_H 30)
+(define BIG_Y 206)
+(define KP_X0 10)                        ; 数字软键盘（3 列 × 4 行，底对齐）
+(define KP_Y0 106)
 (define KP_W 96)
 (define KP_H 28)
 (define KP_GX 6)
 (define KP_GY 6)
-
-;; 场景 1：结果面板（各轮明细在上，"排序结果"用**六个大方框**放在下方）
-(define RES_Y 95)                        ; 输入/参考 行
-(define RES_STEP 12)
-(define S1_ROUND_Y 110)                  ; 第 1 轮的 y
-(define S1_SUM_Y 172)                    ; 一致/差异 摘要行
-(define BIG_Y 190)                       ; 结果六框的顶部（与输入槽位同尺寸、同排布）
-(define BIG_X0 20)                       ; = SLOT_X0
-(define BIG_STEP 48)                     ; = SLOT_STEP
-(define BIG_W 40)                        ; = SLOT_W
-(define BIG_H 30)                        ; = SLOT_H
-(define AGAIN_X 208)                     ; 「重新输入」按钮（结果区右上，六个大方框正上方）
-(define AGAIN_Y 165)
+(define KP_FPX 12)                        ; 键盘标签字号（极端字号下按行高回退）
+(define RES_FPX 12)                       ; 结果区文本字号（极端字号下回退）
+(define RES_NROWS 5)                      ; 结果区显示几轮明细（极端版面下退化为 0..5）
+(define RES_Y 105)                       ; 结果区首行（输入/参考）
+(define RES_Y0 105)                      ; 结果区 7 行文本的排版起点（含居中余量）
+(define RES_STEP 14)                     ; 行距
+(define S1_SUM_Y 189)                    ; 摘要行
+(define SUM_X 10)                        ; 摘要行正文左缘
+(define SUM_MAXW 200)                    ; 摘要行可用的像素宽（右边让给按钮）
+(define AGAIN_X 208)                     ; 「重新输入」按钮（摘要行右端，与摘要同排）
+(define AGAIN_Y 186)
 (define AGAIN_W 92)
 (define AGAIN_H 17)
 
-;; 场景 2：左侧「模型框图（推理过程可视化）」+ 右侧流式文本
-(define VIS_X 2)                         ; 可视化区（左列）
-(define VIS_Y 42)
+;; ---- 场景 2 ----
+(define VIS_X 2)                         ; 左列：模型框图
+(define VIS_Y 51)
 (define VIS_W 146)
-(define VIS_H 190)
-(define DG_X 2)                          ; 框图左上角（内部坐标原点）
-(define DG_Y 44)
-(define TOGGLE_X 170)                    ; 标题栏里的「框图 显示/隐藏」开关
-(define TOGGLE_Y 2)
-(define TOGGLE_W 96)
-(define TOGGLE_H 14)
-(define TXT_X 152)                       ; 右侧文字列起点（可视化开时）
-;; 右侧「候选词元概率图」：6 根竖柱（柱高∝采样概率），选中那根上方有指针 ▼
-(define CH_X 152)                        ; 图表左边界
-(define CH_COLW 27)                      ; 每列宽（6 列 = 162px）
-(define CH_BAR_W 19)                     ; 柱宽
-(define CH_PTR_Y 56)                     ; 指针行（选中柱上方的小三角）
-(define CH_BASE 96)                      ; 柱子基线
-(define CH_MAXH 30)                      ; 最高柱高（对应最大概率）
-(define CH_LBL_Y 98)                     ; 词元文本行
-(define CH_PCT_Y 110)                    ; 概率百分数行
-(define TXT_X_FULL 10)                   ; 可视化关时（占满整行）
-(define TXT_Y 56)                        ; 可视化关时的首行 y
-(define TXT_STEP 13)
-(define TXT_LINES 9)                      ; 可视化关时显示的行数
-(define TXT_Y_VIS 124)                   ; 可视化开时：首行下移到概率图之下
+(define VIS_H 185)
+(define DG_X 2)                          ; 框图内部坐标原点 + 缩放
+(define DG_Y 53)
+(define DGKX 1.0)
+(define DGKY 0.8)
+(define DGFS 12)                         ; 框图标签字号（按方框高收缩）
+(define TXT_X 152)                       ; 右列起点（可视化开时）
+(define TXT_X_FULL 10)                   ; 可视化关时占满整行
+(define COL_R 318)                       ; 右列右边界
+(define TXT_TOP 59)                      ; 可视化关时的首行 y
+(define TXT_STEP 13)                     ; 可视化关时的行距
+(define TXT_LINES 9)                     ; 可视化关时的行数
+(define TXT_TOP_VIS 124)                 ; 可视化开时：概率图之下的首行 y
 (define TXT_STEP_VIS 12)
 (define TXT_LINES_VIS 4)
-(define STOP_X 152)                      ; 「停止生成」按钮（只生成中显示）
+(define TXT_BOT 148)                     ; 文本区下边界（状态行之上）
+;; 右侧「候选词元概率图」：6 根竖柱（柱高∝采样概率），选中那根上方有指针 ▼
+(define CH_X 152)
+(define CH_W 166)
+(define CH_PTR_Y 56)
+(define CH_BASE 96)
+(define CH_MAXH 30)
+(define CH_LBL_Y 98)
+(define CH_PCT_Y 110)
+(define CH_LBL_STEP 12)                  ; 词元文本行 → 百分比行的间距
+(define STATUS_Y 172)                    ; 状态行（推理中/TPS）
+(define STATUS_H 20)
+(define STATUS_FPX 12)
+(define STOP_X 152)                      ; 「停止生成」（只生成中显示）
 (define STOP_Y 196)
 (define STOP_W 80)
 (define STOP_H 22)
-(define REDO_X 238)                      ; 「重来」按钮
+(define STOP_FPX 12)
+(define REDO_X 238)                      ; 「重来」
 (define REDO_Y 196)
 (define REDO_W 80)
 (define REDO_H 22)
+(define REDO_FPX 12)
 (define WRAPU 51)                        ; 每行最多多少个「半角单位」（可视化关时）
+(define WRAPU_VIS 27)                    ; 可视化开时（右列更窄）
+
+;; ---- 载入覆盖面板 ----
+(define LOAD_X 36)
+(define LOAD_Y 96)
+(define LOAD_W 248)
+(define LOAD_H 70)
+(define LOAD_FPX 12)
+
+(define TICK_MS 40)                      ; 常规节拍（关可视化：一拍一个 token）
+(define TICK_MS_VIS 20)                  ; 开可视化：一相位一帧（≤50 帧/秒，低于 60Hz 合成率，
+                                         ; 保证每一相位都真的被 paint 出来，不跳步）
+
+;; ---------------------------------------------------------------- 布局工具
+
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define clampi (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px
+(define sx (lambda (v) (Math.round (* (* 1.0 v) K))))
+
+;; 字模度量（px → 行高 / 墨迹高 / 全角步进）；px 非法时退回 12px 的常量，宁可版面退化
+(define font_lh
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (get_item fi 2)) 16)))
+
+(define font_ink
+  (lambda (px)
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; 512 = GFX_FONT_PX(0) 的 PX 位标记
+    (if (list? gm) (max2 1 (+ (get_item gm 1) (get_item gm 2))) px)))
+
+(define font_adv
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (get_item fi 1)) px)))
+
+(define TWp (lambda (px s) (Gfx.text_width_px px s)))
+
+;; 一行文本在 [y, y+h) 里垂直居中：返回 (Gfx.draw_text_px) 的 y（= 墨迹顶）
+(define vcenter (lambda (y h px) (+ y (Math.floor (/ (- h (font_ink px)) 2)))))
+
+;; 一行文本在 [x, x+w) 里水平居中（超宽时贴左缘，不再往左溢出）
+(define hcenter (lambda (x w px s) (max2 x (+ x (Math.floor (/ (- w (TWp px s)) 2))))))
+
+;; 在矩形里居中画一行字（按钮标签统一走这里 → 垂直/水平都居中）
+(define text_box
+  (lambda (s x y w h px r g b)
+    (Gfx.draw_text_px px s (hcenter x w px s) (vcenter y h px) r g b)))
+
+;; 字号收缩到字符串放得下（下限 8px；放不下就由 draw_text 自行溢出）
+(define fit_px
+  (lambda (s maxw px)
+    (define p px)
+    (while (and (> p 8) (> (TWp p s) maxw)) (set! p (- p 1)))
+    p))
+
+;; 字符串截到 maxw 像素宽（超出以 … 收尾）；用于状态行/摘要这类可能变长的文本
+(define fit_text
+  (lambda (s px maxw)
+    (define n (String.length s))
+    (define i 1)
+    (define out "")
+    (define ell (TWp px "…"))
+    (if (<= (TWp px s) maxw)
+        s
+        {
+          (while (and (< i n) (<= (+ (TWp px (String.slice s 0 i)) ell) maxw))
+            { (set! out (String.slice s 0 i)) (set! i (+ i 1)) })
+          (String.concat out "…")
+        })))
+
+;; 按当前分辨率/字号重算全部版面几何。启动时调用一次（字号与画布尺寸在 App 生命周期内
+;; 不变：用户改字号要回设置页，那个 App 结束、本 App 冷启动时才重算）。
+(define layout_init
+  (lambda ()
+    (define cap 0)
+    (define top 0)
+    (set! SW (max2 1 (Gfx.width)))
+    (set! SH (max2 1 (Gfx.height)))
+    (set! K (min2 (/ (* 1.0 SW) 320.0) (/ (* 1.0 SH) 240.0)))
+    (set! FPX (clampi (Math.round (Gfx.font_role_px 1)) 8 48))
+    (set! LPX (clampi (Math.round (Gfx.font_role_px 2)) 8 48))
+    (if (< LPX FPX) (set! LPX FPX) #f)
+    (set! LHM (font_lh FPX))
+    (set! LHL (font_lh LPX))
+    (set! IHM (font_ink FPX))
+    (set! IHL (font_ink LPX))
+    (set! FULLW (font_adv FPX))
+    (set! UH (max2 1 (Math.floor (/ FULLW 2))))
+    (set! PADT (max2 1 (sx 2)))
+    (set! PADX (max2 2 (sx 4)))
+
+    ;; ---- 顶栏（高 = 中号行高 × 1.6）----
+    (set! HH (Math.round (* 1.6 LHM)))
+    (set! TITLE_X (max2 2 (sx 6)))
+    (set! TITLE_FPX (fit_px "灵机 LLM 测试台" (- SW (sx 150)) FPX))
+    (set! TITLE_Y (vcenter 0 HH TITLE_FPX))
+    ;; 右上角「退出」按钮由 EX 负责：先告知栏高（它在栏内垂直居中，并据此撑开宽度）
+    (EX.set_bar_h HH)
+    ;; 自检摘要 / 「框图」开关都右对齐到「退出」按钮左侧
+    (set! CHK_FPX (fit_px "自检 OK=5 NG=0" (sx 110) FPX))
+    (set! CHK_R (- (- SW (+ EX.btn_w EX.btn_margin)) (sx 4)))
+    (set! TOGGLE_FPX (fit_px "框图 开" (sx 60) FPX))
+    (set! TOGGLE_W (max2 (+ (sx 26) (* 2 PADX)) (+ (TWp TOGGLE_FPX "框图 开") (* 2 PADX))))
+    (set! TOGGLE_H (min2 (- HH (* 2 (max2 1 (sx 1))))
+                         (max2 (sx 14) (+ IHM (* 2 PADT)))))
+    (set! TOGGLE_X (- CHK_R TOGGLE_W))
+    (set! TOGGLE_Y (Math.floor (/ (- HH TOGGLE_H) 2)))
+
+    ;; ---- 标签页 ----
+    (set! TAB_Y (+ HH (max2 1 (sx 2))))
+    (set! TAB_H (max2 (sx 18) (+ IHM (* 2 PADT))))
+    (set! TAB1_X (max2 2 (sx 4)))
+    (set! TAB_W (Math.floor (/ (- (- SW (* 2 TAB1_X)) (max2 2 (sx 8))) 2)))
+    (set! TAB2_X (+ (+ TAB1_X TAB_W) (max2 2 (sx 8))))
+    (set! TAB_FPX (min2 (fit_px "场景1 · LLM 排序" (- TAB_W (* 2 PADX)) FPX)
+                        (fit_px "场景2 · 可视化生成" (- TAB_W (* 2 PADX)) FPX)))
+    (set! BODY_Y (+ (+ TAB_Y TAB_H) (max2 2 (sx 5))))
+    (set! BODY_B (- SH (max2 2 (sx 4))))
+
+    ;; ---- 场景 1：模型行 + 6 个槽位 ----
+    (set! MODEL_Y BODY_Y)
+    (set! SLOT_Y (+ (+ MODEL_Y LHM) (max2 1 (sx 3))))
+    (set! SLOT_H (max2 (Math.round (* 30 K)) (+ IHL (* 2 PADT))))
+    (set! SLOT_GAP (max2 2 (sx 8)))
+    (set! SLOT_X0 (max2 2 (sx 20)))
+    (set! SLOT_W (Math.floor (/ (- (- SW (* 2 SLOT_X0)) (* 5 SLOT_GAP)) 6)))
+    ;; 槽位至少要放得下一个大号数字（内外留白也算）→ 不够就压缩左右边距
+    (set! top (+ (TWp LPX "8") (* 2 PADX)))
+    (while (and (> SLOT_X0 2) (< SLOT_W top))
+      {
+        (set! SLOT_X0 (- SLOT_X0 1))
+        (set! SLOT_W (Math.floor (/ (- (- SW (* 2 SLOT_X0)) (* 5 SLOT_GAP)) 6)))
+      })
+    (set! SLOT_W (max2 SLOT_W (min2 top (Math.floor (/ (- SW (* 5 SLOT_GAP)) 6)))))
+    (set! SLOT_STEP (+ SLOT_W SLOT_GAP))
+    (set! BIG_X0 SLOT_X0) (set! BIG_STEP SLOT_STEP) (set! BIG_W SLOT_W) (set! BIG_H SLOT_H)
+
+    ;; ---- 场景 1：数字软键盘（底对齐；行高可伸缩，但不超过设计高度 × K）----
+    (set! KP_GX (max2 2 (sx 6)))
+    (set! KP_GY (max2 2 (sx 6)))
+    (set! KP_X0 (max2 2 (sx 10)))
+    (set! KP_W (Math.floor (/ (- (- SW (* 2 KP_X0)) (* 2 KP_GX)) 3)))
+    (set! top (+ (+ SLOT_Y SLOT_H) (max2 2 (sx 6))))
+    ;; 极端情形（小屏 + 超大字号）：4 行键盘放不下时先退字号，保证不跑出屏幕底边
+    (set! KP_FPX FPX)
+    (while (and (> KP_FPX 8)
+                (> (+ (font_ink KP_FPX) (* 2 PADT))
+                   (max2 1 (Math.floor (/ (- (- BODY_B top) (* 3 KP_GY)) 4)))))
+      (set! KP_FPX (- KP_FPX 1)))
+    (set! cap (min2 (Math.floor (/ (- (- BODY_B top) (* 3 KP_GY)) 4))
+                    (min2 (Math.round (* 36.0 K))
+                          (Math.round (* 3.2 (+ IHM 2))))))
+    (set! KP_H (max2 (+ (font_ink KP_FPX) (* 2 PADT)) cap))
+    ;; 键盘贴底；把行高压到设计比例以下之后剩下的空间，上/下各分一半（不堆在底边）
+    (set! KP_Y0 (max2 top (+ top (Math.floor (/ (- (- BODY_B top)
+                                                  (+ (* 4 KP_H) (* 3 KP_GY))) 2)))))
+
+    ;; ---- 场景 1：结果区（7 行文本 + 六个大方框；方框贴底，行距吃下多余空间）----
+    (set! RES_Y (+ (+ SLOT_Y SLOT_H) (max2 1 (sx 5))))
+    (set! BIG_Y (- BODY_B BIG_H))
+    (set! cap (- (- BIG_Y RES_Y) (max2 1 (sx 3))))          ; 可用竖直空间
+    ;; 极端情形（小屏 + 超大字号）：先退结果区字号，再退「显示几轮明细」（宁少画几轮，
+    ;; 也不让文字互相压字）。正常分辨率/字号下 RES_FPX=FPX、RES_NROWS=5，与设计一致。
+    (set! RES_FPX FPX)
+    (while (and (> RES_FPX 8)
+                (> (* 7 (+ (font_ink RES_FPX) 2)) cap))
+      (set! RES_FPX (- RES_FPX 1)))
+    (set! RES_NROWS (clampi (- (Math.floor (/ cap (+ (font_ink RES_FPX) 2))) 2) 0 5))
+    (set! RES_STEP (clampi (Math.floor (/ cap (+ 2 RES_NROWS)))
+                           (+ (font_ink RES_FPX) 2)
+                           (max2 (+ (font_ink RES_FPX) 2)
+                                 (min2 (Math.round (* 20.0 K))
+                                       (Math.round (* 2.2 (+ (font_ink RES_FPX) 2)))))))
+    (set! RES_Y0 (+ RES_Y (max2 0 (Math.floor (/ (- cap (* (+ 2 RES_NROWS) RES_STEP)) 2)))))
+    (set! S1_SUM_Y (+ RES_Y0 (* (+ 1 RES_NROWS) RES_STEP)))
+    (set! SUM_X (max2 2 (sx 10)))
+    (set! AGAIN_H (max2 (sx 17) (+ IHM (* 2 PADT))))
+    (set! AGAIN_W (max2 (sx 92) (+ (TWp FPX "重新输入") (* 2 PADX))))
+    (set! AGAIN_X (- (- SW SLOT_X0) AGAIN_W))
+    (set! AGAIN_Y (+ S1_SUM_Y (Math.floor (/ (- RES_STEP AGAIN_H) 2))))
+    (set! SUM_MAXW (- (- AGAIN_X (sx 4)) SUM_X))
+
+    ;; ---- 场景 2：左列框图 + 右列图表/文本 + 底部按钮 ----
+    (set! VIS_X (max2 1 (sx 2)))
+    (set! VIS_Y BODY_Y)
+    (set! VIS_W (Math.round (* 146 K)))
+    (set! VIS_H (- BODY_B VIS_Y))
+    (set! TXT_X (+ (+ VIS_X VIS_W) (max2 2 (sx 4))))
+    (set! TXT_X_FULL (max2 2 (sx 10)))
+    (set! COL_R (- SW (max2 2 (sx 2))))
+    ;; 底部两个按钮：宽 = 标签实测宽 + 内留白，右对齐；右列太窄时各占一半并缩字号
+    (set! STOP_H (max2 (Math.round (* 22 K)) (+ IHM (* 2 PADT))))
+    (set! STOP_Y (- BODY_B STOP_H))
+    (set! REDO_H STOP_H)
+    (set! REDO_Y STOP_Y)
+    ;; 右列两枚按钮**各占一半**（基准 320x240 上就是 80+80，见设计常量 STOP_W/REDO_W），
+    ;; 但不得窄于标签实测宽 + 左右内留白 —— 大字号时先把另半边的余量吃掉，再缩字号。
+    (set! cap (Math.floor (/ (- (- COL_R TXT_X) (max2 2 (sx 6))) 2)))
+    (set! STOP_W (max2 cap (+ (TWp FPX "停止生成") (* 2 PADX))))
+    (set! REDO_W (max2 cap (+ (TWp FPX "重来") (* 2 PADX))))
+    (set! STOP_X TXT_X)
+    (set! REDO_X (- COL_R REDO_W))
+    (if (> (+ (+ STOP_W REDO_W) (max2 2 (sx 6))) (- COL_R TXT_X))
+        { (set! STOP_W (- (- REDO_X (max2 2 (sx 6))) TXT_X)) }
+        #f)
+    (set! STOP_FPX (fit_px "停止生成" (- STOP_W (* 2 PADX)) FPX))
+    (set! REDO_FPX (fit_px "重来" (- REDO_W (* 2 PADX)) FPX))
+    ;; 状态行（在按钮行之上）
+    (set! STATUS_H (max2 (Math.round (* 20 K)) (+ IHM (* 2 PADT))))
+    (set! STATUS_Y (- (- STOP_Y (max2 1 (sx 4))) STATUS_H))
+    (set! STATUS_FPX FPX)
+    (set! TXT_BOT (- STATUS_Y (max2 1 (sx 2))))
+    (set! TXT_TOP (+ (+ VIS_Y LHM) (max2 1 (sx 1))))
+    (set! TXT_STEP (max2 (Math.round (* 13 K)) (+ IHM 1)))
+    (set! TXT_STEP_VIS (max2 (Math.round (* 12 K)) (+ IHM 1)))
+    ;; 概率图：贴着文本区上沿，高度取设计比例（66 设计 px），并至少给下文留 3 行
+    (set! CH_X TXT_X)
+    (set! CH_W (- COL_R CH_X))
+    (set! CH_LBL_STEP (max2 2 (+ IHM 1)))
+    (set! cap (Math.floor (* 66.0 K)))
+    (set! cap (min2 cap (- (- TXT_BOT TXT_TOP) (* 3 TXT_STEP_VIS))))
+    (set! cap (max2 cap (+ (* 2 IHM) CH_LBL_STEP)))          ; 极端字号兜底：至少两行字 + 柱区
+    (set! CH_PCT_Y (- (+ TXT_TOP cap) IHM))                  ; 百分比行（墨迹顶）
+    (set! CH_LBL_Y (- CH_PCT_Y CH_LBL_STEP))
+    (set! CH_BASE (- CH_LBL_Y (max2 1 (sx 2))))
+    (set! CH_PTR_Y (+ TXT_TOP (max2 1 (sx 1))))
+    (set! CH_MAXH (max2 (sx 4) (- CH_BASE CH_PTR_Y)))
+    (set! TXT_TOP_VIS (+ (+ TXT_TOP cap) (max2 1 (sx 2))))
+    (set! TXT_LINES_VIS (max2 1 (Math.floor (/ (- TXT_BOT TXT_TOP_VIS) TXT_STEP_VIS))))
+    (set! TXT_LINES (max2 1 (Math.floor (/ (- TXT_BOT TXT_TOP) TXT_STEP))))
+    (set! WRAPU (max2 8 (Math.floor (/ (- SW (* 2 TXT_X_FULL)) UH))))
+    (set! WRAPU_VIS (max2 8 (Math.floor (/ (- COL_R TXT_X) UH))))
+    ;; 框图内部坐标映射（设计坐标：x 0..146，y 0..235）
+    (set! DG_X VIS_X)
+    (set! DG_Y (+ VIS_Y (max2 1 (sx 2))))
+    (set! DGKX (/ (* 1.0 VIS_W) 146.0))
+    (set! DGKY (/ (* 1.0 (- VIS_H (max2 2 (sx 4)))) 235.0))
+    ;; 框图标签字号：方框高放不下墨迹就逐档缩小（每档 1px，最多缩到 8px）
+    (set! DGFS FPX)
+    (set! cap (+ (Math.floor (* 14.0 DGKY)) (max2 2 (sx 2))))
+    (while (and (> DGFS 8) (> (font_ink DGFS) cap)) (set! DGFS (- DGFS 1)))
+
+    ;; ---- 载入面板（居中）----
+    (set! LOAD_W (min2 (sx 248) (- SW (* 2 (sx 10)))))
+    (set! LOAD_H (max2 (sx 70) (+ (+ (* 3 LHM) (* 2 IHM)) (* 6 PADT))))
+    (set! LOAD_X (Math.floor (/ (- SW LOAD_W) 2)))
+    (set! LOAD_Y (Math.floor (/ (- SH LOAD_H) 2)))
+    (set! LOAD_FPX FPX)
+
+    ;; 版面诊断行（端到端回归据此断言几何，不写死基准坐标）
+    (layout_diag)
+    #t))
+
+;; 版面诊断字符串（分段拼接：长 concat 链容易数错括号）
+(define diag_s "")
+
+(define dkv
+  (lambda (k v)
+    (set! diag_s (String.concat diag_s (String.concat " " (String.concat k
+      (String.concat "=" (String.atom_to_string v))))))
+    #t))
+
+(define layout_diag
+  (lambda ()
+    (set! diag_s (String.concat "[llm] layout screen="
+      (String.concat (String.atom_to_string SW)
+      (String.concat "x" (String.atom_to_string SH)))))
+    (set! diag_s (String.concat diag_s " k="))
+    (set! diag_s (String.concat diag_s (f4 K)))
+    (dkv "font" FPX)
+    (dkv "large" LPX)
+    (dkv "lh" LHM)
+    (dkv "lhl" LHL)
+    (dkv "mat" IHM)
+    (dkv "matl" IHL)
+    (dkv "adv" FULLW)
+    (dkv "head" HH)
+    (dkv "taby" TAB_Y)
+    (dkv "tabh" TAB_H)
+    (dkv "tabf" TAB_FPX)
+    (dkv "tabx" TAB1_X)
+    (dkv "tabw" TAB_W)
+    (dkv "tab2x" TAB2_X)
+    (dkv "body" BODY_Y)
+    (dkv "bodyb" BODY_B)
+    (dkv "sloty" SLOT_Y)
+    (dkv "slotw" SLOT_W)
+    (dkv "sloth" SLOT_H)
+    (dkv "slotx" SLOT_X0)
+    (dkv "kpy" KP_Y0)
+    (dkv "kph" KP_H)
+    (dkv "kpw" KP_W)
+    (dkv "kpx" KP_X0)
+    (dkv "kpgx" KP_GX)
+    (dkv "kpgy" KP_GY)
+    (dkv "resy" RES_Y0)
+    (dkv "resstep" RES_STEP)
+    (dkv "bigy" BIG_Y)
+    (dkv "agx" AGAIN_X)
+    (dkv "agy" AGAIN_Y)
+    (dkv "agw" AGAIN_W)
+    (dkv "agh" AGAIN_H)
+    (dkv "visx" VIS_X)
+    (dkv "visw" VIS_W)
+    (dkv "vish" VIS_H)
+    (dkv "dgfs" DGFS)
+    (dkv "txtx" TXT_X)
+    (dkv "txty" TXT_TOP)
+    (dkv "txtn" TXT_LINES)
+    (dkv "txtnv" TXT_LINES_VIS)
+    (dkv "staty" STATUS_Y)
+    (dkv "stath" STATUS_H)
+    (dkv "stopx" STOP_X)
+    (dkv "stopy" STOP_Y)
+    (dkv "stopw" STOP_W)
+    (dkv "stopfx" STOP_FPX)
+    (dkv "redox" REDO_X)
+    (dkv "redow" REDO_W)
+    (dkv "btnh" STOP_H)
+    (dkv "togx" TOGGLE_X)
+    (dkv "togy" TOGGLE_Y)
+    (dkv "togw" TOGGLE_W)
+    (dkv "togh" TOGGLE_H)
+    (dkv "wrap" WRAPU)
+    (dkv "wrapv" WRAPU_VIS)
+    (dkv "exw" EX.btn_w)
+    (dkv "exh" EX.btn_h)
+    (dkv "exy" EX.btn_y)
+    (dkv "exm" EX.btn_margin)
+    (dkv "chkr" CHK_R)
+    (log diag_s)
+    #t))
 
 ;; ---------------------------------------------------------------- 日志
 
@@ -1042,35 +1432,36 @@
 ;; 数据自下而上流动（输入端在最下方，与上游一致）；相位高亮由 llm_forward 在各阶段
 ;; 入口调用 (vis_set …) 驱动，逐相位推屏太贵，故每 VIS_EVERY 个相位重绘一次。
 
-;; 框图内部坐标 → 屏幕坐标（纵向 4/5 压缩）
-(define dgx (lambda (dx) (+ DG_X dx)))
-(define dgy (lambda (dy) (+ DG_Y (Math.floor (/ (* dy 4) 5)))))
-(define dgh (lambda (h) (Math.floor (/ (* h 4) 5))))
+;; 框图内部坐标 → 屏幕坐标。设计坐标：x 0..146、y 0..235（基准分辨率下 146x190 的左列），
+;; 由 layout_init 算出 DGKX/DGKY 两个缩放（宽高分别映射到左列的实际像素尺寸）。
+(define dgx (lambda (dx) (+ DG_X (Math.round (* (* 1.0 dx) DGKX)))))
+(define dgy (lambda (dy) (+ DG_Y (Math.round (* (* 1.0 dy) DGKY)))))
+(define dgw (lambda (w) (max2 1 (Math.round (* (* 1.0 w) DGKX)))))
+(define dgh (lambda (h) (max2 1 (Math.round (* (* 1.0 h) DGKY)))))
 
 (define dg_line
   (lambda (ax ay bx by r g b)
     (Gfx.draw_line (dgx ax) (dgy ay) (dgx bx) (dgy by) r g b)))
 
-;; 30x14 的方框（内含 12px 文字居中）；active=当前相位命中 → 绿色填充 + 白字
+;; 30x14 的方框（内含文字居中；字号 DGFS 已按方框高收缩过）；active=当前相位命中
 (define dg_box
   (lambda (dx dy label phase)
     (define x (dgx dx))
     (define y (dgy dy))
+    (define bw (dgw 30))
     (define hh (dgh 14))
-    (define u (str_units label))
     (define active (== obs_phase phase))
     (if active
         {
-          (Gfx.fill_rect x y 30 hh 0 150 60)
-          (Gfx.draw_rect x y 30 hh 130 255 150)
+          (Gfx.fill_rect x y bw hh 0 150 60)
+          (Gfx.draw_rect x y bw hh 130 255 150)
         }
         {
-          (Gfx.fill_rect x y 30 hh 48 50 62)
-          (Gfx.draw_rect x y 30 hh 86 90 104)
+          (Gfx.fill_rect x y bw hh 48 50 62)
+          (Gfx.draw_rect x y bw hh 86 90 104)
         })
-    (Gfx.draw_text label (+ x (Math.floor (/ (- 30 (* u 6)) 2)))
-                   (+ y (Math.floor (/ (- hh 12) 2)))
-                   (if active 255 255 255) (if active 255 255 255) 255)))
+    (Gfx.draw_text_px DGFS label (hcenter x bw DGFS label) (vcenter y hh DGFS)
+                      (if active 255 255 255) (if active 255 255 255) 255)))
 
 ;; 圆 + 叉（⊗：Hadamard / Q*K / A*V）
 (define dg_circle
@@ -1078,35 +1469,38 @@
     (define active (== obs_phase phase))
     (define x (dgx cx))
     (define y (dgy cy))
+    (define r (dgw 6))
     (if active
-        (Gfx.fill_circle x y 6 0 150 60)
-        (Gfx.fill_circle x y 6 48 50 62))
-    (Gfx.draw_line (- x 4) (- y 4) (+ x 4) (+ y 4) 20 22 30)
-    (Gfx.draw_line (+ x 4) (- y 4) (- x 4) (+ y 4) 20 22 30)))
+        (Gfx.fill_circle x y r 0 150 60)
+        (Gfx.fill_circle x y r 48 50 62))
+    (Gfx.draw_line (- (- x r) 1) (- (- y r) 1) (+ (+ x r) 1) (+ (+ y r) 1) 20 22 30)
+    (Gfx.draw_line (+ (+ x r) 1) (- (- y r) 1) (- (- x r) 1) (+ (+ y r) 1) 20 22 30)))
 
-;; 层条（n_layer + 2：顶层=分类器，底层=embedding；当前层青色）
+
 (define dg_layers
   (lambda ()
     (define n (+ n_layer 2))
-    (define span (- (+ DG_Y 178) DG_Y))
+    (define y0 (dgy 0))
+    (define span (- (dgy 178) (dgy 0)))
     (define lh (Math.floor (/ span (* 2 n))))
     (define dy (Math.floor (/ (- span lh) (- n 1))))
-    (define y DG_Y)
+    (define y y0)
     (define ll (- n 1))
-    (define sx (+ DG_X 125))          ; 小方块的水平中心
+    (define scx (dgx 125))            ; 小方块的水平中心
     ;; 脊线：一条竖线把各层小方块串起来（方块随后画在线上，缝隙处就露出这段直线）
-    (Gfx.draw_line sx DG_Y sx (+ DG_Y (+ (* dy (- n 1)) lh)) 104 108 126)
+    (Gfx.draw_line scx y0 scx (+ (+ y0 (* dy (- n 1))) lh) 104 108 126)
     (while (> ll -1) {
       (if (or (and (== obs_layer -1) (== ll 0))
               (and (== obs_layer n_layer) (== ll (- n 1)))
               (== ll (+ obs_layer 1)))
           {
-            (Gfx.fill_rect (+ DG_X 120) y 10 lh 0 220 220)
+            (Gfx.fill_rect (dgx 120) y (dgw 10) lh 0 220 220)
           }
-          (Gfx.fill_rect (+ DG_X 120) y 10 lh 48 50 62))
+          (Gfx.fill_rect (dgx 120) y (dgw 10) lh 48 50 62))
       (set! y (+ y dy))
       (set! ll (- ll 1))
     })))
+
 
 ;; 相位名（右侧状态行用）
 (define ph_name
@@ -1145,9 +1539,9 @@
     (dg_line 15 203 95 203 150 150 150)
     ;; 残差支路（X1 / X2）
     (dg_line 36 103 55 103 150 150 150)
-    (Gfx.draw_text "X1" (dgx 22) (- (dgy 103) 6) 150 150 150)
+    (Gfx.draw_text_px DGFS "X1" (dgx 22) (vcenter (- (dgy 103) (max2 1 (sx 6))) (dgh 14) DGFS) 150 150 150)
     (dg_line 36 20 55 20 150 150 150)
-    (Gfx.draw_text "X2" (dgx 22) (- (dgy 20) 6) 150 150 150)
+    (Gfx.draw_text_px DGFS "X2" (dgx 22) (vcenter (- (dgy 20) (max2 1 (sx 6))) (dgh 14) DGFS) 150 150 150)
     ;; ---- 部件 ----
     (dg_box 40 25 "W2" PH_W2)
     (dg_circle 55 50 PH_W2)              ; FFN 的 ⊗（与 W2 同相位，同上游）
@@ -1159,12 +1553,12 @@
     ;; Mask（12x12 小方块 + 斜线）与 A*V / Q*K
     (if (== obs_phase PH_MHA)
         {
-          (Gfx.fill_rect (dgx 29) (dgy 138) 12 (dgh 12) 0 150 60)
+          (Gfx.fill_rect (dgx 29) (dgy 138) (dgw 12) (dgh 12) 0 150 60)
         }
         {
-          (Gfx.fill_rect (dgx 29) (dgy 138) 12 (dgh 12) 48 50 62)
+          (Gfx.fill_rect (dgx 29) (dgy 138) (dgw 12) (dgh 12) 48 50 62)
         })
-    (Gfx.draw_line (dgx 29) (dgy 138) (+ (dgx 29) 11) (+ (dgy 138) (dgh 12)) 20 22 30)
+    (Gfx.draw_line (dgx 29) (dgy 138) (+ (dgx 29) (dgw 11)) (+ (dgy 138) (dgh 12)) 20 22 30)
     (dg_circle 55 133 PH_MHA)            ; A*V
     (dg_circle 35 160 PH_MHA)            ; Q*K
     (dg_box 0 168 "RoPE" PH_QK_ROPE)
@@ -1740,20 +2134,13 @@
     (if (< start n) (push out (String.slice s start n)) #f)
     out))
 
-;; 默认宽度（可视化关闭 = 整行）
+;; 默认宽度（可视化关闭 = 整行；单位数由画布宽度现算）
 (define wrap_lines (lambda (s) (wrap_lines_n s WRAPU)))
 
-;; 12px 字一行（在 (x,y,w) 内居中）
-(define center_text
-  (lambda (s x y w r g b)
-    (define u (str_units s))
-    (define xx (+ x (Math.floor (/ (- w (* u 6)) 2))))
-    (if (< xx (+ x 2)) (set! xx (+ x 2)) #f)
-    (Gfx.draw_text s xx y r g b)))
-
-;; 按钮（active=高亮）
-(define draw_btn
-  (lambda (x y w h label active)
+;; 按钮（active=高亮）：标签在按钮内**水平与垂直都居中**（draw_btn_px 的 px 参数
+;; 允许个别按钮用小一号的字，例如标签页在窄屏上自动收缩）
+(define draw_btn_px
+  (lambda (x y w h label active px)
     (if active
         {
           (Gfx.fill_rect x y w h 52 104 196)
@@ -1763,24 +2150,40 @@
           (Gfx.fill_rect x y w h 38 42 56)
           (Gfx.draw_rect x y w h 76 82 98)
         })
-    (center_text label x (+ y (Math.floor (/ (- h 12) 2))) w 240 242 250)))
+    (text_box (fit_text label px (- w (* 2 PADX))) x y w h px 240 242 250)))
 
-;; 顶部：标题、退出按钮、两个场景标签
+(define draw_btn
+  (lambda (x y w h label active)
+    (draw_btn_px x y w h label active FPX)))
+
+;; 顶部：标题、自检摘要、退出按钮、（场景 2 的）框图开关、两个场景标签
 (define draw_header
   (lambda ()
-    (Gfx.set_font FONT_S)
-    (Gfx.fill_rect 0 0 SW HEAD_H 30 34 48)
-    (Gfx.draw_text "灵机 LLM 测试台" 6 2 226 232 242)
+    (define chkr 0)
+    (define tx0 0)
+    (define txt "")
+    (Gfx.fill_rect 0 0 SW HH 30 34 48)
+    (Gfx.draw_text_px TITLE_FPX "灵机 LLM 测试台" TITLE_X TITLE_Y 226 232 242)
+    ;; 自检摘要：右对齐到「框图」开关（场景 2）或「退出」按钮（场景 1）左侧（留 6 设计 px）
+    (set! chkr (- (if (== scenario SC_GEN) TOGGLE_X CHK_R) (sx 6)))
+    (set! tx0 (+ TITLE_X (TWp TITLE_FPX "灵机 LLM 测试台")))
+    (set! txt (fit_text chk_str CHK_FPX (- chkr tx0)))
+    (if (String.equals chk_str "")
+        #f
+        (Gfx.draw_text_px CHK_FPX txt (- chkr (TWp CHK_FPX txt))
+                          (vcenter 0 HH CHK_FPX) 110 150 130))
     (EX.draw_button)
-    (draw_btn TAB1_X TAB_Y TAB_W TAB_H "场景1 · LLM 排序" (== scenario SC_SORT))
-    (draw_btn TAB2_X TAB_Y TAB_W TAB_H "场景2 · 可视化生成" (== scenario SC_GEN))))
+    (if (== scenario SC_GEN) (draw_vis_toggle) #f)
+    (draw_btn_px TAB1_X TAB_Y TAB_W TAB_H "场景1 · LLM 排序" (== scenario SC_SORT) TAB_FPX)
+    (draw_btn_px TAB2_X TAB_Y TAB_W TAB_H "场景2 · 可视化生成" (== scenario SC_GEN) TAB_FPX)))
 
-;; 场景 1：6 个数字槽位
+;; 场景 1：6 个数字槽位（大号字，槽内居中）
 (define draw_slots
   (lambda ()
     (define i 0)
     (define x 0)
     (define d #f)
+    (define s "")
     (while (< i block_size) {
       (set! x (+ SLOT_X0 (* i SLOT_STEP)))
       (Gfx.fill_rect x SLOT_Y SLOT_W SLOT_H 24 28 40)
@@ -1790,9 +2193,8 @@
       (if (< i (length s1_digits))
           {
             (set! d (get_item s1_digits i))
-            (Gfx.set_font FONT_L)
-            (Gfx.draw_text (String.atom_to_string d) (+ x 16) (+ SLOT_Y 7) 255 232 120)
-            (Gfx.set_font FONT_S)
+            (set! s (String.atom_to_string d))
+            (text_box s x SLOT_Y SLOT_W SLOT_H LPX 255 232 120)
           }
           #f)
       (set! i (+ i 1))
@@ -1804,9 +2206,9 @@
     (define i 0)
     (while (< i 12) {
       (if (== i 11)
-          (draw_btn (kp_x i) (kp_y i) KP_W KP_H (kp_label i)
-                    (>= (length s1_digits) block_size))
-          (draw_btn (kp_x i) (kp_y i) KP_W KP_H (kp_label i) #f))
+          (draw_btn_px (kp_x i) (kp_y i) KP_W KP_H (kp_label i)
+                       (>= (length s1_digits) block_size) KP_FPX)
+          (draw_btn_px (kp_x i) (kp_y i) KP_W KP_H (kp_label i) #f KP_FPX))
       (set! i (+ i 1))
     })))
 
@@ -1814,81 +2216,88 @@
 (define draw_result
   (lambda ()
     (define i 0)
-    (define y 0)
     (define line "")
     (define d #f)
     (define nv 0)
-    ;; ① 输入 / 参考
-    (Gfx.draw_text (String.concat "输入 " (seq_str s1_input)) 10 RES_Y 140 200 150)
-    (Gfx.draw_text (String.concat "参考 " (seq_str s1_ref)) 178 RES_Y 140 200 150)
-    ;; ② 5 轮明细
-    (set! i 0)
-    (set! y S1_ROUND_Y)
-    (while (< i (length s1_runs)) {
+    (define x 0)
+    (define t2 0)
+    ;; ① 输入（左）/ 参考（右对齐）
+    (set! line (String.concat "输入 " (seq_str s1_input)))
+    (Gfx.draw_text_px RES_FPX line SUM_X RES_Y0 140 200 150)
+    (set! line (String.concat "参考 " (seq_str s1_ref)))
+    (Gfx.draw_text_px RES_FPX line (- (- SW SLOT_X0) (TWp RES_FPX line)) RES_Y0 140 200 150)
+    ;; ② 各轮明细（最多 RES_NROWS 行；版面紧张时只显示最后几轮）
+    (set! nv (length s1_runs))
+    (set! i (max2 0 (- nv RES_NROWS)))
+    (set! d i)
+    (while (< i nv) {
       (set! line (String.concat "第 " (String.concat (String.atom_to_string (+ i 1))
                        (String.concat " 轮    " (seq_str (get_item s1_runs i))))))
-      (Gfx.draw_text line 10 y 200 206 196)
-      (set! y (+ y RES_STEP))
+      (Gfx.draw_text_px RES_FPX line SUM_X (+ RES_Y0 (* (+ (- i d) 1) RES_STEP)) 200 206 196)
       (set! i (+ i 1))
     })
-    ;; ③ 摘要行：左标题 + 右统计（单行，别压住下面的方框）
+    ;; ③ 摘要行：左标题 + 右侧统计（单行；右侧文字按剩余宽度裁剪，不压住按钮）
     (cond ((== s1_stage 1)
            {
-             (Gfx.draw_text "实时投票" 10 S1_SUM_Y 255 210 120)
+             (Gfx.draw_text_px RES_FPX "实时投票" SUM_X S1_SUM_Y 255 210 120)
              (set! line (String.concat "第 " (String.concat (String.atom_to_string s1_round)
                               (String.concat "/" (String.concat (String.atom_to_string S1_ROUNDS)
                               " 轮（温度采样）")))))
-             (Gfx.draw_text line 96 S1_SUM_Y 200 206 196)
+             (set! t2 (+ SUM_X (TWp RES_FPX "实时投票")))
+             (set! t2 (+ t2 (sx 6)))
+             (Gfx.draw_text_px RES_FPX (fit_text line RES_FPX (- (- AGAIN_X (sx 4)) t2))
+                               t2 S1_SUM_Y 200 206 196)
            })
           ((== s1_stage 2)
            {
-             (Gfx.draw_text "排序结果" 10 S1_SUM_Y 255 232 120)
+             (Gfx.draw_text_px RES_FPX "排序结果" SUM_X S1_SUM_Y 255 232 120)
              (set! line (String.concat "一致 " (String.concat (String.atom_to_string s1_agree)
                               (String.concat "/" (String.concat (String.atom_to_string S1_ROUNDS)
                               " 次")))))
              (set! line (String.concat line (String.concat " 差 " (String.atom_to_string s1_diff))))
-             (Gfx.draw_text line 96 S1_SUM_Y 170 200 210)
-             (draw_btn AGAIN_X AGAIN_Y AGAIN_W AGAIN_H "重新输入" #t)
+             (set! t2 (+ SUM_X (TWp RES_FPX "排序结果")))
+             (set! t2 (+ t2 (sx 6)))
+             (Gfx.draw_text_px RES_FPX (fit_text line RES_FPX (- (- AGAIN_X (sx 4)) t2))
+                               t2 S1_SUM_Y 170 200 210)
+             (draw_btn_px AGAIN_X AGAIN_Y AGAIN_W AGAIN_H "重新输入" #t RES_FPX)
            })
           (else #f))
-    ;; ④ 排序结果：六个大方框（一目了然）
+    ;; ④ 排序结果：六个大方框（一目了然；大号字居中）
     (set! nv (length s1_voted))
     (set! i 0)
     (while (< i block_size) {
       (set! d #f)
       (if (< i nv) (set! d (get_item s1_voted i)) #f)
-      (Gfx.fill_rect (+ BIG_X0 (* i BIG_STEP)) BIG_Y BIG_W BIG_H 26 30 42)
-      (Gfx.draw_rect (+ BIG_X0 (* i BIG_STEP)) BIG_Y BIG_W BIG_H 110 150 210)
+      (set! x (+ BIG_X0 (* i BIG_STEP)))
+      (Gfx.fill_rect x BIG_Y BIG_W BIG_H 26 30 42)
+      (Gfx.draw_rect x BIG_Y BIG_W BIG_H 110 150 210)
       (if d
-          {
-            (Gfx.set_font FONT_L)
-            (Gfx.draw_text (String.atom_to_string d)
-                           (+ (+ BIG_X0 (* i BIG_STEP)) 16) (+ BIG_Y 7) 255 236 130)
-            (Gfx.set_font FONT_S)
-          }
-          (Gfx.draw_text "-" (+ (+ BIG_X0 (* i BIG_STEP)) 17) (+ BIG_Y 10) 90 96 110))
+          (text_box (String.atom_to_string d) x BIG_Y BIG_W BIG_H LPX 255 236 130)
+          (text_box "-" x BIG_Y BIG_W BIG_H FPX 90 96 110))
       (set! i (+ i 1))
     })))
 
 (define draw_scenario1
   (lambda ()
-    (Gfx.draw_text (String.concat "模型 " model_str) 10 BODY_Y 150 190 160)
+    (Gfx.draw_text_px FPX (fit_text (String.concat "模型 " model_str) FPX
+                                    (- SW (* 2 SUM_X)))
+                      SUM_X MODEL_Y 150 190 160)
     (draw_slots)
     (if (== s1_stage 0) (draw_keypad) (draw_result))))
 
-;; 场景 2：左「模型框图」+ 右「流式文本」+ 标题栏「框图」开关
+;; 场景 2：左「模型框图」+ 右「流式文本」+ 顶栏「框图」开关（开关在 draw_header 里画）
 (define draw_vis_toggle
   (lambda ()
     (if (== vis_on 1)
         {
           (Gfx.fill_rect TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H 40 90 70)
           (Gfx.draw_rect TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H 120 210 160)
-          (center_text "框图 开" TOGGLE_X (+ TOGGLE_Y 1) TOGGLE_W 200 255 210)
+          (text_box "框图 开" TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H TOGGLE_FPX 200 255 210)
         }
         {
           (Gfx.fill_rect TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H 40 44 56)
           (Gfx.draw_rect TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H 84 88 102)
-          (center_text "框图 关" TOGGLE_X (+ TOGGLE_Y 1) TOGGLE_W 170 176 190)
+          (text_box "框图 关" TOGGLE_X TOGGLE_Y TOGGLE_W TOGGLE_H TOGGLE_FPX 170 176 190)
         })))
 
 ;; ---------------- 右侧「候选词元概率图」（可视化开时）----------------
@@ -1898,12 +2307,15 @@
 ;; （若采到的词元不在 top-6 内，则指针不出现，概率写在状态行里）。
 (define draw_pointer
   (lambda (cx ytop)
-    (Gfx.fill_rect (- cx 4) ytop 9 2 255 170 60)
-    (Gfx.fill_rect (- cx 3) (+ ytop 2) 7 2 255 170 60)
-    (Gfx.fill_rect (- cx 2) (+ ytop 4) 5 2 255 170 60)
-    (Gfx.fill_rect (- cx 1) (+ ytop 6) 3 2 255 170 60)
-    (Gfx.fill_rect cx (+ ytop 8) 1 2 255 170 60)
+    (define u (max2 1 (sx 1)))
+    (define i 0)
+    (while (< i 5) {
+      (Gfx.fill_rect (- cx (* (- 4 i) u)) (+ ytop (* (* 2 i) u))
+                     (+ 1 (* 2 (- 4 i))) (* 2 u) 255 170 60)
+      (set! i (+ i 1))
+    })
     #t))
+
 
 (define draw_prob_chart
   (lambda ()
@@ -1922,17 +2334,20 @@
     (define sel #f)
     (define pct 0)
     (define extra #f)
+    (define cbot 0)
     ;; 采样选中的词元有可能不在 top-6 里（温度采样从全词表抽），那时追加一列把它画出来，
     ;; 这样"指针"永远指着本次真正选中的那个词元，图与事实一致。
     (set! extra (if (> obs_pick -1) (not (in_obs_ids obs_pick)) #f))
-    (Gfx.fill_rect CH_X CH_PTR_Y (- SW CH_X) (- (+ CH_PCT_Y 12) CH_PTR_Y) 14 16 22)
+    (set! cbot (+ CH_PCT_Y (+ IHM (max2 1 (sx 2)))))
+    (Gfx.fill_rect CH_X CH_PTR_Y CH_W (- cbot CH_PTR_Y) 14 16 22)
     (cond ((== n 0)
-           (Gfx.draw_text "候选概率：等待首次分类…" CH_X (+ CH_PTR_Y 2) 120 130 140))
+           (Gfx.draw_text_px FPX (fit_text "候选概率：等待首次分类…" FPX (- CH_W (* 2 PADX)))
+                             CH_X (+ CH_PTR_Y (max2 1 (sx 2))) 120 130 140))
           (else
            {
              (set! m (if extra (+ n 1) n))
-             (set! colw (Math.floor (/ (- SW (+ CH_X 2)) m)))
-             (set! bw (if (> colw 14) (- colw 8) 6))
+             (set! colw (Math.floor (/ CH_W m)))
+             (set! bw (max2 2 (- colw (* 2 PADX))))
              ;; 归一化用的最大概率
              (set! i 0)
              (while (< i n) {
@@ -1960,18 +2375,18 @@
                (set! x (+ CH_X (* i colw)))
                (set! cx (+ x (Math.floor (/ colw 2))))
                (set! h (Math.floor (* (/ p pmax) CH_MAXH)))
-               (if (< h 2) (set! h 2) #f)
+               (if (< h (max2 2 (sx 2))) (set! h (max2 2 (sx 2))) #f)
                (if sel
                    {
-                     (Gfx.fill_rect (+ x 4) (- CH_BASE h) bw h 255 170 60)
+                     (Gfx.fill_rect (+ x PADX) (- CH_BASE h) bw h 255 170 60)
                      (draw_pointer cx (+ CH_PTR_Y 1))
                    }
-                   (Gfx.fill_rect (+ x 4) (- CH_BASE h) bw h 72 128 208))
-               (Gfx.draw_text s (- cx (Math.floor (/ (* (str_units s) 6) 2))) CH_LBL_Y
+                   (Gfx.fill_rect (+ x PADX) (- CH_BASE h) bw h 72 128 208))
+               (Gfx.draw_text_px FPX s (- cx (Math.floor (/ (TWp FPX s) 2))) CH_LBL_Y
                               (if sel 255 240 170) (if sel 220 240 190) (if sel 120 160 230))
                (set! pct (Math.floor (* 100 p)))
                (set! s (String.concat (String.atom_to_string pct) "%"))
-               (Gfx.draw_text s (- cx (Math.floor (/ (* (str_units s) 6) 2))) CH_PCT_Y
+               (Gfx.draw_text_px FPX s (- cx (Math.floor (/ (TWp FPX s) 2))) CH_PCT_Y
                               (if sel 255 170 60) (if sel 170 170 60) (if sel 60 60 60))
                (set! i (+ i 1))
              })
@@ -1982,7 +2397,7 @@
   (lambda ()
     (define line "")
     (define ph "")
-    (Gfx.fill_rect TXT_X 172 (- SW TXT_X) 20 14 16 22)
+    (Gfx.fill_rect TXT_X STATUS_Y (- COL_R TXT_X) STATUS_H 14 16 22)
     (cond ((== s2_stage 1)
            {
              (set! line (String.concat "推理中 " (String.atom_to_string gen_pos)))
@@ -2010,7 +2425,9 @@
                        #f)
                  }
                  #f)
-             (Gfx.draw_text line TXT_X 176 255 210 120)
+             (Gfx.draw_text_px STATUS_FPX
+                               (fit_text line STATUS_FPX (- (- COL_R TXT_X) (* 2 PADX)))
+                               TXT_X (vcenter STATUS_Y STATUS_H STATUS_FPX) 255 210 120)
            })
           ((== s2_stage 2)
            {
@@ -2022,7 +2439,9 @@
              (set! line (String.concat line (String.atom_to_string
                                               (- (System.timestamp) gen_t0))))
              (set! line (String.concat line " ms"))
-             (Gfx.draw_text line TXT_X 176 255 232 120)
+             (Gfx.draw_text_px STATUS_FPX
+                               (fit_text line STATUS_FPX (- (- COL_R TXT_X) (* 2 PADX)))
+                               TXT_X (vcenter STATUS_Y STATUS_H STATUS_FPX) 255 232 120)
            })
           (else #f))))
 
@@ -2032,31 +2451,39 @@
     (define ls (cdr '(0)))
     (define tx 0)
     (define tu 0)
-    (define ty TXT_Y)
-    (define ts TXT_STEP)
-    (define tn TXT_LINES)
+    (define ty 0)
+    (define ts 0)
+    (define tn 0)
     (define i 0)
     (define from 0)
     (define y 0)
+    (define line "")
+    (define tw 0)
     (if (== vis_on 1)
         {
           (set! tx TXT_X)
-          (set! tu (Math.floor (/ (- SW (+ TXT_X 8)) 6)))   ; 右列可用半角单位数
-          (set! ty TXT_Y_VIS)                               ; 概率图之下
+          (set! tu WRAPU_VIS)
+          (set! ty TXT_TOP_VIS)                             ; 概率图之下
           (set! ts TXT_STEP_VIS)
           (set! tn TXT_LINES_VIS)
+          (set! tw (- COL_R TXT_X))
           (vis_draw)
           (draw_prob_chart)
         }
         {
           (set! tx TXT_X_FULL)
           (set! tu WRAPU)
+          (set! ty TXT_TOP)
+          (set! ts TXT_STEP)
+          (set! tn TXT_LINES)
+          (set! tw (- (- SW TXT_X_FULL) TXT_X_FULL))
         })
-    (draw_vis_toggle)
-    (Gfx.draw_text (String.concat "种子 " (String.concat (String.atom_to_string s2_seed)
-                    (String.concat " · " s2_prompt))) tx BODY_Y 150 190 160)
+    ;; 「种子 …」信息行（超出可用宽度就裁剪）
+    (set! line (String.concat "种子 " (String.concat (String.atom_to_string s2_seed)
+                    (String.concat " · " s2_prompt))))
+    (Gfx.draw_text_px FPX (fit_text line FPX (- tw (* 2 PADX))) tx BODY_Y 150 190 160)
     (if (== s2_stage 0)
-        (Gfx.draw_text "准备中…" tx (+ BODY_Y 14) 200 200 200)
+        (Gfx.draw_text_px FPX "准备中…" tx (+ BODY_Y LHM) 200 200 200)
         #f)
     ;; 流式文本：只显示最后 tn 行
     (set! ls (wrap_lines_n gen_line tu))
@@ -2064,15 +2491,15 @@
     (set! i from)
     (set! y ty)
     (while (< i (length ls)) {
-      (Gfx.draw_text (get_item ls i) tx y 232 236 226)
+      (Gfx.draw_text_px FPX (get_item ls i) tx y 232 236 226)
       (set! y (+ y ts))
       (set! i (+ i 1))
     })
     (draw_s2_status)
     (if (== s2_stage 1)
-        (draw_btn STOP_X STOP_Y STOP_W STOP_H "停止生成" #f)
+        (draw_btn_px STOP_X STOP_Y STOP_W STOP_H "停止生成" #f STOP_FPX)
         #f)
-    (draw_btn REDO_X REDO_Y REDO_W REDO_H "重来" #t)))
+    (draw_btn_px REDO_X REDO_Y REDO_W REDO_H "重来" #t REDO_FPX)))
 
 ;; **逐相位**刷新：只重画左列框图 + 右列状态行，然后立刻推屏。
 ;; 一帧一个相位（step_s2 每个相位调一次），因此浏览器一定把每一步都合成上屏。
@@ -2085,45 +2512,51 @@
 ;; 载入中的覆盖面板（进度条按「块 + 当前块已喂比例」连续推进）
 (define draw_loading
   (lambda ()
-    (define w 248)
-    (define x 36)
-    (define y 96)
     (define frac (load_frac))
     (define bar 0)
     (define txt "")
-    (Gfx.fill_rect x y w 70 26 30 44)
-    (Gfx.draw_rect x y w 70 90 96 116)
-    (Gfx.draw_text "载入模型数据（base64 流式解码）" (+ x 12) (+ y 8) 232 236 246)
+    (define pad (max2 2 (sx 6)))
+    (define bh (max2 3 (sx 8)))
+    (define tx 0)
+    (define ty 0)
+    (define tw 0)
+    (set! tx (+ LOAD_X pad))
+    (set! tw (- LOAD_W (* 2 pad)))
+    (Gfx.fill_rect LOAD_X LOAD_Y LOAD_W LOAD_H 26 30 44)
+    (Gfx.draw_rect LOAD_X LOAD_Y LOAD_W LOAD_H 90 96 116)
+    (set! ty (+ LOAD_Y pad))
+    (Gfx.draw_text_px LOAD_FPX (fit_text "载入模型数据（base64 流式解码）" LOAD_FPX tw)
+                      tx ty 232 236 246)
     ;; "名字  n/总数 块  46%"
     (set! txt (String.concat load_label (String.concat "   "
                  (String.concat (String.atom_to_string chunk_i)
                  (String.concat "/" (String.concat (String.atom_to_string load_nchunk)
                  (String.concat " 块  " (String.concat
                    (String.atom_to_string (Math.floor (* 100 frac))) "%"))))))))
-    (Gfx.draw_text txt (+ x 12) (+ y 26) 170 200 210)
-    (Gfx.fill_rect (+ x 12) (+ y 46) (- w 24) 8 50 54 70)
-    (set! bar (Math.floor (* frac (- w 24))))
-    (if (> bar 0) (Gfx.fill_rect (+ x 12) (+ y 46) bar 8 90 170 255) #f)
+    (set! ty (+ ty LHM))
+    (Gfx.draw_text_px LOAD_FPX (fit_text txt LOAD_FPX tw) tx ty 170 200 210)
+    (set! ty (+ ty LHM))
+    (set! ty (+ ty pad))
+    (Gfx.fill_rect tx ty tw bh 50 54 70)
+    (set! bar (Math.floor (* frac tw)))
+    (if (> bar 0) (Gfx.fill_rect tx ty bar bh 90 170 255) #f)
     (if (== load_stage 2)
-        (Gfx.draw_text "分块尚未就绪，等待资源挂载…" (+ x 12) (+ y 56) 255 190 120)
+        (Gfx.draw_text_px LOAD_FPX
+                          (fit_text "分块尚未就绪，等待资源挂载…" LOAD_FPX tw)
+                          tx (+ (+ ty bh) pad) 255 190 120)
         #f)))
+
 
 (define draw_frame
   (lambda ()
-    (Gfx.set_font FONT_S)
     (Gfx.fill_rect 0 0 SW SH 14 16 22)
     (draw_header)
     (if (== loading 1)
         (draw_loading)
         (if (== scenario SC_SORT) (draw_scenario1) (draw_scenario2)))
-    ;; 自检结果：场景 1 放标题栏右侧（底部六个大方框占满了），场景 2 放右列底部
-    (if (String.equals chk_str "")
-        #f
-        (if (== scenario SC_SORT)
-            (Gfx.draw_text chk_str 150 2 110 150 130)
-            (Gfx.draw_text chk_str TXT_X (- SH 14) 110 150 130)))
     (Gfx.refresh)
     (set! dirty #f)))
+
 
 ;; ---------------------------------------------------------------- 主循环
 
@@ -2178,6 +2611,9 @@
 ;; 启动
 (rng_seed (+ (Time.utc_sod) 1))
 (log "[ui] 灵机 LLM 测试台启动（纯 Scheme 库）")
+;; 版面先按「当前分辨率 + 当前字号」算一遍（也会把顶栏高告知 EX，让「退出」按钮在栏内居中），
+;; 再安装退出钩子与首帧绘制。
+(layout_init)
 (EX.install_with draw_frame)
 (draw_frame)
 (set! tick_timer (System.set_interval TICK_MS tick))
