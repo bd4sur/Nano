@@ -150,9 +150,11 @@ static void ui_linglong_setting_fill_cells(Global_State *global_state, UiLinglon
     }
 
     // 第 1 行：云量、云类、云精度、黄道、返回
-    // 云参数只在 sky_model==4（体积云）时影响画面；其它档位现值画灰但可预调
-    // （与旧控制面板云参数按钮“不吃参数时画暗”的语义一致）。
-    const int32_t cloud_active = (cfg->sky_model == 4);
+    // 云参数在"当前是否有体积云层"时影响画面（云层与散射模型已解耦：cloud_enable 为 1
+    // 时任意散射模型都叠云；为自动（负值）时沿用历史行为——仅天空模型 4 叠云）。
+    // 不吃参数时现值画灰但可预调（与旧控制面板云参数按钮的语义一致）。
+    const int32_t cloud_active = (cfg->cloud_enable >= 0) ? (cfg->cloud_enable != 0)
+                                                          : (cfg->sky_model == 4);
     const uint8_t cloud_r = cloud_active ? 0 : 168;
     const uint8_t cloud_g = cloud_active ? 255 : 176;
     const uint8_t cloud_b = cloud_active ? 255 : 190;
@@ -501,7 +503,7 @@ void ui_linglong_draw_full(Key_Event *key_event, Global_State *global_state) {
 
     gfx_soft_clear(global_state->llgfx);
 
-    render_sky(global_state->llgfx,
+    render_sky_ex(global_state->llgfx,
         MIN(global_state->llgfx->width, global_state->llgfx->height) / 2, global_state->llgfx->width / 2, global_state->llgfx->height / 2,
         llcfg->view_alt, llcfg->view_azi, llcfg->view_roll, llcfg->view_f,
         // 2026, 3, 24, 18, 10, 0, 8.0, 119.0, 31.0,
@@ -522,6 +524,7 @@ void ui_linglong_draw_full(Key_Event *key_event, Global_State *global_state) {
         llcfg->enable_ecliptic_circle,
         llcfg->enable_att_indicator,
         llcfg->enable_tracking_sun,
+        llcfg->cloud_enable,          // 体积云层与散射模型解耦（-1=自动：仅模型 4）
         llcfg->cloud_coverage_level,
         llcfg->cloud_layer_mask,
         llcfg->cloud_precision_level,

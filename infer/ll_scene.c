@@ -148,6 +148,10 @@ void linglong_init(Linglong_Config *cfg) {
     // 浓积云每样本 3 次带 mip 的 3D 噪声 + 1 次 curl，比高积云重约 20%（见 doc/AGENTS.md）。
     cfg->cloud_layer_mask = LINGLONG_CLOUD_LAYER_CU;
     cfg->cloud_precision_level = 1;   // 云精度档位（0-高 1-中 2-低；中 = 半分辨率 + 0.25km 步距）
+    // 体积云层与大气散射模型解耦（参考实现 linglong.html 的 enable_volumetric_cloud）：
+    // 负值 = 自动（沿用历史行为：仅天空模型 4 叠云层），保持旧配置/旧观感逐像素不变；
+    // 0 = 任何模型都不叠云；1 = 任何模型都叠云（模型 1/2/3/5 上叠云是新能力）。
+    cfg->cloud_enable = -1;
 
     // 海洋参数（sky_model==5 或 landscape_index==3 时生效；与 celestial_ocean.c 的模块默认一致）
     cfg->ocean_height_level = 0;      // 观察高度快捷档位：5m（真实高度见 obs_y）
@@ -194,7 +198,7 @@ void linglong_free(void) {
 // 渲染整个天空
 // ===============================================================================
 
-void render_sky(Nano_GFX *gfx,
+void render_sky_ex(Nano_GFX *gfx,
     float sky_radius, float center_x, float center_y,
     float view_alt, float view_azi, float view_roll, float f,
     int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute, int32_t second,
@@ -216,7 +220,9 @@ void render_sky(Nano_GFX *gfx,
     int32_t enable_ecliptic_circle,  // 是否显示黄道
     int32_t enable_att_indicator,    // 是否显示姿态指示标记
     int32_t enable_tracking_sun,     // 视线偏航角是否跟踪太阳
-    // 体积云参数（仅 sky_model==4 时有效）
+    // 体积云层开关（与 sky_model 解耦）：0=不叠云 1=叠云 其它=自动（仅 sky_model==4）
+    int32_t cloud_enable,
+    // 体积云参数（叠云层时有效；sky_model==4 时同时决定背景大气）
     int32_t cloud_coverage_level,    // 云量档位 0-5
     int32_t cloud_layer_mask,        // 云层种类掩码（bit0-浓积云 / bit1-高积云 / bit2-层积云 / bit3-卷层云）
     int32_t cloud_precision_level,   // 云精度档位 0-2（高/中/低）
@@ -316,18 +322,26 @@ void render_sky(Nano_GFX *gfx,
     float atmo_g = 0;
     float atmo_b = 0;
 
-    // 体积云：天空与云拆成两遍渲染（见 cloud.h 的 LINGLONG_CLOUD_PASS_* / linglong.html 的
-    // “sky_only + 解耦云层”）。本帧参数在天空遍填好，云遍复用；cloud_pass_valid 仅模型 4 置 1。
+    // 体积云：天空与云拆成两遍渲染（见 ll_cloud.h 的 LINGLONG_CLOUD_PASS_* / linglong.html 的
+    // “sky_only + 解耦云层”）。云层与散射模型解耦：
+    //   · bg_cloud_atmo：背景天穹由云内核的 flower 大气负责（历史“模型 4”）；
+    //   · want_cloud   ：是否把体积云层叠到当前背景上（任意模型都可以）。
+    // 参考实现（linglong.html render_all）就是这条结构：模型 5 的天空按 sky_only 渲染，
+    // 云层与其它模型一样走解耦云通道。
     Linglong_Cloud_Render_Params cp;
     memset(&cp, 0, sizeof(cp));
     int32_t cloud_pass_valid = 0;
     int32_t clouds_nearer_ground = 0;
     float cloud_cam_alt_km = 0.0f;
 
-    if (sky_model == 4) {
-        // 体积云+大气渲染（cloud.c 的 flower port）作为天空背景，光源/相机/坐标出自天象仪。
-        // 太阳镜头光晕在云内核中关闭（天象仪自己绘制太阳与星芒），太阳/月亮/恒星/坐标圈/地景
-        // 仍由 render_sky 后续步骤叠加绘制。云层本身在天空遍之后单独合成（见下文顺序说明）。
+    const int32_t bg_cloud_atmo = (sky_model == 4);
+    const int32_t want_cloud   = (cloud_enable >= 0) ? (cloud_enable != 0) : bg_cloud_atmo;
+
+    if (bg_cloud_atmo || want_cloud) {
+        // 云内核参数（光源/相机/云量/精度）。背景为模型 4 时它同时驱动天空遍；
+        // 其它模型下只驱动云层遍。
+        // 太阳镜头光晕在云内核中不自叠（天象仪自己绘制太阳与星芒），
+        // 太阳/月亮/恒星/坐标圈/地景仍由后续步骤叠加绘制。
 
         // 相机姿态：地平天球（方位角自北、仰角；roll 绕视线轴）
         // → 云渲染 y-up 世界（x东 y上 z南）：yaw=180°-azi, pitch=alt, roll=view_roll
@@ -399,21 +413,13 @@ void render_sky(Nano_GFX *gfx,
         // 云的透视/相对高度都由它决定（对应 linglong.html 的 cloud_sky_sync_camera）。
         cloud_cam_alt_km = MAX(0.0f, obs_y) / 1000.0f;
         cp.cam_alt_km = cloud_cam_alt_km;
-        cp.pass = LINGLONG_CLOUD_PASS_SKY;
+    }
 
+    if (bg_cloud_atmo) {
+        // 背景天穹 = 云内核的 flower 大气（模型 4 的历史行为）
+        cp.pass = LINGLONG_CLOUD_PASS_SKY;
         linglong_cloud_render_core(gfx, &cp);
         linglong_cloud_flush(gfx);   // 不透明天空底
-
-        // 云与地景的遮挡顺序（照搬 linglong.html render_all 的规则）：
-        //   观察者 >= 当前最低云底（3.0/6.2/9.4 km）→ 云比脚下的地景近，必须“地景先、云后”；
-        //   否则视野里所有云都在头顶 → “云先、地景后”，近处山/海自然遮住远处地平线上的云。
-        // 无云（掩码 0）时 linglong_cloud_lowest_layer_base_km 返回 -1，云遍整体跳过。
-        {
-            float base_km = linglong_cloud_lowest_layer_base_km();
-            // 云量为 0（“晴空”档）时云遍没有可画的东西，直接跳过（省一次全屏 ray-march）
-            cloud_pass_valid = (base_km >= 0.0f) && (cp.coverage > 0.001f);
-            clouds_nearer_ground = cloud_pass_valid && (cloud_cam_alt_km >= base_km);
-        }
     }
     else if (sky_model > 0) {
 
@@ -587,6 +593,19 @@ void render_sky(Nano_GFX *gfx,
                 }
             }
         }
+    }
+
+    // 云与地景的遮挡顺序（照搬 linglong.html render_all 的规则）：
+    //   观察者 >= 当前最低云底（0.8/3.0/6.2/9.4 km）→ 云比脚下的地景近，必须“地景先、云后”；
+    //   否则视野里所有云都在头顶 → “云先、地景后”，近处山/海自然遮住远处地平线上的云。
+    // 无云（掩码 0）时 linglong_cloud_lowest_layer_base_km 返回 -1，云遍整体跳过。
+    // prepare 只做"参数/场景就绪"，使任意背景模型下都能可靠拿到云底。
+    if (want_cloud) {
+        linglong_cloud_prepare(&cp);
+        float base_km = linglong_cloud_lowest_layer_base_km();
+        // 云量为 0（“晴空”档）时云遍没有可画的东西，直接跳过（省一次全屏 ray-march）
+        cloud_pass_valid = (base_km >= 0.0f) && (cp.coverage > 0.001f);
+        clouds_nearer_ground = cloud_pass_valid && (cloud_cam_alt_km >= base_km);
     }
 
     // 绘制太阳
@@ -774,8 +793,8 @@ void render_sky(Nano_GFX *gfx,
                             + cosf(va_rad) * cosf(sa_rad) * cosf(dazi_rad);
         if (cos_sep > 0.02f) {
             float lens_vis = 1.0f;
-            if (sky_model == 4) {
-                // 沿太阳方向的云透射率（天空遍已算好）；被云完全遮住时不画光晕
+            if (cloud_pass_valid) {
+                // 沿太阳方向的云透射率（云遍已算好）；被云完全遮住时不画光晕
                 lens_vis = linglong_cloud_sun_visibility();
             }
             if (lens_vis > 0.0f) {
@@ -847,4 +866,56 @@ void render_sky(Nano_GFX *gfx,
         swprintf(euler_angle, 59, L"Pitch:%d  Yaw:%d  Roll:%d  F:%.1f", (int32_t)roundf(view_alt), (int32_t)roundf(view_azi), (int32_t)roundf(view_roll), f);
         gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, euler_angle, fb_width/2, fb_height-26, 255, 255, 255, 1);
     }
+}
+
+// ===============================================================================
+// 兼容入口：cloud_enable = 自动（历史上只有天空模型 4 会叠云层）
+// ===============================================================================
+
+void render_sky(Nano_GFX *gfx,
+    float sky_radius, float center_x, float center_y,
+    float view_alt, float view_azi, float view_roll, float f,
+    int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute, int32_t second,
+    double timezone, double longitude, double latitude,
+    int32_t downsampling_factor,
+    int32_t enable_opt_sym,
+    int32_t enable_opt_lut,
+    int32_t enable_opt_bilinear,
+    int32_t projection,
+    int32_t sky_model,
+    int32_t landscape_index,
+    int32_t enable_equatorial_coord,
+    int32_t enable_horizontal_coord,
+    int32_t enable_star_burst,
+    int32_t enable_lens_flare,
+    int32_t enable_star_name,
+    int32_t enable_planet,
+    int32_t enable_ecliptic_circle,
+    int32_t enable_att_indicator,
+    int32_t enable_tracking_sun,
+    int32_t cloud_coverage_level,
+    int32_t cloud_layer_mask,
+    int32_t cloud_precision_level,
+    int32_t ocean_swell_hs_level,
+    int32_t ocean_swell_len_level,
+    float obs_x, float obs_y, float obs_z,
+    int32_t terrain_enable,
+    int32_t terrain_quality,
+    int32_t terrain_res,
+    uint32_t terrain_seed
+) {
+    render_sky_ex(gfx, sky_radius, center_x, center_y,
+        view_alt, view_azi, view_roll, f,
+        year, month, day, hour, minute, second, timezone, longitude, latitude,
+        downsampling_factor, enable_opt_sym, enable_opt_lut, enable_opt_bilinear,
+        projection, sky_model, landscape_index,
+        enable_equatorial_coord, enable_horizontal_coord,
+        enable_star_burst, enable_lens_flare, enable_star_name,
+        enable_planet, enable_ecliptic_circle, enable_att_indicator,
+        enable_tracking_sun,
+        -1 /*自动：仅 sky_model==4 叠云层*/,
+        cloud_coverage_level, cloud_layer_mask, cloud_precision_level,
+        ocean_swell_hs_level, ocean_swell_len_level,
+        obs_x, obs_y, obs_z,
+        terrain_enable, terrain_quality, terrain_res, terrain_seed);
 }

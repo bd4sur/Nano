@@ -2704,7 +2704,10 @@ static void cloud_core_render(Nano_GFX *gfx, const Linglong_Cloud_Render_Params 
     // 太阳低于地平线时无条件关闭光晕（linglong.html 同步）：地平线下无直射光，
     // 避免太阳盘/光晕绘制在地平线以下的“黑色地面”上
     float sunElevDeg = asinf(saturatef(s_scene.sunDirection.y)) * 180.0f / kPI;
-    if (p->enable_sun_lens && p->pass != LINGLONG_CLOUD_PASS_CLOUDS && sunElevDeg >= 0.0f) {
+    // 解耦云层后允许只跑 PASS_CLOUDS（背景为任意散射模型），故这里不再排除云遍：
+    // 模型 4 的 SKY+CLOUDS 两遍会算两次沿太阳方向的透射率（单条光线，代价可忽略，
+    // 两次结果逐位相同）。
+    if (p->enable_sun_lens && sunElevDeg >= 0.0f) {
         Cv3 sc = v3(v3dot(s_scene.sunDirection, right),
                     v3dot(s_scene.sunDirection, camUp),
                     v3dot(s_scene.sunDirection, forward));
@@ -2839,19 +2842,27 @@ static void cloud_core_render(Nano_GFX *gfx, const Linglong_Cloud_Render_Params 
     cloud_upscale(W, H, FW, FH, pass == LINGLONG_CLOUD_PASS_CLOUDS);
 }
 
-// 将外部参数应用到内部场景（光源/相机/云参数），并执行一次核心渲染。
-// 唯一的渲染入口：调用方给出相机/光源/云参数/渲染遍，库不保留相机与时间状态。
-void linglong_cloud_render_core(Nano_GFX *gfx, const Linglong_Cloud_Render_Params *p) {
+// ---- 内核就绪（惰性初始化）+ 参数应用 -------------------------------------
+// 这两段被 linglong_cloud_prepare() 与 linglong_cloud_render_core() 共用：
+//   · prepare 只做"就绪 + 参数应用"，不渲染、不推进抖动帧号；
+//   · render_core 在其后推进帧号并渲染。
+// 目的：解耦云层后，调用方需要**在决定"云与地景谁在前"之前**拿到
+//       linglong_cloud_lowest_layer_base_km()，前提是场景与云层掩码已就位。
+static int s_scene_ready = 0;
+
+static int cloud_ensure_ready(void) {
     // LUT 缓冲首次分配（库的唯一初始化点）：分配失败则本帧跳过、下帧重试
     // （调用方无需任何 init 调用）。
-    if (cloud_ensure_luts_buffers() != 0) return;
+    if (cloud_ensure_luts_buffers() != 0) return 0;
     cloud_generate_noise_textures();
-    static int s_scene_ready = 0;
     if (!s_scene_ready) {
         cloud_default_scene(&s_scene);
         s_scene_ready = 1;
     }
+    return 1;
+}
 
+static void cloud_apply_render_params(const Linglong_Cloud_Render_Params *p) {
     // 光源由调用方给出（天象仪 → where_is_the_sun）
     float dl = sqrtf(p->sun_dx * p->sun_dx + p->sun_dy * p->sun_dy + p->sun_dz * p->sun_dz);
     Cv3 newSunDir = (dl < 1e-6f) ? v3(0, 1, 0)
@@ -2881,6 +2892,24 @@ void linglong_cloud_render_core(Nano_GFX *gfx, const Linglong_Cloud_Render_Param
     // 性能档位覆盖（0 = 用 CLOUD_OPT_* 的内部默认值；玲珑仪“云精度”按钮走这条）
     if (p->render_scale > 0) s_scene.cloudRenderScale = p->render_scale;
     if (p->step_nominal_km > 0.0f) s_scene.cloudStepNominalKm = p->step_nominal_km;
+
+}
+
+// 就绪 + 应用参数，**不渲染**（不推进抖动帧号、不写帧缓冲）。
+// 解耦云层后由编排层在绘制前调用一次，以便查询 linglong_cloud_lowest_layer_base_km()
+// 决定"云在地景之前还是之后"；随后 render_core 会以相同参数再应用一次（幂等）。
+void linglong_cloud_prepare(const Linglong_Cloud_Render_Params *p) {
+    if (p == NULL) return;
+    if (!cloud_ensure_ready()) return;
+    cloud_apply_render_params(p);
+}
+
+// 将外部参数应用到内部场景（光源/相机/云参数），并执行一次核心渲染。
+// 唯一的渲染入口：调用方给出相机/光源/云参数/渲染遍，库不保留相机与时间状态。
+void linglong_cloud_render_core(Nano_GFX *gfx, const Linglong_Cloud_Render_Params *p) {
+    if (p == NULL) return;
+    if (!cloud_ensure_ready()) return;
+    cloud_apply_render_params(p);
 
     // 相机/投影/时间：不落状态，直接由本次参数驱动 cloud_core_render
     // （解耦后一帧会调用两次 PASS_SKY + PASS_CLOUDS：帧号只在“算云”的那一遍推进，

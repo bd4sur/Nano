@@ -103,6 +103,11 @@ void linglong_cloud_sun_color(float elev_deg, float *r, float *g, float *b, floa
 // 联动反照率/直射辐照/多重散射/环境补光等介质光学参数，而不是事后乘颜色。
 float linglong_cloud_brightness_for_sun_alt(float elev_deg);
 
+// 就绪（噪声/LUT/场景默认值）+ 应用参数，但**不渲染**、不推进抖动帧号。
+// 解耦云层后，编排层在绘制前调用它一次，才能可靠地查询
+// linglong_cloud_lowest_layer_base_km() 来决定"云在地景之前还是之后"。
+void linglong_cloud_prepare(const Linglong_Cloud_Render_Params *p);
+
 // 将 Linglong_Cloud_Render_Params 应用到内部场景并渲染一帧（结果在 cloud 内部缓冲，
 // 需调用 linglong_cloud_flush / linglong_cloud_flush_over 输出到显存；若调用方还要在其上叠加
 // 绘制，先 flush 再画）

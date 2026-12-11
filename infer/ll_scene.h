@@ -57,6 +57,9 @@ typedef struct Linglong_Config {
     int32_t cloud_coverage_level;    // 云量档位 0-5（晴空→疏云→半云→多云→阴天→满云）
     int32_t cloud_layer_mask;        // 云层种类掩码；bit0-浓积云 bit1-高积云 bit2-层积云 bit3-卷层云（15=全部，0=无云）
     int32_t cloud_precision_level;   // 云精度档位 0-2（高/中/低：内部渲染降采样倍数 + ray-march 步距）
+    // 是否叠加体积云层（与 sky_model 解耦：任一散射模型上都能叠，对应参考实现
+    // linglong.html 的 enable_volumetric_cloud）：0=关 1=开 其它=自动（历史行为：仅 sky_model==4 时开）
+    int32_t cloud_enable;
 
     // 海洋/观察高度参数（观察高度对 sky_model==4/5 或 landscape_index==3 均有效；
     // 档位表见 ll_land.h）。体积云用它决定相机海拔（天空+云层 ray-march 同一来源）。
@@ -106,6 +109,26 @@ const Linglong_Cloud_Option *linglong_cloud_precision_options(int32_t *count);
 
 // 一帧渲染入口（编排层）：构帧 → 天景分遍（底/云/天体/后处理/HUD）→ 地景 → 回读观察者。
 // 注：投影/方向图（fisheye_*）已移到 ll_core.h，本头不再重复声明。
+// 一帧渲染入口（显式版本）：cloud_enable 与 sky_model 解耦，0=关云层 1=开 其它=自动（仅模型 4）。
+void render_sky_ex(Nano_GFX *gfx,
+    float sky_radius, float center_x, float center_y,
+    float view_alt, float view_azi, float view_roll, float f,
+    int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute, int32_t second,
+    double timezone, double longitude, double latitude,
+    int32_t downsampling_factor, int32_t enable_opt_sym, int32_t enable_opt_lut, int32_t enable_opt_bilinear,
+    int32_t projection, int32_t sky_model, int32_t landscape_index,
+    int32_t enable_equatorial_coord, int32_t enable_horizontal_coord,
+    int32_t enable_star_burst, int32_t enable_lens_flare, int32_t enable_star_name,
+    int32_t enable_planet, int32_t enable_ecliptic_circle, int32_t enable_att_indicator,
+    int32_t enable_tracking_sun,
+    int32_t cloud_enable,            // 0=不叠云层 1=叠 其它=自动（仅 sky_model==4）
+    int32_t cloud_coverage_level, int32_t cloud_layer_mask, int32_t cloud_precision_level,
+    int32_t ocean_swell_hs_level, int32_t ocean_swell_len_level,
+    float obs_x, float obs_y, float obs_z,
+    int32_t terrain_enable, int32_t terrain_quality, int32_t terrain_res, uint32_t terrain_seed
+);
+
+// 兼容入口（cloud_enable=自动 = 历史行为：仅 sky_model==4 时叠云层）
 void render_sky(Nano_GFX *gfx,
     float sky_radius, float center_x, float center_y,
     float view_alt, float view_azi, float view_roll, float f,
@@ -117,7 +140,7 @@ void render_sky(Nano_GFX *gfx,
     int32_t enable_opt_bilinear,     // 是否启用双线性插值以优化画质
 
     int32_t projection,              // 投影算法（0-鱼眼；1-线性透视）
-    int32_t sky_model,               // 选择天空模型（0-不启用散射；1-简单散射；2-一次散射；3-二次散射；4-体积云+大气渲染；5-海洋天空）
+    int32_t sky_model,               // 选择天空模型（0-不启用散射；1-简单散射；2-一次散射；3-二次散射；4-体积云大气(flower)；5-海洋天空）
     int32_t landscape_index,         // 选择地景（0-不启用，地景设为纯黑；1-鱼眼贴图；2-动态地景；3-实时海洋）
     int32_t enable_equatorial_coord, // 是否启用赤道坐标圈
     int32_t enable_horizontal_coord, // 是否启用地平坐标圈（0-不启用；1-仅方位角文字；2-方位角+坐标圈）
