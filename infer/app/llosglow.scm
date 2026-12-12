@@ -1,6 +1,6 @@
 ;@id=llosglow
 ;@title=LLOS星聚
-;@version=2026-12-08
+;@version=2026-12-12
 ;; ============================================================================
 ;; LLOS 星聚（llosglow）—— 灵机 App：**银白色细小发光粒子从四面八方飞入，聚成
 ;; Arial 字体的 "LLOS" 四个字母**，聚成后每颗星光以互质频率随机闪烁（blingbling）。
@@ -54,7 +54,8 @@
 ;;      `(native App)` 接口 `(App.version)`，它返回 platform.h 的 `LLOS_VERSION`
 ;;      （"2611"），"V" 前缀由 App 自己拼 —— 显示习惯不写进宿主。
 ;;   ② 页脚 "Powered by Animac"：贴屏幕底边（留 3px）；"Powered by " 纯白、
-;;      "Animac" 用 #66ccff。
+;;      "Animac" 用 #66ccff。两段的宽度**问宿主实测**（Gfx.text_width_px），
+;;      不按"等宽字体"用字符数推算 —— MiSans 这类比例字体每字步进都不同。
 ;;   计时用**不环绕**的 ET（T 每 1000s 回绕一次，拿 T 记时刻会在回绕时让标签消失）。
 ;;   **轻触重放会把标签一起重放**：VON/VSTART/VA 清零 ⇒ 随粒子重新凝聚再渐显一次。
 ;;
@@ -308,13 +309,11 @@
 ;; 落位数 = NP − 在飞数(INFLT)。每拍检查一次，第一次越过阈值时把时刻记进 VSTART；
 ;; 两行共用同一个 VA（同一规律、同时出现）。**轻触重放会把 VON/VSTART/VA 一起清零**，
 ;; 于是标签随粒子重新凝聚而重新渐显（"所有动作一起重放"）。
+(define FFONT 1)                   ; 标签用的字模 id（12px 抗锯齿；矢量字体下随档位放大）
 (define VSTR "V")                  ; 占位；启动时用 (App.version)（宿主 LLOS_VERSION）覆盖
-(define PSTR "Powered by Animac")  ; 页脚署名（整行，仅用于算宽度/居中）
+(define PSTR "Powered by Animac")  ; 页脚署名（整行；启动时实测整行宽度用于居中）
 (define PPRE "Powered by ")        ; 页脚前段（白）
 (define PSUF "Animac")             ; 页脚后段（#66ccff）
-(define PPREL 11.0)                ; 前段字符数（用来算两段的中心 x）
-(define PSUFL 6.0)                 ; 后段字符数
-(define PUDV 7.0)                  ; 字体 1 的半角步进（启动时读 font_info 覆盖）
 (define VFRAC 0.36)                ; 触发阈值（落位粒子占比）
 (define VON 0)                     ; 0 = 还没到阈值，1 = 已记录起点
 (define VSTART 0.0)                ; 触发时刻（秒，ET 时间轴）
@@ -326,7 +325,8 @@
 (define VCX 160.0)                 ; 版本号中心 x（启动时按画布算）
 (define VCY 200.0)                 ; 版本号中心 y（启动时按字块底边算）
 (define PCX 160.0)                 ; 页脚整行中心 x（仅参考）
-(define PLX 0.0)                   ; 页脚整行左端 x（启动时算）
+(define PTW 0.0)                   ; 页脚整行实测宽度（px，启动时算）
+(define PLX 0.0)                   ; 页脚整行左端 x（启动时算；**整数**，见 build_version）
 (define PPREX 0.0)                 ; 前段中心 x
 (define PSUFX 0.0)                 ; 后段中心 x
 (define PCY 220.0)                 ; 页脚中心 y（启动时按屏幕底边算）
@@ -373,19 +373,34 @@
   (lambda ()
     (define fi '())
     (define lh 0.0)
+    (define fpx 0)
+    (define wpre 0.0)
+    (define wsuf 0.0)
     (set! VSTR (String.concat "V" (App.version)))
-    (set! fi (Gfx.font_info 1))
+    (set! fi (Gfx.font_info FFONT))
     (set! lh (get_item fi 2))
     (set! VCX (/ SW 2.0))
     (set! PCX (/ SW 2.0))
     (set! VCY (+ (+ (+ Y0 (* SC LG_H)) VGAP) (/ lh 2.0)))
     (set! PCY (- (- SH PADB) (/ lh 2.0)))
-    ;; 页脚分两段画（前段白、后段 #66ccff）：先按半角步进算出整行左端，
-    ;; 再给两段各自的中心 x（draw_text_centered 按各段自身宽度居中）。
-    (set! PUDV (get_item fi 0))
-    (set! PLX (/ (- SW (* (+ PPREL PSUFL) PUDV)) 2.0))
-    (set! PPREX (+ PLX (/ (* PPREL PUDV) 2.0)))
-    (set! PSUFX (+ (+ PLX (* PPREL PUDV)) (/ (* PSUFL PUDV) 2.0)))))
+    ;; 页脚分两段画（前段白、后段 #66ccff），两段是**同一行**的两截，必须严丝合缝。
+    ;; **宽度一律问宿主实测**（Gfx.text_width_px），不再按"等宽字体"用"半角步进
+    ;; × 字符数"推算：那是 12px 点阵时代的假设，换成 MiSans 这类比例字体（矢量字体
+    ;; 通路每字步进都不同，'i' 2.99px 而 'W' 11.59px，相差近四倍）后，前段实测比推算
+    ;; 宽/窄，后段就跟着忽远忽近 —— 页脚两色文字错位。
+    ;;   · 字号取该字模**实际解析出**的 px（(Gfx.font_px id)：320x240 下是 12，
+    ;;     480x360 下是 18…），与绘制端的字形来源是同一套度量；
+    ;;   · 整行宽取 PSTR 实测（= 前段 + 后段，逐字步进求和，两者恒等）；
+    ;;   · PLX 取**整数**：draw_text_centered 的内部左端是 cx − w/2（C 整数除法
+    ;;     截断），整数左端下该式对奇偶宽度都精确落在 PLX / PLX+wpre，两段严格相接；
+    ;;     若让 PLX 带 .5，截断会把两段各推偏 1px，接缝处就会出现缝隙。
+    (set! fpx (Gfx.font_px FFONT))
+    (set! wpre (Gfx.text_width_px fpx PPRE))
+    (set! wsuf (Gfx.text_width_px fpx PSUF))
+    (set! PTW (Gfx.text_width_px fpx PSTR))
+    (set! PLX (Math.floor (/ (- SW PTW) 2.0)))
+    (set! PPREX (+ PLX (/ wpre 2.0)))
+    (set! PSUFX (+ (+ PLX wpre) (/ wsuf 2.0)))))
 
 ;; ---- 目标点：四个字母依次排开（设计坐标 × SC + 块原点）------------------------
 (define build_targets
@@ -657,10 +672,10 @@
         {
           (set! VA (/ (- ET VSTART) VDUR))
           (if (> VA 1.0) (set! VA 1.0) #f)
-          (Gfx.draw_text_centered 1 VSTR VCX VCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+          (Gfx.draw_text_centered FFONT VSTR VCX VCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
           ;; 页脚："Powered by " 纯白 + "Animac" 用 #66ccff (102,204,255)，同一渐显系数
-          (Gfx.draw_text_centered 1 PPRE PPREX PCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
-          (Gfx.draw_text_centered 1 PSUF PSUFX PCY (* 102.0 VA) (* 204.0 VA) (* 255.0 VA) 1)
+          (Gfx.draw_text_centered FFONT PPRE PPREX PCY (* 255.0 VA) (* 255.0 VA) (* 255.0 VA) 1)
+          (Gfx.draw_text_centered FFONT PSUF PSUFX PCY (* 102.0 VA) (* 204.0 VA) (* 255.0 VA) 1)
         }
         #f)))
 
