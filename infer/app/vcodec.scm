@@ -1,6 +1,6 @@
 ;@id=vcodec
 ;@title=视频编码
-;@version=2026-12-07
+;@version=2026-12-12
 ;; ============================================================================
 ;; vcodec.scm —— 视频编码教学演示（灵机 Scheme App / Nano-WASM-GUI 目标）
 ;;
@@ -76,9 +76,17 @@
 ;;     因此：不用浮点累计大数、不拿浮点做位运算、打印小数一律走定点格式化
 ;;     （fnum），别指望 atom_to_string 给出漂亮的十进制。
 ;;
-;; 五、文件结构
-;;   §1 常量   §2 小工具   §3 查找表   §4 缓冲   §5 比特读写   §6 帧数据
-;;   §7 编解码核心   §8 编码器   §9 解码器   §10 选中块分析
+;; 五、版面（任意分辨率 / 任意字号）
+;;   全部几何都在 §2.5 的 (layout_core) 里按「设计基准 320×240 × K + 宿主字号」现算，
+;;   K = min(W/320, H/240)；文字一律用显式 px 字号绘制（Gfx.draw_text_px），行高/墨迹高/
+;;   步进问宿主（Gfx.font_info_px / glyph_metrics / text_width_px），不写死 12px；
+;;   图形窗口（视频窗/块图/热图/SAD 地形）按可用空间等比缩放，且浮点倍率不留缝。
+;;   需求约定：顶栏（六个页签）与底栏（按钮条）高度都 = round(1.6 × 中号行高)，
+;;   两栏内的文字与按钮一律垂直居中。详见 §2.5 的对照表与各面板的注释。
+;;
+;; 六、文件结构
+;;   §1 常量   §2 小工具   §2.5 版面计算   §3 查找表   §4 缓冲   §5 比特读写
+;;   §6 帧数据   §7 编解码核心   §8 编码器   §9 解码器   §10 选中块分析
 ;;   §11 绘制基元   §12 六个面板   §13 输入   §14 主循环
 ;; ============================================================================
 
@@ -170,12 +178,123 @@
 (define PH_DEC 2)
 (define PH_READY 3)
 
-;; ---- 屏幕布局 ----
-(define SW 320)
-(define SH 240)
-(define TAB_H 15)
-(define BY 221)
-(define BH 17)
+;; ---- 屏幕布局：设计基准 320×240，运行时按真实画布与字号现算（见 §2.5）----
+;; 需求约定：**顶栏（六面板页签）与底栏（按钮条）的高度都 = round(1.6 × 中号行高)**，
+;; 两栏内的文字与按钮一律垂直居中。所有几何都由「设计 px × K」+ 宿主字号度量得出：
+;;     K = min(W/320, H/240)（与 font_scale.c 的字号预置表同一个比例），
+;;     文字一律用显式 px 字号（Gfx.draw_text_px FPX …），行高/墨迹高问宿主，
+;;     图形窗口（视频窗/块图/热图）按可用空间等比缩放（支持小数倍，不留缝）。
+;; 下面的初值就是 320×240 + 中号 12px 那一档的结果，(layout_init) 会重算。
+(define SW 320)                 ;; 画布宽（px）
+(define SH 240)                 ;; 画布高（px）
+(define K 1.0)                  ;; 设计 px → 屏幕 px 的等比因子
+(define FPX 12)                 ;; 正文字号（宿主语义「中号」，px）
+(define FLH 15)                 ;; 正文字号行高
+(define FIH 12)                 ;; 正文字号墨迹高（基线上高 + 下深）
+(define RP 12)                  ;; 文本行距（设计 12px × K，且不小于墨迹高）
+(define RVO 0)                  ;; 行内墨迹相对行顶的垂直居中偏移
+(define MINROW 11)              ;; 紧凑表格最小行距（设计 11px × K）
+(define MAXROW 22)              ;; 紧凑表格最大行距（富余空间由它吸收）
+(define HH 24)                  ;; 顶栏高 = round(1.6 × FLH)
+(define BAH 24)                 ;; 底栏高 = round(1.6 × FLH)
+(define BARY 216)               ;; 底栏顶边
+(define BODY_Y 24)              ;; 正文（六面板）区上边界
+(define BODY_B 216)             ;; 正文区下边界
+(define BODY_H 192)             ;; 正文区高
+(define MG 4)                   ;; 屏幕外边距（左/上/下）
+(define MR 6)                   ;; 屏幕外边距（右）
+(define GAP 2)                  ;; 元素间小间隙
+(define PADT 2)                 ;; 按钮内上下留白
+(define PADX 4)                 ;; 按钮内左右留白
+(define CGP 1)                  ;; 热图格子之间的缝
+
+;; ---- 顶栏页签（六个面板，等分屏宽）----
+(define TABW 53)
+(define TAB_FPX 12)             ;; 页签字号（极端版面下回退成小字）
+(define TAB_IND 2)              ;; 选中页底部指示条高
+
+;; ---- 底栏（4 枚动作按钮 + BadApple + 退出）----
+(define BB_X0 4)                ;; 首枚动作按钮左边
+(define BB_W 58)                ;; 动作按钮宽
+(define BB_GX 2)                ;; 动作按钮间隙
+(define BB_Y 226)               ;; 动作按钮顶边
+(define BB_H 20)                ;; 动作按钮高
+(define BB_FPX 12)              ;; 动作按钮标签字号（极端版面下回退）
+(define BA_X 246)               ;; BadApple 按钮左边
+(define BA_W 20)                ;; BadApple 按钮宽
+(define BARET_X 4)              ;; BadApple 页左上「返回」左边
+(define BARET_Y 2)
+(define BARET_W 46)
+(define BARET_H 16)
+
+;; ---- 面板 0（总览）：左视频窗 + 右信息栏 ----
+(define P0_VX 4) (define P0_VY 24) (define P0_VS 184)
+(define P0_CX 202) (define P0_CW 114)
+(define P0_R0 24)               ;; 7 行帧信息首行行顶
+(define P0_LB 108)              ;; 「每帧码率 (bit)」行顶
+(define P0_CT 123)              ;; 码率柱状图顶
+(define P0_CB 160)              ;; 码率柱状图底（柱基线 - 1）
+(define P0_AX 161)              ;; 柱状图基线
+(define P0_CN 164)              ;; I/P/跳 计数行顶
+(define P0_S0 176)              ;; 状态三行首行行顶
+(define P0_BP 5) (define P0_BW 4)
+
+;; ---- 面板 1（帧内）：4 个方块 + 缩略图 + 候选表 + 结论 ----
+(define P1_LY 24) (define P1_BY 36)     ;; 方块标题行顶 / 方块顶
+(define P1_BLK 56)              ;; 方块显示边长
+(define P1_STP 58)              ;; 方块步距
+(define P1_TX 244) (define P1_TY 24) (define P1_TS 64)   ;; 帧缩略图
+(define P1_CY 96)               ;; 候选标题行顶
+(define P1_RY 108)              ;; 候选表首行行顶
+(define P1_ROWH 11)             ;; 候选表行距
+(define P1_TW 312)              ;; 候选表宽
+(define P1_DX 36) (define P1_RX 92) (define P1_JX 136)   ;; 候选表列（绝对 x）
+(define P1_BX 192) (define P1_BW 122)                    ;; 柱条 x / 宽
+(define P1_K0 176) (define P1_K1 188) (define P1_K2 200) ;; 结论三行行顶
+
+;; ---- 面板 2（帧间）----
+(define P2_LY 24) (define P2_FY 36)     ;; 标题行顶 / 画面顶
+(define P2_FS 112)              ;; 当前帧（2×）边长
+(define P2_AX 4) (define P2_BX 120) (define P2_CX 186)   ;; 三列左缘
+(define P2_RS 56)               ;; 参考帧边长
+(define P2_MC 42)               ;; MC 预测块边长
+(define P2_ML 96) (define P2_MY 108)     ;; MC 标题行顶 / MC 块顶
+(define P2_CW 114)               ;; SAD 地形列宽
+(define P2_SW 107)              ;; SAD 地形边长（9 格）
+(define P2_BH 120)              ;; B 列总高（参考帧 + 标题 + MC 块）
+(define P2_SC 11)               ;; SAD 格距
+
+(define P2_K0 152) (define P2_K1 164) (define P2_K2 176) (define P2_K3 188) (define P2_K4 200)
+
+;; ---- 面板 3（变换）----
+(define P3_LY 24) (define P3_DY 36)     ;; 首行标题行顶 / 8×8 热图顶
+(define P3_CS 9) (define P3_DS 71)      ;; 首行格距 / 热图边长
+(define P3_D0 4) (define P3_D1 84) (define P3_D2 164)
+(define P3_RX 246)              ;; 首行右侧文字列
+(define P3_LY2 108)             ;; 第二行标题行顶
+(define P3_ZY 120) (define P3_ZC 8) (define P3_ZS 63)    ;; 之字形热图
+(define P3_ZX 4)
+(define P3_TX 72) (define P3_TY 122)                     ;; 游程码字文字块
+
+;; ---- 面板 4（RDO）----
+(define P4_LY 24)               ;; 标题行顶
+(define P4_SX 198)              ;; 左右分栏 x
+(define P4_RY 36) (define P4_ROWH 21)                    ;; 候选行
+(define P4_DX 32) (define P4_LX 82) (define P4_JX 140)   ;; 候选行文字列
+(define P4_PX 202) (define P4_PY 36) (define P4_PW 112) (define P4_PH 114)
+(define P4_K0 164) (define P4_K1 176) (define P4_K2 188) (define P4_K3 200)
+
+;; ---- 面板 5（解码播放）----
+(define P5_LY 24) (define P5_FY 36)     ;; 标题行顶 / 画面顶
+(define P5_FS 112)              ;; 两个画面的边长
+(define P5_X1 38) (define P5_X2 170)    ;; 两个画面的左缘
+(define P5_TL 150)              ;; 时间轴标题行顶
+(define P5_TY 162) (define P5_TH 12) (define P5_TP 15)   ;; 时间轴格顶/高/格距
+(define P5_K0 176) (define P5_K1 188) (define P5_K2 200)
+(define P5_RT 170)              ;; 底部文字右列 x
+
+;; ---- 提示条 ----
+(define MS_X 46) (define MS_Y 176) (define MS_W 228) (define MS_H 16)
 
 ;; ---- 全局临时量（必须在下面所有表构建之前定义好）----
 (define _i 0)
@@ -286,30 +405,77 @@
     (if (< m 10000) (inum m) (String.concat (fnum (/ m 1000.0) 1) "k"))
   }))
 
-;; 12px 字模下字符串宽度（半角 6px / 全角 12px）
-(define text_w
-  (lambda (s) {
+;; ---- 文字度量与绘制（任意分辨率 / 任意字号）----------------------------------
+;; 字号一律取宿主语义档位（(Gfx.font_role_px 1) = 中号），行高/墨迹高/步进问宿主；
+;; 绘制一律走显式 px 的 (Gfx.draw_text_px …)，不依赖 (Gfx.set_font) 的宿主单例状态
+;; （跨 App 不会串扰；320×240 上得到的字形与旧 12px 抗锯齿字模逐像素一致）。
+(define tw (lambda (s) (Gfx.text_width_px FPX s)))
+
+;; 一组字符串里的最大像素宽（列宽按它定，不再写死 6/12px 步进）
+(define textmax
+  (lambda (lst) {
     (define i 0)
-    (define w 0)
-    (define n (String.length s))
+    (define m 0)
+    (define n (length lst))
     (while (< i n) {
-      (set! w (+ w (if (< (String.charCodeAt i s) 128) 6 12)))
+      (set! m (maxf m (Gfx.text_width_px FPX (get_item lst i))))
       (set! i (+ i 1))
     })
-    w
+    m
   }))
 
-;; 常用文字颜色（12px 抗锯齿字模）
-(define tn (lambda (s x y) (Gfx.draw_text s x y 226 232 242)))   ;; 正常
-(define td (lambda (s x y) (Gfx.draw_text s x y 130 138 154)))   ;; 次要
-(define ta (lambda (s x y) (Gfx.draw_text s x y 116 172 226)))   ;; 蓝
-(define tg (lambda (s x y) (Gfx.draw_text s x y 110 214 150)))   ;; 绿
-(define ty (lambda (s x y) (Gfx.draw_text s x y 245 216 96)))    ;; 黄
-(define tor (lambda (s x y) (Gfx.draw_text s x y 240 170 100)))  ;; 橙
-(define tcy (lambda (s x y) (Gfx.draw_text s x y 120 200 235)))  ;; 青
+;; 设计 px → 屏幕 px
+(define sx (lambda (v) (Math.round (* (* 1.0 v) K))))
 
+;; 字号度量：px → 行高（宿主给不出时按 px 兜底）
+(define font_lh
+  (lambda (px) {
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (maxf 1 (get_item fi 2)) (+ px 3))
+  }))
+;; 「中」的墨迹高（基线上高 + 下深）—— 垂直居中一律按墨迹盒算，不按行框
+(define font_ink
+  (lambda (px) {
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+    (if (list? gm) (maxf 1 (+ (get_item gm 1) (get_item gm 2))) px)
+  }))
+
+;; 一行墨迹在 [y, y+h) 里垂直居中的「墨迹顶」
+(define vcen (lambda (y h) (+ y (Math.floor (/ (- h FIH) 2)))))
+;; 一行文字在 [x, x+w) 里水平居中的左缘（比 w 宽就贴左缘，不往左溢出）
+(define hcen (lambda (x w s) (if (> (tw s) w) x (+ x (Math.floor (/ (- w (tw s)) 2))))))
+;; 在矩形里居中画一行字（页签/按钮/标签统一走它）
+(define tbox (lambda (s x y w h r g b) (Gfx.draw_text_px FPX s (hcen x w s) (vcen y h) r g b)))
+;; 同上但用指定字号（极端版面下页签/底栏按钮回退成小字）
+(define tbox_px
+  (lambda (s x y w h px r g b) {
+    (define ww (Gfx.text_width_px px s))
+    (define ih (font_ink px))
+    (define txx 0)
+    (set! txx (if (> ww w) x (+ x (Math.floor (/ (- w ww) 2)))))
+    (Gfx.draw_text_px px s txx (+ y (Math.floor (/ (- h ih) 2))) r g b)
+  }))
+;; 字号收缩到字符串放得下（下限 8px）；放不下就由绘制自行溢出
+(define fit_px
+  (lambda (s maxw px) {
+    (define p px)
+    (while (and (> p 8) (> (Gfx.text_width_px p s) maxw)) (set! p (- p 1)))
+    p
+  }))
+
+;; 常用文字颜色。第二个 y 参数是**行顶**（行内墨迹自动垂直居中，见 RVO），
+;; 于是任何字号下同一行的文字都与行距对齐，不会压到上一行。
+(define tn (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 226 232 242)))   ;; 正常
+(define td (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 130 138 154)))   ;; 次要
+(define ta (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 116 172 226)))   ;; 蓝
+(define tg (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 110 214 150)))   ;; 绿
+(define ty (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 245 216 96)))    ;; 黄
+(define tor (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 240 170 100)))  ;; 橙
+(define tcy (lambda (s x y) (Gfx.draw_text_px FPX s x (+ y RVO) 120 200 235)))  ;; 青
+
+;; 以 cx 为水平中心的文字（y = 行顶）
 (define dtc
-  (lambda (s cx y r g b) (Gfx.draw_text s (- cx (Math.floor (/ (text_w s) 2))) y r g b)))
+  (lambda (s cx y r g b) (Gfx.draw_text_px FPX s (- cx (Math.floor (/ (tw s) 2))) (+ y RVO) r g b)))
 (define rc (lambda (x y w h r g b) (Gfx.fill_rect x y w h r g b)))
 (define frc (lambda (x y w h r g b) (Gfx.draw_rect x y w h r g b)))
 
@@ -317,6 +483,380 @@
 (define hit
   (lambda (px py rx ry rw rh)
     (if (and (>= px rx) (< px (+ rx rw)) (>= py ry) (< py (+ ry rh))) #t #f)))
+
+;; ============================================================================
+;; §2.5 版面计算（任意逻辑分辨率 / 任意字号）
+;; ----------------------------------------------------------------------------
+;; 设计基准 = 320×240 + 中号 12px（行高 15）。下表是改造前写死的常量与现在的公式
+;; （K = min(W/320, H/240)，LHM = 中号行高，RP = 文本行距 = max(12K, 中号墨迹高)）：
+;;
+;;   元素                基准值            公式
+;;   顶栏（页签）高       15                round(1.6 × LHM)      ← 需求硬约束
+;;   底栏（按钮条）高     19                round(1.6 × LHM)      ← 需求硬约束
+;;   页签宽              53                W/6（六等分，余数给最后一片）
+;;   底栏动作按钮        4,+62,60×14       （退出左边 − BadApple宽 − 间隙 − 左边距）/4
+;;   ── 面板 0 总览 ──
+;;   视频窗              4,19,192×192      min(左区宽, 正文高−2×4K)，64×64 帧等比铺满
+;;   右信息栏            202,宽 114        W − MR − max(114K, 「每帧码率 (bit)」宽)
+;;   7 行帧信息          行距 12           行距 RP，自正文顶向下
+;;   码率柱状图          114..154          CT..CB 之间（吃掉中间余量），柱距 CW/NFR
+;;   计数/状态三行       162,176..200      贴正文底向上排（行距 RP）
+;;   ── 面板 1 帧内 ──
+;;   4 个方块            56 (=7×8)         (缩略图左缘 − 10K − 3×2K − 4K)/4
+;;   帧缩略图            244,19,64×64      W − MR − 64K，与方块同排
+;;   候选表              4,106,312,行距 11 行距吃掉方块底与结论行之间的余量（max(11K,墨高−1)..25K）
+;;   结论三行            176/189/202       贴正文底，行距 RP
+;;   ── 面板 2 帧间 ──
+;;   当前帧(2×)          128×128           min(帧区高, 0.43 × 三列总宽)
+;;   参考帧 / MC 块      64 / 48           当前帧/2、参考帧×3/4
+;;   SAD 地形 9×9        格距 12           格距取「C 列余宽」与「帧区高」的较小者（正方格）
+;;   ── 面板 3 变换 ──
+;;   3 个 8×8 热图       格距 9（边长 71） 剩余宽度/3/8
+;;   之字形热图          格距 8（边长 63） 63K
+;;   ── 面板 4 RDO ──
+;;   候选行              行距 22           吃满标题与底部四行之间的余量（11K..25K）
+;;   左右分栏            180               0.62 × W
+;;   ── 面板 5 解码 ──
+;;   两个画面            128×128           正文高扣掉两行标题/时间轴/三行文字后的一半宽，水平居中
+;;   时间轴              格距 9            (W − 2×4K) / NFR（铺满屏宽）
+;;
+;; 竖直方向的通用规则：**文字行距优先**（不压字），图形/图表吃剩余空间；富余空间按
+;; 「贴底元素自下而上排、图表吸收中间余量」分配，所以 480×480 这类高屏不会把内容
+;; 挤在顶上。若中号字号大到连文字都放不下（例如 320×240 上把中号调到 24px），
+;; 则按 1px 步进把正文字号往回收（下限 8px）——宁可字小，也不压字/跑出屏外。
+;; ============================================================================
+
+;; 各面板几何一次算完（可重复调用：字号回退时重算）
+(define layout_core
+  (lambda () {
+    (define avail 0)
+    (define gapx 0)
+    (define rw 0)
+    (define fs 0)
+    (define t 0)
+
+    ;; ---- 公共量 ----
+    (set! MINROW (maxf (Math.floor (* 11.0 K)) (maxf 1 (- FIH 1))))
+    (set! MAXROW (maxf MINROW (Math.round (* 25.0 K))))
+    (set! HH (Math.round (* 1.6 FLH)))
+    (set! BAH (Math.round (* 1.6 FLH)))
+    (set! BARY (- SH BAH))
+    (set! BODY_Y HH)
+    (set! BODY_B BARY)
+    (set! BODY_H (- BODY_B BODY_Y))
+    (set! MG (maxf 2 (sx 4)))
+    (set! MR (maxf MG (sx 6)))
+    (set! GAP (maxf 1 (sx 2)))
+    (set! PADT (maxf 1 (sx 2)))
+    (set! PADX (maxf 2 (sx 4)))
+    (set! CGP (maxf 1 (sx 1)))
+
+    ;; ---- 顶栏页签（六等分）----
+    (set! TABW (Math.floor (/ SW 6)))
+    (set! TAB_FPX (fit_px "总览" (- TABW (* 2 PADX)) FPX))
+    (set! TAB_IND (maxf 2 (sx 2)))
+
+    ;; ---- 底栏：4 枚动作按钮 + BadApple + 退出（EX 自算宽高）----
+    (set! BB_Y (+ BARY PADT))
+    (set! BB_H (- BAH (* 2 PADT)))
+    (set! BB_GX (maxf 1 (sx 2)))
+    (set! BB_X0 (maxf 2 (sx 4)))
+    (set! gapx (maxf 2 (sx 4)))
+    (set! BA_W (maxf (sx 20) (+ (Gfx.text_width_px FPX "BA") (* 2 PADX))))
+    (set! BA_X (- (- (- SW (+ EX.btn_w EX.btn_margin)) gapx) BA_W))
+    (set! avail (- (- BA_X gapx) BB_X0))
+    (set! BB_W (Math.floor (/ (- avail (* 3 BB_GX)) 4)))
+    (if (< BB_W (sx 20)) (set! BB_W (sx 20)) #f)
+    (set! BB_FPX (fit_px "块+" (- BB_W (* 2 PADX)) FPX))
+    ;; BadApple 页左上「返回」：与底栏按钮同尺寸，顶栏内垂直居中
+    (set! BARET_W (maxf (sx 46) (+ (Gfx.text_width_px FPX "返回") (* 2 PADX))))
+    (set! BARET_H (minf (- HH (* 2 (maxf 1 (sx 1))))
+                        (maxf (sx 16) (+ FIH (* 2 PADT)))))
+    (set! BARET_X MG)
+    (set! BARET_Y (Math.floor (/ (- HH BARET_H) 2)))
+
+    ;; ---- 面板 0：左视频窗（等比）+ 右信息栏 ----
+    (set! P0_CW (maxf (sx 114) (+ (Gfx.text_width_px FPX "每帧码率 (bit)") PADX)))
+    (set! P0_CX (- (- SW MR) P0_CW))
+    (set! P0_VX MG)
+    (set! fs (minf (- (- P0_CX (maxf 2 (sx 6))) MG) (- BODY_H (* 2 MG))))
+    (set! P0_VS (maxf (sx 40) fs))
+    (set! P0_VY (+ BODY_Y (Math.floor (/ (- BODY_H P0_VS) 2))))
+    (set! P0_R0 BODY_Y)
+    (set! P0_S0 (- (- BODY_B MG) (* 3 RP)))
+    (set! P0_CN (- (- P0_S0 RP) (maxf 1 (sx 1))))
+    (set! P0_AX (- P0_CN (maxf 2 (sx 2))))
+    (set! P0_CB (- P0_AX 1))
+    (set! P0_LB (+ P0_R0 (* 7 RP)))
+    (set! P0_CT (+ (+ P0_LB RP) (maxf 1 (sx 2))))
+    (if (> P0_CT (- P0_CB (maxf 4 (sx 8))))
+        (set! P0_CT (- P0_CB (maxf 4 (sx 8))))
+        #f)
+    (set! P0_BP (maxf 2 (Math.floor (/ P0_CW NFR))))
+    (set! P0_BW (maxf 1 (- P0_BP CGP)))
+
+    ;; ---- 面板 1：4 个方块 + 帧缩略图 + 候选表 + 结论 ----
+    (set! P1_LY BODY_Y)
+    (set! P1_K0 (- (- BODY_B MG) (* 3 RP)))
+    (set! P1_K1 (+ P1_K0 RP))
+    (set! P1_K2 (+ P1_K1 RP))
+    (set! P1_TS (maxf (sx 32) (sx 64)))
+    (set! P1_TX (- (- SW MR) P1_TS))
+    (set! P1_TY BODY_Y)
+    (set! P1_BY (+ P1_LY RP))
+    (set! P1_STP (maxf 2 (sx 2)))
+    (set! avail (- (- P1_TX (maxf 2 (sx 10))) MG))
+    (set! P1_BLK (Math.floor (/ (- avail (* 3 P1_STP)) 4)))
+    (if (< P1_BLK (sx 16)) (set! P1_BLK (sx 16)) #f)
+    (set! P1_RY (+ (+ (+ P1_BY P1_BLK) (* 2 GAP)) RP))
+    (while (and (> P1_BLK (sx 16)) (< (Math.floor (/ (- (- P1_K0 GAP) P1_RY) 6)) MINROW))
+      {
+        (set! P1_BLK (- P1_BLK 1))
+        (set! P1_RY (+ (+ (+ P1_BY P1_BLK) (* 2 GAP)) RP))
+      })
+    (set! P1_CY (- P1_RY RP))
+    (set! P1_TW (- (- SW MR) MG))
+    (set! P1_ROWH (minf MAXROW (maxf MINROW (Math.floor (/ (- (- P1_K0 GAP) P1_RY) 6)))))
+    (set! P1_DX (+ (+ MG (textmax '("平面"))) (maxf 4 (sx 8))))
+    (set! P1_RX (+ (+ P1_DX (textmax '("D1234567"))) (maxf 4 (sx 8))))
+    (set! P1_JX (+ (+ P1_RX (textmax '("R1024"))) (maxf 4 (sx 8))))
+    (set! P1_BX (+ (+ P1_JX (textmax '("J1234567"))) (maxf 4 (sx 8))))
+    (set! P1_BW (maxf (sx 20) (- (- (+ MG P1_TW) P1_BX) 2)))
+
+    ;; ---- 面板 2：当前帧（2×）+ 参考帧 / MC 块 / SAD 地形 ----
+    (set! P2_LY BODY_Y)
+    (set! P2_K0 (- (- BODY_B MG) (* 5 RP)))
+    (set! P2_K1 (+ P2_K0 RP))
+    (set! P2_K2 (+ P2_K1 RP))
+    (set! P2_K3 (+ P2_K2 RP))
+    (set! P2_K4 (+ P2_K3 RP))
+    (set! P2_FY (+ P2_LY RP))
+    ;; 帧区的可用竖直空间（标题行之下、结论行之上）
+    (set! avail (- (- P2_K0 GAP) P2_FY))
+    ;; 三列宽度按基准版面的比例分：A(当前帧) : B(参考帧) : C(SAD 地形) = 128 : 64 : 107
+    ;; （A 列还要受帧区高度限制），C 列吃掉剩余宽度，SAD 格距再按 C 列宽与帧区高定。
+    (set! fs (- SW MG))
+    (set! fs (- fs MR))
+    (set! fs (- fs (* 2 GAP)))
+    (set! fs (Math.floor (* fs 0.43)))
+    (set! P2_FS (maxf (sx 32) (minf fs avail)))
+    (set! P2_AX MG)
+    (set! P2_BX (+ (+ P2_AX P2_FS) (maxf 2 (sx 4))))
+    (set! P2_RS (Math.floor (/ P2_FS 2)))
+    (set! P2_MC (Math.round (* P2_RS 0.75)))
+    (set! P2_CX (+ (+ P2_BX P2_RS) (maxf 2 (sx 6))))
+    (set! P2_CW (- (- SW MR) P2_CX))
+    ;; SAD 格距：C 列宽与帧区高两者取小（正方格）
+    (set! P2_SC (minf (Math.floor (/ (+ P2_CW CGP) 9)) (Math.floor (/ avail 9))))
+    (set! P2_SC (maxf 3 P2_SC))
+    (set! P2_SW (- (* 9 P2_SC) CGP))
+    ;; 内容（主画面 / B 列 / SAD 地形）整体竖直居中：高屏上不把画面挤在顶上
+    (set! P2_BH (+ (+ (+ P2_RS (maxf 2 (sx 4))) RP) P2_MC))
+    (set! fs (maxf P2_FS (maxf P2_BH P2_SW)))
+    (set! P2_FY (+ P2_FY (maxf 0 (Math.floor (/ (- avail fs) 2)))))
+    (set! P2_ML (+ (+ P2_FY P2_RS) (maxf 2 (sx 4))))
+    (set! P2_MY (+ P2_ML RP))
+
+    ;; ---- 面板 3：三个 8×8 热图 + 之字形热图 + 游程码字 ----
+    ;; 整块内容（两行标题 + 两行热图 + 7 行游程文字）在正文区里竖直居中
+    (set! P3_LY BODY_Y)
+    (set! rw (maxf (sx 70) (+ (textmax '("游程吃零串" "非零 63/63")) 2)))
+    (set! P3_RX (- (- SW MR) rw))
+    (set! gapx (maxf 2 (sx 8)))
+    (set! avail (- (- (- P3_RX gapx) MG) (* 2 gapx)))
+    (set! P3_CS (maxf 2 (Math.floor (/ avail 24))))
+    (set! P3_DS (- (* 8 P3_CS) CGP))
+    (set! P3_D0 MG)
+    (set! P3_D1 (+ (+ P3_D0 P3_DS) gapx))
+    (set! P3_D2 (+ (+ P3_D1 P3_DS) gapx))
+    (set! P3_DY (+ P3_LY RP))
+    (set! P3_LY2 (+ (+ P3_DY P3_DS) (* 2 GAP)))
+    (set! P3_ZY (+ P3_LY2 RP))
+    (set! P3_ZX MG)
+    (set! P3_ZC (maxf 2 (Math.floor (/ (+ (Math.round (* 63.0 K)) CGP) 8))))
+    (set! P3_ZS (- (* 8 P3_ZC) CGP))
+    (set! P3_TX (+ (+ P3_ZX P3_ZS) (maxf 2 (sx 5))))
+    (set! P3_TY P3_ZY)
+    ;; 内容总高 = 2 行标题 + 首行热图 + 之字形热图（以高者为准）+ 两侧留白
+    (set! t (+ (+ (* 9 RP) P3_DS) (* 2 GAP)))
+    (set! t (maxf 0 (Math.floor (/ (- BODY_H t) 2))))
+    (set! P3_LY (+ P3_LY t))
+    (set! P3_DY (+ P3_LY RP))
+    (set! P3_LY2 (+ (+ P3_DY P3_DS) (* 2 GAP)))
+    (set! P3_ZY (+ P3_LY2 RP))
+    (set! P3_TY P3_ZY)
+
+    ;; ---- 面板 4：候选代价（左列）+ 全帧 RD 散点（右列）----
+    (set! P4_LY BODY_Y)
+    (set! P4_K0 (- (- BODY_B MG) (* 4 RP)))
+    (set! P4_K1 (+ P4_K0 RP))
+    (set! P4_K2 (+ P4_K1 RP))
+    (set! P4_K3 (+ P4_K2 RP))
+    (set! P4_SX (Math.round (* SW 0.62)))
+    (set! P4_RY (+ P4_LY RP))
+    (set! P4_ROWH (minf MAXROW (maxf MINROW (Math.floor (/ (- (- P4_K0 GAP) P4_RY) 6)))))
+    (set! gapx (maxf 4 (sx 6)))
+    (set! P4_DX (+ (+ MG (textmax '("平面"))) gapx))
+    (set! P4_LX (+ (+ P4_DX (textmax '("D1234.5k"))) gapx))
+    (set! P4_JX (+ (+ P4_LX (textmax '("λR123.4k"))) gapx))
+    (set! P4_PX (+ P4_SX GAP))
+    (set! P4_PW (- (- SW MR) P4_PX))
+    (set! P4_PY (+ P4_LY RP))
+    (set! P4_PH (- (- (- P4_K0 GAP) RP) P4_PY))
+
+    ;; ---- 面板 5：两个画面（并排居中）+ 时间轴 + 三行文字 ----
+    (set! P5_LY BODY_Y)
+    (set! P5_K0 (- (- BODY_B MG) (* 3 RP)))
+    (set! P5_K1 (+ P5_K0 RP))
+    (set! P5_K2 (+ P5_K1 RP))
+    (set! P5_TH (maxf (sx 12) FIH))
+    (set! P5_TY (- (- P5_K0 GAP) P5_TH))
+    (set! P5_TL (- P5_TY RP))
+    (set! P5_FY (+ P5_LY RP))
+    (set! gapx (maxf 2 (sx 20)))
+    (set! avail (- (- SW (* 2 MG)) gapx))
+    (set! fs (minf (- (- P5_TL GAP) P5_FY) (Math.floor (/ avail 2))))
+    (set! P5_FS (maxf (sx 32) fs))
+    ;; 宽度不够时画面会矮于可用高度：在标题行与时间轴之间竖直居中
+    (set! t (- (- (- P5_TL GAP) P5_FY) P5_FS))
+    (set! P5_FY (+ P5_FY (maxf 0 (Math.floor (/ t 2)))))
+    (set! P5_X1 (+ MG (Math.floor (/ (- avail (* 2 P5_FS)) 2))))
+    (set! P5_X2 (+ (+ P5_X1 P5_FS) gapx))
+    ;; 底部三行：左列从屏幕左边距起，右列从「右侧三行文字最宽的那条」算起
+    (set! P5_RT (- (- SW MR)
+                  (textmax '("原始 8bpp 655.4k bit" "累计 154.0k bit" "压缩比 4.3 : 1"))))
+    (set! P5_TP (maxf 3 (Math.floor (/ (- SW (* 2 MG)) NFR))))
+
+    ;; ---- 提示条（居中）----
+    (set! MS_W (minf (sx 228) (- SW (* 2 MG))))
+    (set! MS_H (maxf (sx 16) (+ FLH (* 2 PADT))))
+    (set! MS_X (Math.floor (/ (- SW MS_W) 2)))
+    (set! MS_Y (+ BODY_Y (Math.floor (/ (- BODY_H MS_H) 2))))
+  }))
+
+;; 「文字 + 最小图形」是否放得下正文区（最紧的几个面板逐个核）
+(define layout_fits
+  (lambda () {
+    (define need 0)
+    (define ok #t)
+    ;; 面板 0：12 行文字 + 最小柱状图
+    (set! need (+ (+ (* 12 RP) (sx 8)) (* 3 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ;; 面板 1：5 行文字 + 6 行紧凑表 + 最小方块
+    (set! need (+ (+ (+ (* 5 RP) (* 6 MINROW)) (sx 16)) (* 3 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ;; 面板 2：7 行文字 + 最小主画面
+    (set! need (+ (+ (* 7 RP) (sx 32)) (* 3 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ;; 面板 3：9 行文字 + 两块最小热图
+    (set! need (+ (+ (* 9 RP) (* 2 15)) (* 2 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ;; 面板 4：5 行文字（标题 + 底部四行）+ 6 行紧凑表
+    (set! need (+ (+ (* 5 RP) (* 6 MINROW)) (* 2 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ;; 面板 5：6 行文字 + 时间轴 + 最小画面
+    (set! need (+ (+ (+ (* 6 RP) P5_TH) (sx 32)) (* 2 GAP)))
+    (if (> need BODY_H) (set! ok #f) #f)
+    ok
+  }))
+
+;; 版面初始化：读画布尺寸 + 宿主字号，算一遍全部几何；字号大到放不下时逐步回退
+(define layout_init
+  (lambda () {
+    (define guard 0)
+    (define ok 0)
+    (set! SW (maxf 1 (Gfx.width)))
+    (set! SH (maxf 1 (Gfx.height)))
+    (set! K (minf (/ (* 1.0 SW) 320.0) (/ (* 1.0 SH) 240.0)))
+    (set! FPX (clampi (Math.round (Gfx.font_role_px 1)) 8 48))
+    (set! ok 0)
+    (set! guard 0)
+    (while (and (== ok 0) (< guard 48))
+      {
+        (set! FLH (font_lh FPX))
+        (set! FIH (font_ink FPX))
+        (set! RP (maxf (Math.round (* 12.0 K)) FIH))
+        ;; 墨迹相对行顶的偏移：留 1px 余量（宿主只给「中」的墨高，个别字会多出 1px 上伸）
+        (set! RVO (maxf 1 (Math.floor (/ (- RP FIH) 2))))
+        (layout_core)
+        (if (layout_fits)
+            (set! ok 1)
+            (if (> FPX 8)
+                (set! FPX (- FPX 1))
+                (set! ok 1)))
+        (set! guard (+ guard 1))
+      })
+    #t
+  }))
+
+;; 版面诊断行（浏览器回归探针据此核对几何，不必写死基准坐标）
+(define diag_layout
+  (lambda () {
+    (display "[vcodec] layout screen=")
+    (display (Math.round SW)) (display "x") (display (Math.round SH))
+    (display " k=") (display (fnum K 2))
+    (display " fpx=") (display (Math.round FPX))
+    (display " lh=") (display (Math.round FLH))
+    (display " ih=") (display (Math.round FIH))
+    (display " rp=") (display (Math.round RP))
+    (display " tabh=") (display (Math.round HH))
+    (display " tabw=") (display (Math.round TABW))
+    (display " tabfxp=") (display (Math.round TAB_FPX))
+    (display " bah=") (display (Math.round BAH))
+    (display " bary=") (display (Math.round BARY))
+    (display " by=") (display (Math.round BODY_Y))
+    (display " bb=") (display (Math.round BODY_B))
+    (display " mg=") (display (Math.round MG))
+    (display " bbx0=") (display (Math.round BB_X0))
+    (display " bbw=") (display (Math.round BB_W))
+    (display " bbgx=") (display (Math.round BB_GX))
+    (display " bby=") (display (Math.round BB_Y))
+    (display " bbh=") (display (Math.round BB_H))
+    (display " bafx=") (display (Math.round BA_X))
+    (display " bafw=") (display (Math.round BA_W))
+    (display " exw=") (display (Math.round EX.btn_w))
+    (display " exh=") (display (Math.round EX.btn_h))
+    (display " exm=") (display (Math.round EX.btn_margin))
+    (display " vx=") (display (Math.round P0_VX))
+    (display " vy=") (display (Math.round P0_VY))
+    (display " vs=") (display (Math.round P0_VS))
+    (display " p0cx=") (display (Math.round P0_CX))
+    (display " p0cw=") (display (Math.round P0_CW))
+    (display " p0r0=") (display (Math.round P0_R0))
+    (display " p0ct=") (display (Math.round P0_CT))
+    (display " p0cb=") (display (Math.round P0_CB))
+    (display " p0s0=") (display (Math.round P0_S0))
+    (display " p0bp=") (display (Math.round P0_BP))
+    (display " p1blk=") (display (Math.round P1_BLK))
+    (display " p1tx=") (display (Math.round P1_TX))
+    (display " p1ts=") (display (Math.round P1_TS))
+    (display " p1ry=") (display (Math.round P1_RY))
+    (display " p1rowh=") (display (Math.round P1_ROWH))
+    (display " p1bx=") (display (Math.round P1_BX))
+    (display " p1bw=") (display (Math.round P1_BW))
+    (display " p2fs=") (display (Math.round P2_FS))
+    (display " p2sc=") (display (Math.round P2_SC))
+    (display " p2bx=") (display (Math.round P2_BX))
+    (display " p3cs=") (display (Math.round P3_CS))
+    (display " p3ds=") (display (Math.round P3_DS))
+    (display " p3rx=") (display (Math.round P3_RX))
+    (display " p3zs=") (display (Math.round P3_ZS))
+    (display " p3tx=") (display (Math.round P3_TX))
+    (display " p4sx=") (display (Math.round P4_SX))
+    (display " p4rowh=") (display (Math.round P4_ROWH))
+    (display " p4px=") (display (Math.round P4_PX))
+    (display " p4py=") (display (Math.round P4_PY))
+    (display " p4pw=") (display (Math.round P4_PW))
+    (display " p4ph=") (display (Math.round P4_PH))
+    (display " p5fs=") (display (Math.round P5_FS))
+    (display " p5x1=") (display (Math.round P5_X1))
+    (display " p5x2=") (display (Math.round P5_X2))
+    (display " p5tl=") (display (Math.round P5_TL))
+    (display " p5ty=") (display (Math.round P5_TY))
+    (display " p5th=") (display (Math.round P5_TH))
+    (display " p5tp=") (display (Math.round P5_TP))
+    (newline)
+  }))
 
 ;; ============================================================================
 ;; §3 查找表
@@ -552,12 +1092,8 @@
 ;; ---- BadApple 子页（库 app/lib/badapple.scm 的宿主）----
 (define ba_mode 0)              ;; 1 = 正在播放 BadApple（本 App 的定时器每拍驱动库的 tick）
 (define ba_started 0)           ;; 1 = 本轮已调用过 (BAP.start)
-(define BA_BTN_X 250)           ;; 底部 4 枚按钮与「退出」之间的空位
-(define BA_BTN_W 20)
-(define BA_RET_X 4)             ;; 播放页左上角「返回」按钮（库的 overlay 钩子绘制）
-(define BA_RET_Y 2)
-(define BA_RET_W 46)
-(define BA_RET_H 16)
+;; 底栏「BA」按钮与播放页左上「返回」按钮的几何在 §1 的版面常量里（BA_X/BA_W、
+;; BARET_X/BARET_Y/BARET_W/BARET_H），由 (layout_init) 按屏幕与字号现算。
 
 ;; ============================================================================
 ;; §5 比特读写
@@ -1904,38 +2440,62 @@
 (define show_rec_lv (lambda (f) (ensure_lv 1 f)))
 (define show_dec_lv (lambda (f) (ensure_lv 2 f)))
 
-;; 把 lvb 的 w×h 区域按行游程画到 (x,y)，放大 sc 倍
+;; 把 lvb 的 w×h 区域按行游程画到 (x,y)，横向放大 sxf 倍、纵向 syf 倍（浮点）。
+;; 缩放边界**逐格取整**（相邻格共用同一个取整边界），所以任意比例都不会出现缝/重叠。
+;; 旧实现只支持整数倍 sc：高分辨率下 64×64 帧就只能按 3、4、5 倍跳，白白浪费版面。
 (define draw_lv
-  (lambda (x y sc w h) {
+  (lambda (x y sxf syf w h) {
     (define j 0)
     (define i 0)
     (define i0 0)
     (define g0 0)
+    (define y0 0)
+    (define y1 0)
+    (define x0 0)
+    (define x1 0)
     (while (< j h) {
-      (set! i 0)
-      (while (< i w) {
-        (set! i0 i)
-        (set! g0 (get_item lvb (+ (* j w) i)))
-        (set! i (+ i 1))
-        (while (and (< i w) (== (get_item lvb (+ (* j w) i)) g0)) (set! i (+ i 1)))
-        (rc (+ x (* i0 sc)) (+ y (* j sc)) (* (- i i0) sc) sc g0 g0 g0)
-      })
+      (set! y0 (+ y (Math.round (* j syf))))
+      (set! y1 (+ y (Math.round (* (+ j 1) syf))))
+      (if (> (- y1 y0) 0)
+          {
+            (set! i 0)
+            (while (< i w) {
+              (set! i0 i)
+              (set! g0 (get_item lvb (+ (* j w) i)))
+              (set! i (+ i 1))
+              (while (and (< i w) (== (get_item lvb (+ (* j w) i)) g0)) (set! i (+ i 1)))
+              (set! x0 (+ x (Math.round (* i0 sxf))))
+              (set! x1 (+ x (Math.round (* i sxf))))
+              (if (> (- x1 x0) 0) (rc x0 y0 (- x1 x0) (- y1 y0) g0 g0 g0) #f)
+            })
+          }
+          #f)
       (set! j (+ j 1))
     })
   }))
 
-;; 8×8 块按灰度画（逐像素）
+;; 8×8 块按灰度画：横纵各放大 sxf/syf 倍（同样按边界取整，不留缝）
 (define draw_blk
-  (lambda (x y sc blk lo hi) {
+  (lambda (x y sxf syf blk lo hi) {
     (define j 0)
     (define i 0)
     (define g 0)
+    (define y0 0)
+    (define y1 0)
+    (define x0 0)
+    (define x1 0)
     (while (< j 8) {
+      (set! y0 (+ y (Math.round (* j syf))))
+      (set! y1 (+ y (Math.round (* (+ j 1) syf))))
       (set! i 0)
       (while (< i 8) {
+        (set! x0 (+ x (Math.round (* i sxf))))
+        (set! x1 (+ x (Math.round (* (+ i 1) sxf))))
         (set! g (Math.round (* 255.0
               (clampf (/ (- (get_item blk (+ (* j 8) i)) lo) (- hi lo)) 0.0 1.0))))
-        (rc (+ x (* i sc)) (+ y (* j sc)) sc sc g g g)
+        (if (and (> (- x1 x0) 0) (> (- y1 y0) 0))
+            (rc x0 y0 (- x1 x0) (- y1 y0) g g g)
+            #f)
         (set! i (+ i 1))
       })
       (set! j (+ j 1))
@@ -1966,21 +2526,31 @@
   }))
 
 (define draw_blk_bipolar
-  (lambda (x y sc blk vmax) {
+  (lambda (x y sxf syf blk vmax) {
     (define j 0)
     (define i 0)
+    (define y0 0)
+    (define y1 0)
+    (define x0 0)
+    (define x1 0)
     (while (< j 8) {
+      (set! y0 (+ y (Math.round (* j syf))))
+      (set! y1 (+ y (Math.round (* (+ j 1) syf))))
       (set! i 0)
       (while (< i 8) {
+        (set! x0 (+ x (Math.round (* i sxf))))
+        (set! x1 (+ x (Math.round (* (+ i 1) sxf))))
         (blk_color (get_item blk (+ (* j 8) i)) vmax)
-        (rc (+ x (* i sc)) (+ y (* j sc)) sc sc gcr gcg gcb)
+        (if (and (> (- x1 x0) 0) (> (- y1 y0) 0))
+            (rc x0 y0 (- x1 x0) (- y1 y0) gcr gcg gcb)
+            #f)
         (set! i (+ i 1))
       })
       (set! j (+ j 1))
     })
   }))
 
-;; 8×8 单元格热图（系数/电平）
+;; 8×8 单元格热图（系数/电平）：cw/ch 为**格距**，格与格之间留 CGP 像素的缝
 (define draw_cells8
   (lambda (x y cw ch blk vmax) {
     (define j 0)
@@ -1989,12 +2559,12 @@
       (set! i 0)
       (while (< i 8) {
         (blk_color (get_item blk (+ (* j 8) i)) vmax)
-        (rc (+ x (* i cw)) (+ y (* j ch)) (- cw 1) (- ch 1) gcr gcg gcb)
+        (rc (+ x (* i cw)) (+ y (* j ch)) (- cw CGP) (- ch CGP) gcr gcg gcb)
         (set! i (+ i 1))
       })
       (set! j (+ j 1))
     })
-    (frc x y (- (* 8 cw) 1) (- (* 8 ch) 1) 70 76 92)
+    (frc x y (- (* 8 cw) CGP) (- (* 8 ch) CGP) 70 76 92)
   }))
 
 ;; 系数热图（转置读取）：内部 cb[u*8+v] 的 u 是**水平**频率、v 是**垂直**频率，
@@ -2007,12 +2577,12 @@
       (set! i 0)
       (while (< i 8) {
         (blk_color (get_item blk (+ (* i 8) j)) vmax)
-        (rc (+ x (* i cw)) (+ y (* j ch)) (- cw 1) (- ch 1) gcr gcg gcb)
+        (rc (+ x (* i cw)) (+ y (* j ch)) (- cw CGP) (- ch CGP) gcr gcg gcb)
         (set! i (+ i 1))
       })
       (set! j (+ j 1))
     })
-    (frc x y (- (* 8 cw) 1) (- (* 8 ch) 1) 70 76 92)
+    (frc x y (- (* 8 cw) CGP) (- (* 8 ch) CGP) 70 76 92)
   }))
 
 ;; 水平比例条
@@ -2024,17 +2594,18 @@
     (if (> ww 0) (rc x y ww h r g b) #f)
   }))
 
-;; 块网格
+;; 块网格（8×8 块的边框，横纵可分别缩放）
 (define draw_grid
-  (lambda (x y sc r g b) {
+  (lambda (x y sxf syf r g b) {
     (define i 0)
+    (define wpx (Math.round (* 64.0 sxf)))
+    (define hpx (Math.round (* 64.0 syf)))
     (while (<= i 8) {
-      (rc (+ x (* (* i BS) sc)) y 1 (* H sc) r g b)
-      (rc x (+ y (* i (* BS sc))) (* W sc) 1 r g b)
+      (rc (+ x (Math.round (* (* i BS) sxf))) y 1 hpx r g b)
+      (rc x (+ y (Math.round (* (* i BS) syf))) wpx 1 r g b)
       (set! i (+ i 1))
     })
   }))
-
 ;; 从大表取 64 项到 tb（供 draw_cells8 用）
 (define slice64
   (lambda (big base) {
@@ -2042,6 +2613,12 @@
     (while (< i 64) { (set_item! tb i (get_item big (+ base i))) (set! i (+ i 1)) })
     tb
   }))
+
+;; 视频窗里当前块 (g_bx,g_by) 的屏幕矩形描边，sc = 每个源像素的放大倍数
+(define blk_rect
+  (lambda (vx vy sc r g b)
+    (frc (Math.round (+ vx (* g_bx sc))) (Math.round (+ vy (* g_by sc)))
+         (Math.round (* BS sc)) (Math.round (* BS sc)) r g b)))
 ;; ============================================================================
 ;; §12 面板
 ;; ============================================================================
@@ -2063,44 +2640,55 @@
 (define draw_tabs
   (lambda () {
     (define i 0)
-    (define tw 53)
     (define x 0)
-    (rc 0 0 SW TAB_H 30 34 44)
+    (define wd 0)
+    (rc 0 0 SW HH 30 34 44)
     (set! i 0)
     (while (< i 6) {
-      (set! x (* i tw))
+      (set! x (Math.floor (/ (* i SW) 6)))
+      (set! wd (- (Math.floor (/ (* (+ i 1) SW) 6)) x))
       (if (== i panel)
           {
-            (rc x 0 tw TAB_H 46 62 92)
-            (rc x (- TAB_H 2) tw 2 116 172 226)
-            (dtc (get_item PANEL_NAMES i) (+ x (Math.floor (/ tw 2))) 1 240 246 255)
+            (rc x 0 wd HH 46 62 92)
+            (rc x (- HH TAB_IND) wd TAB_IND 116 172 226)
+            (tbox_px (get_item PANEL_NAMES i) x 0 wd HH TAB_FPX 240 246 255)
           }
-          (dtc (get_item PANEL_NAMES i) (+ x (Math.floor (/ tw 2))) 1 148 156 174))
+          (tbox_px (get_item PANEL_NAMES i) x 0 wd HH TAB_FPX 148 156 174))
       (set! i (+ i 1))
     })
-    (rc 0 (- TAB_H 1) SW 1 70 76 92)
+    (rc 0 (- HH 1) SW 1 70 76 92)
   }))
+
+;; 右上角「退出」（EX 自算宽高；这里只给它位置：底栏内垂直居中）
+(define draw_exit_btn
+  (lambda ()
+    (EX.draw_button_at (- SW (+ EX.btn_w EX.btn_margin))
+                       (+ BARY (Math.floor (/ (- BAH EX.btn_h) 2))))))
 
 (define draw_buttons
   (lambda () {
     (define labels (get_item BTN_LABELS panel))
     (define i 0)
     (define x 0)
-    (rc 0 BY SW 19 24 27 35)
-    (rc 0 BY SW 1 44 48 60)
+    (define rad 0)
+    (rc 0 BARY SW BAH 24 27 35)
+    (rc 0 BARY SW 1 44 48 60)
+    (set! rad (maxf 2 (sx 4)))
     (set! i 0)
     (while (< i 4) {
-      (set! x (+ 4 (* i 62)))
-      (Gfx.rounded_rect x (+ BY 2) 60 (- BH 3) 4 4 4 4 46 52 66 1)
-      (Gfx.rounded_rect (+ x 1) (+ BY 3) 58 (- BH 5) 3 3 3 3 34 39 51 1)
-      (dtc (get_item labels i) (+ x 30) (+ BY 5) 226 232 242)
+      (set! x (+ BB_X0 (* i (+ BB_W BB_GX))))
+      (Gfx.rounded_rect x BB_Y BB_W BB_H rad rad rad rad 46 52 66 1)
+      (Gfx.rounded_rect (+ x 1) (+ BB_Y 1) (- BB_W 2) (- BB_H 2)
+                        (- rad 1) (- rad 1) (- rad 1) (- rad 1) 34 39 51 1)
+      (tbox_px (get_item labels i) x BB_Y BB_W BB_H BB_FPX 226 232 242)
       (set! i (+ i 1))
     })
-    ;; BadApple 入口：4 枚按钮（x=4..250）与「退出」（x=270..316）之间的空位。
-    (Gfx.rounded_rect BA_BTN_X (+ BY 2) BA_BTN_W (- BH 3) 4 4 4 4 46 52 66 1)
-    (Gfx.rounded_rect (+ BA_BTN_X 1) (+ BY 3) (- BA_BTN_W 2) (- BH 5) 3 3 3 3 34 39 51 1)
-    (dtc "BA" (+ BA_BTN_X 10) (+ BY 5) 226 232 242)
-    (EX.draw_button_at (- SW 50) (+ BY 2))
+    ;; BadApple 入口：动作按钮与「退出」之间的空位
+    (Gfx.rounded_rect BA_X BB_Y BA_W BB_H rad rad rad rad 46 52 66 1)
+    (Gfx.rounded_rect (+ BA_X 1) (+ BB_Y 1) (- BA_W 2) (- BB_H 2)
+                      (- rad 1) (- rad 1) (- rad 1) (- rad 1) 34 39 51 1)
+    (tbox_px "BA" BA_X BB_Y BA_W BB_H BB_FPX 226 232 242)
+    (draw_exit_btn)
   }))
 
 (define draw_progress
@@ -2139,13 +2727,15 @@
                     ((== m 4) "帧间")
                     (else "跳过"))))
 
-;; 候选代价表（面板 1）
+;; 候选代价表（面板 1）：列宽按宿主字号度量现算，柱条吃剩余宽度
 (define draw_cand_table
-  (lambda (x y w rowh) {
+  (lambda () {
     (define k 0)
     (define jmax 1.0)
     (define j 0.0)
-    (define _y 0)
+    (define ry 0)
+    (define bh 0)
+    (set! bh (maxf 3 (sx 7)))
     (set! k 0)
     (while (< k AN_NC) {
       (if (> (get_item AN_J k) jmax) (set! jmax (get_item AN_J k)) #f)
@@ -2154,15 +2744,16 @@
     (set! k 0)
     (while (< k AN_NC) {
       (set! j (get_item AN_J k))
-      (set! _y (+ y (* k rowh)))
-      (if (== k AN_BEST) (rc x (- _y 1) w rowh 44 56 78) #f)
+      (set! ry (+ P1_RY (* k P1_ROWH)))
+      (if (== k AN_BEST) (rc MG (- ry 1) P1_TW (+ P1_ROWH 1) 44 56 78) #f)
       (if (== k AN_BEST)
-          (ty (cand_name (get_item AN_M k)) x (+ _y 1))
-          (tn (cand_name (get_item AN_M k)) x (+ _y 1)))
-      (tcy (cat `("D" ,(knum (get_item AN_D k)))) (+ x 32) (+ _y 1))
-      (tor (cat `("R" ,(inum (get_item AN_R k)))) (+ x 84) (+ _y 1))
-      (tn (cat `("J" ,(knum j))) (+ x 122) (+ _y 1))
-      (bar (+ x 172) (+ _y 2) (- w 174) 7 (/ (Math.sqrt j) (Math.sqrt jmax))
+          (ty (cand_name (get_item AN_M k)) MG ry)
+          (tn (cand_name (get_item AN_M k)) MG ry))
+      (tcy (cat `("D" ,(knum (get_item AN_D k)))) P1_DX ry)
+      (tor (cat `("R" ,(inum (get_item AN_R k)))) P1_RX ry)
+      (tn (cat `("J" ,(knum j))) P1_JX ry)
+      (bar P1_BX (+ ry (maxf 1 (Math.floor (/ (- P1_ROWH bh) 2)))) P1_BW bh
+           (/ (Math.sqrt j) (Math.sqrt jmax))
            (if (== k AN_BEST) 245 216 96 116 172 226)
            (if (== k AN_BEST) 200 170 60 80 120 170)
            (if (== k AN_BEST) 90 78 30 50 76 110))
@@ -2173,27 +2764,29 @@
 ;; ---- 面板 0：总览 ----
 (define panel0
   (lambda () {
-    (define sc 3)
-    (define vx 4)
-    (define vy 19)
+    (define sc 0.0)
+    (define ch 0)
     (define i 0)
     (define f view_f)
     (define b 0)
     (define m 0)
     (define mxb 1.0)
     (define isI 0)
+    (define ry 0)
+    (set! sc (/ (* 1.0 P0_VS) 64.0))
+    (set! ch (- P0_CB P0_CT))
     (show_src_lv f)
-    (draw_lv vx vy sc W H)
+    (draw_lv P0_VX P0_VY sc sc W H)
     (if (and (== phase PH_ENC) (== view_f enc_f))
         {
           (set! b 0)
           (while (< b enc_b) {
             (set_bxy b)
-            (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 38 46 60)
+            (blk_rect P0_VX P0_VY sc 38 46 60)
             (set! b (+ b 1))
           })
           (set_bxy (minf enc_b (- NB 1)))
-          (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 245 216 96)
+          (blk_rect P0_VX P0_VY sc 245 216 96)
         }
         {
           (set! b 0)
@@ -2201,103 +2794,133 @@
             (set_bxy b)
             (set! m (get_item (get_item fr_modes f) b))
             (if (== m C_SKIP)
-                (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 44 50 62)
+                (blk_rect P0_VX P0_VY sc 44 50 62)
                 (if (== m C_INTER)
-                    (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 52 110 84)
-                    (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 62 96 142)))
+                    (blk_rect P0_VX P0_VY sc 52 110 84)
+                    (blk_rect P0_VX P0_VY sc 62 96 142)))
             (set! b (+ b 1))
           })
         })
     (set_bxy sel_b)
-    (frc (+ vx (* g_bx sc)) (+ vy (* g_by sc)) (* BS sc) (* BS sc) 245 216 96)
-    (frc (- vx 1) (- vy 1) (+ (* W sc) 2) (+ (* H sc) 2) 70 76 92)
+    (blk_rect P0_VX P0_VY sc 245 216 96)
+    (frc (- P0_VX 1) (- P0_VY 1) (+ P0_VS 2) (+ P0_VS 2) 70 76 92)
 
+    ;; ---- 右信息栏：7 行帧信息 ----
     (set! isI (if (== (get_item fr_type f) 0) 1 0))
-    (tn (cat `("帧 " ,(inum (+ f 1)) "/" ,(inum NFR))) 202 19)
-    (if (== isI 1) (tcy "I 关键帧" 202 31) (tg "P 预测帧" 202 31))
-    (td (cat `("Q=" ,(inum (get_item fr_q f)) "  λ=" ,(fnum LAMBDA 1))) 202 43)
-    (tn (cat `("比特 " ,(inum (get_item fr_bits f)))) 202 55)
-    (tn (cat `("bpp " ,(fnum (/ (get_item fr_bits f) NPIX) 3))) 202 67)
-    (tn (cat `("PSNR " ,(psnr_str (get_item fr_sse f)) " dB")) 202 79)
-    (tn (cat `("误像素 " ,(inum (get_item fr_err f)))) 202 91)
+    (set! ry P0_R0)
+    (tn (cat `("帧 " ,(inum (+ f 1)) "/" ,(inum NFR))) P0_CX ry)
+    (set! ry (+ ry RP))
+    (if (== isI 1) (tcy "I 关键帧" P0_CX ry) (tg "P 预测帧" P0_CX ry))
+    (set! ry (+ ry RP))
+    (td (cat `("Q=" ,(inum (get_item fr_q f)) "  λ=" ,(fnum LAMBDA 1))) P0_CX ry)
+    (set! ry (+ ry RP))
+    (tn (cat `("比特 " ,(inum (get_item fr_bits f)))) P0_CX ry)
+    (set! ry (+ ry RP))
+    (tn (cat `("bpp " ,(fnum (/ (get_item fr_bits f) NPIX) 3))) P0_CX ry)
+    (set! ry (+ ry RP))
+    (tn (cat `("PSNR " ,(psnr_str (get_item fr_sse f)) " dB")) P0_CX ry)
+    (set! ry (+ ry RP))
+    (tn (cat `("误像素 " ,(inum (get_item fr_err f)))) P0_CX ry)
 
-    (td "每帧码率 (bit)" 202 104)
+    ;; ---- 每帧码率柱状图（吃掉中间余量）----
+    (td "每帧码率 (bit)" P0_CX P0_LB)
     (set! i 0)
     (while (< i NFR) {
       (set! mxb (minf 1.0 (/ (get_item fr_bits i) 9000.0)))
-      (set! _n (Math.round (* 40 mxb)))
+      (set! _n (Math.round (* ch mxb)))
       (if (> _n 0)
           (if (== (get_item fr_type i) 0)
-              (rc (+ 202 (* i 5)) (- 154 _n) 4 _n 232 176 84)
-              (rc (+ 202 (* i 5)) (- 154 _n) 4 _n 104 156 214))
+              (rc (+ P0_CX (* i P0_BP)) (- P0_CB _n) P0_BW _n 232 176 84)
+              (rc (+ P0_CX (* i P0_BP)) (- P0_CB _n) P0_BW _n 104 156 214))
           #f)
       (set! i (+ i 1))
     })
-    (rc 202 155 114 1 70 76 92)
-    (frc (+ 201 (* f 5)) 114 6 42 245 216 96)
+    (rc P0_CX P0_AX P0_CW 1 70 76 92)
+    (frc (- (+ P0_CX (* f P0_BP)) 1) P0_CT (+ P0_BP 1) (+ ch 2) 245 216 96)
 
-    (ta (cat `("I " ,(inum (get_item fr_ni f)))) 202 162)
-    (tg (cat `("P " ,(inum (get_item fr_np f)))) 234 162)
-    (td (cat `("跳 " ,(inum (get_item fr_ns f)))) 266 162)
+    ;; ---- I / P / 跳 计数行 ----
+    (ta (cat `("I " ,(inum (get_item fr_ni f)))) P0_CX P0_CN)
+    (tg (cat `("P " ,(inum (get_item fr_np f)))) (+ P0_CX (Math.floor (/ P0_CW 3))) P0_CN)
+    (td (cat `("跳 " ,(inum (get_item fr_ns f)))) (+ P0_CX (Math.floor (/ (* 2 P0_CW) 3))) P0_CN)
 
+    ;; ---- 状态三行（贴底）----
+    (set! ry P0_S0)
     (if (== phase PH_ENC)
         {
-          (ty (cat `("编码中 " ,(inum (+ 1 enc_f)) "/" ,(inum NFR))) 202 176)
-          (draw_progress 202 188 114 6 (/ (+ (* enc_f NB) enc_b) (* NFR NB)) 245 216 96)
-          (td (cat `("Q=" ,(inum QSTEP) "  λ=" ,(fnum LAMBDA 0))) 202 200)
+          (ty (cat `("编码中 " ,(inum (+ 1 enc_f)) "/" ,(inum NFR))) P0_CX ry)
+          (set! ry (+ ry RP))
+          (draw_progress P0_CX ry P0_CW (maxf 3 (sx 6))
+                         (/ (+ (* enc_f NB) enc_b) (* NFR NB)) 245 216 96)
+          (set! ry (+ ry RP))
+          (td (cat `("Q=" ,(inum QSTEP) "  λ=" ,(fnum LAMBDA 0))) P0_CX ry)
         }
         (if (== phase PH_DEC)
             {
-              (ta (cat `("解码验证 " ,(inum dec_f) "/" ,(inum NFR))) 202 176)
-              (draw_progress 202 188 114 6 (/ (+ (* dec_f NB) dec_b) (* NFR NB)) 116 172 226)
+              (ta (cat `("解码验证 " ,(inum dec_f) "/" ,(inum NFR))) P0_CX ry)
+              (set! ry (+ ry RP))
+              (draw_progress P0_CX ry P0_CW (maxf 3 (sx 6))
+                             (/ (+ (* dec_f NB) dec_b) (* NFR NB)) 116 172 226)
             }
             {
-              (tg (cat `("码流 " ,(knum (total_bits)) " bit")) 202 176)
+              (tg (cat `("码流 " ,(knum (total_bits)) " bit")) P0_CX ry)
+              (set! ry (+ ry RP))
               (tg (cat `("压缩比 " ,(fnum (/ (* NPIX (* 8 NFR)) (maxf 1 (total_bits))) 1)
-                         " : 1")) 202 188)
+                         " : 1")) P0_CX ry)
+              (set! ry (+ ry RP))
               (td (cat `("耗时 " ,(fnum (/ enc_ms 1000.0) 1) "s"
-                         ,(if (== rt_mismatch 0) "  回环✓" ""))) 202 200)
+                         ,(if (== rt_mismatch 0) "  回环√" ""))) P0_CX ry)
             }))
   }))
 
 ;; ---- 面板 1：帧内预测 ----
 (define panel1
   (lambda () {
-    (define sc 7)
-    (define y0 30)
+    (define s1 0.0)
+    (define st 0.0)
+    (define b0 0)
+    (define b1 0)
+    (define b2 0)
+    (define b3 0)
     (define f view_f)
+    (set! s1 (/ (* 1.0 P1_BLK) 8.0))
+    (set! st (/ (* 1.0 P1_TS) 64.0))
+    (set! b0 MG)
+    (set! b1 (+ (+ MG P1_BLK) P1_STP))
+    (set! b2 (+ (+ b1 P1_BLK) P1_STP))
+    (set! b3 (+ (+ b2 P1_BLK) P1_STP))
     (ensure_src f)
-    (td "原块" 4 18)
-    (tcy "帧内预测" 62 18)
-    (tor "残差" 120 18)
-    (tg "重建" 178 18)
-    (draw_blk 4 y0 sc sb 0.0 255.0)
-    (frc 4 y0 (* 8 sc) (* 8 sc) 70 76 92)
-    (draw_blk 62 y0 sc an_pred 0.0 255.0)
-    (frc 62 y0 (* 8 sc) (* 8 sc) 70 76 92)
-    (draw_blk_bipolar 120 y0 sc an_res 256.0)
-    (frc 120 y0 (* 8 sc) (* 8 sc) 70 76 92)
-    (draw_blk 178 y0 sc an_recon 0.0 255.0)
-    (frc 178 y0 (* 8 sc) (* 8 sc) 70 76 92)
+    (tbox "原块" b0 P1_LY P1_BLK RP 130 138 154)
+    (tbox "帧内预测" b1 P1_LY P1_BLK RP 120 200 235)
+    (tbox "残差" b2 P1_LY P1_BLK RP 240 170 100)
+    (tbox "重建" b3 P1_LY P1_BLK RP 110 214 150)
+    (draw_blk b0 P1_BY s1 s1 sb 0.0 255.0)
+    (frc b0 P1_BY P1_BLK P1_BLK 70 76 92)
+    (draw_blk b1 P1_BY s1 s1 an_pred 0.0 255.0)
+    (frc b1 P1_BY P1_BLK P1_BLK 70 76 92)
+    (draw_blk_bipolar b2 P1_BY s1 s1 an_res 256.0)
+    (frc b2 P1_BY P1_BLK P1_BLK 70 76 92)
+    (draw_blk b3 P1_BY s1 s1 an_recon 0.0 255.0)
+    (frc b3 P1_BY P1_BLK P1_BLK 70 76 92)
     ;; 帧缩略图 + 选中块
     (show_rec_lv f)
-    (draw_lv 244 19 1 W H)
+    (draw_lv P1_TX P1_TY st st W H)
     (set_bxy sel_b)
-    (frc (+ 244 g_bx) (+ 19 g_by) BS BS 245 216 96)
-    (frc 243 18 (+ W 2) (+ H 2) 70 76 92)
+    (frc (Math.round (+ P1_TX (* g_bx st))) (Math.round (+ P1_TY (* g_by st)))
+         (Math.round (* BS st)) (Math.round (* BS st)) 245 216 96)
+    (frc (- P1_TX 1) (- P1_TY 1) (+ P1_TS 2) (+ P1_TS 2) 70 76 92)
     ;; 候选表
-    (td (cat `("候选（J = D + λR，λ=" ,(fnum LAMBDA 1) "）")) 4 94)
-    (draw_cand_table 4 106 312 11)
-    ;; 结论
+    (td (cat `("候选（J = D + λR，λ=" ,(fnum LAMBDA 1) "）")) MG P1_CY)
+    (draw_cand_table)
+    ;; 结论（贴底三行）
     (set_bxy sel_b)
-    (tn (cat `("块#" ,(inum sel_b) " (" ,(inum g_bx) "," ,(inum g_by) ")")) 4 176)
+    (tn (cat `("块#" ,(inum sel_b) " (" ,(inum g_bx) "," ,(inum g_by) ")")) MG P1_K0)
     (if (== (get_item AN_M AN_BEST) C_INTER)
-        (tg (cat `("选中：" ,(cand_name (get_item AN_M AN_BEST)))) 82 176)
-        (tcy (cat `("选中：" ,(cand_name (get_item AN_M AN_BEST)))) 82 176))
-    (tn (cat `("D=" ,(fnum an_d 1) "  R=" ,(inum an_bits) " 位  nz=" ,(inum an_nz))) 4 189)
+        (tg (cat `("选中：" ,(cand_name (get_item AN_M AN_BEST)))) (+ MG (tw "块#88 (56,56)  ")) P1_K0)
+        (tcy (cat `("选中：" ,(cand_name (get_item AN_M AN_BEST)))) (+ MG (tw "块#88 (56,56)  ")) P1_K0))
+    (tn (cat `("D=" ,(fnum an_d 1) "  R=" ,(inum an_bits) " 位  nz=" ,(inum an_nz))) MG P1_K1)
     (td (cat `("邻域：上 " ,(if (== an_hastop 1) "有" "无")
                "   左 " ,(if (== an_hasleft 1) "有" "无")
-               "   （帧内预测只用已重建像素）")) 4 202)
+               "   （帧内预测只用已重建像素）")) MG P1_K2)
   }))
 
 ;; ---- 面板 2：帧间预测 ----
@@ -2311,10 +2934,16 @@
     (define mvy 0)
     (define cx 0)
     (define cy 0)
+    (define s2 0.0)
+    (define s1 0.0)
+    (define smc 0.0)
+    (set! s2 (/ (* 1.0 P2_FS) 64.0))
+    (set! s1 (/ (* 1.0 P2_RS) 64.0))
+    (set! smc (/ (* 1.0 P2_MC) 8.0))
+    (td "当前帧(源)+MV" P2_AX P2_LY)
     (show_src_lv f)
-    (draw_lv 4 30 2 W H)
-    (frc 3 29 (+ (* W 2) 2) (+ (* H 2) 2) 70 76 92)
-    (td "当前帧(源)+运动矢量" 4 18)
+    (draw_lv P2_AX P2_FY s2 s2 W H)
+    (frc (- P2_AX 1) (- P2_FY 1) (+ P2_FS 2) (+ P2_FS 2) 70 76 92)
     (if (== isP 1)
         {
           (set! b 0)
@@ -2322,64 +2951,71 @@
             (set! mvx (get_item (get_item fr_mvx f) b))
             (set! mvy (get_item (get_item fr_mvy f) b))
             (set_bxy b)
-            (set! cx (+ 4 (* (+ g_bx 4) 2)))
-            (set! cy (+ 30 (* (+ g_by 4) 2)))
+            (set! cx (Math.round (+ P2_AX (* (+ g_bx 4) s2))))
+            (set! cy (Math.round (+ P2_FY (* (+ g_by 4) s2))))
             (if (not (and (== mvx 0) (== mvy 0)))
-                (Gfx.draw_line cx cy (+ cx (* mvx 2)) (+ cy (* mvy 2)) 245 170 80)
+                (Gfx.draw_line cx cy (Math.round (+ cx (* mvx s2))) (Math.round (+ cy (* mvy s2)))
+                               245 170 80)
                 #f)
             (set! b (+ b 1))
           })
         }
-        (dtc "I 帧：全部帧内编码，无运动矢量" 68 120 245 216 96))
+        (dtc "I 帧：全部帧内编码，无运动矢量"
+             (Math.floor (/ (+ P2_AX P2_FS) 2))
+             (- (+ P2_FY (Math.floor (/ P2_FS 2))) (Math.floor (/ RP 2)))
+             245 216 96))
     ;; 参考帧
-    (tcy "参考帧" 136 18)
+    (tcy "参考帧" P2_BX P2_LY)
     (show_rec_lv (if (== f 0) f (- f 1)))
-    (draw_lv 136 30 1 W H)
-    (frc 135 29 (+ W 2) (+ H 2) 70 76 92)
+    (draw_lv P2_BX P2_FY s1 s1 W H)
+    (frc (- P2_BX 1) (- P2_FY 1) (+ P2_RS 2) (+ P2_RS 2) 70 76 92)
     (set_bxy sel_b)
-    (frc (+ 136 g_bx) (+ 30 g_by) BS BS 245 216 96)
+    (blk_rect P2_BX P2_FY s1 245 216 96)
     (if (== isP 1)
         {
-          (set! cx (+ 136 (clampi (+ g_bx an_mvx) 0 (- W 1))))
-          (set! cy (+ 30 (clampi (+ g_by an_mvy) 0 (- H 1))))
-          (frc cx cy BS BS 110 214 150)
+          (set! cx (Math.round (+ P2_BX (* (clampi (+ g_bx an_mvx) 0 (- W 1)) s1))))
+          (set! cy (Math.round (+ P2_FY (* (clampi (+ g_by an_mvy) 0 (- H 1)) s1))))
+          (frc cx cy (Math.round (* BS s1)) (Math.round (* BS s1)) 110 214 150)
         }
         #f)
     ;; MC 预测块
-    (tcy "运动补偿预测块" 136 100)
-    (draw_blk 136 112 6 an_pred 0.0 255.0)
-    (frc 136 112 (* 8 6) (* 8 6) 70 76 92)
+    (tcy "MC 预测块" P2_BX P2_ML)
+    (draw_blk P2_BX P2_MY smc smc an_pred 0.0 255.0)
+    (frc P2_BX P2_MY P2_MC P2_MC 70 76 92)
     ;; SAD 地形
-    (td "全搜索 SAD 地形 9×9" 204 18)
+    (td "SAD 地形 9×9" (hcen P2_CX P2_SW "SAD 地形 9×9") P2_LY)
     (set! i 0)
     (while (< i 81) {
       (heat_color (get_item an_sad i) 12000.0)
-      (rc (+ 206 (* (Math.round (mod i 9)) 12)) (+ 32 (* (Math.floor (/ i 9)) 12)) 11 11 gcr gcg gcb)
+      (rc (+ P2_CX (* (Math.round (mod i 9)) P2_SC))
+          (+ P2_FY (* (Math.floor (/ i 9)) P2_SC))
+          (- P2_SC CGP) (- P2_SC CGP) gcr gcg gcb)
       (set! i (+ i 1))
     })
-    (frc 206 32 107 107 70 76 92)
-    (rc (+ 206 (* (Math.round (mod an_sadbest 9)) 12)) (+ 32 (* (Math.floor (/ an_sadbest 9)) 12)) 11 11 245 246 255)
+    (frc (- P2_CX 1) (- P2_FY 1) (+ P2_SW 2) (+ P2_SW 2) 70 76 92)
+    (rc (+ P2_CX (* (Math.round (mod an_sadbest 9)) P2_SC))
+        (+ P2_FY (* (Math.floor (/ an_sadbest 9)) P2_SC))
+        (- P2_SC CGP) (- P2_SC CGP) 245 246 255)
     (if (== isP 1)
         {
-          (set! cx (+ 206 (* (+ an_mvx SR) 12)))
-          (set! cy (+ 32 (* (+ an_mvy SR) 12)))
-          (frc cx cy 12 12 245 216 96)
+          (set! cx (+ P2_CX (* (+ an_mvx SR) P2_SC)))
+          (set! cy (+ P2_FY (* (+ an_mvy SR) P2_SC)))
+          (frc cx cy P2_SC P2_SC 245 216 96)
         }
         #f)
-    (td "白=全搜索最优 黄=快搜结果" 204 146)
-    ;; 结论
+    ;; 结论（贴底五行）
     (if (== isP 1)
         {
           (ty (cat `("MV=(" ,(inum an_mvx) "," ,(inum an_mvy) ")   全搜索最优 ("
-                     ,(inum an_bestmvx0) "," ,(inum an_bestmvy0) ")")) 4 163)
+                     ,(inum an_bestmvx0) "," ,(inum an_bestmvy0) ")")) MG P2_K0)
           (td (cat `("SAD(MV)=" ,(inum (get_item an_sad (+ (* (+ an_mvy SR) 9) (+ an_mvx SR))))
-                     "   零矢量 SAD=" ,(inum (get_item an_sad 40)))) 4 175)
+                     "   零矢量 SAD=" ,(inum (get_item an_sad 40)))) MG P2_K1)
         }
-        (ty "I 帧：整帧帧内编码，无运动矢量" 4 163))
+        (ty "I 帧：整帧帧内编码，无运动矢量" MG P2_K0))
     (tn (cat `("本块选中 " ,(cand_name (get_item AN_M AN_BEST))
-               "   D=" ,(inum an_d) "  R=" ,(inum an_bits) " 位")) 4 189)
-    (td "MV 花 8 位（mvx4+mvy4）；SKIP 只花 1 位" 4 202)
-    (td "白框=全搜索最优  黄框=两阶段快搜结果" 4 212)
+               "   D=" ,(inum an_d) "  R=" ,(inum an_bits) " 位")) MG P2_K2)
+    (td "MV 花 8 位（mvx4+mvy4）；SKIP 只花 1 位" MG P2_K3)
+    (td "白框=全搜索最优  黄框=两阶段快搜结果" MG P2_K4)
   }))
 
 ;; ---- 面板 3：变换编码 ----
@@ -2388,31 +3024,36 @@
     (define k 0)
     (define s "")
     (define zz 0)
-    (td "残差块" 4 18)
-    (draw_blk_bipolar 4 30 9 an_res 256.0)
-    (frc 4 30 71 71 70 76 92)
-    (tcy "DCT 系数" 84 18)
-    (draw_cells8t 84 30 9 9 an_coef 512.0)
-    (ty (cat `("量化电平 Q=" ,(inum g_q))) 164 18)
-    (draw_cells8t 164 30 9 9 (slice64 ANQ (* AN_BEST 64)) 64.0)
-    (tn (cat `("非零 " ,(inum an_nz) "/63")) 246 30)
-    (tor (cat `("码字 " ,(inum an_bits) " 位")) 246 42)
-    (td "DC 携带" 246 58)
-    (td "块均值" 246 70)
-    (td "AC 多为 0" 246 82)
-    (td "游程吃零串" 246 94)
+    (define cy 0)
+    (set! cy P3_DY)
+    (td "残差块" P3_D0 P3_LY)
+    (draw_blk_bipolar P3_D0 P3_DY (/ (* 1.0 P3_DS) 8.0) (/ (* 1.0 P3_DS) 8.0) an_res 256.0)
+    (frc P3_D0 P3_DY P3_DS P3_DS 70 76 92)
+    (tcy "DCT 系数" P3_D1 P3_LY)
+    (draw_cells8t P3_D1 P3_DY P3_CS P3_CS an_coef 512.0)
+    (ty (cat `("量化电平 Q=" ,(inum g_q))) P3_D2 P3_LY)
+    (draw_cells8t P3_D2 P3_DY P3_CS P3_CS (slice64 ANQ (* AN_BEST 64)) 64.0)
+    ;; 首行右侧说明（六行，与热图同高）
+    (tn (cat `("非零 " ,(inum an_nz) "/63")) P3_RX cy)
+    (tor (cat `("码字 " ,(inum an_bits) " 位")) P3_RX (+ cy RP))
+    (td "DC 携带" P3_RX (+ cy (* 2 RP)))
+    (td "块均值" P3_RX (+ cy (* 3 RP)))
+    (td "AC 多为 0" P3_RX (+ cy (* 4 RP)))
+    (td "游程吃零串" P3_RX (+ cy (* 5 RP)))
     ;; 之字形顺序
-    (td "之字形序" 4 108)
+    (td "之字形序" P3_ZX P3_LY2)
     (set! k 0)
     (while (< k 64) {
       (set! zz (get_item ZIGINV k))
       (heat_color zz 63.0)
-      (rc (+ 4 (* (Math.round (mod k 8)) 8)) (+ 120 (* (Math.floor (/ k 8)) 8)) 7 7 gcr gcg gcb)
+      (rc (+ P3_ZX (* (Math.round (mod k 8)) P3_ZC))
+          (+ P3_ZY (* (Math.floor (/ k 8)) P3_ZC))
+          (- P3_ZC CGP) (- P3_ZC CGP) gcr gcg gcb)
       (set! k (+ k 1))
     })
-    (frc 4 120 63 63 70 76 92)
+    (frc P3_ZX P3_ZY P3_ZS P3_ZS 70 76 92)
     ;; 游程码字
-    (td "游程码字 (run,level)" 84 108)
+    (td "游程码字 (run,level)" P3_TX P3_LY2)
     (rle_scan ANQ (* AN_BEST 64))
     (set! s "")
     (set! k 0)
@@ -2424,15 +3065,18 @@
       (set! k (+ k 1))
     })
     (if (== g_nz 0) (set! s "全零 —— 一个系数都不发") #f)
-    (tn s 72 122)
-    (td (cat `("共 " ,(inum g_nz) " 个非零系数，整块码字 " ,(inum an_bits) " 位（变长码）")) 72 136)
+    (tn s P3_TX P3_TY)
+    (td (cat `("共 " ,(inum g_nz) " 个非零系数，码字 " ,(inum an_bits) " 位（变长码）"))
+        P3_TX (+ P3_TY (* 1 RP)))
     (tn (cat `("DC=" ,(fnum (get_item an_coef 0) 2)
                "  电平=" ,(inum (get_item an_q 0))
-               "  反量化=" ,(fnum (get_item an_deq 0) 2))) 72 152)
-    (tcy (cat `("D=" ,(fnum an_d 2) "  正交变换：D 即像素域 SSE")) 72 166)
-    (td (cat `("块内 RMS 误差 " ,(fnum (Math.sqrt (/ an_d 64)) 2) "/255")) 72 180)
-    (tor (cat `("本块码字 " ,(inum an_bits) " 位 = " ,(fnum (/ an_bits 64) 2) " bpp")) 72 194)
-    (td "之字形：DC→低频→高频，零串靠游程" 72 210)
+               "  反量化=" ,(fnum (get_item an_deq 0) 2))) P3_TX (+ P3_TY (* 2 RP)))
+    (tcy (cat `("D=" ,(fnum an_d 2) "  正交变换：D 即像素域 SSE")) P3_TX (+ P3_TY (* 3 RP)))
+    (td (cat `("块内 RMS 误差 " ,(fnum (Math.sqrt (/ an_d 64)) 2) "/255"))
+        P3_TX (+ P3_TY (* 4 RP)))
+    (tor (cat `("本块码字 " ,(inum an_bits) " 位 = " ,(fnum (/ an_bits 64) 2) " bpp"))
+         P3_TX (+ P3_TY (* 5 RP)))
+    (td "之字形：DC→低频→高频，零串靠游程" P3_TX (+ P3_TY (* 6 RP)))
   }))
 
 ;; ---- 面板 4：RDO ----
@@ -2445,11 +3089,15 @@
     (define nzb 0)
     (define xmax 1)
     (define ymax 1.0)
-    (define bx0 180)
-    (define by0 34)
-    (define bw 132)
-    (define bh 92)
-    (td "候选代价 J = D + λR" 4 17)
+    (define ry 0)
+    (define lw 0)
+    (define bh 0)
+    (define by 0)
+    (define n1 0)
+    (define n2 0)
+    (set! lw (- (- P4_SX MG) GAP))
+    (set! bh (maxf 3 (sx 4)))
+    (td "候选代价 J = D + λR" MG P4_LY)
     (set! k 0)
     (while (< k AN_NC) {
       (if (> (get_item AN_J k) jmax) (set! jmax (get_item AN_J k)) #f)
@@ -2458,26 +3106,29 @@
     (set! k 0)
     (while (< k AN_NC) {
       (set! j (get_item AN_J k))
-      (set! _j (+ 30 (* k 22)))
-      (if (== k AN_BEST) (rc 2 (- _j 1) 176 20 44 56 78) #f)
+      (set! ry (+ P4_RY (* k P4_ROWH)))
+      (if (== k AN_BEST) (rc MG (- ry 1) lw (+ P4_ROWH 1) 44 56 78) #f)
       (if (== k AN_BEST)
-          (ty (cand_name (get_item AN_M k)) 4 (+ _j 2))
-          (tn (cand_name (get_item AN_M k)) 4 (+ _j 2)))
-      (tcy (cat `("D" ,(knum (get_item AN_D k)))) 32 (+ _j 2))
-      (tor (cat `("λR" ,(knum (* LAMBDA (get_item AN_R k))))) 86 (+ _j 2))
-      (tn (cat `("J" ,(knum j))) 132 (+ _j 2))
-      (set! _n (Math.round (* 132 (/ (get_item AN_D k) jmax))))
-      (set! _x (Math.round (* 132 (/ (* LAMBDA (get_item AN_R k)) jmax))))
-      (rc 180 (+ _j 3) 132 9 30 34 44)
-      (if (> _n 0) (rc 180 (+ _j 3) _n 9 62 130 190) #f)
-      (if (> _x 0) (rc (+ 180 _n) (+ _j 3) _x 9 220 150 70) #f)
+          (ty (cand_name (get_item AN_M k)) MG ry)
+          (tn (cand_name (get_item AN_M k)) MG ry))
+      (tcy (cat `("D" ,(knum (get_item AN_D k)))) P4_DX ry)
+      (tor (cat `("λR" ,(knum (* LAMBDA (get_item AN_R k))))) P4_LX ry)
+      (tn (cat `("J" ,(knum j))) P4_JX ry)
+      ;; 行底堆叠条：蓝 = D，橙 = λR（两条加起来才是 J）
+      (set! n1 (Math.round (* lw (/ (get_item AN_D k) jmax))))
+      (set! n2 (Math.round (* lw (/ (* LAMBDA (get_item AN_R k)) jmax))))
+      (if (> (+ n1 n2) lw) (set! n2 (maxf 0 (- lw n1))) #f)
+      (set! by (+ ry (- (- P4_ROWH bh) 1)))
+      (rc MG by lw bh 30 34 44)
+      (if (> n1 0) (rc MG by n1 bh 62 130 190) #f)
+      (if (> n2 0) (rc (+ MG n1) by n2 bh 220 150 70) #f)
       (set! k (+ k 1))
     })
-    (td "蓝=D  橙=λR（两条加起来才是 J）" 4 168)
-    ;; 全帧块级 RD 散点
-    (td "全帧块 RD 分布" 180 20)
-    (rc bx0 by0 bw bh 24 27 35)
-    (frc bx0 by0 bw bh 70 76 92)
+    (td "蓝=D  橙=λR（两条加起来才是 J）" MG P4_K0)
+    ;; 全帧块级 RD 散点（右列）
+    (td "全帧块 RD 分布" P4_PX P4_LY)
+    (rc P4_PX P4_PY P4_PW P4_PH 24 27 35)
+    (frc P4_PX P4_PY P4_PW P4_PH 70 76 92)
     (set! b 0)
     (while (< b NB) {
       (set! nzb (get_item (get_item fr_bnz view_f) b))
@@ -2489,21 +3140,23 @@
     })
     (set! b 0)
     (while (< b NB) {
-      (set! _x (+ bx0 (Math.round (* (- bw 6) (/ (get_item (get_item fr_bnz view_f) b) xmax)))))
-      (set! _n (+ (+ by0 (- bh 6)) (- 0 (Math.round (* (- bh 10) (/ (get_item (get_item fr_bd view_f) b) ymax))))))
+      (set! _x (+ (+ P4_PX 3)
+                  (Math.round (* (- P4_PW 8) (/ (get_item (get_item fr_bnz view_f) b) xmax)))))
+      (set! _n (- (+ P4_PY (- P4_PH 4))
+                  (Math.round (* (- P4_PH 8) (/ (get_item (get_item fr_bd view_f) b) ymax)))))
       (if (== b sel_b)
           (rc _x _n 4 4 245 216 96)
           (rc _x _n 2 2 110 200 240))
       (set! b (+ b 1))
     })
-    (td "→ AC 非零数" (+ bx0 54) (+ by0 (+ bh 2)))
-    (td "D" (+ bx0 2) (+ by0 2))
-    ;; 底部
-    (ty (cat `("λ=" ,(fnum LAMBDA 0) "   Q=" ,(inum QSTEP))) 4 182)
-    (td "λ 大 → 偏码率；λ 小 → 偏质量" 4 194)
+    (td "D" (+ P4_PX 2) (+ P4_PY 1))
+    (td "→ AC 非零数" (hcen P4_PX P4_PW "→ AC 非零数") (+ (+ P4_PY P4_PH) GAP))
+    ;; 底部四行
+    (ty (cat `("λ=" ,(fnum LAMBDA 0) "   Q=" ,(inum QSTEP))) MG P4_K1)
+    (td "λ 大 → 偏码率；λ 小 → 偏质量" MG P4_K2)
     (tn (cat `("本帧 " ,(inum (get_item fr_bits view_f)) " bit（"
-               ,(fnum (/ (get_item fr_bits view_f) NPIX) 3) " bpp）")) 4 206)
-    (tg (cat `("PSNR " ,(psnr_str (get_item fr_sse view_f)) " dB")) 200 206)
+               ,(fnum (/ (get_item fr_bits view_f) NPIX) 3) " bpp）")) MG P4_K3)
+    (tg (cat `("PSNR " ,(psnr_str (get_item fr_sse view_f)) " dB")) P4_PX P4_K3)
   }))
 
 ;; ---- 面板 5：解码播放 ----
@@ -2511,61 +3164,67 @@
   (lambda () {
     (define f play_idx)
     (define i 0)
+    (define s 0.0)
     (if (>= f NFR) (set! f (- NFR 1)) #f)
-    (td "源帧（编码输入）" 6 16)
-    (tg "解码器重建（码流输出）" 150 16)
+    (set! s (/ (* 1.0 P5_FS) 64.0))
+    (td "源帧（编码输入）" P5_X1 P5_LY)
+    (tg "解码器重建（码流输出）" P5_X2 P5_LY)
     (show_src_lv f)
-    (draw_lv 6 28 2 W H)
-    (frc 5 27 (+ (* W 2) 2) (+ (* H 2) 2) 70 76 92)
+    (draw_lv P5_X1 P5_FY s s W H)
+    (frc (- P5_X1 1) (- P5_FY 1) (+ P5_FS 2) (+ P5_FS 2) 70 76 92)
     (show_dec_lv f)
-    (draw_lv 150 28 2 W H)
-    (frc 149 27 (+ (* W 2) 2) (+ (* H 2) 2) 70 76 92)
-    ;; 时间轴
-    (td "帧时间轴（黄=I 关键帧）" 6 158)
+    (draw_lv P5_X2 P5_FY s s W H)
+    (frc (- P5_X2 1) (- P5_FY 1) (+ P5_FS 2) (+ P5_FS 2) 70 76 92)
+    ;; 时间轴（铺满屏宽）
+    (td "帧时间轴（黄=I 关键帧）" MG P5_TL)
     (set! i 0)
     (while (< i NFR) {
       (if (== (get_item fr_type i) 0)
-          (rc (+ 6 (* i 9)) 170 8 12 150 122 56)
-          (rc (+ 6 (* i 9)) 170 8 12 50 56 70))
+          (rc (+ MG (* i P5_TP)) P5_TY (- P5_TP CGP) P5_TH 150 122 56)
+          (rc (+ MG (* i P5_TP)) P5_TY (- P5_TP CGP) P5_TH 50 56 70))
       (set! i (+ i 1))
     })
-    (frc (+ 4 (* f 9)) 168 12 16 245 216 96)
+    (frc (- (+ MG (* f P5_TP)) 2) (- P5_TY 2) (+ P5_TP 3) (+ P5_TH 4) 245 216 96)
+    ;; 底部三行（左右两列）
     (tn (cat `("帧 " ,(inum (+ f 1)) "/" ,(inum NFR) "   "
-               ,(if (== (get_item fr_type f) 0) "I 帧" "P 帧"))) 6 186)
+               ,(if (== (get_item fr_type f) 0) "I 帧" "P 帧"))) MG P5_K0)
     (tn (cat `("比特 " ,(inum (get_item fr_bits f))
-               "   PSNR " ,(psnr_str (get_item fr_sse f)) " dB")) 6 197)
+               "   PSNR " ,(psnr_str (get_item fr_sse f)) " dB")) MG P5_K1)
     ;; 回环校验三态：未解码完 → 不声称「一致」（改 Q/λ 重编时 rt_mismatch 已清零，
-    ;; 若只看 mismatch 会误报 ✓，而面板里的重建画面其实还是上一轮码流的；
+    ;; 若只看 mismatch 会误报 √，而面板里的重建画面其实还是上一轮码流的；
     ;; 用 rt_checked 的累计量判定「本轮解码是否已经把全部帧走过一遍」。
     (if (< rt_checked (* NFR NPIX))
-        (td "回环校验：等待本轮解码…" 6 208)
+        (td "回环校验：等待本轮解码…" MG P5_K2)
         (if (== rt_mismatch 0)
-            (tg "回环校验：解码器 == 编码器 ✓" 6 208)
-            (tcy (cat `("回环不一致 " ,(inum rt_mismatch) " 处")) 6 208)))
-    (td (cat `("累计 " ,(knum (total_bits)) " bit")) 176 186)
-    (td (cat `("原始 8bpp " ,(knum (* NPIX (* 8 NFR))) " bit")) 176 197)
+            (tg "回环校验：解码器 == 编码器 √" MG P5_K2)
+            (tcy (cat `("回环不一致 " ,(inum rt_mismatch) " 处")) MG P5_K2)))
+    (td (cat `("累计 " ,(knum (total_bits)) " bit")) P5_RT P5_K0)
+    (td (cat `("原始 8bpp " ,(knum (* NPIX (* 8 NFR))) " bit")) P5_RT P5_K1)
     (ty (cat `("压缩比 " ,(fnum (/ (* NPIX (* 8 NFR)) (maxf 1 (total_bits))) 1)
-               " : 1")) 176 208)
+               " : 1")) P5_RT P5_K2)
   }))
 
 ;; 全屏重绘
 (define draw_all
   (lambda () {
+    (define ly 0)
     (rc 0 0 SW SH 18 20 26)
     (if (== phase PH_LOAD)
         {
           (draw_tabs)
+          (set! ly (+ BODY_Y (Math.floor (/ (- BODY_H (* 3 RP)) 2))))
           (if (> load_waits 100)
               {
-                (dtc "缺少帧数据（请部署业务资源）" 160 96 245 170 100)
-                (dtc PATH 160 116 150 158 175)
-                (dtc "预期 app/lib/badapple/frames.txt" 160 132 130 138 154)
+                (dtc "缺少帧数据（请部署业务资源）" (Math.floor (/ SW 2)) ly 245 170 100)
+                (dtc PATH (Math.floor (/ SW 2)) (+ ly RP) 150 158 175)
+                (dtc "预期 app/lib/badapple/frames.txt" (Math.floor (/ SW 2)) (+ ly (* 2 RP))
+                     130 138 154)
               }
               {
-                (dtc "载入 Bad Apple 帧数据…" 160 100 226 232 242)
-                (dtc PATH 160 118 130 138 154)
+                (dtc "载入 Bad Apple 帧数据…" (Math.floor (/ SW 2)) ly 226 232 242)
+                (dtc PATH (Math.floor (/ SW 2)) (+ ly RP) 130 138 154)
               })
-          (EX.draw_button_at (- SW 50) (+ BY 2))
+          (draw_exit_btn)
         }
         {
           (cond ((== panel 0) (panel0))
@@ -2579,9 +3238,9 @@
         })
     (if (not (String.equals msg ""))
         {
-          (rc 46 176 228 16 40 46 62)
-          (frc 46 176 228 16 90 98 120)
-          (dtc msg 160 179 245 216 96)
+          (rc MS_X MS_Y MS_W MS_H 40 46 62)
+          (frc MS_X MS_Y MS_W MS_H 90 98 120)
+          (tbox msg MS_X MS_Y MS_W MS_H 245 216 96)
         }
         #f)
     (Gfx.refresh)
@@ -2672,14 +3331,28 @@
     (set! dirty 1)
   }))
 
-;; 画面点按 → 选块
+;; 画面点按 → 选块：vx/vy 为 64×64 帧窗左上角，s 为每源像素的放大倍数（可小数）
 (define pick_block_at
-  (lambda (px py vx vy sc) {
-    (if (hit px py vx vy (* W sc) (* H sc))
+  (lambda (px py vx vy s) {
+    (if (hit px py vx vy (Math.round (* 64.0 s)) (Math.round (* 64.0 s)))
         {
           (set! auto_sel 0)
-          (set! sel_b (+ (* (celli (/ (- py vy) (* BS sc)) 0 7) BW)
-                         (celli (/ (- px vx) (* BS sc)) 0 7)))
+          (set! sel_b (+ (* (celli (/ (- py vy) (* BS s)) 0 7) BW)
+                         (celli (/ (- px vx) (* BS s)) 0 7)))
+          (set! need_analyze 1)
+          (set! dirty 1)
+        }
+        #f)
+  }))
+
+;; 点 8×8 块图（原块/预测/重建等）→ 选块
+(define pick_from_blk
+  (lambda (px py bx by bs) {
+    (if (hit px py bx by bs bs)
+        {
+          (set! auto_sel 0)
+          (set! sel_b (+ (* (celli (/ (- py by) (/ (* 1.0 bs) 8)) 0 7) BW)
+                         (celli (/ (- px bx) (/ (* 1.0 bs) 8)) 0 7)))
           (set! need_analyze 1)
           (set! dirty 1)
         }
@@ -2759,52 +3432,69 @@
 (define on_press
   (lambda (px py) {
     (define ai 0)
+    (define s1 0.0)
+    (define s2 0.0)
+    (define st 0.0)
+    (define ss 0.0)
     (cond
-      ((< py TAB_H)
-       { (set! panel (celli (/ px 53) 0 5)) (set! dirty 1) (set! need_analyze 1) })
-      ((and (>= py BY) (>= px BA_BTN_X) (< px (+ BA_BTN_X BA_BTN_W)))
-       (set! ba_mode 1))
-      ((and (>= py BY) (< px BA_BTN_X))
-       {
-         (set! ai (celli (/ (- px 4) 62) 0 3))
-         (do_action panel ai)
-       })
-      ((== panel 0) (pick_block_at px py 4 19 3))
+      ;; 顶栏页签（六等分屏宽；命中与绘制共用同一套分界）
+      ((< py HH)
+       { (set! panel (celli (/ (* 6.0 px) (* 1.0 SW)) 0 5))
+         (set! dirty 1) (set! need_analyze 1) })
+      ;; 底栏
+      ((>= py BARY)
+       (if (and (>= px BA_X) (< px (+ BA_X BA_W)))
+           (set! ba_mode 1)
+           (if (and (>= px BB_X0) (< px (+ BB_X0 (* 4 (+ BB_W BB_GX)))))
+               {
+                 (set! ai (celli (/ (- px BB_X0) (+ BB_W BB_GX)) 0 3))
+                 (do_action panel ai)
+               }
+               #f)))
+      ((== panel 0)
+       (pick_block_at px py P0_VX P0_VY (/ (* 1.0 P0_VS) 64.0)))
       ((== panel 1)
-       (if (hit px py 244 19 W H)
-           {
-             (set! sel_b (+ (* (celli (/ (- py 19) BS) 0 7) BW)
-                            (celli (/ (- px 244) BS) 0 7)))
-             (set! need_analyze 1) (set! dirty 1)
-           }
-           (if (hit px py 4 30 (* 8 7) (* 8 7))
-               {
-                 (set! sel_b (+ (* (celli (/ (- py 30) 7) 0 7) BW)
-                                (celli (/ (- px 4) 7) 0 7)))
-                 (set! need_analyze 1) (set! dirty 1)
-               }
-               #f)))
+       {
+         (set! st (/ (* 1.0 P1_TS) 64.0))
+         (set! s1 (/ (* 1.0 P1_BLK) 8.0))
+         (if (hit px py P1_TX P1_TY P1_TS P1_TS)
+             {
+               (set! sel_b (+ (* (celli (/ (- py P1_TY) (* BS st)) 0 7) BW)
+                              (celli (/ (- px P1_TX) (* BS st)) 0 7)))
+               (set! need_analyze 1) (set! dirty 1)
+             }
+             (if (hit px py MG P1_BY P1_BLK P1_BLK)
+                 (pick_from_blk px py MG P1_BY P1_BLK)
+                 #f))
+       })
       ((== panel 2)
-       (if (hit px py 4 30 (* W 2) (* H 2))
-           (pick_block_at px py 4 30 2)
-           (if (hit px py 136 30 W H)
-               {
-                 (set! sel_b (+ (* (celli (/ (- py 30) BS) 0 7) BW)
-                                (celli (/ (- px 136) BS) 0 7)))
-                 (set! need_analyze 1) (set! dirty 1)
-               }
-               #f)))
+       {
+         (set! s2 (/ (* 1.0 P2_FS) 64.0))
+         (set! s1 (/ (* 1.0 P2_RS) 64.0))
+         (if (hit px py P2_AX P2_FY P2_FS P2_FS)
+             (pick_block_at px py P2_AX P2_FY s2)
+             (if (hit px py P2_BX P2_FY P2_RS P2_RS)
+                 {
+                   (set! sel_b (+ (* (celli (/ (- py P2_FY) (* BS s1)) 0 7) BW)
+                                  (celli (/ (- px P2_BX) (* BS s1)) 0 7)))
+                   (set! need_analyze 1) (set! dirty 1)
+                 }
+                 #f))
+       })
       ((== panel 5)
-       (if (hit px py 6 30 (* W 2) (* H 2))
-           (pick_block_at px py 6 30 2)
-           (if (hit px py 4 174 (* NFR 9) 16)
-               {
-                 (set! play_idx (celli (/ (- px 6) 9) 0 (- NFR 1)))
-                 (set! playing 0)
-                 (set! play_t0 (- (System.timestamp) (* play_idx 100)))
-                 (set! dirty 1)
-               }
-               #f)))
+       {
+         (set! s2 (/ (* 1.0 P5_FS) 64.0))
+         (if (hit px py P5_X1 P5_FY P5_FS P5_FS)
+             (pick_block_at px py P5_X1 P5_FY s2)
+             (if (hit px py MG (- P5_TY 2) (* NFR P5_TP) (+ P5_TH 4))
+                 {
+                   (set! play_idx (celli (/ (- px MG) P5_TP) 0 (- NFR 1)))
+                   (set! playing 0)
+                   (set! play_t0 (- (System.timestamp) (* play_idx 100)))
+                   (set! dirty 1)
+                 }
+                 #f))
+       })
       (else #f)
     )
   }))
@@ -2857,13 +3547,14 @@
 ;; 右上角「退出」仍由库调用 app/lib/exit.scm，走宿主的全局退出确认框（退出整个 App）。
 (define ba_overlay
   (lambda () {
-    ;; EX 模块的按钮几何是共享的：vcodec 常态把它放在底部右侧，而 BadApple 原版把
+    ;; EX 模块的按钮几何是共享的：vcodec 常态把它放在底栏右侧，而 BadApple 原版把
     ;;「退出」放在右上角。这里每帧重新定位一次（同时刷新宿主热区），播放页才是原版
-    ;; 版面；返回编码演示时 draw_all 会再把它放回底部。
-    (EX.draw_button_at (- SW 50) 2)
-    (rc BA_RET_X BA_RET_Y BA_RET_W BA_RET_H 60 62 74)
-    (frc BA_RET_X BA_RET_Y BA_RET_W BA_RET_H 120 124 140)
-    (dtc "返回" (+ BA_RET_X (Math.floor (/ BA_RET_W 2))) (+ BA_RET_Y 2) 225 228 235)
+    ;; 版面；返回编码演示时 draw_all 会再把它放回底栏。
+    (EX.draw_button_at (- SW (+ EX.btn_w EX.btn_margin))
+                       (Math.floor (/ (- HH EX.btn_h) 2)))
+    (rc BARET_X BARET_Y BARET_W BARET_H 60 62 74)
+    (frc BARET_X BARET_Y BARET_W BARET_H 120 124 140)
+    (tbox "返回" BARET_X BARET_Y BARET_W BARET_H 225 228 235)
   }))
 
 (define ba_return_pressed
@@ -2871,7 +3562,7 @@
     (define r 0)
     (define k 0)
     (if (Touch.take_press)
-        (if (hit (Touch.x) (Touch.y) BA_RET_X BA_RET_Y BA_RET_W BA_RET_H)
+        (if (hit (Touch.x) (Touch.y) BARET_X BARET_Y BARET_W BARET_H)
             (set! r 1)
             #f)
         #f)
@@ -2975,7 +3666,10 @@
 (define boot
   (lambda () {
     (App.set_timeslice 1200000)
+    ;; 装 EX（它内部按屏幕算按钮几何）→ 再算我们自己的版面（会用到 EX.btn_w/btn_h）
     (EX.install_with draw_all)
+    (layout_init)
+    (diag_layout)
     (set! t_start (Diag.ms))
     ;; 周期定时器：由运行时按 TICK_MS 反复触发；tick 自己不重挂。
     (set! _timer (System.set_interval TICK_MS tick))
