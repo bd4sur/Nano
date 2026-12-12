@@ -150,23 +150,43 @@
 (native Touch)
 (import BTN "app/lib/button.scm") ; 通用按钮控件（右上角模式钮：三种网格 + 三种新编码）
 
-;; ---- 画布与布局（自适应任意 ≥320×240 的屏幕）--------------------------------
+;; ---- 画布与布局（**相对尺寸**：以 320×240 为设计基准，启动时现算）--------------
 ;; 四条横向带（自上而下）：
-;;   ① 页眉     y 0..HEADER_H      （"图像演化 | 代数:N | e:N"；右上角是宿主画的
+;;   ① 页眉     y 0..BAR_H        （"图像演化 | 代数:N | e:N"；右上角是宿主画的
 ;;                                  「退出」按钮 + 本页的模式钮）
-;;   ② 图像     剩余高度里**按整数倍 MS 放大并居中**的 128×128 图
+;;   ② 图像     剩余高度里**按最大可行比例 MS 缩放并居中**的 128×128 图
 ;;   ③ 按钮带   y BAND_Y..TAB_Y    （「重新演化」通用按钮，水平居中）
 ;;   ④ 页签栏   y TAB_Y..SH        （宿主画）
-;; 图像按整数倍放大是硬要求：格子边界、逐格填充都是整数像素，非整数倍会出现
-;; 宽窄不一的块（蒙版上最显眼）。MS = max(1, floor(min(W/128, 图像可用高/128)))。
+;;
+;; 量出来的相对比例（320×240 + 中号 12px：行高 15 / 墨高 11 基准）：
+;;   页眉 12                → **round(1.6 × 中号行高)**（需求；栏内文字/按钮垂直居中）→ 24
+;;   页眉字 12px@(0,0)       → 中号语义档位（放不下时逐 px 收小）                12@(2,6)
+;;   模式钮 52×16 @(212,2)   → 高 = 按钮高 BTH（栏内居中）、宽 = max(52K, 最长标签 + 2×8K)；
+;;                             右缘 = 屏宽 − 退出钮宽 − 退出钮边距 − 6K；@(214,4) 52×16
+;;   按钮带 26              → BTH + 2×5K（BTH = max(16K, 行高 + 2K)）                26
+;;   「重新演化」钮 72×16      → 宽 = max(72K, 标签实测宽 + 2×12K)，带内水平垂直居中   72×16
+;;   图像 128 逻辑边长       → 不变；屏上按最大可行比例 MS 缩放并居中            166（MS≈1.3）
+;;
+;; 图像比例 MS = min(W/128, 图像可用高/128) 是**小数**（与 vcodec 的图形窗口同一口径）：
+;; 逐格边界 = round(逻辑边界×MS)，相邻格共用同一取整边界，因此既不留缝也不相叠
+;; （块宽最多相差 1px）。整数倍在任意分辨率下做不到“填满可用区且不越界”。
+;; BAR_H / TAB_H / 右上角「退出」按钮的宽与边距都由宿主 app/evolution.scm 经
+;; (set_layout 页眉高 页签栏高 退出钮宽 退出钮边距) 交付（两条栏高都 =
+;; round(1.6 × 中号行高)，单一事实来源）。
 
-;; 本解释器没有 min/max（manual.md），且顶层 define 的初值按书写顺序求值，
-;; 故这两个小工具放在**用到它们的语句之前**（下面"小工具"段不再重复定义）。
+;; 本解释器没有 min/max/rnd（manual.md），且顶层 define 的初值按书写顺序求值，
+;; 故这些小工具放在**用到它们的语句之前**（下面"小工具"段不再重复定义）。
 (define mini (lambda (a b) (if (< a b) a b)))
 (define maxi (lambda (a b) (if (> a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
 
-(define SW (Gfx.width))                    ; 画布宽（≥320）
-(define SH (Gfx.height))                   ; 画布高（≥240）
+(define SW 320)                            ; 画布宽（layout 现测）
+(define SH 240)                            ; 画布高
+(define SC 1.0)                            ; min(SW/320, SH/240)
+(define K 1.0)                             ; 设计→屏幕比例（跟字号走，上限 SH/240）
+(define PM 12)                             ; 中号有效字号（px）
+(define LM 15)                             ; 中号行高
+(define IM 11)                             ; 中号墨高
 
 (define IMG_W 128)                         ; 合成图的**逻辑**边长（与 C 版 64×2 相同）
 ;; 三档基因网格（模式钮循环切换）：边长 16 / 32 / 64 → 基因数 256 / 1024 / 4096。
@@ -176,16 +196,166 @@
 (define N 256)                             ; 当前单通道基因数（GRID²）
 (define bx (cdr (cons 0 '())))
 (define by (cdr (cons 0 '())))
-(define HEADER_H 12)                       ; 页眉高（同 C 版 gfx_draw_rectangle(...,12,...)）
-(define TAB_H 18)                          ; 宿主 app/evolution.scm 页签栏高度（两边必须一致）
-(define TAB_Y (- SH TAB_H))
-(define BAND_H 26)                         ; 页签栏之上的按钮带（16px 按钮 + 上下各 5px）
-(define BAND_Y (- TAB_Y BAND_H))
-(define IMG_AREA_H (- BAND_Y HEADER_H))    ; 图像可用高
-(define MS (maxi 1 (Math.floor (mini (/ SW IMG_W) (/ IMG_AREA_H IMG_W)))))
-(define IMG_PX (* IMG_W MS))               ; 图像实际像素边长（= 128×MS）
-(define OX (Math.floor (/ (- SW IMG_PX) 2)))                 ; 图像左上角 x（居中）
-(define OY (+ HEADER_H (Math.floor (/ (- IMG_AREA_H IMG_PX) 2))))  ; y（块内居中）
+(define BAR_H 24)                          ; 页眉高（宿主交付 = round(1.6 × 中号行高)）
+(define TAB_H 24)                          ; 宿主页签栏高（宿主交付）
+(define TAB_Y 216)                         ; 页签栏顶边
+(define BAND_H 26)                         ; 页签栏之上的按钮带
+(define BAND_Y 190)                        ; 按钮带顶边
+(define IMG_AREA_H 160)                    ; 图像可用高
+(define MS 1)                              ; 图像缩放比例（小数，见 layout）
+(define IMG_PX 128)                        ; 图像实际像素边长（= 128×MS）
+(define OX 0)                              ; 图像左上角 x（居中）
+(define OY 24)                             ; 图像左上角 y（块内居中）
+(define HF 12)                             ; 页眉字号（px）
+(define HY 6)                              ; 页眉文字墨迹顶（栏内垂直居中）
+(define BH 16)                             ; 栏内按钮高（模式钮 / 重新演化）
+(define BF 12)                             ; 按钮标签字号（px）
+(define MB_W 52)                           ; 模式钮宽
+(define MB_X 214)                          ; 模式钮左上角 x
+(define MB_Y 4)                            ; 模式钮左上角 y（页眉内居中）
+(define RB_W 72)                           ; 「重新演化」钮宽
+(define RB_X 124)                          ; 「重新演化」钮左上角 x
+(define RB_Y 195)                          ; 「重新演化」钮左上角 y
+(define EX_W 46)                           ; 宿主「退出」钮宽（宿主交付，排版让位用）
+(define EX_M 4)                            ; 其右缘边距（宿主交付）
+
+(define u (lambda (n) (if (<= n 0) 0 (maxi (rnd (* n K)) 1))))
+(define twp (lambda (px s) (Gfx.text_width_px px s)))
+(define line_h_of
+  (lambda (px fb) {
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (maxi (rnd (get_item fi 2)) 1) fb) }))
+(define ink_h_of
+  (lambda (px fb) {
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+    (if (list? gm) (maxi (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb) }))
+;; 能放进 maxw 的最大字号（下限 8px）
+(define fit_px
+  (lambda (s maxw px) {
+    (define p px)
+    (while (and (> p 8) (> (twp p s) maxw)) (set! p (- p 1)))
+    p }))
+
+;; 模式钮最宽的标签（"16×16" / "32×32" / "64×64" / "四叉树" 里取最宽）
+(define widest_label
+  (lambda () {
+    (define w (twp BF "四叉树"))
+    (if (> (twp BF "32×32") w) (set! w (twp BF "32×32")) #f)
+    (if (> (twp BF "16×16") w) (set! w (twp BF "16×16")) #f)
+    w }))
+
+;; 版面现算（启动时；(set_layout) 也会调）。draw_* 只读这里的模块级变量。
+(define layout
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define kf 0.0)
+    (define pxm 12)
+    (define pxl 16)
+    {
+      (set! SW (maxi (rnd (Gfx.width)) 1))
+      (set! SH (maxi (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) 320.0))
+      (set! ky (/ (* 1.0 SH) 240.0))
+      (set! SC (maxi (mini kx ky) 0.01))
+      (set! pxm (maxi (rnd (Gfx.font_role_px 1)) 8))
+      (set! pxl (maxi (rnd (Gfx.font_role_px 2)) 8))
+      (if (< pxl pxm) (set! pxl pxm) #f)
+      (set! kf (maxi (/ (* 1.0 pxm) 12.0) (/ (* 1.0 pxl) 16.0)))
+      (set! K (mini (maxi (mini kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      (set! PM (mini pxm (maxi (rnd (* 12.0 K)) 8)))
+      (set! LM (line_h_of PM 15))
+      (set! IM (ink_h_of PM 11))
+      ;; ---- ① 按钮：高 = max(16K, 行高 + 2K)，但不能超过页眉可用高 ----
+      (set! BF PM)
+      (set! BH (maxi (rnd (* 16.0 K)) (+ LM (u 2))))
+      (if (> BH (- BAR_H (* 2 (u 2)))) (set! BH (maxi 1 (- BAR_H (* 2 (u 2))))) #f)
+      ;; ---- ② 四条带 ----
+      (set! TAB_Y (- SH TAB_H))
+      (set! BAND_H (+ BH (* 2 (u 5))))
+      (set! BAND_Y (- TAB_Y BAND_H))
+      (set! IMG_AREA_H (- BAND_Y BAR_H))
+      ;; 图像比例 MS 是**小数**（能放进图像区、且不超出屏宽的最大比例，同 vcodec 的
+      ;; 图形窗口口径）：逐格边界各自取整，相邻格共用同一取整边界，因此不会留缝；
+      ;; 块宽最多相差 1px。整数倍做不到“任意分辨率”——比如 480×360 的可用高 250/128
+      ;; = 1.95，取整只能 1 倍（图只占 2/7 屏高）。
+      ;; 图形块与页眉/按钮带之间各留 u(3) 的呼吸位
+      (set! MS (mini (/ (* 1.0 (- SW (* 2 (u 3)))) IMG_W)
+                     (/ (* 1.0 (- IMG_AREA_H (* 2 (u 3)))) IMG_W)))
+      (set! IMG_PX (Math.floor (* IMG_W MS)))
+      (set! OX (Math.floor (/ (- SW IMG_PX) 2)))
+      (set! OY (+ BAR_H (Math.floor (/ (- IMG_AREA_H IMG_PX) 2))))
+      ;; ---- ③ 页眉右上角的模式钮（宿主「退出」钮左侧，栏内垂直居中）----
+      (set! MB_W (maxi (rnd (* 52.0 K)) (+ (widest_label) (* 2 (u 8)))))
+      (set! MB_X (- (- (- SW EX_M) EX_W) (+ (u 6) MB_W)))
+      (set! MB_Y (maxi 0 (Math.floor (/ (- BAR_H BH) 2.0))))
+      ;; ---- ④ 按钮带里的「重新演化」（带内水平 + 垂直居中）----
+      (set! RB_W (maxi (rnd (* 72.0 K)) (+ (twp BF "重新演化") (* 2 (u 12)))))
+      (set! RB_X (Math.floor (/ (- SW RB_W) 2)))
+      (set! RB_Y (+ BAND_Y (Math.floor (/ (- BAND_H BH) 2.0))))
+      ;; ---- ⑤ 页眉文字：墨迹盒居中，且不得压到模式钮 ----
+      (set! HF (fit_px "图像演化 | 代数:888888 | e:8888" (- (- MB_X (u 2)) (u 4)) PM))
+      (set! HY (maxi 0 (Math.floor (/ (- BAR_H IM) 2.0))))
+      (style_btns)
+      (diag_layout)
+    }))
+
+;; 两枚通用按钮（模式钮 / 重新演化）的样式与几何：字号取**显式 px**（512+BF），
+;; 这样按钮内标签跟本页字号一致（BTN 的裁剪/墨迹补偿也按同一字号算）。
+(define style_btns
+  (lambda () {
+    (BTN.set_font gbtn (+ 512 BF))
+    (BTN.set_text_color gbtn 225 228 235)
+    (BTN.set_bg gbtn 60 62 74)
+    (BTN.set_active_bg gbtn 116 172 226)
+    (BTN.set_border gbtn 120 124 140)
+    (BTN.set_radius gbtn (u 4))
+    (BTN.set_pos gbtn MB_X MB_Y)
+    (BTN.set_size gbtn MB_W BH)
+    (BTN.set_font rbtn (+ 512 BF))
+    (BTN.set_text_color rbtn 225 228 235)
+    (BTN.set_bg rbtn 60 62 74)
+    (BTN.set_active_bg rbtn 116 172 226)
+    (BTN.set_border rbtn 120 124 140)
+    (BTN.set_radius rbtn (u 4))
+    (BTN.set_pos rbtn RB_X RB_Y)
+    (BTN.set_size rbtn RB_W BH)
+    (BTN.set_label rbtn "重新演化")
+    #t }))
+
+;; 宿主 app/evolution.scm 交付版面参数（页眉高 / 页签栏高 / 右上角退出钮宽与边距）
+(define set_layout
+  (lambda (bar tab exw exm)
+    {
+      (set! BAR_H (maxi (rnd bar) 1))
+      (set! TAB_H (maxi (rnd tab) 1))
+      (set! EX_W (maxi (rnd exw) 1))
+      (set! EX_M (maxi (rnd exm) 0))
+      (layout)
+    }))
+
+;; 诊断行（e2e 探针据此断言版面；每次 layout 一条）
+(define diag_layout
+  (lambda () {
+    (display "[genetic] layout screen=") (display SW) (display "x") (display SH)
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pm=") (display PM)
+    (display " lh=") (display LM)
+    (display " im=") (display IM)
+    (display " barh=") (display BAR_H)
+    (display " tabh=") (display TAB_H) (display " taby=") (display TAB_Y)
+    (display " bh=") (display BH)
+    (display " band=") (display BAND_Y) (display ",") (display BAND_H)
+    (display " img=") (display OX) (display ",") (display OY)
+    (display ",") (display IMG_PX) (display " ms=") (display MS)
+    (display " mb=") (display MB_X) (display ",") (display MB_Y)
+    (display ",") (display MB_W) (display ",") (display BH)
+    (display " rb=") (display RB_X) (display ",") (display RB_Y)
+    (display ",") (display RB_W) (display ",") (display BH)
+    (display " hf=") (display HF) (display " hy=") (display HY)
+    (display " exw=") (display EX_W) (display " exm=") (display EX_M)
+    (newline) }))
 
 ;; ---- 计算/绘制节拍（见头部 ②③）--------------------------------------------
 
@@ -288,11 +458,10 @@
 ;; 交叉用的四个切点表（模块级、只在加载时建一次；每次交叉原地覆写 + 冒泡排序）
 (define cuts (cdr (cons 0 '(0 0 0 0))))
 
-;; 右上角的模式切换钮（几何在启动块里设；样式与「退出」钮同一套深色系）
+;; 右上角的模式切换钮（样式/几何由 (style_btns) 在 layout 里设）
 (define gbtn (BTN.new))
-;; 按钮带里的「重新演化」（通用按钮控件；几何见启动块）
+;; 按钮带里的「重新演化」（通用按钮控件；几何同上）
 (define rbtn (BTN.new))
-(define RBTN_W 72)                         ; 按钮宽（4 个全角字 48px + 两侧内边距）
 
 ;; ---- 随机数 ---------------------------------------------------------------
 ;; (Math.random) 返回 [0,1) 且由宿主按时间播种，够用且无需自造 LCG。
@@ -1400,12 +1569,12 @@
     (define gy 0) (define gx 0) (define k 0)
     (define x0 0) (define x1 0) (define y0 0) (define y1 0)
     (while (< gy RES) {
-      (set! y0 (+ OY (* MS (get_item by gy))))
-      (set! y1 (+ OY (* MS (get_item by (+ gy 1)))))
+      (set! y0 (+ OY (rnd (* MS (get_item by gy)))))
+      (set! y1 (+ OY (rnd (* MS (get_item by (+ gy 1))))))
       (set! gx 0)
       (while (< gx RES) {
-        (set! x0 (+ OX (* MS (get_item bx gx))))
-        (set! x1 (+ OX (* MS (get_item bx (+ gx 1)))))
+        (set! x0 (+ OX (rnd (* MS (get_item bx gx)))))
+        (set! x1 (+ OX (rnd (* MS (get_item bx (+ gx 1))))))
         (set! k (+ (* gy RES) gx))
         (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
                        (get_item buf-r k) (get_item buf-g k) (get_item buf-b k))
@@ -1445,12 +1614,12 @@
     (define k 0)
     (define x0 0) (define x1 0) (define y0 0) (define y1 0)
     (while (< gy RES) {
-      (set! y0 (+ OY (* MS (get_item by gy))))
-      (set! y1 (+ OY (* MS (get_item by (+ gy 1)))))
+      (set! y0 (+ OY (rnd (* MS (get_item by gy)))))
+      (set! y1 (+ OY (rnd (* MS (get_item by (+ gy 1))))))
       (set! gx 0)
       (while (< gx RES) {
-        (set! x0 (+ OX (* MS (get_item bx gx))))
-        (set! x1 (+ OX (* MS (get_item bx (+ gx 1)))))
+        (set! x0 (+ OX (rnd (* MS (get_item bx gx)))))
+        (set! x1 (+ OX (rnd (* MS (get_item bx (+ gx 1))))))
         (set! k (+ (* gy RES) gx))
         (Gfx.fill_rect x0 y0 (- x1 x0) (- y1 y0)
                        (get_item gr k) (get_item gg k) (get_item gb k))
@@ -1463,13 +1632,13 @@
 ;; 退出确认框都会在图像区之外的像素上留痕，靠每帧清屏擦掉（一次本地库调用，C 侧整屏填）。
 (define draw-frame
   (lambda () {
-    (Gfx.set_font 1)                     ; 12px 抗锯齿（全 App 统一）
     (Gfx.clear)
     (if (== KIND 0) (draw-image) (draw-genome))   ; 逐格档画三通道精英；新编码画缓冲
-    (Gfx.fill_rect 0 0 SW HEADER_H 39 39 39)
-    (Gfx.draw_text (String.concat "图像演化 | 代数:" (String.concat (String.atom_to_string gen)
+    (Gfx.fill_rect 0 0 SW BAR_H 39 39 39)
+    (Gfx.draw_text_px HF
+      (String.concat "图像演化 | 代数:" (String.concat (String.atom_to_string gen)
                     (String.concat " | e:" (String.atom_to_string (Math.round (err-best))))))
-                   0 0 255 255 255)
+      (u 2) HY 255 255 255)
     (BTN.draw_state rbtn (BTN.armed rbtn))   ; 按钮带里的「重新演化」（通用按钮控件）
     (BTN.draw_state gbtn (BTN.armed gbtn))   ; 页眉右上角的模式钮（16×16/32×32/64×64/三角/频域/四叉树）
     (set! dirty 1)                       ; 告诉宿主"画面变了，需要重画页签栏 + 推屏"
@@ -2207,32 +2376,14 @@
 ))
 
 ;; ---- 启动（由宿主 App 调一次）-----------------------------------------------
-;; ① 模式切换钮的几何与样式（**页眉内**右上角，x=212..264：宿主把「退出」按钮画在
-;;    底部页签栏的右下角 x=270..316，两者不再抢右上角那 108px）；
+;; ① 先现算版面（幂等；宿主通常已通过 set_layout 调过一次）——两枚按钮的
+;;    字号/样式/几何都在 (layout) → (style_btns) 里定；
 ;; ② 降采样参考图、随机撒种三个伊甸园（并做首次完整求值，给精英缓存一个初始值）；
 ;; ③ 画首屏。时间片（budget）与定时器都归宿主 App（app/evolution.scm）。
 (define init
   (lambda () {
-    (BTN.set_font gbtn 1)
-    (BTN.set_text_color gbtn 225 228 235)
-    (BTN.set_bg gbtn 60 62 74)
-    (BTN.set_active_bg gbtn 116 172 226)
-    (BTN.set_border gbtn 120 124 140)
-    (BTN.set_radius gbtn 4)
-    (BTN.set_pos gbtn (- SW 108) 2)         ; 页眉右上角、宿主「退出」钮左侧（320 屏 = 212）
-    (BTN.set_size gbtn 52 16)
-    (BTN.set_label gbtn "16×16")
-    ;; 「重新演化」钮：按钮带里水平居中
-    (BTN.set_font rbtn 1)
-    (BTN.set_text_color rbtn 225 228 235)
-    (BTN.set_bg rbtn 60 62 74)
-    (BTN.set_active_bg rbtn 116 172 226)
-    (BTN.set_border rbtn 120 124 140)
-    (BTN.set_radius rbtn 4)
-    (BTN.set_pos rbtn (Math.floor (/ (- SW RBTN_W) 2))
-                    (+ BAND_Y (Math.floor (/ (- BAND_H 16) 2))))
-    (BTN.set_size rbtn RBTN_W 16)
-    (BTN.set_label rbtn "重新演化")
+    (layout)                                ; 四条带 + 按钮几何/字号现算（幂等）
+    (BTN.set_label gbtn (get_item labels msel))
     (load-mode 0)                           ; 建参考向量/种群/边界表 → 画首屏（16×16 档）
   }))
 

@@ -15,8 +15,9 @@
 ;;   触屏不由宿主导流：本库自己在 tick 里取触点（宿主只吞掉落在页签栏里的那一下），
 ;;   因为"点地图 = 重新撒种"本来就是本页的语义。
 ;;
-;; 版面（320×240）：整体上移一点以让出底部 18px 页签栏（宿主画页签 + 「退出」按钮，
-;; TAB_H=18，见下方常量）。除此之外画面布局与原独立 App 逐像素同构。
+;; 版面（相对尺寸）：整体上移一点以让出底部页签栏（宿主画页签 + 「退出」按钮；
+;; 页签栏高由宿主经 (set_layout) 交付，= round(1.6 × 中号行高)，320×240 上是 24）。
+;; 除此之外画面布局与原独立 App 同构（图形按可用区里最大可行的比例缩放）。
 ;;
 ;; 历史参考：原本另有一份 C 版实现（infer/ui_tsp.h + 状态机 STATE_GENETIC_TSP，已
 ;; 于 2026-11-27 彻底退场，只留 git 历史）。本文件现在就是 TSP 的**唯一实现**：同一套
@@ -156,38 +157,159 @@
 (define HIST    300)   ; 距离曲线保留的代数（C 版 TSP_HISTORY_SIZE）
 (define POP (if (String.equals (App.platform) "m5esp") 60 100))
 
-;; ---- 画面布局（自适应任意 ≥320×240 的屏幕；底部让出 TAB_H 给宿主页签栏）------
+;; ---- 画面布局（**相对尺寸**：以 320×240 为设计基准，启动时现算）--------------
 ;; 三条横向带（自上而下）：
-;;   ① 顶栏       y 0..HDR_H        （距离/代数读数；「退出」按钮由宿主画在右上角）
-;;   ② 地图       剩余高度里**按整数倍 MS 放大并居中**的一块（见下）
+;;   ① 顶栏       y 0..BAR_H        （距离/代数读数；「退出」按钮由宿主画在右上角）
+;;   ② 地图       剩余高度里**按最大可行比例 MS 缩放并居中**的一块（见下）
 ;;   ③ 距离曲线   y CURVE_TOP..(SH-TAB_H)
+;;
+;; 量出来的相对比例（320×240 + 中号 12px：行高 15 / 墨高 11 基准）：
+;;   顶栏 14              → **round(1.6 × 中号行高)**（需求；栏内文字按墨迹盒垂直居中）→ 24
+;;   顶栏字 12px@(2,1)     → 中号语义档位（放不下时逐 px 收小）              12@(2,6)
+;;   地图 320×178 逻辑尺寸 → 不变（C 版投影）；屏上按最大可行比例缩放并居中  306×170
+;;   距离曲线 22          → max(22K, 3×5 读数 + 上下各 3K)                    22
+;;   曲线读数 3×5@(4,2)   → 整数倍 MFS = max(1, round(SC)) 放大              1
+;;
 ;; 地图的**逻辑尺寸**与 C 版/原 App 一致：320×178（经度 85..130、纬度 18..48 线性
-;; 投影到这块画布上）。屏幕更大时整块按整数倍放大（MS=max(1, floor(min(W/320,
-;; 可用高/178)))）并居中——整数倍是硬要求：城市点半径、线宽、标签字号都要跟着
-;; 取整，非整数倍会把 3×5 的标注糊成半透明噪点。
-;; TAB_H：宿主 app/evolution.scm 底部页签栏的高度（18，两边必须一致）。
+;; 投影到这块画布上）。屏幕更大时整块按 MS = min(W/320, 可用高/178) 缩放并居中——
+;; MS 是**小数**（与 vcodec 的图形窗口同一口径）：逐点坐标/线宽/点半径各自取整，
+;; 只有 3×5 超小标签必须整数倍放大（MFS = max(1, round(SC))）。
+;; BAR_H / TAB_H：宿主 app/evolution.scm 经 (set_layout 栏高 页签栏高) 告知
+;; （两条栏高都 = round(1.6 × 中号行高)，由宿主统一现算——单一事实来源）。
 
-;; 本解释器没有 min/max（manual.md），且顶层 define 的初值按书写顺序求值，
-;; 故这两个小工具放在**用到它们的语句之前**。
+;; 本解释器没有 min/max/rnd（manual.md），且顶层 define 的初值按书写顺序求值，
+;; 故这些小工具放在**用到它们的语句之前**。
 (define mini (lambda (a b) (if (< a b) a b)))
 (define maxi (lambda (a b) (if (> a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
 
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-(define HDR_H 14)
-(define TAB_H 18)
-(define CURVE_H 22)
-(define CURVE_TOP (- (- SH TAB_H) CURVE_H))
+(define SW 320)              ; 屏宽（layout 现测）
+(define SH 240)              ; 屏高
+(define SC 1.0)              ; min(SW/320, SH/240)
+(define K 1.0)               ; 设计→屏幕比例（跟字号走，上限 SH/240）
+(define PM 12)               ; 中号有效字号（px）
+(define LM 15)               ; 中号行高
+(define IM 11)               ; 中号墨高
+
+(define BAR_H 24)            ; 顶栏高（宿主交付）
+(define TAB_H 24)            ; 宿主页签栏高（宿主交付）
+(define CURVE_H 22)          ; 距离曲线带高
+(define CURVE_TOP 200)       ; 曲线带顶边
 (define MAP_LW 320.0)        ; 地图逻辑宽（C 版 tsp_map 的 320）
 (define MAP_LH 178.0)        ; 地图逻辑高（C 版 14..192 的 178）
-(define MAP_AREA_H (- CURVE_TOP HDR_H))
-(define MS (maxi 1 (Math.floor (mini (/ SW MAP_LW) (/ MAP_AREA_H MAP_LH)))))
-(define MW (Math.floor (* MAP_LW MS)))      ; 地图实际像素宽（= 320×MS）
-(define MH (Math.floor (* MAP_LH MS)))      ; 地图实际像素高（= 178×MS）
-(define MX (Math.floor (/ (- SW MW) 2)))    ; 地图左上角（水平居中）
-(define MY (+ HDR_H (Math.floor (/ (- MAP_AREA_H MH) 2))))  ; 垂直居中
-(define MR (maxi 1 (* 2 MS)))               ; 城市点半径（原 2px × MS）
-(define MWID (* 1.0 MS))                    ; 回路线宽（浮点：draw_line_aa 的 width）
+(define MAP_AREA_H 178)      ; 地图可用高
+(define MS 1)                ; 地图缩放比例（小数，见 layout）
+(define MW 320)              ; 地图实际像素宽（= 320×MS）
+(define MH 178)              ; 地图实际像素高（= 178×MS）
+(define MX 0)                ; 地图左上角（水平居中）
+(define MY 24)               ; 地图左上角（块内垂直居中）
+(define MR 2)                ; 城市点半径（原 2px × MS）
+(define MWID 1.0)            ; 回路线宽（浮点：draw_line_aa 的 width）
+(define HF 12)               ; 顶栏字号（px）
+(define HY 6)                ; 顶栏文字墨迹顶（栏内垂直居中）
+(define MFS 1)               ; 曲线读数的 3×5 超小字整数放大倍数
+(define CLX 4)               ; 曲线读数左上角 x
+(define CLY 202)             ; 曲线读数左上角 y
+
+;; 设计 px → 屏幕 px（厚度量：间距/内缩；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (maxi (rnd (* n K)) 1))))
+(define twp (lambda (px s) (Gfx.text_width_px px s)))
+(define line_h_of
+  (lambda (px fb) {
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (maxi (rnd (get_item fi 2)) 1) fb) }))
+(define ink_h_of
+  (lambda (px fb) {
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+    (if (list? gm) (maxi (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb) }))
+;; 能放进 maxw 的最大字号（下限 8px）
+(define fit_px
+  (lambda (s maxw px) {
+    (define p px)
+    (while (and (> p 8) (> (twp p s) maxw)) (set! p (- p 1)))
+    p }))
+
+;; 版面现算（启动时；(set_layout) 也会调）。draw_* 只读这里的模块级变量。
+(define layout
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define kf 0.0)
+    (define pxm 12)
+    (define pxl 16)
+    {
+      (set! SW (maxi (rnd (Gfx.width)) 1))
+      (set! SH (maxi (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) 320.0))
+      (set! ky (/ (* 1.0 SH) 240.0))
+      (set! SC (maxi (mini kx ky) 0.01))
+      (set! pxm (maxi (rnd (Gfx.font_role_px 1)) 8))
+      (set! pxl (maxi (rnd (Gfx.font_role_px 2)) 8))
+      (if (< pxl pxm) (set! pxl pxm) #f)
+      (set! kf (maxi (/ (* 1.0 pxm) 12.0) (/ (* 1.0 pxl) 16.0)))
+      (set! K (mini (maxi (mini kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      (set! PM (mini pxm (maxi (rnd (* 12.0 K)) 8)))
+      (set! LM (line_h_of PM 15))
+      (set! IM (ink_h_of PM 11))
+      ;; ---- 三条带 ----
+      ;; 地图比例 MS 是**小数**（= 能放进地图区、又不超出屏宽的最大比例）。为什么不再只
+      ;; 允许整数倍：① 480×360 的可用高 253 / 178 = 1.42，取整只能 1 倍，地图只占 2/3 宽；
+      ;; ② 320×240 在新栏高下可用高只有 ~170 < 178，取整 1 倍会**溢出到曲线/页眉**上。
+      ;; 小数倍时逐点坐标/线宽/点半径各自取整（与 vcodec 的图形窗口同一口径）；只有 3×5
+      ;; 超小标签必须整数倍放大（MFS，逐像素方块，非整数倍会糊成半透明噪点）。
+      (set! MFS (maxi 1 (rnd SC)))
+      (set! CURVE_H (maxi (rnd (* 22.0 K)) (+ (* 5 MFS) (* 2 (u 3)))))
+      (set! CURVE_TOP (- (- SH TAB_H) CURVE_H))
+      (set! MAP_AREA_H (- CURVE_TOP BAR_H))
+      ;; 图形块与上下两条带之间各留 u(3) 的呼吸位
+      (set! MS (mini (/ (* 1.0 (- SW (* 2 (u 3)))) MAP_LW)
+                     (/ (* 1.0 (- MAP_AREA_H (* 2 (u 3)))) MAP_LH)))
+      (set! MW (Math.floor (* MAP_LW MS)))
+      (set! MH (Math.floor (* MAP_LH MS)))
+      (set! MX (Math.floor (/ (- SW MW) 2)))
+      (set! MY (+ BAR_H (Math.floor (/ (- MAP_AREA_H MH) 2))))
+      (set! MR (maxi 1 (rnd (* 2.0 MS))))
+      (set! MWID (maxi 1.0 MS))
+      ;; 顶栏文字：墨迹盒垂直居中；太长（窄屏 + 大字）时逐 px 收小
+      (set! HF (fit_px "TSP | 距离:8888.8 | 代数:888888" (- SW (* 2 (u 2))) PM))
+      (set! HY (maxi 0 (Math.floor (/ (- BAR_H IM) 2.0))))
+      (set! CLX (u 4))
+      (set! CLY (+ CURVE_TOP (u 2)))
+      ;; 地图坐标跟 MX/MY/MS 走
+      (init-screen)
+      (diag_layout)
+    }))
+
+;; 宿主 app/evolution.scm 交付两条栏高（它统一现算 1.6 × 中号行高）
+(define set_layout
+  (lambda (bar tab)
+    {
+      (set! BAR_H (maxi (rnd bar) 1))
+      (set! TAB_H (maxi (rnd tab) 1))
+      (layout)
+    }))
+
+;; 诊断行（e2e 探针据此断言版面；每次 layout 一条）
+(define diag_layout
+  (lambda () {
+    (display "[tsp] layout screen=") (display SW) (display "x") (display SH)
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " pm=") (display PM)
+    (display " lh=") (display LM)
+    (display " im=") (display IM)
+    (display " barh=") (display BAR_H)
+    (display " tabh=") (display TAB_H)
+    (display " curve=") (display CURVE_TOP) (display ",") (display CURVE_H)
+    (display " map=") (display MX) (display ",") (display MY)
+    (display ",") (display MW) (display ",") (display MH)
+    (display " ms=") (display MS)
+    (display " hf=") (display HF)
+    (display " hy=") (display HY)
+    (display " mfs=") (display MFS)
+    (display " cls=") (display CLX) (display ",") (display CLY)
+    (newline) }))
 
 ;; 本页需要的单帧时间片（宿主切到本页时调 (App.set_timeslice budget)）。
 ;; 一拍 = 一代（演化 ≈2ms + 整屏绘制 ≈1ms + 输入检查 ≈1ms）；取 300000 仍有数倍
@@ -622,18 +744,18 @@
 ;; 绘制
 ;; ============================================================================
 
-;; 顶栏：深灰底 + 12px 抗锯齿白字（字模与位置同 C 版；C 版用的是 graphics.c 的
-;; 12px 二值点阵 gfx_draw_textline，本 App 改用抗锯齿字模以与其余 App 一致——
-;; (native Gfx) 已把抗锯齿字模的行顶空隙减掉，墨迹顶仍是 y=1，顶栏高度不用改）
+;; 顶栏：深灰底 + 中号白字（字模与位置同 C 版；C 版用的是 graphics.c 的
+;; 12px 二值点阵 gfx_draw_textline，本 App 改用抗锯齿字模以与其余 App 一致）。
+;; 字号显式给（(Gfx.draw_text_px)，不碰 (Gfx.set_font) 的进程级单例），
+;; 纵向按**墨迹盒**居中：draw_text_px 的 y 就是墨迹顶，HY = (栏高 − 墨高)/2。
 (define draw-header
   (lambda () {
-    (Gfx.fill_rect 0 0 SW HDR_H 39 39 39)
-    (Gfx.set_font 1)
-    (Gfx.draw_text
+    (Gfx.fill_rect 0 0 SW BAR_H 39 39 39)
+    (Gfx.draw_text_px HF
       (String.concat "TSP | 距离:"
         (String.concat (fmt1 best-len)
           (String.concat " | 代数:" (String.atom_to_string gen))))
-      2 1 255 255 255)
+      (u 2) HY 255 255 255)
   }))
 
 ;; 地图：城市点（青 0,255,255）→ 城市名（超小字体）→ 最优回路（抗锯齿黄线
@@ -655,10 +777,12 @@
     })
     (set! i 0)
     (while (< i N) {
-      ;; 半透明白（C 版 mode=127）→ 黑底上等价于中灰；用超小字体库绘制（按 MS 放大）
+      ;; 半透明白（C 版 mode=127）→ 黑底上等价于中灰；用超小字体库绘制
+      ;; （3×5 字模要整数倍放大，故用 MFS；偏移仍按浮点 MS 缩放后取整）
       (MF.draw_s (get_item city-name i)
-                 (+ (get_item cx i) (* 3 MS)) (+ (get_item cy i) (* 3 MS))
-                 127 127 127 MS)
+                 (rnd (+ (get_item cx i) (* 3.0 MS)))
+                 (rnd (+ (get_item cy i) (* 3.0 MS)))
+                 127 127 127 MFS)
       (set! i (+ i 1))
     })
     (set! i 1)
@@ -674,7 +798,9 @@
     (Gfx.draw_line_aa (get_item cx a) (get_item cy a)
                       (get_item cx c) (get_item cy c) MWID 255 255 0)
     ;; 左下角操作提示（地图西南角没有城市，正好空着；贴着地图块左下角）
-    (MF.draw_s "TAP=NEW" (+ MX (* 6 MS)) (+ MY (- MH (* 12 MS))) 96 96 96 MS)
+    (MF.draw_s "TAP=NEW"
+               (rnd (+ MX (* 6.0 MS))) (rnd (+ MY (- MH (* 12.0 MS))))
+               96 96 96 MFS)
   }))
 
 ;; 距离曲线：最近 HIST 代的最优路径长度（绿折线）+ 当前值（超小字体白字）
@@ -721,12 +847,12 @@
                   (set! y0 (+ CURVE_TOP (* (- hmax (get_item hs (mod (+ start i) HIST))) ys)))
                   (set! x1 (+ x0 (* kmax xs)))
                   (set! y1 (+ CURVE_TOP (* (- hmax (get_item hs (mod (+ start (+ i kmax)) HIST))) ys)))
-                  (Gfx.draw_line_aa x0 y0 x1 y1 1.0 0 255 0)
+                  (Gfx.draw_line_aa x0 y0 x1 y1 MWID 0 255 0)
                   (set! i (+ i kmax))
                 })
               }
               #f)
-          (MF.draw (fmt1 best-len) 4 (+ CURVE_TOP 2) 255 255 255)
+          (MF.draw_s (fmt1 best-len) CLX CLY 255 255 255 MFS)
         }
         #f)
   }))
@@ -819,6 +945,7 @@
 ;; （直接掉帧）。本版一拍只演一代（≈50k 条 VM 指令），budget=300000 有 6 倍余量。
 (define init
   (lambda () {
+    (layout)                     ; 现算版面（幂等；宿主通常已通过 set_layout 调过一次）
     (init-cost)
     (set! tmpl (make-fill N -1))
     (set! seq (make-seq N))
