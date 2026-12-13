@@ -39,20 +39,25 @@
 (native Math)
 (native String)
 
-;; ---- 网格与布局 ------------------------------------------------------------
+(import AL "app/lib/alife_layout.scm")   ; 共用版面：顶栏/页签栏高、内容区、字号、K
+(AL.ensure)
+(define max2 AL.max2)
 
-(define W (Gfx.width))            ; 320
-(define H (Gfx.height))           ; 240
-;; TAB_H：宿主 emergence.scm 底部页签栏高度（18）。内容区 = HUD_TOP..H-TAB_H = 192px，
-;; 故 12 行 × 16px = 192px 正好铺满；页签栏底下不再算格子（两边的高度必须一致）。
-(define TAB_H 18)
-(define GW 20)                    ; 网格列数（20×16 = 320px）
-(define GH 12)                    ; 网格行数（12×16 = 192px = 内容区高度）
-(define PX 16)                    ; 每格边长（像素）
-(define HUD_TOP 30)
-(define CONTENT_H (- (- H TAB_H) HUD_TOP))
-(define OX (/ (- W (* GW PX)) 2))                      ; 居中偏移（横向）
-(define OY (+ HUD_TOP (/ (- CONTENT_H (* GH PX)) 2)))  ; 居中偏移（纵向）
+;; ---- 网格与布局 ------------------------------------------------------------
+;; 版面由 alife_layout.scm 给：顶栏 = AL.TOP_H（= round(1.6×中号行高)），页签栏 = AL.TAB_H
+;; （同高），内容区 = AL.CONT_Y .. AL.TAB_Y。网格把内容区铺满：
+;;   PX = 16 设计 px × K（320×240 → 16px），GW/GH = 内容区尺寸 / PX 向下取整，
+;;   余量平分到两侧（OX/OY）⇒ 格阵在内容区里居中。
+;; PX ∝ K ⇒ 格数基本恒定（320×240：20×12 = 240 格），各档分辨率下单步成本同档。
+
+(define W AL.SW)                  ; 画布宽
+(define H AL.SH)                  ; 画布高
+(define PX (max2 4 (AL.sx 16)))   ; 每格边长（像素）
+(define GW (max2 1 (Math.floor (/ (* 1.0 W) PX))))                  ; 网格列数
+(define GH (max2 1 (Math.floor (/ (* 1.0 AL.CONT_H) PX))))          ; 网格行数
+(define CONTENT_H AL.CONT_H)
+(define OX (Math.floor (/ (* 1.0 (- W (* GW PX))) 2)))              ; 居中偏移（横向）
+(define OY (+ AL.CONT_Y (Math.floor (/ (* 1.0 (- CONTENT_H (* GH PX))) 2))))  ; 纵向
 (define CELLS (* GW GH))
 
 (define R 3)                      ; 卷积核半径（7×7）
@@ -251,21 +256,24 @@
 (define sh4 (lambda (x) (/ (Math.floor (* x 10000.0)) 10000.0)))
 
 (define draw_hud
-  (lambda ()
-    (Gfx.set_font 1)                       ; 12px 抗锯齿字（字模是跨 App 共享的静态量）
-    (Gfx.fill_rect 0 0 W HUD_TOP 0 0 0)
-    (Gfx.draw_text (cat3 "Lenia · " pname "") 8 4 225 235 245)
+  (lambda () {
+    ;; 一行（顶栏只有 1.6 行高，装不下两行字）：标题 · 参数 · 右侧步数，
+    ;; 墨迹在栏内垂直居中；放不下就 … 收尾（AL.seg_*）。
+    (Gfx.fill_rect 0 0 W AL.TOP_H 0 0 0)
+    (AL.seg_begin AL.PAD (AL.vcen 0 AL.TOP_H) (- W AL.PAD) (AL.sx 6))
+    (AL.seg_add (cat3 "Lenia · " pname "") 225 235 245)
     (set! ds (cat4 "μg=" (num (sh4 muG)) " σg=" (num (sh4 sgG))))
-    (Gfx.draw_text ds 8 18 130 165 195)
+    (AL.seg_add ds 130 165 195)
     (set! ds (cat3 "步" (num step_no) ""))
-    (Gfx.draw_text ds 210 18 130 165 195)))
+    (AL.seg_right ds 130 165 195)
+  }))
 
 ;; ---- 对外入口（宿主 App 只调这几个 + init/budget）--------------------------
 
 ;; 整屏重绘（不推进仿真）：内容区铺黑 → 逐格画圆 → 顶栏
 (define paint
   (lambda () {
-    (Gfx.fill_rect 0 HUD_TOP W (- H HUD_TOP) 0 0 0)
+    (Gfx.fill_rect 0 AL.CONT_Y W CONTENT_H 0 0 0)
     (render)
     (draw_hud)
   }))
@@ -332,6 +340,15 @@
     (build_G)
     (reseed)
     (paint)
+    ;; 版面诊断行（浏览器探针据此核对几何）
+    (display "[lenia] grid px=") (display PX)
+    (display " gw=") (display GW)
+    (display " gh=") (display GH)
+    (display " x=") (display OX)
+    (display " y=") (display OY)
+    (display " w=") (display (* GW PX))
+    (display " h=") (display (* GH PX))
+    (newline)
   }))
 
 ;; ---- 启动：本模块作为库被 import 时**不做任何事**（不装定时器、不刷屏）------

@@ -78,6 +78,10 @@
 (native Touch)
 (native App)     ; 只为 (App.platform) 做粒子数降级
 
+(import AL "app/lib/alife_layout.scm")   ; 共用版面：顶栏/页签栏高、内容区、字号、K
+(AL.ensure)
+(define max2 AL.max2)
+
 ;; ---- 物理常数（与 ui_particlelife.c 一致；世界半宽 1.0，x∈[-1,1] 环面）-----
 ;; 视口几何先行定义（WORLD_HH 依赖 HUD_H/SW/SH）。
 
@@ -97,20 +101,22 @@
 (define DAMPING 0.5)              ; 每步速度衰减系数
 (define WORLD_HW 1.0)             ; 世界半宽
 (define WORLD_W 2.0)              ; 回绕周期（宽）
-(define HUD_H 16)                 ; 顶部信息栏高度（像素）
-;; TAB_H：宿主 emergence.scm 底部页签栏高度（18）。世界只铺到它上面为止
-;; （页签栏由宿主演完本页后覆盖绘制，两边的高度必须一致）。
-(define TAB_H 18)
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-(define VIEW_H (- (- SH HUD_H) TAB_H))  ; 视口高度（HUD 以下、页签栏以上）
+;; 视口 = 顶栏以下、页签栏以上（两边高度都由 alife_layout.scm 统一给：
+;; 顶栏 = 底栏 = round(1.6×中号行高)），世界高随视口高宽比现算 —— 不改物理，
+;; 只是“看得见的世界”随屏幕变化（高屏看到更多纵向世界）。
+(define HUD_H AL.TOP_H)           ; 顶部信息栏高度（像素）
+(define TAB_H AL.TAB_H)           ; 底部页签栏高度（像素，由宿主画在页之上）
+(define SW AL.SW)
+(define SH AL.SH)
+(define VIEW_H AL.CONT_H)         ; 视口高度（HUD 以下、页签栏以上）
 (define WORLD_HH (/ VIEW_H SW))         ; 世界半高（填满该视口）
 (define WORLD_HH2 (* 2.0 WORLD_HH))
 (define WORLD_HW_NEG (- 0.0 WORLD_HW))
 (define WORLD_HW_NEG2 (- 0.0 WORLD_HH))
 (define SCALE (/ SW 2.0))         ; 像素/世界单位
 (define CX (/ SW 2.0))            ; 世界原点屏幕坐标
-(define CY (+ HUD_H (/ VIEW_H 2.0)))
+(define CY (+ AL.CONT_Y (/ VIEW_H 2.0)))
+(define PSZ (max2 2 (AL.sx 2)))   ; 粒子方点边长（设计 2px × K）
 
 ;; ---- 粒子状态（5 个平行一维列表）与相互作用参数矩阵 -----------------------
 
@@ -428,21 +434,22 @@
     (define cy CY)
     (define sc SCALE)
     (define hud HUD_H)
+    (define psz PSZ)
     (define i 0)
     (define k 0)
     (Gfx.clear)
     ;; 先画粒子、后画 HUD 条与按钮：HUD 是不透明覆盖层，这样贴到顶部的粒子
-    ;; 不会压在「重置/退出」按钮的描边上（按钮占 y=2..18，越过了 HUD 条 0..15）。
+    ;; 不会压在「重置/退出」按钮的描边上（按钮在 HUD 条之内）。
     (while (< i nn) {
       (set! k (get_item lk i))
       (Gfx.fill_rect
         (Math.floor (+ cx (* (get_item lx i) sc)))
         (Math.floor (+ cy (* (get_item ly i) sc)))
-        2 2 (get_item pr k) (get_item pg k) (get_item pb k))
+        psz psz (get_item pr k) (get_item pg k) (get_item pb k))
       (set! i (+ i 1))
     })
     (Gfx.fill_rect 0 0 sw hud 24 24 28)
-    (Gfx.draw_text "粒子生命" 6 2 255 255 255)
+    (Gfx.draw_text_px AL.PM "粒子生命" AL.PAD (AL.vcen 0 hud) 255 255 255)
     (draw_reset_button)
   }))
 
@@ -516,14 +523,31 @@
 ;; ---- 「重置」按钮（HUD 右侧）---------------------------------------------
 ;; 命中判定用「电平 + 按下沿」：本页每帧一拍（≈16ms），一次点按跨好几拍，
 ;; 电平采样不会漏；命中后把该按下沿取走，避免同一手势被判两次。
+;; 几何跟版面走（(rb_geom) 启动时算一次）：高 = 顶栏高 − 2×内衬（于是与栏内文字同一条
+;; 中线）、宽 = 标签实测宽 + 2×内衬（不小于 36 设计 px），右边留 4 设计 px。
 (define RB_W 36)
 (define RB_H 16)
 (define RB_Y 2)
-;; 并入合集后「退出」按钮搬到了底部页签栏，HUD 右侧这块就空出来了，本按钮占那里
-;; （右边留 4px，与其他 App 的右上角按钮同一规矩）。
-(define rb_x (- SW (+ RB_W 4)))
+(define RB_PAD 6)                 ; 标签左右内衬
+(define RB_LPX 12)                ; 标签字号（放不下就收小）
+;; 并入合集后「退出」按钮搬到了底部页签栏，HUD 右侧这块就空出来了，本按钮占那里。
+(define rb_x 280)                ; 按钮左缘（(rb_geom) 现算）
 (define prev_down 0)
 (define reset_req 0)
+
+(define rb_geom
+  (lambda () {
+    (define pad 0)
+    (define lw 0)
+    (set! pad (max2 1 (AL.sx 2)))
+    (set! RB_H (max2 1 (- HUD_H (* 2 pad))))
+    (set! RB_Y pad)
+    (set! RB_PAD (max2 2 (AL.sx 6)))
+    (set! lw (AL.tw "重置"))
+    (set! RB_W (max2 (max2 1 (AL.sx 36)) (+ lw (* 2 RB_PAD))))
+    (set! RB_LPX (AL.fit_px "重置" (- RB_W (* 2 RB_PAD)) AL.PM))
+    (set! rb_x (- SW (+ RB_W (max2 2 (AL.sx 4)))))
+  }))
 
 (define rb_hit
   (lambda (px py)
@@ -537,7 +561,7 @@
         {
           (Gfx.fill_rect rb_x RB_Y RB_W RB_H 60 62 74)
           (Gfx.draw_rect rb_x RB_Y RB_W RB_H 120 124 140)
-          (Gfx.draw_text "重置" (+ rb_x 6) (+ RB_Y 2) 225 228 235)
+          (AL.tbox_px "重置" rb_x RB_Y RB_W RB_H RB_LPX 225 228 235)
         }
         #f)))
 
@@ -578,10 +602,20 @@
 ;; 一次性初始化（宿主启动时调一次，之后状态一直留在本模块里）
 (define init
   (lambda () {
+    (rb_geom)
     (state-alloc)
     (world-reset)
     (grid-init)
     (draw)
+    ;; 版面诊断行（浏览器探针据此核对几何，不必写死基准坐标）
+    (display "[particlelife] view y=") (display AL.CONT_Y)
+    (display " w=") (display SW)
+    (display " h=") (display VIEW_H)
+    (display " psz=") (display PSZ)
+    (display " n=") (display N)
+    (display " rb=") (display rb_x) (display ",") (display RB_Y)
+    (display ",") (display RB_W) (display ",") (display RB_H)
+    (newline)
   }))
 
 ;; ---- 启动：本模块作为库被 import 时**不做任何事**（不装定时器、不刷屏）------

@@ -37,19 +37,18 @@
 ;;   · **规则化简**：alive = (n==3) ? 1 : (n==2 ? 自身 : 0)——邻居数恰为 2 时
 ;;     “是否存活”就等于“自身是否存活”，于是省掉无条件读取自身与一次比较；
 ;;     存活计数直接 count += alive（alive ∈ {0,1}）；
-;;   · **网格避开 HUD**：细胞从 HUD（12px）下方开始铺，不在状态条底下白算格子，
-;;     也不铺到宿主底部页签栏（18px）底下。
+;;   · **网格避开两条栏**：细胞从顶栏下方开始铺、到页签栏上方为止，两大块 chrome 下面
+;;     不白算格子（顶栏高 / 页签栏高都由 alife_layout.scm 统一给）。
 ;;
-;; 于是可以负担细网格与快节拍：CELL=3 → 106×70 = 7420 格（ESP32 取 6 px），每帧一代
-;; （浏览器 rAF 下 60 代/秒；一代 ~700k 指令 ≈ 4.7 ms）。网格规模只由 CELL 一个数
-;; 决定（改大 → 格少而大、更快；改小 → 格多而细、更慢），时间片申请随之缩放。
+;; 于是可以负担细网格与快节拍：CELL=3 → 106×64 = 6784 格（ESP32 取 6 px），每帧一代
+;; （浏览器 rAF 下 60 代/秒；一代 ~600k 指令 ≈ 4 ms）。网格规模只由 CELL 一个数
+;; 决定（它跟 K 等比缩放，所以各档逻辑分辨率下格数基本恒定）；时间片申请随之缩放。
 ;;
-;; 顶栏与 C 版**逐字一致**：`康威生命游戏 | 迭代:N | 存活:M | 密度:D.DD%`，12px 高
-;; (39,39,39) 底 + 12px 二值点阵白字、位置 (0,0)（见 status 注释里的 C 源码对照）。
-;; 实测两者 HUD 的白像素逐列剖面在公共前缀上完全相同（tools/e2e/browser/grab_fb.js
-;; 抓两份 320x240 帧缓冲比对）。
+;; 顶栏与 C 版**同内容**：`康威生命游戏 | 迭代:N | 存活:M | 密度:D.DD%`，一行字居中在
+;; 顶栏（高 = round(1.6×中号行高)，由 app/lib/alife_layout.scm 统一算）。旧版是 12px 高
+;; 的点阵字条；现在字号跟宿主语义中号、宽度超了就以 … 收尾（见 (status) 的分段排版）。
 ;;
-;; 节拍由宿主定：宿主每收到一次定时器回调（≈每个宿主帧一次）就调一次本模块的 tick，
+;; 节拍由宿主定：宿主每收到一次定时器回调（≈每个宿主帧行一次）就调一次本模块的 tick，
 ;; 即“每帧一代”，与 C 版语义一致。
 ;;
 ;; 单帧预算：宿主每帧只驱动解释器一个时间片（默认 312500 条指令）。本页一代需要
@@ -76,34 +75,39 @@
 (native String)
 (native App)     ; 只为 (App.platform) 做分辨率降级
 
-;; ---- 网格参数 --------------------------------------------------------------
-;; HUD_H = 12：与 C 版参考实现（ui_app.c 的 STATE_GAMEOFLIFE）的状态条同高；网格从
-;; y=12 起铺满余下画布，不在状态条底下白算格子。
-;; CELL（细胞边长像素）按平台取两档 —— 解释器每代成本 ≈「格数 × 87 条 VM 指令」，
-;; 而宿主每帧只有一个时间片，格子越细单帧越贵：
-;;   · 桌面 / 浏览器（wasm-gui / web / tty / linux）：3 px → 106×76 = **8056 格**
-;;     （一代 ~700k 指令；headless chromium 实测 4.7 ms/代，仍是 60 代/秒、60 fps）；
-;;   · ESP32（m5esp）：6 px → 53×38 = 2014 格 —— 解释器比桌面慢约一个数量级，
-;;     细格会把单帧拖到几十毫秒、界面明显卡顿。
-;; 上一版是「40×30 = 1200 格 / 10 代每秒」；本轮是 8056 格 / 60 代每秒。
-;; 「退出」按钮归宿主（并入 emergence.scm 后它画在底部页签栏的右端，见那里）。
+(import AL "app/lib/alife_layout.scm")   ; 共用版面：顶栏/页签栏高、内容区、字号、K
+(AL.ensure)
+(define max2 AL.max2)
 
-;; TAB_H：宿主 emergence.scm 底部页签栏的高度。本库把网格铺到它上面为止（不在页签
-;; 底下白算格子）；页签栏由宿主演完本页之后覆盖绘制，两者的高度必须一致（18）。
-(define TAB_H 18)
-(define CELL (if (String.equals (App.platform) "m5esp") 6 3))
-(define HUD_H 12)                ; 顶部状态条高度（同 C 版）
-(define SW (Gfx.width))
-(define COLS (Math.floor (/ (Gfx.width) CELL)))
-(define ROWS (Math.floor (/ (- (- (Gfx.height) HUD_H) TAB_H) CELL)))
+;; ---- 网格参数 --------------------------------------------------------------
+;; 版面全部由 alife_layout.scm 给：顶栏 = AL.TOP_H、页签栏 = AL.TAB_H（两者同高，
+;; = round(1.6×中号行高)），两者之间是内容区 AL.CONT_Y .. AL.CONT_Y+AL.CONT_H。
+;; 网格把内容区铺满（不足一格的余量平分到两侧，所以格阵在内容区里居中）。
+;;
+;; CELL（细胞边长像素）跟 K 等比缩放，并按平台取两档 —— 解释器每代成本 ≈「格数 × 87
+;; 条 VM 指令」，而宿主每帧只有一个时间片，格子越细单帧越贵；但 CELL ∝ K 时
+;; 格数基本恒定（列数 = W/CELL ≈ 106，行数 ≈ 内容区高/CELL），所以任何分辨率下
+;; 单帧成本都跟 320×240 同档：
+;;   · 桌面 / 浏览器（wasm-gui / web / tty / linux）：3×K px（320×240 → 3px，106×64）；
+;;   · ESP32（m5esp）：6×K px —— 解释器比桌面慢约一个数量级，细格会把单帧拖到几十毫秒。
+;; 「退出」按钮归宿主（并入 emergence.scm 后它画在底部页签栏的右端）。
+
+(define AW AL.SW)                ; 画布宽
+(define CELL (if (String.equals (App.platform) "m5esp")
+                 (max2 4 (AL.sx 6))
+                 (max2 2 (AL.sx 3))))
+(define COLS (max2 1 (Math.floor (/ (* 1.0 AW) CELL))))
+(define ROWS (max2 1 (Math.floor (/ (* 1.0 AL.CONT_H) CELL))))
 (define CELLS (* COLS ROWS))
+(define GX (Math.floor (/ (* 1.0 (- AW (* COLS CELL))) 2)))              ; 水平居中偏移
+(define GY (+ AL.CONT_Y (Math.floor (/ (* 1.0 (- AL.CONT_H (* ROWS CELL))) 2))))
 (define PW (+ COLS 2))           ; padding 宽度（左右各 1 列镜像）
 (define PH (+ ROWS 2))           ; padding 高度（上下各 1 行镜像）
 (define N (* PW PH))
 
 ;; ---- 单帧预算：一代必须在一个时间片内跑完 ---------------------------------
 ;; 宿主每帧只驱动解释器一个时间片（默认 312500 条 VM 指令，见 ui_scheme_app.c 的
-;; MB_TIMESLICE_TICKS）。本页一代约「格数 × 87」条指令：桌面档 7420 格要 ~650k、
+;; MB_TIMESLICE_TICKS）。本页一代约「格数 × 87」条指令：桌面档 6784 格要 ~590k、
 ;; 早先 1200 格的版本只要 108k —— 超过默认值就会被抢占拆到下一帧，帧率不变但推进
 ;; 速度直接减半（60→30 代/秒）。故按格数算 budget（87 指令/格 + 35% 余量，随 CELL
 ;; 自动缩放），由宿主在切到本页时申请；宿主夹在默认值的 1/10 ~ 4 倍之间。
@@ -168,15 +172,14 @@
     (mirror world-b)
   }))
 
-;; ---- 顶部状态条：与 C 版逐字一致 ------------------------------------------
+;; ---- 顶部状态条：内容同 C 版，但版面跟宿主字号（一行，垂直居中）-----------
 ;; C 版（ui_app.c 的 STATE_GAMEOFLIFE）：
-;;   swprintf(text, 100, L"康威生命游戏 | 迭代:%u | 存活:%u | 密度:%.2f%%",
-;;            step_count, total_count, (float)total_count / (float)(w*h) * 100);
+;;   swprintf(text, 100, L"康威生命游戏 | 迭代:%u | 存活:%u | 密度:%.2f%%", ...)
 ;;   gfx_draw_rectangle(gfx, 0, 0, w, 12, 39, 39, 39, 3);    ; mode 3 = **加色**混入
 ;;   gfx_draw_textline(gfx, text, 0, 0, 255, 255, 255, 1);   ; 12px 二值点阵、覆盖写
-;; 本版：网格从 y=12 起铺（HUD 底下不铺格），条底恒为黑 → 加色与覆盖写在黑底上
-;; 等价，直接 fill_rect 即可。字体必须显式切到 **0 = 12px 二值点阵**：Gfx.draw_text
-;; 的默认字模是 1（12px 抗锯齿），与 C 版的 gfx_draw_textline 点阵字肉眼可辨。
+;; 本版：网格从 AL.CONT_Y 起铺（顶栏底下不铺格），条底恒为黑 → 加色与覆盖写在黑底上
+;; 等价，直接 fill_rect 即可。文字改走显式 px 字号（宿主语义中号），墨迹在顶栏里
+;; 垂直居中（AL.vcen）；四段用 AL.seg_add 顺排，放不下就 … 收尾，不溢出屏外。
 
 ;; 百分比两位小数（等价 printf "%.2f"）。
 ;; **不能用 atom_to_string 拼**：wasm32 的浮点尾数只有约 19 位，8.27 会打印成
@@ -197,18 +200,13 @@
 
 (define status
   (lambda (alive_n) {
-    (Gfx.fill_rect 0 0 SW HUD_H 39 39 39)
-    ;; 12px 抗锯齿字模（font 1）。原先用 12px 二值点阵（font 0）是为了跟 C 版参考实现
-    ;; 的 gfx_draw_textline 逐像素对齐；现在 (native Gfx) 会把抗锯齿字模的行顶空隙
-    ;; 减掉（y = 墨迹顶），两种字模的墨迹落在同一行，HUD_H=12 的条带不用改。
-    (Gfx.set_font 1)
-    (Gfx.draw_text (String.concat "康威生命游戏 | 迭代:"
-                     (String.concat (String.atom_to_string gen)
-                       (String.concat " | 存活:"
-                         (String.concat (String.atom_to_string alive_n)
-                           (String.concat " | 密度:"
-                             (String.concat (pct2 alive_n CELLS) "%"))))))
-                   0 0 255 255 255)
+    (Gfx.fill_rect 0 0 AW AL.TOP_H 39 39 39)
+    (AL.seg_begin AL.PAD (AL.vcen 0 AL.TOP_H) (- AW AL.PAD) (AL.sx 4))
+    (AL.seg_add "康威生命游戏" 255 255 255)
+    (AL.seg_add (String.concat "| 迭代:" (String.atom_to_string gen)) 255 255 255)
+    (AL.seg_add (String.concat "| 存活:" (String.atom_to_string alive_n)) 255 255 255)
+    (AL.seg_add (String.concat "| 密度:"
+                  (String.concat (pct2 alive_n CELLS) "%")) 255 255 255)
   }))
 
 ;; ---- 演进一代：读当前页 → 规则计算 → set_item! 原地写目标页 → 翻页 --------
@@ -272,7 +270,8 @@
     (define rows ROWS)
     (define pw PW)
     (define cellpx CELL)
-    (define hudpx HUD_H)
+    (define gx GX)
+    (define gy GY)
     (define y 1)
     (define rowstart 0)
     (define rowend 0)
@@ -283,10 +282,10 @@
       (set! rowstart (* y pw))
       (set! idx (+ rowstart 1))
       (set! rowend (+ rowstart (+ cols 1)))
-      (set! py (+ hudpx (* (- y 1) cellpx)))
+      (set! py (+ gy (* (- y 1) cellpx)))
       (while (< idx rowend) {
         (if (== (get_item src idx) 1)
-            (Gfx.fill_rect (* (- idx rowstart) cellpx) py cellpx cellpx 0 255 255)
+            (Gfx.fill_rect (+ gx (* (- idx rowstart) cellpx)) py cellpx cellpx 0 255 255)
             #f)
         (set! idx (+ idx 1))
       })
@@ -319,6 +318,17 @@
   (lambda () {
     (seed)
     (paint)
+    ;; 版面诊断行（浏览器探针据此核对几何，不必写死基准坐标）
+    (display "[gol] grid cell=") (display CELL)
+    (display " cols=") (display COLS)
+    (display " rows=") (display ROWS)
+    (display " x=") (display GX)
+    (display " y=") (display GY)
+    (display " w=") (display (* COLS CELL))
+    (display " h=") (display (* ROWS CELL))
+    (display " cells=") (display CELLS)
+    (display " budget=") (display budget)
+    (newline)
   }))
 
 ;; ---- 启动：本模块作为库被 import 时**不做任何事**（不装定时器、不刷屏）------

@@ -20,15 +20,15 @@
 ;;     k+f 以下，所以播种用 8×8 的大种点而不是小点，否则低 f 的参数直接死掉。）
 ;;
 ;; 数值细节：
-;;   · 网格 53×32（每格 6×6 像素 = 318×192，铺满页签栏以上的内容区），环形边界
-;;     （用 mod 取邻格下标）；
+;;   · 网格 GW×GH（每格 PX×PX 像素），铺满顶栏与页签栏之间的内容区；PX 跟 K 等比
+;;     缩放、GW/GH 由内容区尺寸现算（320×240 上是 53×32 / 6px），环形边界（用 mod 取
+;;     邻格下标）；
 ;;   · ∇² 用 9 点模板：0.2×(上+下+左+右) + 0.05×(四角) − 1.0×自身；
 ;;   · 显式欧拉一步 dt=1.0，Da=1.0 / Db=0.5（经典参数），结果裁到 [0,1]；
 ;;   · 双缓冲：A1/A2、B1/B2 四张扁平表轮换，每步只 set_item! 覆写，无逐帧分配。
 ;;
 ;; 规模与节拍：原独立 App 是 64×48 / 40ms 一拍（实测 wasm 8~12fps）。并入合集后
-;; 网格收到 53×32（格数 −45%，因为内容区从 240px 高降到 192px），节拍由宿主按
-;; “每 6 个宿主帧一步”给（≈10 步/秒，与原 App 的实际推进速度同量级）。
+;; 网格收到 53×32（320×240 上），节拍由宿主按 “每 6 个宿主帧一步”给（≈10 步/秒）。
 ;;
 ;; 书写约定（本解释器的坑，详见 app/turtle.scm 头部）：算术一律二元嵌套；
 ;; cond 子句只能带一个表达式且子句多了会编译失败，故全部用平铺 if；
@@ -39,18 +39,26 @@
 (native Math)
 (native String)
 
-;; ---- 网格与参数 ------------------------------------------------------------
+(import AL "app/lib/alife_layout.scm")   ; 共用版面：顶栏/页签栏高、内容区、字号、K
+(AL.ensure)
+(define max2 AL.max2)
 
-(define W (Gfx.width))            ; 320
-(define H (Gfx.height))           ; 240
-;; TAB_H：宿主 emergence.scm 底部页签栏高度（18）。内容区 = HUD_TOP..H-TAB_H = 192px，
-;; 故 32 行 × 6px = 192px 正好铺满，页签栏底下不再算格子（两者的高度必须一致）。
-(define TAB_H 18)
-(define GW 53)                    ; 网格列数（53×6 = 318px，右侧留 2px）
-(define GH 32)                    ; 网格行数（32×6 = 192px = 内容区高度）
-(define PX 6)                     ; 每格边长（像素）
+;; ---- 网格与参数 ------------------------------------------------------------
+;; 版面由 alife_layout.scm 给：顶栏 = AL.TOP_H（= round(1.6×中号行高)），页签栏 = AL.TAB_H
+;; （同高），内容区 = AL.CONT_Y .. AL.TAB_Y。网格把内容区铺满：
+;;   PX = 6 设计 px × K（320×240 → 6px），GW/GH = 内容区尺寸 / PX 向下取整，
+;;   余量平分到两侧（OX/OY）⇒ 格阵在内容区里居中。
+;; PX 跟 K 等比 ⇒ 格数基本恒定（320×240：53×32 = 1696 格），各档逻辑分辨率下单步
+;; 成本同档；旧版把 53×32/6px/内容区 192px 写在注释里，现在全由屏幕尺寸现算。
+
+(define W AL.SW)                  ; 画布宽
+(define H AL.SH)                  ; 画布高
+(define PX (max2 2 (AL.sx 6)))    ; 每格边长（像素）
+(define GW (max2 1 (Math.floor (/ (* 1.0 W) PX))))                    ; 网格列数
+(define GH (max2 1 (Math.floor (/ (* 1.0 AL.CONT_H) PX))))            ; 网格行数
+(define OX (Math.floor (/ (* 1.0 (- W (* GW PX))) 2)))                ; 横向居中偏移
+(define OY (+ AL.CONT_Y (Math.floor (/ (* 1.0 (- AL.CONT_H (* GH PX))) 2))))
 (define CELLS (* GW GH))
-(define HUD_TOP 30)
 (define PRESET_TICKS 600)         ; 每组参数持续的 tick 数（@10 步/秒 ≈ 60 s 一组）
 
 (define Da 1.0)
@@ -112,8 +120,8 @@
     ;; 噪声让整片同时开始自组织（只撒小点的话，低 f 参数会在扩散稀释中熄灭）
     (set! i 0)
     (while (< i 4) {
-      (set! x (Math.floor (* (Math.random) (+ (- GW 8) 0.0))))
-      (set! y (Math.floor (* (Math.random) (+ (- GH 8) 0.0))))
+      (set! x (Math.floor (* (Math.random) (+ (max2 0 (- GW 8)) 0.0))))
+      (set! y (Math.floor (* (Math.random) (+ (max2 0 (- GH 8)) 0.0))))
       (set! d 0)
       (while (< d 64) {
         (set! base (+ (* (+ y (Math.floor (/ d 8.0))) GW) (+ x (mod d 8))))
@@ -199,7 +207,7 @@
         (set! r (Math.floor (+ 8.0 (* v 180.0))))
         (set! g (Math.floor (+ 16.0 (* v 218.0))))
         (set! b (Math.floor (+ 40.0 (* v 200.0))))
-        (Gfx.fill_rect (* x PX) (+ HUD_TOP (* y PX)) PX PX r g b)
+        (Gfx.fill_rect (+ OX (* x PX)) (+ OY (* y PX)) PX PX r g b)
         (set! i (+ i 1))
         (set! x (+ x 1)) })
       (set! y (+ y 1)) })))
@@ -214,15 +222,19 @@
 (define num (lambda (x) (String.atom_to_string x)))
 
 (define draw_hud
-  (lambda ()
-    (Gfx.set_font 1)                       ; 12px 抗锯齿字（字模是跨 App 共享的静态量）
-    (Gfx.fill_rect 0 0 W HUD_TOP 0 0 0)
-    (Gfx.draw_text (cat3 "Gray-Scott · " pname "") 8 4 225 235 245)
+  (lambda () {
+    ;; 一行（顶栏只有 1.6 行高，装不下两行字）：标题 · 参数 · 右侧步数，
+    ;; 墨迹在栏内垂直居中；放不下就 … 收尾（AL.seg_*）。
+    (Gfx.fill_rect 0 0 W AL.TOP_H 0 0 0)
+    (AL.seg_begin AL.PAD (AL.vcen 0 AL.TOP_H) (- W AL.PAD) (AL.sx 6))
+    (AL.seg_add (cat3 "Gray-Scott · " pname "") 225 235 245)
     ;; f/k 只显示 4 位小数（atom_to_string 会打出 0.0389999 这种长串，挤占后面的列）
-    (set! ds (cat4 "f=" (num (/ (Math.floor (* f 10000.0)) 10000.0)) " k=" (num (/ (Math.floor (* k 10000.0)) 10000.0))))
-    (Gfx.draw_text ds 8 18 130 165 195)
+    (set! ds (cat4 "f=" (num (/ (Math.floor (* f 10000.0)) 10000.0)) " k="
+                     (num (/ (Math.floor (* k 10000.0)) 10000.0))))
+    (AL.seg_add ds 130 165 195)
     (set! ds (cat3 "步" (num step_no) ""))
-    (Gfx.draw_text ds 210 18 130 165 195)))
+    (AL.seg_right ds 130 165 195)
+  }))
 
 ;; ---- 对外入口（宿主 App 只调这几个 + init/budget）--------------------------
 
@@ -287,6 +299,15 @@
     (apply_preset 0)
     (reseed)
     (paint)
+    ;; 版面诊断行（浏览器探针据此核对几何）
+    (display "[grayscott] grid px=") (display PX)
+    (display " gw=") (display GW)
+    (display " gh=") (display GH)
+    (display " x=") (display OX)
+    (display " y=") (display OY)
+    (display " w=") (display (* GW PX))
+    (display " h=") (display (* GH PX))
+    (newline)
   }))
 
 ;; ---- 启动：本模块作为库被 import 时**不做任何事**（不装定时器、不刷屏）------

@@ -1,6 +1,6 @@
 ;@id=emergence
 ;@title=人工生命
-;@version=2026-11-17
+;@version=2026-12-13
 ;; ============================================================================
 ;; 人工生命（Emergence / ALife）—— 灵机应用程序：四个"简单规则 → 复杂行为"的合集
 ;;
@@ -43,11 +43,15 @@
 ;; （反应扩散/Lenia 的一步）本来就会被抢占拆到相邻几帧里跑完，与它们作为独立 App
 ;; 时的行为一致。
 ;;
-;; 版面（320×240）：
-;;   y 0..221   当前页的内容区（各页自己带顶栏，自己决定怎么排）
-;;   y 222..239 页签栏（18px）：4 个页签（64×16，间隔 2px，从 x=2 起）+ 右下「退出」
+;; 版面（任意逻辑分辨率 / 任意宿主字号，几何全在 app/lib/alife_layout.scm）：
+;;   y 0..TOP_H-1        当前页的顶栏（各页自己画：一行 HUD = 标题 | 参数 | 右侧计数）
+;;   y TOP_H..TAB_Y-1    当前页的内容区（各页自己按需切网格 / 世界坐标）
+;;   y TAB_Y..SH-1       页签栏：4 个页签等分「左缘 → 退出按钮前」的宽度 + 右端「退出」
+;; 顶栏与页签栏的高度都 = round(1.6 × 中号字体行高)，栏内文字与按钮一律垂直居中。
+;; 这两个高度只有一份定义（alife_layout.scm 的 TOP_H / TAB_H，外壳与四个页面库共用）；
+;; 以前每个文件各写一个 18/12/30 的字面量、靠注释“必须一致”的做法已删除。
 ;; 页签栏由本 App **在页的内容画完之后**覆盖绘制，所以各页可以放心整屏重绘
-;; （包括 Gfx.clear）；各页只需把内容铺到 y<222 为止（TAB_H=18 在四个库里都是常量）。
+;; （包括 Gfx.clear）；各页只需把内容铺到 y<TAB_Y 为止。
 ;;
 ;; 输入：
 ;;   · 触屏：点页签切换（只吞掉落在页签栏里的按下沿，页的内容区照旧收得到触摸）；
@@ -67,6 +71,13 @@
 (native Key)
 (native App)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC + 底部「退出」按钮 → 全局退出确认框
+(import AL "app/lib/alife_layout.scm") ; 共用版面：顶栏/底栏高、内容区、字号、缩放因子
+
+(AL.ensure)                      ; 幂等：读画布尺寸与宿主字号，算一遍全套几何
+
+;; 版面小工具的本地别名（定义在 alife_layout.scm）
+(define max2 AL.max2)
+(define min2 AL.min2)
 
 ;; 四个模型（原 app/gol.scm / grayscott.scm / lenia.scm / particlelife.scm，
 ;; 2026-11 并入本 App 后降格为库；库名不能带点号，别名不能与被导入名冲突）
@@ -76,20 +87,48 @@
 (import PL  "app/lib/alife_particle.scm")
 
 ;; ---- 版面几何 --------------------------------------------------------------
+;; 全部来自 alife_layout.scm（K = min(W/320,H/240)，顶栏/底栏 = round(1.6×中号行高)）：
+;;   320×240 → 两条栏 24 / 内容区 24..216；960×720 → 两条栏 72 / 内容区 72..648。
 
-(define W (Gfx.width))            ; 320
-(define H (Gfx.height))           ; 240
+(define W AL.SW)                  ; 画布宽
+(define H AL.SH)                  ; 画布高
 (define TAB_N 4)                  ; 页签数
-(define TB_H 18)                  ; 页签栏高度（与四个库里的 TAB_H 常量必须一致）
-(define TB_Y (- H TB_H))          ; 页签栏顶边 = 222
-(define TB_X 2)                   ; 第一个页签的左边
-(define TB_W 64)                  ; 页签宽度
-(define TB_GAP 2)                 ; 页签间距
-;; 「退出」按钮：右下角（页签栏右侧的空位）。宽度取 EX.btn_w 而不是写死——
-;; 那个按钮加宽过（36 → 46），写死会把按钮推出屏幕右缘。
-(define EB_X (- W (+ EX.btn_w 4)))   ; 270
-(define EB_Y (+ TB_Y 1))             ; 223
+(define TB_H AL.TAB_H)            ; 页签栏高度（= 顶栏高 = round(1.6×中号行高)）
+(define TB_Y AL.TAB_Y)            ; 页签栏顶边 = H − TB_H
+(define TB_X AL.MG)               ; 第一个页签的左边
+(define TB_GAP AL.MG)             ; 页签间距
+(define TB_W 64)                  ; 页签宽度（由 (tab_w) 按屏宽现算，这里只是初值）
+(define TB_GX 6)                  ; 最后一个页签与「退出」按钮之间的间隙（(tab_gx) 现算）
+;; 「退出」按钮：页签栏右端（与栏内文字同一条中线）。宽度取 EX.btn_w 而不是写死——
+;; 那个按钮加宽过（36 → 46），且会随分辨率 / 字号等比放大（见 app/lib/exit.scm）。
 (define TICK_MS 8)                ; 单定时器周期（≈每个宿主帧一次回调）
+
+;; 页签 / 退出按钮之间的间隙：设计 3px × K（320×240 上是 6，与旧版一致）
+(define tab_gx
+  (lambda () (max2 TB_GAP (Math.round (* 3.0 AL.K)))))
+
+;; 页签宽：把「左缘 → 退出按钮左缘前」的剩余宽度四等分。
+;; 320×240 上 = (320 − 2 − 3×2 − 6 − 46 − 4) / 4 = 64（与旧版的 64×4 一致）。
+(define tab_w
+  (lambda ()
+    (max2 1
+      (Math.floor (/ (* 1.0 (- (- (- (- W TB_X)
+                                     (* TB_GAP (- TAB_N 1)))
+                                  TB_GX)
+                               (+ EX.btn_w EX.btn_margin)))
+                    TAB_N)))))
+
+;; 现算并缓存页签几何（绘制与命中两处共用；EX 的按钮文案会变（退出↔返回）、
+;; 宽度也可能跟着变，所以每拍重算，别在启动时快照）
+(define tab_geom
+  (lambda () {
+    (set! TB_GX (tab_gx))
+    (set! TB_W (tab_w))
+  }))
+
+;; 「退出」按钮的左上角：贴页签栏右缘、在栏内垂直居中
+(define EB_X (lambda () (- (- W EX.btn_w) EX.btn_margin)))
+(define EB_Y (lambda () (+ TB_Y (Math.floor (/ (- TB_H EX.btn_h) 2)))))
 
 ;; ---- 当前页与节拍计数 ------------------------------------------------------
 
@@ -117,7 +156,8 @@
         (if (== i 1) GS.budget
             (if (== i 2) LN.budget PL.budget)))))
 
-;; 页签文案（12px 字：4 个全角字 = 48px，加左内边距 8px = 56px < 64px 可用宽度）
+;; 页签文案（中号字；320×240 上 4 个全角字 = 48px，页签宽 64px 装得下；
+;; 再窄就把该页签的字号收小，见 (draw_tabs)）
 (define label_of
   (lambda (i)
     (if (== i 0) "生命游戏"
@@ -156,14 +196,16 @@
 
 ;; ---- 页签栏 ----------------------------------------------------------------
 
-;; 页签 i 的左边（2, 68, 134, 200；右端 264，给 x=270 的退出按钮留 6px）
+;; 页签 i 的左边（步进 = 页签宽 + 间隙；320×240 上是 2, 68, 134, 200，右端 264，
+;; 给右端的「退出」按钮（x=270 起）留 6px）
 (define tab_x
   (lambda (i)
     (+ TB_X (* i (+ TB_W TB_GAP)))))
 
 ;; 命中的页签下标；不在页签栏里返回 -1（触屏判定用，坐标为像素）
 (define tab_hit
-  (lambda (px py)
+  (lambda (px py) {
+    (tab_geom)
     (if (< py TB_Y)
         -1
         (if (>= py (+ TB_Y TB_H))
@@ -172,30 +214,47 @@
                 -1
                 (if (< px (+ TB_X (* TAB_N (+ TB_W TB_GAP))))
                     (Math.floor (/ (- px TB_X) (+ TB_W TB_GAP)))
-                    -1))))))
+                    -1))))
+  }))
 
 ;; 画页签栏：深底 + 顶边细线 + 4 个页签（当前页高亮）+ 不画退出按钮（调用方画）
+;; 页签文字一律走 AL.tbox_px：墨迹盒垂直居中 + 水平居中，放不下就把该页签的字号收小；
+;; 不再用 (Gfx.set_font) 的进程级单例，也不再写死 12px / 左内衬 8px。
 (define draw_tabs
   (lambda ()
     (define i 0)
     (define x 0)
-    (Gfx.set_font 1)                       ; 12px 抗锯齿字（字模是跨 App 共享的静态量）
+    (define ty 0)
+    (define th 0)
+    (define pad 0)
+    (define lab "")
+    (define lpx 12)
+    (tab_geom)
+    ;; 页签在栏内的上下内衬：设计 2px × K，但总要留得下一行中号字的墨迹
+    (set! pad (min2 (max2 1 (Math.round (* 2.0 AL.K)))
+                    (max2 1 (Math.floor (/ (- TB_H AL.IH) 2)))))
+    (set! ty (+ TB_Y pad))
+    (set! th (max2 1 (- TB_H (* 2 pad))))
     (Gfx.fill_rect 0 TB_Y W TB_H 16 17 21)
-    (Gfx.fill_rect 0 TB_Y W 1 58 60 72)    ; 顶边细线：内容区 / 页签栏分界
+    (Gfx.fill_rect 0 TB_Y W (AL.spx 1) 58 60 72)    ; 顶边细线：内容区 / 页签栏分界
     (set! i 0)
     (while (< i TAB_N) {
       (set! x (tab_x i))
+      (set! lab (label_of i))
+      ;; 标签字号：中号为上限，页签内宽放不下就收小（下限 8px，与字体系统一致）
+      (set! lpx (AL.fit_px lab (- TB_W (max2 2 (Math.round (* 4.0 AL.K)))) AL.PM))
       (if (== i cur)
-          { (Gfx.fill_rect x (+ TB_Y 2) TB_W (- TB_H 4) 96 152 216)
-            (Gfx.draw_text (label_of i) (+ x 8) (+ TB_Y 2) 10 14 22) }
-          { (Gfx.fill_rect x (+ TB_Y 2) TB_W (- TB_H 4) 38 40 50)
-            (Gfx.draw_text (label_of i) (+ x 8) (+ TB_Y 2) 188 196 212) })
+          { (Gfx.fill_rect x ty TB_W th 96 152 216)
+            (AL.tbox_px lab x ty TB_W th lpx 10 14 22) }
+          { (Gfx.fill_rect x ty TB_W th 38 40 50)
+            (AL.tbox_px lab x ty TB_W th lpx 188 196 212) })
       (set! i (+ i 1)) })))
 
-;; 右下角的「退出」按钮（位置由 EX 记录；热区由 (App.set_exit_button) 登记）
+;; 右下角的「退出」按钮（位置由 EX 记录；热区由 (App.set_exit_button) 登记）。
+;; 每拍现算位置：栏高 / 字号 / 按钮文案变化时它自动跟着走，且与页签文字同一条中线。
 (define draw_exit
   (lambda ()
-    (EX.draw_button_at EB_X EB_Y)))
+    (EX.draw_button_at (EB_X) (EB_Y))))
 
 ;; ---- 整帧重绘（EX 的"留下"之后 / 从后台恢复时用）-------------------------
 
@@ -318,10 +377,37 @@
           #f)
     }))
 
-;; ---- 启动 ------------------------------------------------------------------
-;;   四个库的 init 都跑一遍（各自撒种/建核/分配表）。之后每页的状态一直留在自己的
-;;   模块里，切页只换"谁在被 tick"。
+;; ---- 版面诊断行（浏览器探针据此核对几何，不必写死基准坐标）-----------------
 
+(define diag_layout
+  (lambda ()
+    (define pad 0)
+    (define th 0)
+    {
+      (tab_geom)
+      (set! pad (max2 1 (Math.round (* 2.0 AL.K))))
+      (set! th (max2 1 (- TB_H (* 2 pad))))
+      (display "[emergence] tabs n=") (display TAB_N)
+      (display " w=") (display TB_W)
+      (display " x0=") (display TB_X)
+      (display " gap=") (display TB_GAP)
+      (display " y=") (display TB_Y)
+      (display " h=") (display TB_H)
+      (display " th=") (display th)
+      (display " ty=") (display (+ TB_Y pad))
+      (display " ebx=") (display (EB_X))
+      (display " eby=") (display (EB_Y))
+      (display " ebw=") (display EX.btn_w)
+      (display " ebh=") (display EX.btn_h)
+      (newline)
+    }))
+
+;; ---- 启动 ------------------------------------------------------------------
+;;   顺序：`(AL.ensure)`（import 处已跑）→ `EX.install_with`（exit.scm 按分辨率/字号先算
+;;   自己的按钮几何，本 App 的页签宽要用 EX.btn_w）→ 四个库的 init（各自撒种/建核/
+;;   分配表，并按 alife_layout 的几何切网格）→ 首帧 → 诊断行 → 定时器。
+
+(EX.install_with redraw)
 (GOL.init)
 (GS.init)
 (LN.init)
@@ -333,8 +419,10 @@
 (draw_exit)
 (Gfx.refresh)
 (display "[emergence] boot tabs=") (display TAB_N) (newline)
+(AL.diag)
+(diag_layout)
 (set! _timer (System.set_interval TICK_MS on_tick))
 
-;; ---- 退出：硬 A/ESC / 右下角按钮 → 宿主全局退出确认框（见 app/lib/exit.scm）----
+;; ---- 退出：硬 A/ESC / 页签栏右端按钮 → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → redraw 擦掉对话框残影
-(EX.install_with redraw)
+;;  （(EX.install_with redraw) 已在上面启动段调过，这里只记语义。）
