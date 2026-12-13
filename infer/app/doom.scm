@@ -1,6 +1,6 @@
 ;@id=doom
 ;@title=DOOM
-;@version=2026-11-17
+;@version=2026-12-13
 ;; ============================================================================
 ;; 灵机 DOOM —— 第一人称射击（raycasting 渲染 + 单点触屏适配）
 ;;
@@ -8,6 +8,10 @@
 ;; 但本 App 是**从零手写的独立实现**：没有 WAD 资源、没有 BSP、没有逐像素贴图，
 ;; 只用灵机的 (native Gfx) 画矩形/圆/文字，把 Doom 的观感用「列式 raycasting +
 ;; 程序化砖墙纹理 + 广告牌精灵 + HUD」重建出来。全部逻辑与素材都在本文件里。
+;;
+;; 分辨率/字号（2026-12-13）：版面不再写死 320×240 + 12/16px 字模，全部由 (layout_init)
+;; 按「屏宽屏高 + 宿主字号档位」现算（见下方「版面」段的三个比例尺 SC / PM·LH / WSC）。
+;; 320×240 + 中号 12px 仍是**设计基准**，各寄存器注释里的数就是该基准下的值。
 ;;
 ;; 渲染管线（每拍重画整屏，脏区由图形层记录，实测 320x240 / 80 列 在 x86 浏览器里
 ;; 有 ~16ms 余量：把节拍设成 1ms 时能跑到 rAF 上限 60fps；发布节拍取 33ms=30fps）：
@@ -51,7 +55,9 @@
 ;; 触屏适配（本平台只有**单点**触控：页面 Pointer Events 只跟踪一个 activePointerId，
 ;; Touch 本地库也只给电平 + 一个坐标，因此不能「左手走 + 右手转 + 同时开火」）：
 ;;   · 左半屏按下并拖动 = 虚拟摇杆（x 平移、y 前后），松手即停；
-;;   · 右半屏按下拖动 = 转头（横向 1px ≈ 0.42°）；原地轻点 = 开火一枪；
+;;   · 右半屏按下拖动 = 转头（灵敏度 DPP = 134.4/W 度/px：320 宽时 1px≈0.42°，
+;;     即「拖过一个屏宽 ≈ 转 134°」——高分辨率下手指位移变大，转过的角度不变）；
+;;     原地轻点 = 开火一枪；
 ;;   · 右下「开火」按住连发；其上方「开门」「换枪」单次；左上「自动开火」开关：
 ;;     打开后若 30° 锥内有看得见的敌人，视角会被**限速**拉向它（95°/s，不抢手动转向）
 ;;     并在对准时自动扣扳机 —— 这是单指也能走位+输出、且不会从背后被白打的关键；
@@ -83,18 +89,274 @@
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认框 + 右上角「退出」按钮
 
 ;; ============================================================================
-;; 画布与视口
+;; 版面（任意逻辑分辨率 / 任意字号）
+;;
+;; 320×240 + 中号 12px 是**设计基准**：下面每个寄存器注释里的那个数就是基准值，
+;; (layout_init) 按「屏宽屏高 + 宿主字号档位」把全部几何量现算出来（启动一次；从设置页
+;; 改完字号 / 从别的 App 返回时由 (EX.on_resume) 再算一次）。绘制只读寄存器，函数体里
+;; 不再出现写死的 320/240/12/16。
+;;
+;; 三个比例尺：
+;;   SC  = min(W/320, H/240)  —— **厚度量**（边距、内缩、线宽、按钮半径、准星、红屏边）
+;;   PM / LH                  —— 界面字号与行高（宿主语义档位「中号」，随分辨率预置：
+;;                               320×240→12/15、480×360 与 480×480→18/23、640×480→24/30、
+;;                               960×720→36/45；用户可在设置里改）
+;;   WSC = VH/206             —— 武器视图（贴着视口底沿画，故随视口高度走）
+;; 竖向带高一律由行高推出来（HUD = 2 行 + 上下内缩、标题块逐行递增、结算面板 = 若干行），
+;; 所以换字号 / 换分辨率 / 换字体（行高随之变）都会重排；触屏控件的**半径**另带一个
+;; 字号下限（≥1.15×行高），字大时按钮跟着长，标签才画得下。极端字号（320×240 上中号
+;; 被调到 HUD 四栏都装不下）时整屏降为小号重算，与 app/benchmark.scm 同一口径。
 ;; ============================================================================
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define HUD_H 34)                 ; 底部状态栏高度
-(define VH (- H HUD_H))           ; 3D 视口高度（206）
-(define COLW 4)                   ; 每根竖条的像素宽
-(define NCOL 80)                  ; 竖条数（80 × 4 = 320）
+(define NCOL 80)                  ; 竖条数（固定 80：每列一次 fill_rect，解释器开销按列数走；
+                                  ; 列宽 = W/80 随屏宽变 → 任意分辨率下墙面几何完全同构）
 (define PLANE 0.66)               ; 相机平面长度 → FOV ≈ 66°
 (define WK 1.45)                  ; 墙高系数（1 格高的墙在距离 d 处画 WK*VH/d 像素）
 (define D2R 0.017453292519943295)
+
+;; ---- 版面寄存器（括号里是 320×240 + 中号 12px 的基准值）----
+(define W 320) (define H 240)     ; 画布（由 (Gfx.width)/(Gfx.height) 现读）
+(define SC 1.0)                   ; 厚度比例（基准 1.0）
+(define ROLE 1)                   ; 界面字号档位：0 小 / 1 中 / 2 大（基准 1）
+(define PM 12)                    ; 界面字号 px（基准 12）
+(define LH 15)                    ; 界面行高（基准 15）
+(define PXL 16)                   ; 标题字号 px（基准 16 = 大号）
+(define LHL 18)                   ; 标题行高（基准 18）
+(define PADX 2)                   ; 水平内缩（基准 2）
+(define PADH 2)                   ; 竖直内缩（基准 2）
+(define COLW 4.0)                 ; 每根竖条的像素宽 = W/NCOL（基准 4）
+(define HUD_H 34)                 ; HUD 高 = 2 行 + 上下内缩（基准 34）
+(define VH 206)                   ; 3D 视口高（基准 206）
+(define HUD_PT 208)               ; HUD 面板带顶（基准 VH+2）
+(define HY1 210)                  ; HUD 第一行墨迹顶（基准 VH+4）
+(define HY2 223)                  ; HUD 第二行墨迹顶（基准 VH+17）
+(define PANEL_H 30)               ; HUD 面板高（基准 30）
+(define HCOL 79)                  ; HUD 四栏步进（基准 79 = (320-2×2)/4）
+(define WSC 1.0)                  ; 武器视图比例（基准 1.0 = VH/206）
+;; 触屏控件（基准：开火 286,174 r24 / 开门 240,180 r17 / 换枪 240,136 r15）
+(define FIREx 286) (define FIREy 174) (define FIREr 24)
+(define USEx 240) (define USEy 180) (define USEr 17)
+(define SWX 240) (define SWY 136) (define SWr 15)
+(define JOYR 30) (define KNOBR 11) (define JOYT 26) (define JNORM 34.0)
+;; 左上三枚模式开关（基准：自动开火 6,26 56×16 / AI 64,26 48×16 / 感知 114,26 68×16）
+(define AFx 6) (define AFy 26) (define AFw 56) (define AFh 16)
+(define AIBx 64) (define AIBy 26) (define AIBw 48) (define AIBh 16)
+(define EYBx 114) (define EYBy 26) (define EYBw 68) (define EYBh 16)
+(define SWBX 6) (define SWBY 26) (define SWBH 16) (define SWGAP 2)
+(define MSG_Y 4) (define MSG_H 17) (define MSG_TY 6)   ; 提示条（基准 4 / 17 / 6）
+(define HB 6)                     ; 受伤红屏边宽（基准 6）
+(define SEAM 1)                   ; 砖缝线粗（基准 1）
+(define HI 2)                     ; 墙顶高光高度（基准 2）
+(define TMOV 9)                   ; 点按判定：累计位移小于此值算「轻点」（基准 9px）
+(define DPP 0.42)                 ; 触屏拖动灵敏度（°/px；基准 0.42 ≈ 1.35 屏宽转 180°）
+(define JOYX 150)                 ; 左半屏（摇杆区）的右边界（基准 150 ≈ 0.47W）
+;; 标题 / 结算画面（基准：标题 96 / 副标题 118 / 标语 133 / 面板 92..152 / 提示 160 起
+;; 四行 / 按钮 220,144×18；结算面板 40,61 240×84，首行 74）
+(define T_HEAD 96) (define T_SUB 118) (define T_TAG 133)
+(define T_PANEL 92) (define T_BAND 152) (define T_HINT 160)
+(define T_BTN_Y 218) (define T_BTN_H 18) (define T_BTN_W 144)
+(define OV_X 40) (define OV_Y 61) (define OV_W 240) (define OV_H 84) (define OV_L0 74)
+(define SHRINK 12)                ; 极端字号兜底时的临时字号（见 layout_init）
+
+;; ---- 文本：宽度一律问宿主字体度量（矢量字体下 'W' 与 'i' 步进差数倍，估算必错）----
+(define twp (lambda (px s) (Gfx.text_width_px px s)))
+(define tw  (lambda (s) (Gfx.text_width_px PM s)))
+(define tx  (lambda (s x y r g b) (Gfx.draw_text_px PM s x y r g b)))
+(define txc (lambda (s cx y r g b)
+              (Gfx.draw_text_px PM s (Math.floor (- cx (/ (tw s) 2))) y r g b)))
+(define txL (lambda (s x y r g b) (Gfx.draw_text_px PXL s x y r g b)))
+(define txcL (lambda (s cx y r g b)
+               (Gfx.draw_text_px PXL s (Math.floor (- cx (/ (twp PXL s) 2))) y r g b)))
+
+;; 极端字号兜底用两个清单：HUD 四栏里最长的标签、全宽文案里最长的行。
+;; 中号放不进这两处时整屏降为小号（正常预设字号下永远命中不了）。
+(define FIT_HUD (quote ("生命" "护甲" "击杀" "弹药·手枪" "弹药·霰弹" "弹药·链枪")))
+(define FIT_WIDE (quote (
+  "触屏：左半屏拖动=移动 · 右半屏拖动=转向"
+  "轻点右半屏 / 右下角按钮=开火 · T 自动开火"
+  "键盘：WASD 走 · ←→ 转 · 空格开火 · E 开门"
+  "AI 自动游玩：环视搜索 · 视距内交战 · 寻路 · 拾取"
+  "本区域已肃清 · 不会再出现新的敌人"
+  "3 关 · 3 种怪物 · 3 把枪 · 单指可玩")))
+
+;; 清单里最长一项在该字号下的像素宽
+(define max_w
+  (lambda (lst px)
+    (define i 0) (define n 0) (define w 0) (define m 0)
+    (set! n (length lst))
+    (set! i 0)
+    (set! m 0)
+    (while (< i n) {
+      (set! w (twp px (get_item lst i)))
+      (if (> w m) (set! m w))
+      (set! i (+ i 1))
+    })
+    m))
+
+;; 该字号能不能放进 HUD 四栏与全宽文案（1 = 可以）
+(define role_fits
+  (lambda (px)
+    (define ok 1)
+    (if (> (max_w FIT_HUD px) (- HCOL (* 3 PADX))) (set! ok 0))
+    (if (> (max_w FIT_WIDE px) (- W (* 2 PADX))) (set! ok 0))
+    ok))
+
+;; HUD 第 i 栏的左缘 / 栏内文字左缘（基准 2/81/160/239 与 6/85/164/243）
+(define hx  (lambda (i) (+ PADX (* i HCOL))))
+(define htx (lambda (i) (+ (* 2 PADX) (hx i))))
+
+;; 版面诊断行（e2e 探针据此取几何，不必重算公式）：不含 " p="（那是 500ms 诊断行的字段）
+(define layout_log
+  (lambda ()
+    {
+      (display "[doom] layout=") (display W) (display "x") (display H)
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " role=") (display ROLE)
+      (display " pm=") (display PM) (display " lh=") (display LH)
+      (display " pxl=") (display PXL) (display " lhl=") (display LHL)
+      (display " padx=") (display PADX) (display " padh=") (display PADH)
+      (display " hud=") (display HUD_H) (display " vh=") (display VH)
+      (display " pt=") (display HUD_PT)
+      (display " hy1=") (display HY1) (display " hy2=") (display HY2)
+      (display " ph=") (display PANEL_H)
+      (display " hcol=") (display HCOL) (display " htx0=") (display (htx 0))
+      (display " colw=") (display (Math.to_fixed COLW 2))
+      (display " wsc=") (display (Math.to_fixed WSC 3))
+      (display " fire=") (display FIREx) (display ",") (display FIREy) (display ",") (display FIREr)
+      (display " use=") (display USEx) (display ",") (display USEy) (display ",") (display USEr)
+      (display " sw=") (display SWX) (display ",") (display SWY) (display ",") (display SWr)
+      (display " af=") (display AFx) (display ",") (display AFy) (display ",")
+      (display AFw) (display ",") (display AFh)
+      (display " aib=") (display AIBx) (display ",") (display AIBw)
+      (display " eyb=") (display EYBx) (display ",") (display EYBw)
+      (display " joy=") (display JOYR) (display ",") (display KNOBR) (display ",")
+      (display (Math.to_fixed JNORM 1))
+      (display " msg=") (display MSG_Y) (display ",") (display MSG_H)
+      (display " t=") (display T_HEAD) (display ",") (display T_SUB) (display ",")
+      (display T_TAG) (display ",") (display T_PANEL) (display ",") (display T_BAND)
+      (display ",") (display T_HINT) (display ",") (display T_BTN_Y) (display ",")
+      (display T_BTN_W) (display "x") (display T_BTN_H)
+      (display " ov=") (display OV_X) (display ",") (display OV_Y) (display ",")
+      (display OV_W) (display "x") (display OV_H)
+      (newline)
+    }))
+
+;; 用给定「档位 + 界面字号 px」算一遍版面（写好全部寄存器）。SC 已由 (layout_init) 定好。
+;; role 只用来设宿主的全局字模（共享控件——右上角「退出」按钮——吃它）；排版全部用 PM。
+(define layout_apply
+  (lambda (role px)
+    (define fi 0) (define fl 0) (define g1 0) (define g2 0) (define g3 0)
+    (define need 0) (define hw 0)
+    (set! ROLE role)
+    (Gfx.set_font_role role)
+    (set! PM (maxf 8 (minf 48 (Math.round px))))
+    (set! PXL (maxf 8 (minf 48 (Math.round (Gfx.font_role_px 2)))))
+    (set! fi (Gfx.font_info_px PM))
+    (set! fl (Gfx.font_info_px PXL))
+    (set! LH (if (list? fi) (maxf 1 (Math.round (get_item fi 2))) 15))
+    (set! LHL (if (list? fl) (maxf 1 (Math.round (get_item fl 2))) 18))
+    ;; ---- 厚度量：基准 × SC ----
+    (set! PADX (maxf 2 (Math.round (* 2.0 SC))))
+    (set! PADH (maxf 2 (Math.round (* 2.0 SC))))
+    (set! HB (maxf 1 (Math.round (* 6.0 SC))))
+    (set! SEAM (maxf 1 (Math.round (* 1.0 SC))))
+    (set! HI (maxf 1 (Math.round (* 2.0 SC))))
+    ;; ---- 视口 / HUD：竖向全部由行高推出来 ----
+    (set! HUD_H (+ (* 2 LH) (* 2 PADH)))
+    (set! VH (- H HUD_H))
+    (set! HUD_PT (+ VH PADH))
+    (set! HY1 (+ VH (* 2 PADH)))
+    (set! HY2 (- (+ HY1 LH) PADH))
+    (set! PANEL_H (- HUD_H (* 2 PADH)))
+    (set! HCOL (Math.floor (/ (- W (* 2 PADX)) 4.0)))
+    (set! COLW (/ (* 1.0 W) NCOL))
+    (set! WSC (/ (* 1.0 VH) 206.0))
+    ;; ---- 触屏控件：位置/半径按 SC 缩放；半径另有字号下限 ----
+    (set! FIREr (maxf (Math.round (* 24.0 SC)) (Math.round (* 1.15 LH))))
+    (set! FIREx (- W (Math.round (* 1.42 FIREr))))
+    (set! FIREy (- VH (Math.round (* 1.33 FIREr))))
+    (set! USEr (maxf 6 (Math.round (* 0.71 FIREr))))
+    (set! USEx (- W (Math.round (* 3.33 FIREr))))
+    (set! USEy (- VH (Math.round (* 1.08 FIREr))))
+    (set! SWr (maxf 5 (Math.round (* 0.62 FIREr))))
+    (set! SWX USEx)
+    (set! SWY (- VH (Math.round (* 2.92 FIREr))))
+    (set! JOYR (Math.round (* 1.25 FIREr)))
+    (set! KNOBR (maxf 4 (Math.round (* 0.46 FIREr))))
+    (set! JOYT (Math.round (* 1.08 FIREr)))
+    (set! JNORM (* 1.42 FIREr))
+    (set! JOYX (Math.round (* 0.47 W)))
+    (set! DPP (/ (* 134.4 1.0) W))
+    (set! TMOV (maxf 4 (Math.round (* 0.028 W))))
+    ;; ---- 左上三枚模式开关：宽度按标签实测宽 ----
+    (set! hw (* 2 PADX))
+    (set! SWBH (+ LH (maxf 1 (Math.round SC))))
+    (set! SWBY (Math.round (* 1.73 LH)))
+    (set! SWBX (Math.round (* 0.4 LH)))
+    (set! SWGAP PADX)
+    (set! AFx SWBX) (set! AFy SWBY) (set! AFh SWBH)
+    (set! AFw (+ (twp PM "自动开火") hw))
+    (set! AIBx (+ (+ AFx AFw) SWGAP))
+    (set! AIBy SWBY) (set! AIBh SWBH)
+    (set! AIBw (+ (twp PM "AI 自动") hw))
+    (set! EYBx (+ (+ AIBx AIBw) SWGAP))
+    (set! EYBy SWBY) (set! EYBh SWBH)
+    (set! EYBw (+ (twp PM "感知·天眼") hw))
+    ;; ---- 提示条 / 标题块 / 结算面板 ----
+    (set! MSG_Y (* 2 PADX))
+    (set! MSG_H (+ LH PADH))
+    (set! MSG_TY (+ MSG_Y PADH))
+    (set! g1 (Math.round (* 0.27 LH)))     ; 标题 → 副标题（基准 4）
+    (set! g2 (Math.round (* 0.5 LH)))      ; 标语 → 提示首行（基准 7.5）
+    (set! g3 (Math.round (* 0.3 LH)))      ; 提示末行 → 按钮（基准 4.5）
+    (set! T_BTN_H (Math.round (* 1.2 LH)))
+    (set! T_BTN_W (maxf (Math.round (* 0.45 W))
+                        (+ (twp PM "点  击  开  始") (* 4 PADX))))
+    (set! T_BTN_Y (- (- H T_BTN_H) (* 2 PADH)))
+    ;; 标题块自 0.4H 起排；放不下就整体上移（按钮贴底，提示行不被压）。
+    ;; 预算里的「一行高」按**行框高 LH** 算（而不是字号 PM）：字形墨迹可能比字号高
+    ;; 1~2 成（含下伸部），按 PM 算会让末行墨迹顶到按钮上。
+    (set! need (+ (+ (+ (+ (+ (+ LHL g1) (* 6 LH)) g2) g3) T_BTN_H) (* 4 PADH)))
+    (set! T_HEAD (maxf (* 2 PADH) (minf (Math.round (* 0.4 H)) (- H need))))
+    (set! T_SUB (+ T_HEAD (+ LHL g1)))
+    (set! T_TAG (+ T_SUB LH))
+    (set! T_PANEL (- T_HEAD (* 2 PADH)))
+    (set! T_BAND (+ (+ T_TAG LH) (* 2 PADH)))
+    (set! T_HINT (+ T_BAND g2))
+    (set! OV_W (Math.round (* 0.75 W)))
+    (set! OV_H (Math.round (* 5.6 LH)))
+    (set! OV_X (Math.floor (/ (- W OV_W) 2.0)))
+    (set! OV_Y (Math.floor (- (/ VH 2.0) (/ OV_H 2.0))))
+    (set! OV_L0 (+ OV_Y (Math.round (* 0.9 LH))))
+    #t))
+
+;; 版面重算：屏尺寸 → 厚度比例 → 中号版面 → 极端字号兜底 → 诊断行
+;;
+;; 兜底两级（HUD 四栏是硬约束：一栏装不下最长的「弹药·手枪」，四栏就会串味）：
+;;   ① 整屏降为小号档位（用户选的语义档位里最小的那个）；
+;;   ② 仍装不下就逐像素往下缩（不低于 8px），直到放得进或到下限。
+;; 正常预设字号下永远停在第一级（12/15、18/23、24/30、36/45）。
+;; 启动时还会对 0.4H 的标题块做竖向预算（见 layout_apply 的 need）。
+(define layout_init
+  (lambda ()
+    (set! W (maxf 1 (Math.round (Gfx.width))))
+    (set! H (maxf 1 (Math.round (Gfx.height))))
+    (set! SC (maxf (minf (/ (* 1.0 W) 320.0) (/ (* 1.0 H) 240.0)) 0.05))
+    (layout_apply 1 (Gfx.font_role_px 1))
+    (if (== (role_fits PM) 0)
+        {
+          (if (< (Gfx.font_role_px 0) PM)
+              (layout_apply 0 (Gfx.font_role_px 0))
+              #f)
+          (if (== (role_fits PM) 0) {
+            (set! SHRINK (Math.floor PM))
+            (while (and (> SHRINK 8) (== (role_fits SHRINK) 0)) (set! SHRINK (- SHRINK 1)))
+            (layout_apply 0 SHRINK)
+          })
+        }
+        #f)
+    (layout_log)
+    #t))
 
 ;; ============================================================================
 ;; 地图与格子类型
@@ -683,7 +945,7 @@
     (define t 0) (define idx 0) (define open 0.0)
     (define perp 0.0) (define lh 0.0) (define ytop 0.0) (define ybot 0.0)
     (define shade 0.0) (define u 0.0) (define r 0) (define g 0) (define b 0)
-    (define xcol 0) (define hpx 0) (define k 0) (define yl 0) (define bh 0)
+    (define xcol 0) (define xcw 0) (define hpx 0) (define k 0) (define yl 0) (define bh 0)
     (set! col 0)
     (while (< col NCOL) {
       (set! camx (- (/ (* 2.0 col) NCOL) 1.0))
@@ -737,24 +999,25 @@
       (set! g (Math.floor (* (get_item PAL (+ k 1)) shade)))
       (set! b (Math.floor (* (get_item PAL (+ k 2)) shade)))
       ;; 裁剪到视口
-      (set! xcol (* col COLW))
+      (set! xcol (Math.floor (* col COLW)))
+      (set! xcw (- (Math.floor (* (+ col 1) COLW)) xcol))
       (if (< ytop 0.0) (set! ytop 0.0))
       (if (> ybot VH) (set! ybot VH))
       (set! hpx (- ybot ytop))
       (if (> hpx 0.5) {
-        (Gfx.fill_rect xcol ytop COLW hpx r g b)
+        (Gfx.fill_rect xcol ytop xcw hpx r g b)
         ;; 砖缝：3 条横线（墙足够高时才画，远处省掉）
-        (if (> hpx 22.0) {
+        (if (> hpx (* 1.45 LH)) {
           (set! bh (/ hpx 4.0))
           (set! k 1)
           (while (< k 4) {
             (set! yl (+ ytop (* bh k)))
-            (Gfx.fill_rect xcol yl COLW 1 (Math.floor (* r 0.46)) (Math.floor (* g 0.46)) (Math.floor (* b 0.46)))
-            (Gfx.fill_rect xcol (+ yl 2) COLW 1 (Math.floor (* (+ r 22) 1.0)) (Math.floor (* (+ g 22) 1.0)) (Math.floor (* (+ b 22) 1.0)))
+            (Gfx.fill_rect xcol yl xcw SEAM (Math.floor (* r 0.46)) (Math.floor (* g 0.46)) (Math.floor (* b 0.46)))
+            (Gfx.fill_rect xcol (+ yl (* 2 SEAM)) xcw SEAM (Math.floor (* (+ r 22) 1.0)) (Math.floor (* (+ g 22) 1.0)) (Math.floor (* (+ b 22) 1.0)))
             (set! k (+ k 1))
           })
-          ;; 顶部高光（一条 2px 亮边 → 墙面有厚度感）
-          (Gfx.fill_rect xcol ytop COLW 2 (minf 255 (Math.floor (* (+ r 46) 1.0))) (minf 255 (Math.floor (* (+ g 46) 1.0))) (minf 255 (Math.floor (* (+ b 46) 1.0))))
+          ;; 顶部高光（一条亮边 → 墙面有厚度感）
+          (Gfx.fill_rect xcol ytop xcw HI (minf 255 (Math.floor (* (+ r 46) 1.0))) (minf 255 (Math.floor (* (+ g 46) 1.0))) (minf 255 (Math.floor (* (+ b 46) 1.0))))
         })
       })
       (set! col (+ col 1))
@@ -926,7 +1189,7 @@
 ;; 把矩形 (x0..x1, y0..y1) 画到屏幕，按列 z-buffer 裁剪（被墙挡住的部分不画）
 (define spr_flush
   (lambda (ca cb x0 x1 y0 y1 r g b)
-    (define sx0 (* ca COLW)) (define sx1 (* cb COLW))
+    (define sx0 (Math.floor (* ca COLW))) (define sx1 (Math.floor (* cb COLW)))
     (if (< sx0 x0) (set! sx0 x0))
     (if (> sx1 x1) (set! sx1 x1))
     ;; 坐标钳到屏内：gfx 的 RGB888 慢路径按 uint32 处理入参，负坐标会被当成巨大
@@ -946,7 +1209,7 @@
               (if (< y0 0.0) (set! y0 0.0))
               (if (> y1 VH) (set! y1 VH))
               (set! c0 (Math.floor (/ x0 COLW)))
-              (set! c1 (Math.floor (/ (- x1 0.02) COLW)))
+              (set! c1 (Math.floor (/ (- x1 (* 0.005 COLW)) COLW)))
               (if (< c0 0) (set! c0 0))
               (if (>= c1 NCOL) (set! c1 (- NCOL 1)))
               (set! c c0)
@@ -1145,7 +1408,7 @@
         (if (and (>= col 0) (< col NCOL))
             (if (> (get_item zbuf col) d) {
               (set! rad (/ (* (* WK VH) 0.13) d))
-              (if (< rad 1.5) (set! rad 1.5))
+              (if (< rad (* 1.5 SC)) (set! rad (* 1.5 SC)))
               (Gfx.fill_circle bx by rad 236 120 40)
               (Gfx.fill_circle bx by (* rad 0.55) 255 224 120)
             }))
@@ -1182,20 +1445,30 @@
 
 ;; ============================================================================
 ;; 武器视图
+;;
+;; 全部零件按**设计坐标**（基准 320×240 下 1 单位 = 1px）写在 (gun_x, gun_y) 原点上，
+;; 由 (wrect) 按 WSC = VH/206 缩放：视口越高枪越大（480×480 这种非 4:3 屏上枪不会缩水），
+;; 320×240 上 WSC = 1 与原版面逐像素一致。
 ;; ============================================================================
 
 (define gun_x 0)   ; 枪身中心 x
 (define gun_y 0)   ; 枪口底部 y
 (define rec 0)     ; 后坐力像素
 
+;; 武器零件：设计坐标 (dx,dy) + 尺寸 (w,h)，按 WSC 缩放后画
+(define wrect
+  (lambda (dx dy w h r g b)
+    (Gfx.fill_rect (+ gun_x (* dx WSC)) (+ gun_y (* dy WSC))
+                   (* w WSC) (* h WSC) r g b)))
+
 (define draw_weapon
   (lambda ()
-    (define cx (/ W 2.0))
     ;; 走动时轻微上下摆动（Doom 的武器晃动），开枪时后坐
-    (set! rec (Math.floor (* 16.0 fire_anim)))
-    (set! gun_x (Math.floor (+ cx (* 2.0 (Math.sin (* walk_ph 4.0))))))
+    (set! rec (Math.floor (* (* 16.0 fire_anim) WSC)))
+    (set! gun_x (Math.floor (+ (/ W 2.0) (* (* 2.0 (Math.sin (* walk_ph 4.0))) WSC))))
     ;; 基准线放在视口底沿上方一点：握把/双手都要露在 HUD 之上（HUD 后画，会盖住下缘）
-    (set! gun_y (Math.floor (+ (+ VH -4) (+ rec (* 3.0 (Math.cos (* walk_ph 8.0)))))))
+    (set! gun_y (Math.floor (+ (- VH (* 4.0 WSC))
+                               (+ rec (* (* 3.0 (Math.cos (* walk_ph 8.0))) WSC)))))
     (if (== wsel 1) (draw_shotgun 1))
     (if (== wsel 2) (draw_chaingun 1))
     (if (== wsel 0) (draw_pistol 1))))
@@ -1203,204 +1476,203 @@
 ;; 手枪：套筒 + 枪管 + 机匣 + 木握把 + 双手（右手为主）
 (define draw_pistol
   (lambda (dummy)
-    (define cx gun_x) (define by gun_y)
-    (Gfx.fill_rect (- cx 11) (- by 78) 22 46 76 78 88)        ; 套筒
-    (Gfx.fill_rect (- cx 11) (- by 78) 22 5 124 128 142)      ; 套筒顶面高光
-    (Gfx.fill_rect (- cx 11) (- by 38) 22 5 52 54 62)         ; 套筒下沿阴影
-    (Gfx.fill_rect (- cx 5) (- by 84) 10 8 40 42 50)          ; 枪口
-    (Gfx.fill_rect (- cx 9) (- by 33) 18 16 62 64 74)         ; 机匣
-    (Gfx.fill_rect (- cx 7) (- by 19) 14 8 92 86 70)          ; 扳机护圈
-    (Gfx.fill_rect (- cx 8) (- by 16) 16 24 116 86 58)        ; 木握把
-    (Gfx.fill_rect (- cx 6) (- by 12) 6 16 138 104 72)        ; 握把高光
-    (Gfx.fill_rect (- cx 18) (- by 12) 18 26 158 118 92)      ; 右手掌
-    (Gfx.fill_rect (- cx 14) (- by 2) 14 16 140 102 78)       ; 右手指
-    (Gfx.fill_rect (- cx 30) (- by 44) 16 30 150 112 86)      ; 左手（扶握把）
-    (Gfx.fill_rect (- cx 28) (- by 40) 12 22 132 96 74)
-    (if (> fire_anim 0.02) (draw_flash cx (- by 88) 1))))
+    (wrect -11 -78 22 46 76 78 88)        ; 套筒
+    (wrect -11 -78 22 5 124 128 142)      ; 套筒顶面高光
+    (wrect -11 -38 22 5 52 54 62)         ; 套筒下沿阴影
+    (wrect -5 -84 10 8 40 42 50)          ; 枪口
+    (wrect -9 -33 18 16 62 64 74)         ; 机匣
+    (wrect -7 -19 14 8 92 86 70)          ; 扳机护圈
+    (wrect -8 -16 16 24 116 86 58)        ; 木握把
+    (wrect -6 -12 6 16 138 104 72)        ; 握把高光
+    (wrect -18 -12 18 26 158 118 92)      ; 右手掌
+    (wrect -14 -2 14 16 140 102 78)       ; 右手指
+    (wrect -30 -44 16 30 150 112 86)      ; 左手（扶握把）
+    (wrect -28 -40 12 22 132 96 74)
+    (if (> fire_anim 0.02) (draw_flash -88 1))))
 
 ;; 霰弹枪：双管 + 木质护木 + 枪托（更宽更重）
 (define draw_shotgun
   (lambda (dummy)
-    (define cx gun_x) (define by gun_y)
-    (Gfx.fill_rect (- cx 19) (- by 100) 38 20 96 100 112)     ; 上管
-    (Gfx.fill_rect (- cx 19) (- by 78) 38 20 88 92 104)       ; 下管
-    (Gfx.fill_rect (- cx 19) (- by 100) 38 5 140 146 158)     ; 高光
-    (Gfx.fill_rect (- cx 15) (- by 80) 30 5 52 54 62)         ; 管间阴影
-    (Gfx.fill_rect (- cx 21) (- by 68) 42 12 74 78 90)        ; 管箍
-    (Gfx.fill_rect (- cx 14) (- by 56) 28 26 126 88 50)       ; 木护木
-    (Gfx.fill_rect (- cx 12) (- by 52) 6 18 150 108 66)       ; 木纹高光
-    (Gfx.fill_rect (- cx 10) (- by 30) 20 24 96 66 38)        ; 枪身
-    (Gfx.fill_rect (- cx 17) (- by 8) 34 14 152 112 74)       ; 枪托
-    (Gfx.fill_rect (- cx 16) (- by 6) 32 5 176 134 92)
-    (Gfx.fill_rect (- cx 30) (- by 46) 16 30 158 118 92)      ; 左手
-    (Gfx.fill_rect (- cx 28) (- by 42) 12 22 136 100 78)
-    (Gfx.fill_rect (+ cx 10) (- by 16) 18 26 142 104 80)      ; 右手
-    (if (> fire_anim 0.02) (draw_flash cx (- by 104) 2))))
+    (wrect -19 -100 38 20 96 100 112)     ; 上管
+    (wrect -19 -78 38 20 88 92 104)       ; 下管
+    (wrect -19 -100 38 5 140 146 158)     ; 高光
+    (wrect -15 -80 30 5 52 54 62)         ; 管间阴影
+    (wrect -21 -68 42 12 74 78 90)        ; 管箍
+    (wrect -14 -56 28 26 126 88 50)       ; 木护木
+    (wrect -12 -52 6 18 150 108 66)       ; 木纹高光
+    (wrect -10 -30 20 24 96 66 38)        ; 枪身
+    (wrect -17 -8 34 14 152 112 74)       ; 枪托
+    (wrect -16 -6 32 5 176 134 92)
+    (wrect -30 -46 16 30 158 118 92)      ; 左手
+    (wrect -28 -42 12 22 136 100 78)
+    (wrect 10 -16 18 26 142 104 80)       ; 右手
+    (if (> fire_anim 0.02) (draw_flash -104 2))))
 
 ;; 链枪：三根转管 + 机匣 + 弹链
 (define draw_chaingun
   (lambda (dummy)
-    (define cx gun_x) (define by gun_y)
     (define i -16)
     (while (<= i 16) {
-      (Gfx.fill_rect (+ cx i) (- by 92) 10 46 84 88 100)
-      (Gfx.fill_rect (+ cx i) (- by 92) 10 4 134 140 152)
-      (Gfx.fill_rect (+ cx i) (- by 50) 10 4 56 58 68)
+      (wrect i -92 10 46 84 88 100)
+      (wrect i -92 10 4 134 140 152)
+      (wrect i -50 10 4 56 58 68)
       (set! i (+ i 16))
     })
-    (Gfx.fill_rect (- cx 25) (- by 44) 50 18 72 76 88)        ; 机匣
-    (Gfx.fill_rect (- cx 22) (- by 26) 44 20 60 62 72)
-    (Gfx.fill_rect (- cx 25) (- by 44) 50 4 118 124 136)
-    (Gfx.fill_rect (- cx 18) (- by 12) 36 12 96 92 60)        ; 弹链盒
-    (Gfx.fill_rect (- cx 34) (- by 40) 16 30 158 118 92)      ; 左手
-    (Gfx.fill_rect (+ cx 16) (- by 20) 18 28 142 104 80)      ; 右手
-    (if (> fire_anim 0.02) (draw_flash cx (- by 96) 3))))
+    (wrect -25 -44 50 18 72 76 88)        ; 机匣
+    (wrect -22 -26 44 20 60 62 72)
+    (wrect -25 -44 50 4 118 124 136)
+    (wrect -18 -12 36 12 96 92 60)        ; 弹链盒
+    (wrect -34 -40 16 30 158 118 92)      ; 左手
+    (wrect 16 -20 18 28 142 104 80)       ; 右手
+    (if (> fire_anim 0.02) (draw_flash -96 3))))
 
-;; 枪口焰（size 越大越夸张）
+;; 枪口焰（size 越大越夸张）；dy 是设计坐标下相对 gun_y 的偏移
 (define draw_flash
-  (lambda (cx cy size)
-    (define s (* 6 size))
-    (Gfx.fill_circle cx cy s 255 226 120)
-    (Gfx.fill_circle cx cy (* s 0.55) 255 255 220)
-    (Gfx.fill_rect (- cx (* s 1.6)) (- cy 2) (* s 3.2) 4 255 200 90)
-    (Gfx.fill_rect (- cx 2) (- cy (* s 1.6)) 4 (* s 3.2) 255 200 90)))
+  (lambda (dy size)
+    (define cy 0) (define s 0)
+    (set! cy (+ gun_y (* dy WSC)))
+    (set! s (* (* 6.0 size) WSC))
+    (Gfx.fill_circle gun_x cy s 255 226 120)
+    (Gfx.fill_circle gun_x cy (* s 0.55) 255 255 220)
+    (Gfx.fill_rect (- gun_x (* s 1.6)) (- cy (* 2.0 WSC)) (* s 3.2) (* 4.0 WSC) 255 200 90)
+    (Gfx.fill_rect (- gun_x (* 2.0 WSC)) (- cy (* s 1.6)) (* 4.0 WSC) (* s 3.2) 255 200 90)))
 
 ;; ============================================================================
 ;; HUD
 ;; ============================================================================
 
-;; 文本像素宽估算：12px 字模实测 CJK/全角步进 12px、ASCII 6px。
-;; （按"字符数 × 6"居中在混合中英文时会把整行推偏，标题页实测会被裁掉左边。）
-(define text_w
-  (lambda (s units)
-    (define n 0) (define i 0) (define w 0) (define c 0)
-    (set! n (String.length s))
-    (while (< i n) {
-      (set! c (String.charCodeAt i s))
-      (if (>= c 8192) (set! w (+ w units)) (set! w (+ w (/ units 2))))
-      (set! i (+ i 1))
-    })
-    w))
-
-(define draw_text_c
-  (lambda (s cx y r g b)
-    (Gfx.draw_text s (- cx (/ (text_w s 12) 2)) y r g b)))
-
-;; 16px 字模（CJK 16 / ASCII 8）的居中文本
-(define draw_text_c16
-  (lambda (s cx y r g b)
-    (Gfx.draw_text s (- cx (/ (text_w s 16) 2)) y r g b)))
+;; 文本宽度一律问宿主字体度量（见版面的 tw/txc），不再用「CJK 12 / ASCII 6」估算：
+;; 矢量字体下步进与字符强相关，估算会把居中行推偏或提前折行。
 
 (define draw_panel
   (lambda (x w)
-    (Gfx.fill_rect x (+ VH 2) (- w 2) (- HUD_H 4) 40 38 36)
-    (Gfx.draw_rect x (+ VH 2) (- w 2) (- HUD_H 4) 74 68 58)))
+    (Gfx.fill_rect x HUD_PT (- w 2) PANEL_H 40 38 36)
+    (Gfx.draw_rect x HUD_PT (- w 2) PANEL_H 74 68 58)))
 
 (define ammo_now
   (lambda ()
     (if (== wsel 1) shells (if (== wsel 2) bullets 999))))
 
+;; 底部状态栏：四栏等宽（栏宽 = (W-2·PADX)/4），竖向 = 两行（行高由字号定）
 (define draw_hud
   (lambda ()
-    (define y0 VH)
-    (define yl (+ VH 4)) (define yv (+ VH 17))
-    (Gfx.fill_rect 0 y0 W HUD_H 22 20 19)
-    (Gfx.fill_rect 0 y0 W 2 96 84 66)
-    (draw_panel 2 77)
-    (draw_panel 81 77)
-    (draw_panel 160 77)
-    (draw_panel 239 79)
+    (define yl HY1) (define yv HY2)
+    (define bw 0) (define bh 0) (define kx 0) (define xk 0) (define xt 0)
+    (define xs "") (define xv "")
+    (Gfx.fill_rect 0 VH W HUD_H 22 20 19)
+    (Gfx.fill_rect 0 VH W (maxf 1 (Math.round (* 2.0 SC))) 96 84 66)
+    (set! bw (- HCOL PADX))
+    (draw_panel (hx 0) bw)
+    (draw_panel (hx 1) bw)
+    (draw_panel (hx 2) bw)
+    (draw_panel (hx 3) bw)
     ;; 生命（AI 自动游玩时面板上打「AI」角标）
-    (Gfx.draw_text "生命" 6 yl 196 186 168)
+    (tx "生命" (htx 0) yl 196 186 168)
     (if (== ai_on 1) {
-      (Gfx.fill_rect 46 yl 18 12 40 110 74)
-      (Gfx.draw_text "AI" 49 (+ yl 1) 235 244 236)
+      (set! kx (+ (+ (htx 0) (tw "生命")) LH))
+      (set! bh (- LH (maxf 1 (Math.round (* 3.0 SC)))))
+      (Gfx.fill_rect kx yl (+ (tw "AI") (* 2 PADX)) bh 40 110 74)
+      (tx "AI" (+ kx PADX) (+ yl PADX) 235 244 236)
     })
-    (Gfx.draw_text (String.atom_to_string hp) 6 yv (if (< hp 31) 236 96 92) 226 214)
+    (tx (String.atom_to_string hp) (htx 0) yv (if (< hp 31) 236 96 92) 226 214)
     ;; 弹药
-    (Gfx.draw_text (if (== wsel 0) "弹药·手枪" (if (== wsel 1) "弹药·霰弹" "弹药·链枪")) 85 yl 196 186 168)
-    (Gfx.draw_text (if (== wsel 0) "∞" (String.atom_to_string (ammo_now))) 85 yv 240 216 120)
+    (tx (if (== wsel 0) "弹药·手枪" (if (== wsel 1) "弹药·霰弹" "弹药·链枪")) (htx 1) yl 196 186 168)
+    (tx (if (== wsel 0) "∞" (String.atom_to_string (ammo_now))) (htx 1) yv 240 216 120)
     ;; 护甲
-    (Gfx.draw_text "护甲" 164 yl 196 186 168)
-    (Gfx.draw_text (String.atom_to_string armor) 164 yv 120 196 210)
-    ;; 击杀 / 关卡 / FPS
-    (Gfx.draw_text "击杀" 243 yl 196 186 168)
-    (Gfx.draw_text (String.concat (String.atom_to_string kills) "/") 243 yv 236 214 160)
-    (Gfx.draw_text (String.atom_to_string level_enemies) 267 yv 200 190 170)
-    (Gfx.draw_text (String.concat "L" (String.atom_to_string (+ lv 1))) 288 yl 196 186 168)
-    (Gfx.draw_text (String.atom_to_string fps_v) 288 yv 150 170 180)))
+    (tx "护甲" (htx 2) yl 196 186 168)
+    (tx (String.atom_to_string armor) (htx 2) yv 120 196 210)
+    ;; 击杀 / 关卡 / FPS（第四栏自成一个小组：击杀统计靠左，关卡与帧率靠右）
+    (tx "击杀" (htx 3) yl 196 186 168)
+    (set! xs (String.concat (String.atom_to_string kills) "/"))
+    (set! xv (String.atom_to_string level_enemies))
+    (tx xs (htx 3) yv 236 214 160)
+    (set! xk (+ (htx 3) (tw xs)))
+    (tx xv xk yv 200 190 170)
+    (set! xt (maxf (+ (htx 3) (Math.round (* 3.0 LH))) (+ (+ xk (tw xv)) PADX)))
+    (tx (String.concat "L" (String.atom_to_string (+ lv 1))) xt yl 196 186 168)
+    (tx (String.atom_to_string fps_v) xt yv 150 170 180)))
 
 ;; ============================================================================
 ;; 触屏层（虚拟摇杆 / 按钮 / 十字准星 / 提示）
+;;
+;; 控件几何（FIREx/FIREy/FIREr、USEx…、SWX…、AFx…、JOYR…）全部由 (layout_init) 算好：
+;; 位置与半径按 SC 缩放（等于 320×240 上的相对比例），半径另带字号下限（大字时按钮变大）。
 ;; ============================================================================
-
-(define FIREx 286) (define FIREy (- VH 32)) (define FIREr 24)
-(define USEx 240) (define USEy (- VH 26)) (define USEr 17)
-(define SWX 240) (define SWY (- VH 70)) (define SWr 15)
-(define AFx 6) (define AFy 26) (define AFw 56) (define AFh 16)     ; 自动开火
-(define AIBx 64) (define AIBy 26) (define AIBw 48) (define AIBh 16) ; AI 手动/自动
-(define EYBx 114) (define EYBy 26) (define EYBw 68) (define EYBh 16) ; AI 感知：天眼/扫视
 
 (define draw_crosshair
   (lambda ()
     (define cx (/ W 2.0)) (define cy (/ VH 2.0))
-    (Gfx.fill_rect (- cx 7) (- cy 1) 5 2 210 226 190)
-    (Gfx.fill_rect (+ cx 2) (- cy 1) 5 2 210 226 190)
-    (Gfx.fill_rect (- cx 1) (- cy 7) 2 5 210 226 190)
-    (Gfx.fill_rect (- cx 1) (+ cy 2) 2 5 210 226 190)))
+    (define gp (maxf 1 (Math.round (* 2.0 SC))))     ; 中心空隙半宽（基准 2）
+    (define th (maxf 1 (Math.round (* 2.0 SC))))     ; 笔画粗（基准 2）
+    (define ln (maxf 2 (Math.round (* 5.0 SC))))     ; 臂长（基准 5）
+    (define hh (Math.floor (/ th 2.0)))
+    (Gfx.fill_rect (- (- cx gp) ln) (- cy hh) ln th 210 226 190)
+    (Gfx.fill_rect (+ cx gp) (- cy hh) ln th 210 226 190)
+    (Gfx.fill_rect (- cx hh) (- (- cy gp) ln) th ln 210 226 190)
+    (Gfx.fill_rect (- cx hh) (+ cy gp) th ln 210 226 190)))
 
 (define draw_btn
   (lambda (cx cy r label r0 g0 b0)
     (Gfx.fill_circle cx cy r r0 g0 b0)
-    (Gfx.fill_circle cx cy (- r 2) (Math.floor (* r0 0.62)) (Math.floor (* g0 0.62)) (Math.floor (* b0 0.62)))
-    (draw_text_c label cx (- cy 6) 246 240 232)))
+    (Gfx.fill_circle cx cy (- r (maxf 1 (Math.round (* 2.0 SC))))
+                     (Math.floor (* r0 0.62)) (Math.floor (* g0 0.62)) (Math.floor (* b0 0.62)))
+    (txc label cx (- cy (Math.floor (/ PM 2))) 246 240 232)))
 
 (define draw_touch_ui
   (lambda ()
-    ;; 自动开火 / AI 自动游玩 两枚开关
+    (define tp 0) (define ty 0)
+    (set! tp (Math.round (* 0.2 LH)))       ; 开关文字左内缩（基准 3）
+    (set! ty (Math.round (* 0.13 LH)))      ; 开关文字上内缩（基准 2）
+    ;; 自动开火 / AI 自动游玩 / AI 感知 三枚开关
     (if (== auto_fire 1) {
       (Gfx.fill_rect AFx AFy AFw AFh 40 110 74)
       (Gfx.draw_rect AFx AFy AFw AFh 96 190 140)
-      (Gfx.draw_text "自动开火" (+ AFx 3) (+ AFy 2) 235 244 236)
+      (tx "自动开火" (+ AFx tp) (+ AFy ty) 235 244 236)
     }
     {
       (Gfx.fill_rect AFx AFy AFw AFh 46 46 50)
       (Gfx.draw_rect AFx AFy AFw AFh 12 12 16)
-      (Gfx.draw_text "自动开火" (+ AFx 3) (+ AFy 2) 150 152 158)
+      (tx "自动开火" (+ AFx tp) (+ AFy ty) 150 152 158)
     })
     (if (== ai_on 1) {
       (Gfx.fill_rect AIBx AIBy AIBw AIBh 40 110 74)
       (Gfx.draw_rect AIBx AIBy AIBw AIBh 96 190 140)
-      (Gfx.draw_text "AI 自动" (+ AIBx 3) (+ AIBy 2) 235 244 236)
+      (tx "AI 自动" (+ AIBx tp) (+ AIBy ty) 235 244 236)
     }
     {
       (Gfx.fill_rect AIBx AIBy AIBw AIBh 46 46 50)
       (Gfx.draw_rect AIBx AIBy AIBw AIBh 12 12 16)
-      (Gfx.draw_text "AI 手动" (+ AIBx 3) (+ AIBy 2) 150 152 158)
+      (tx "AI 手动" (+ AIBx tp) (+ AIBy ty) 150 152 158)
     })
     ;; 感知模式：天眼（默认，绿）/ 扫视（蓝）
     (if (== ai_eye 0) {
       (Gfx.fill_rect EYBx EYBy EYBw EYBh 40 110 74)
       (Gfx.draw_rect EYBx EYBy EYBw EYBh 96 190 140)
-      (Gfx.draw_text "感知·天眼" (+ EYBx 3) (+ EYBy 2) 235 244 236)
+      (tx "感知·天眼" (+ EYBx tp) (+ EYBy ty) 235 244 236)
     }
     {
       (Gfx.fill_rect EYBx EYBy EYBw EYBh 52 80 130)
       (Gfx.draw_rect EYBx EYBy EYBw EYBh 110 160 220)
-      (Gfx.draw_text "感知·扫视" (+ EYBx 3) (+ EYBy 2) 235 244 250)
+      (tx "感知·扫视" (+ EYBx tp) (+ EYBy ty) 235 244 250)
     })
     (draw_btn FIREx FIREy FIREr "开火" 168 54 48)
     (draw_btn USEx USEy USEr "开门" 62 86 130)
     (draw_btn SWX SWY SWr "换枪" 96 84 52)
     ;; 摇杆
     (if (== t_mode 1) {
-      (Gfx.draw_circle t_ox t_oy 30 120 190 220)
-      (Gfx.fill_circle (+ t_ox (Math.floor (* joy_dx 26.0))) (+ t_oy (Math.floor (* joy_dy 26.0))) 11 200 220 230)
+      (Gfx.draw_circle t_ox t_oy JOYR 120 190 220)
+      (Gfx.fill_circle (+ t_ox (Math.floor (* joy_dx JOYT)))
+                       (+ t_oy (Math.floor (* joy_dy JOYT))) KNOBR 200 220 230)
     })
     ;; 右半屏拖动转向时的辅助刻度
     (if (== t_mode 2) {
-      (Gfx.fill_rect 0 (- (/ VH 2.0) 1) 10 2 90 140 170)
-      (Gfx.fill_rect (- W 10) (- (/ VH 2.0) 1) 10 2 90 140 170)
+      (Gfx.fill_rect 0 (- (/ VH 2.0) (maxf 1 (Math.round SC)))
+                     (maxf 2 (Math.round (* 10.0 SC))) (maxf 1 (Math.round (* 2.0 SC)))
+                     90 140 170)
+      (Gfx.fill_rect (- W (maxf 2 (Math.round (* 10.0 SC))))
+                     (- (/ VH 2.0) (maxf 1 (Math.round SC)))
+                     (maxf 2 (Math.round (* 10.0 SC))) (maxf 1 (Math.round (* 2.0 SC)))
+                     90 140 170)
     })))
 
 ;; 受伤红屏（边角红晕，比整屏覆盖便宜且不挡视线）
@@ -1409,21 +1681,22 @@
     (define a 0)
     (if (> hurt_flash 0.0) {
       (set! a (Math.floor (* 160.0 (minf 1.0 hurt_flash))))
-      (Gfx.fill_rect 0 0 W 6 a 20 18)
-      (Gfx.fill_rect 0 (- VH 6) W 6 a 20 18)
-      (Gfx.fill_rect 0 0 6 VH a 20 18)
-      (Gfx.fill_rect (- W 6) 0 6 VH a 20 18)
+      (Gfx.fill_rect 0 0 W HB a 20 18)
+      (Gfx.fill_rect 0 (- VH HB) W HB a 20 18)
+      (Gfx.fill_rect 0 0 HB VH a 20 18)
+      (Gfx.fill_rect (- W HB) 0 HB VH a 20 18)
     })))
 
-;; 提示条
+;; 提示条（宽度按实测文本宽 + 两侧内缩；竖向带高 = 行高 + 内缩）
 (define draw_msg
   (lambda ()
-    (define wpx 0)
+    (define wpx 0) (define mp 0)
     (if (> msg_ms 0)
         (if (not (== msg_text "")) {
-          (set! wpx (+ (* 12 (String.length msg_text)) 12))
-          (Gfx.fill_rect (- (/ W 2.0) (/ wpx 2)) 4 wpx 16 20 24 30)
-          (draw_text_c msg_text (/ W 2.0) 6 236 226 196)
+          (set! mp (Math.round (* 6.0 SC)))
+          (set! wpx (+ (tw msg_text) (* 2 mp)))
+          (Gfx.fill_rect (Math.floor (/ (- W wpx) 2.0)) MSG_Y wpx MSG_H 20 24 30)
+          (txc msg_text (/ W 2.0) MSG_TY 236 226 196)
         }))))
 
 ;; ============================================================================
@@ -1445,45 +1718,52 @@
 
 ;; ============================================================================
 ;; 标题 / 结算画面
+;;
+;; 标题块自 0.4H 起排（上面留给「引擎自展示」的 3D 画面），逐行递增：
+;;   标题（大号，行高 LHL）→ 副标题 → 标语 → 提示四行 → 「点击开始」按钮（贴底）。
+;; 放不下时整块上移（见 layout_apply 的 need 预算），所以任意字号/分辨率都不会压到按钮。
 ;; ============================================================================
 
 (define draw_title
   (lambda ()
+    (define bd 0) (define bx 0) (define ty 0)
+    (set! bd (maxf 1 (Math.round (* 2.0 SC))))
     ;; 背景直接渲染玩家出生点看到的那一眼（引擎自展示：天花板 + 走廊 + 远墙），
-    ;; 再叠两块文字面板。标题页不画 HUD，因此可用满 240 的高度。
+    ;; 再叠两块文字面板。标题页不画 HUD，因此可用满全屏高度。
     (draw_bg)
     (render_walls)
-    (Gfx.fill_rect 0 92 W 66 8 6 10)          ; 标题面板
-    (Gfx.fill_rect 0 92 W 2 190 60 40)
-    (Gfx.fill_rect 0 158 W 2 190 60 40)
-    (Gfx.set_font 2)
-    (draw_text_c16 "灵机 DOOM" (/ W 2.0) 96 226 90 60)
-    (Gfx.set_font 1)
-    (draw_text_c "RAYCASTING 第一人称射击" (/ W 2.0) 118 178 168 158)
-    (draw_text_c "3 关 · 3 种怪物 · 3 把枪 · 单指可玩" (/ W 2.0) 136 150 150 160)
-    (Gfx.fill_rect 0 160 W 80 12 10 14)       ; 操作提示面板
-    (draw_text_c "触屏：左半屏拖动=移动 · 右半屏拖动=转向" (/ W 2.0) 162 196 196 206)
-    (draw_text_c "轻点右半屏 / 右下角按钮=开火 · T 自动开火" (/ W 2.0) 176 196 196 206)
-    (draw_text_c "键盘：WASD 走 · ←→ 转 · 空格开火 · E 开门" (/ W 2.0) 190 158 160 172)
-    (draw_text_c "G = AI 自动 · V = 天眼/扫视" (/ W 2.0) 204 176 200 176)
-    (Gfx.fill_rect (- (/ W 2.0) 72) 220 144 18 150 52 40)
-    (Gfx.fill_rect (- (/ W 2.0) 72) 220 144 2 226 128 80)
-    (draw_text_c "点  击  开  始" (/ W 2.0) 223 250 240 232)))
+    (Gfx.fill_rect 0 T_PANEL W (- T_BAND T_PANEL) 8 6 10)      ; 标题面板
+    (Gfx.fill_rect 0 T_PANEL W bd 190 60 40)
+    (Gfx.fill_rect 0 (- T_BAND bd) W bd 190 60 40)
+    (txcL "灵机 DOOM" (/ W 2.0) T_HEAD 226 90 60)
+    (txc "RAYCASTING 第一人称射击" (/ W 2.0) T_SUB 178 168 158)
+    (txc "3 关 · 3 种怪物 · 3 把枪 · 单指可玩" (/ W 2.0) T_TAG 150 150 160)
+    (Gfx.fill_rect 0 T_BAND W (- H T_BAND) 12 10 14)           ; 操作提示面板
+    (txc "触屏：左半屏拖动=移动 · 右半屏拖动=转向" (/ W 2.0) T_HINT 196 196 206)
+    (txc "轻点右半屏 / 右下角按钮=开火 · T 自动开火" (/ W 2.0) (+ T_HINT LH) 196 196 206)
+    (txc "键盘：WASD 走 · ←→ 转 · 空格开火 · E 开门" (/ W 2.0) (+ T_HINT (* 2 LH)) 158 160 172)
+    (txc "G = AI 自动 · V = 天眼/扫视" (/ W 2.0) (+ T_HINT (* 3 LH)) 176 200 176)
+    (set! bx (Math.floor (- (/ W 2.0) (/ T_BTN_W 2.0))))
+    (set! ty (+ T_BTN_Y (Math.floor (/ (- T_BTN_H PM) 2.0))))
+    (Gfx.fill_rect bx T_BTN_Y T_BTN_W T_BTN_H 150 52 40)
+    (Gfx.fill_rect bx T_BTN_Y T_BTN_W bd 226 128 80)
+    (txc "点  击  开  始" (/ W 2.0) ty 250 240 232)))
 
 (define draw_overlay
   (lambda ()
     (define title "")
     (define sub "")
-    (Gfx.fill_rect 40 (- (/ VH 2.0) 44) (- W 80) 88 18 14 16)
-    (Gfx.draw_rect 40 (- (/ VH 2.0) 44) (- W 80) 88 190 70 50)
+    (Gfx.fill_rect OV_X OV_Y OV_W OV_H 18 14 16)
+    (Gfx.draw_rect OV_X OV_Y OV_W OV_H 190 70 50)
     (if (== st_state 2) { (set! title "你  死  了") (set! sub "点击重来本关") })
     (if (== st_state 3) { (set! title "关卡完成") (set! sub "点击进入下一关") })
     (if (== st_state 4) { (set! title "全  部  通  关") (set! sub "点击重新开始") })
-    (draw_text_c title (/ W 2.0) (- (/ VH 2.0) 24) 240 200 90)
-    (draw_text_c sub (/ W 2.0) (- (/ VH 2.0) 4) 200 200 200)
-    (draw_text_c (String.concat "击杀 " (String.atom_to_string total_kills)) (/ W 2.0) (+ (/ VH 2.0) 14) 170 180 190)
-    (draw_text_c (String.concat "用时 " (String.concat (String.atom_to_string (Math.floor (/ game_ms 1000))) " 秒"))
-                 (/ W 2.0) (+ (/ VH 2.0) 30) 150 160 172)))
+    (txc title (/ W 2.0) OV_L0 240 200 90)
+    (txc sub (/ W 2.0) (+ OV_L0 LH) 200 200 200)
+    (txc (String.concat "击杀 " (String.atom_to_string total_kills)) (/ W 2.0)
+         (+ OV_L0 (* 2 LH)) 170 180 190)
+    (txc (String.concat "用时 " (String.concat (String.atom_to_string (Math.floor (/ game_ms 1000))) " 秒"))
+         (/ W 2.0) (+ OV_L0 (* 3 LH)) 150 160 172)))
 
 ;; ============================================================================
 ;; 主渲染
@@ -1548,13 +1828,13 @@
     (set! t_start now_ms)
     (set! btn 0)
     (set! t_mode 0)
-    (if (== (hit_circle x y FIREx FIREy (+ FIREr 6)) 1) { (set! btn 1) (set! t_mode 3) })
-    (if (and (== t_mode 0) (== (hit_circle x y USEx USEy (+ USEr 6)) 1)) { (set! btn 2) (set! t_mode 3) })
-    (if (and (== t_mode 0) (== (hit_circle x y SWX SWY (+ SWr 6)) 1)) { (set! btn 3) (set! t_mode 3) })
+    (if (== (hit_circle x y FIREx FIREy (+ FIREr (* 3 PADX))) 1) { (set! btn 1) (set! t_mode 3) })
+    (if (and (== t_mode 0) (== (hit_circle x y USEx USEy (+ USEr (* 3 PADX))) 1)) { (set! btn 2) (set! t_mode 3) })
+    (if (and (== t_mode 0) (== (hit_circle x y SWX SWY (+ SWr (* 3 PADX))) 1)) { (set! btn 3) (set! t_mode 3) })
     (if (and (== t_mode 0) (== (hit_rect x y AFx AFy AFw AFh) 1)) { (set! btn 4) (set! t_mode 3) })
     (if (and (== t_mode 0) (== (hit_rect x y AIBx AIBy AIBw AIBh) 1)) { (set! btn 5) (set! t_mode 3) })
     (if (and (== t_mode 0) (== (hit_rect x y EYBx EYBy EYBw EYBh) 1)) { (set! btn 6) (set! t_mode 3) })
-    (if (and (== t_mode 0) (< x 150)) {
+    (if (and (== t_mode 0) (< x JOYX)) {
       (set! t_mode 1)
       (set! t_ox x) (set! t_oy y)
 
@@ -1576,18 +1856,18 @@
   (lambda (x y)
     (set! t_move (+ t_move (absf (- x t_lx))))
     (if (== t_mode 1) {
-      (set! joy_dx (clampf (/ (- x t_ox) 34.0) (- 0.0 1.0) 1.0))
-      (set! joy_dy (clampf (/ (- y t_oy) 34.0) (- 0.0 1.0) 1.0))
+      (set! joy_dx (clampf (/ (- x t_ox) JNORM) (- 0.0 1.0) 1.0))
+      (set! joy_dy (clampf (/ (- y t_oy) JNORM) (- 0.0 1.0) 1.0))
     })
     (if (== t_mode 2) {
-      (set! turn_drag (+ turn_drag (* (- x t_lx) 0.42)))
+      (set! turn_drag (+ turn_drag (* (- x t_lx) DPP)))
       (set! t_lx x) (set! t_ly y)
     })))
 
 (define touch_end
   (lambda (x y)
     (if (== t_mode 2)
-        (if (< t_move 9.0)
+        (if (< t_move (* 1.0 TMOV))
             (if (< (- now_ms t_start) 320)
                 (if (== btn 0) (set! want_fire 1)))))
     (set! t_down 0)
@@ -2955,7 +3235,8 @@
 ;; 启动
 ;; ============================================================================
 
-;; ---- 启动：形状表 / 数组 / 第 1 关 → 标题页 ----
+;; ---- 启动：版面 / 形状表 / 数组 / 第 1 关 → 标题页 ----
+(layout_init)              ;; 版面（屏尺寸 + 字号档位 → 全部几何量）
 (init_shapes)
 (init_sl)
 (init_ai)
@@ -2972,3 +3253,5 @@
 ;; 包一层小闭包后走普通帧描述符路径。回归见 tools/e2e/browser/regress_doom.js。
 (set! _timer (System.set_interval TICK_MS (lambda () (tick))))
 (EX.install_with render)
+;; 从后台/挂起恢复（含在设置里改完字号 / 字体、从别的 App 返回）：重算版面再重绘
+(EX.on_resume (lambda () (layout_init) (render)))
