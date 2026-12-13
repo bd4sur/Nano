@@ -1,6 +1,6 @@
 ;@id=maze3d
 ;@title=三维迷宫
-;@version=2026-12-04
+;@version=2026-12-12
 ;; ============================================================================
 ;; 三维迷宫（第一人称漫游）—— 灵机应用程序
 ;;
@@ -13,8 +13,9 @@
 ;;   墙格颜色由格子坐标哈希决定（相邻墙块颜色不同，拐角一眼可见）。
 ;; 顶棚与地板用几条渐变横带打底，墙条覆盖其上。
 ;;
-;; **相机投影只有一个旋钮**：水平视场角 FOV_DEG（当前 90°）。相机平面长度与焦距
-;; 由它一同导出（见下方“相机投影”一节），因此横向/纵向放大率一致、像素是正方形。
+;; **相机投影只有一个基准比例**：焦距/画面高 = 160/224（320×240 基准重得的比值），
+;; 相机平面半长由 PLANE = (W/2)/FOCAL 导出（见下方“相机投影”一节），因此横向/纵向
+;; 放大率一致、像素是正方形；分辨率/宽高比变了，竖向构图仍与基准 1:1。
 ;; 另有一个“镜头半径” NEAR_DIST：墙高按 (pdist + NEAR_DIST) 投影，保证**任何时刻
 ;; 都不会被一整面墙遮死**（顶棚与地板恒有可见条带）——旧版 66° + 焦距钉死成画面高，
 ;; 走廊两侧 0.5 格外的墙投影高度达 448px（画面只有 224px），画面经常只剩一两块纯色墙
@@ -28,10 +29,27 @@
 ;; 转向是**平缓**的：角速度 0.10 rad/拍（90° 要约 16 拍 ≈0.6 s），且转向未完成时
 ;;   按角度差压低前进速度；遇到需要掉头（角度差 > 2.4 rad）时更慢，像一点一点把
 ;;   车头掰过来，而不是瞬间甩头。
-;; 左上角常驻**迷宫全图**（2 像素/格）：墙、通路、A\* 规划路线、以及摄像机位置与朝向。
+;; 左上角常驻**迷宫全图**（基准 3 像素/格）：墙、通路、A\* 规划路线、以及摄像机位置与
+;; 朝向。
 ;;
 ;; 成本实测（host x86-64）：160 根竖条（每列 2 像素宽）× 平均 ~8 次 DDA 步进，
 ;; 单帧约 3~4 ms；定时器 40 ms/帧 → 约 10% CPU。浏览器 wasm32 约 15~20 fps。
+;;
+;; ---- 分辨率 / 字号适配（2026-12-12）---------------------------------------
+;; 早期版本按 **320×240 固定分辨率 + 固定 12px 字模** 写死了全部几何（底栏 16、
+;; 竖条 2px×160 根、焦距 160 = 屏宽一半、小地图 3px/格 @(4,4)、摄像机点 3×3、
+;; 朝向线 7px、HUD 三段文字 x=4/150/220 @y=+2）。现在改成 **以 320×240 的版面
+;; 比例为基准、由「画布尺寸 + 宿主语义字号」现算**：
+;;   · 厚度/间距（竖条宽、小地图格、摄像机点、边距/细线）—— `u(n) = max(1, round(n×K))`，
+;;     `K = min(max(min(W/320,H/240), 中号px/12), H/240)`（与其它已适配 App 同口径）；
+;;   · 竖向「行量」（顶栏/底栏高）跟 **宿主中号字行高**：两条栏都是
+;;     `max(round(1.6 × 行高), 「退出」按钮高)`，栏内文字按**墨迹盒**、按钮按矩形
+;;     垂直居中（共用同一条中线）；
+;;   · 3D 画面的**竖向构图**与基准 1:1（焦距 = 160/224 × 画面高），故顶棚/地板露出的
+;;     比例、"永不被一面墙遮死"的性质在任何分辨率下都不变（横向视场角随宽高比自适应）；
+;;   · 字号一律取宿主语义档位（中号），不再用 (Gfx.set_font) 的进程级单例。
+;; 新增顶栏（标题 + 右上角「退出」按钮），3D 画面在两条栏之间，小地图贴在画面左上角。
+;; 见 layout_init（启动一次 + 从后台/设置页返回时再算一次）。
 ;;
 ;; 书写约定（本解释器的坑，详见 app/turtle.scm 头部）：算术一律二元嵌套
 ;;（用 infer/tools/e2e/host/check_multi_operand.py 静态检查）；cond 子句只能带
@@ -45,42 +63,250 @@
 (native Diag)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
 
-;; ---- 画布与节奏 ------------------------------------------------------------
+;; ---- 版面（320×240 设计基准 → 任意分辨率 / 任意字号）-----------------------
+;;
+;; 量出来的相对比例（基准：320×240 + 中号 12px，行高 15 / 墨高 11；原版面是
+;; 「3D 画面 224 高 + 底部信息带 16 高」，无顶栏）：
+;;
+;;   元素（基准 px）              相对度量                                  320×240 现值
+;;   顶栏 ——（新增）              max(round(1.6 × 中号行高), 「退出」钮高)     24
+;;   底栏（原 HUD 16）            同上（两条栏同高，需求）                     24
+;;   3D 画面 224 高               屏高 − 两条栏（余量全给它）                  192
+;;   竖条宽 2、160 根              COLPX = u(2)；NCOL = ⌈屏宽/COLPX⌉           2 / 160
+;;   焦距 160（= 画面高 224 ×      FOCAL = round(160/224 × 画面高)（竖向构图     137
+;;     0.7143）                   与基准 1:1）
+;;   小地图 每格 3px @(4,4)         MMS = u(3)；外缘 u(4)；摄像机点 u(3)；      3 @(4,28)
+;;     摄像机点 3×3、朝向线 7        朝向线 u(7)
+;;   文字 12px 抗锯齿               中号语义档位 PM（栏内按墨迹盒垂直居中）     12
+;;
+;; 换算口径（与其它已适配 App 一致）：
+;;   · SC = min(W/320, H/240)：右上角「退出」等**共用控件**的装饰缩放口径（exit.scm 自算）。
+;;   · K = min(max(SC, 字号比), H/240)：本 App 的版面比例（厚度量一律 ×K）。
+;;   · 竖向「行量」（两条栏高）跟**中号字体行高**；字号取宿主语义档位（中号）。
+;;   · 一切屏幕 px 几何都在 (layout_init) 里定下来，draw_* 只读这些模块级变量。
 
-(define W (Gfx.width))            ; 320
-(define H (Gfx.height))           ; 240
+(define DW 320.0)                 ; 设计基准宽
+(define DH 240.0)                 ; 设计基准高
+(define SW 320)                   ; 屏宽（layout_init 现测）
+(define SH 240)                   ; 屏高
+(define SC 1.0)                   ; min(SW/320, SH/240)：共用控件（EX）的缩放口径
+(define K 1.0)                    ; 设计→屏幕比例（跟字号走，上限 SH/240）
+(define PM 12)                    ; 中号有效字号（px）
+(define LM 15)                    ; 中号行高（px）
+(define IM 11)                    ; 中号墨高（px，CJK「中」的基线上高 + 下深）
+
+;; 两条栏：高 = max(round(1.6 × 中号行高), 右上角「退出」按钮高)；两条栏同高
+(define BAR_H 24)                 ; 栏高
+(define TOP_H 24)                 ; 顶栏高（画面之上）
+(define BOT_H 24)                 ; 底栏高（画面之下）
+(define BOT_Y 216)                ; 底栏顶边（= SH − BOT_H，贴屏底）
+(define VY 24)                    ; 3D 画面顶边（= TOP_H）
+(define VH 192)                   ; 3D 画面高（= SH − TOP_H − BOT_H）
+
+;; 竖条与小地图（小地图贴在画面内左上角）
 (define COLPX 2)                  ; 每根竖条的像素宽
-(define NCOL (/ W COLPX))         ; 160 根
-(define HUD_H 16)                 ; 底部信息带
-(define VIEW_H (- H HUD_H))       ; 画面高度
+(define NCOL 160)                 ; 竖条根数
+(define MMX 4)                    ; 小地图左缘
+(define MMY 28)                   ; 小地图上缘（= VY + u(4)）
+(define MMS 3)                    ; 小地图每格的像素
+(define MMW 75)                   ; 小地图总宽（= MW × MMS，layout_init 现算）
+(define MMH 57)                   ; 小地图总高（= MH × MMS）
+(define MCAM 3)                   ; 摄像机点边长
+(define MHD 7)                    ; 朝向线长
+
+;; 栏内文字（字号/墨高/标题串都在 layout_init 里定）
+(define TT_PX 12)                 ; 顶栏标题字号（放不下时逐 px 收小）
+(define TT_INK 11)                ; 顶栏标题墨高（垂直居中用）
+(define TT_X 4)                   ; 顶栏标题左缘
+(define TT_X2 60)                 ; 主题名的左缘（= TT_X + 基名实测宽）
+(define TT_SHOW 1)                ; 1 = 标题后面还能画出主题名
+(define HS_PX 12)                 ; 底栏字号
+(define HS_INK 11)                ; 底栏墨高
+
 (define TICK_MS 40)
 (define MAZE_TICKS 1600)          ; 走这么多拍后换一座迷宫
 
-;; ---- 相机投影（视场角是唯一参数）-------------------------------------------
-;; 视场角只有一个旋钮 FOV_DEG，其余全部由它导出，横向/纵向放大率因此保持一致
-;;（像素是正方形，墙不会被拉扁或抻长）：
-;;   PLANE = tan(FOV/2)        相机平面半长（camx∈[-1,1] 扫过 ±FOV/2）
-;;   FOCAL = (W/2)/PLANE       焦距（像素）：墙高 lh = FOCAL/pdist
-;; 旧版把焦距钉死成 VIEW_H（=224px）、平面取 0.66，等于水平 66° 却配了更长的
-;; 纵向焦距：走廊只有 1 格宽，两侧墙离镜头 0.5 格，投影高度 224/0.5 = 448px，
-;; 比 224px 的画面还高一倍——**四壁顶满整屏**，顶棚与地板一行都看不见。
-;; 90° + 同焦距（=160px）后，同一面墙降到 320px；再叠上镜头半径（见下）后，
-;; 最近处也只有 199px，走廊纵深、顶棚与地板恢复可见。
-(define FOV_DEG 90.0)             ; 水平视场角（旧版等效 66°）
-(define FOV_RAD (* FOV_DEG (/ (Math.PI) 180.0)))
-(define PLANE (Math.tan (* FOV_RAD 0.5)))       ; tan(45°) = 1.0
-(define FOCAL (/ (* W 0.5) PLANE))              ; 160 px
+;; ---- 相机投影（竖向构图与 320×240 基准 1:1）------------------------------
+;; 基准版面里焦距 160px、画面 224px（= 240 − 底栏 16），即 **FOCAL/画面高 = 160/224**。
+;; 保持这个比值，墙面投影的竖高就恒等于基准版面的比例：走廊两侧墙永远占总高的
+;; 同一份额，顶棚与地板的可见条带在任何分辨率/宽高比下都一致。焦距由画面高导出后，
+;; 相机平面半长取 PLANE = (W/2)/FOCAL，使横向/纵向放大率一致（像素是正方形）。
+;; 横向视场角随宽高比自适应（320×240 新版面约 99°），不再把 90° 当硬约束——
+;; 屏幕不是 4:3（如 480×480）时，钉死纵向比横向更符合「观感一致」的要求。
+(define FOCAL 137)                ; 焦距（px）：墙高 lh = FOCAL/(pdist + NEAR_DIST)
+(define PLANE 1.17)               ; 相机平面半长（= (SW/2)/FOCAL）
 
 ;; 近墙投影距离的“镜头半径”。走廊只有 1 格宽，镜头恒在格心、离四壁 0.5 格，
-;; 正视一面墙时投影高度 = FOCAL/0.5 = 320px，比 224px 的画面还高——于是“整面墙
-;; 贴脸”把顶棚与地板全部挡死（满屏色块）。墙高改按 (pdist + NEAR_DIST) 投影，
-;; 等价于摄像机不是一个点，而是离墙面留了一个镜头半径。
+;; 正视一面墙时投影高度 = FOCAL/0.5，远高于画面——于是“整面墙贴脸”把顶棚与地板
+;; 全部挡死（满屏色块）。墙高改按 (pdist + NEAR_DIST) 投影，等价于摄像机不是一个点，
+;; 而是离墙面留了一个镜头半径。
 ;; **最坏情况（保证永不满屏）**：pdist 是“沿视线轴的垂直距离”，
 ;; 当镜头斜 45° 对着墙角时它最小 —— pdist = 0.5·cos45° ≈ 0.354 格
-;;（实测 238 帧最小值 0.355）。于是墙高上界 = 160/(0.354+0.45) = 199px < 224px：
-;; 顶棚与地板恒有 ≥12 行可见，任何时刻都不会被一整面墙遮死。
-;; 远处几乎无影响（3 格处墙高 46px vs 53px，差 13%，观感上察觉不到）。
+;;（实测 238 帧最小值 0.355）。墙高上界 = FOCAL/(0.354+0.45) = 0.888 × 画面高
+;; < 画面高：顶棚与地板恒有可见条带，任何时刻都不会被一整面墙遮死（这个性质与
+;; 分辨率无关，因为 FOCAL 恒与画面高成正比）。NEAR_DIST 是世界单位（格），不随
+;; 分辨率变。远处几乎无影响（3 格处墙高 46px vs 53px，差 13%，观感上察觉不到）。
 (define NEAR_DIST 0.45)
+
+;; ---- 小工具（本解释器没有 min/max/let；算术恒二元）--------------------------
+
+(define mini (lambda (a b) (if (< a b) a b)))
+(define maxi (lambda (a b) (if (> a b) a b)))
+(define rndi (lambda (x) (Math.round x)))
+;; 设计 px → 屏幕 px（厚度/间距/细线；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (maxi (rndi (* n K)) 1))))
+;; 文本宽度（px）：交宿主按**该字号**实测（非基准档位下宿主可能切到比例字体）
+(define twp (lambda (px s) (Gfx.text_width_px px s)))
+;; 字模度量：行高 / 墨高（墨高 = CJK「中」的基线上高 + 基线下深）
+(define line_h_of
+  (lambda (px fb) {
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (maxi (rndi (get_item fi 2)) 1) fb) }))
+(define ink_h_of
+  (lambda (px fb) {
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+    (if (list? gm) (maxi (rndi (+ (get_item gm 1) (get_item gm 2))) 1) fb) }))
+;; 栏内竖直居中：给墨高与栏高，返回**墨迹顶**（draw_text_px 的 y 就是墨迹顶）
+(define vcen (lambda (ink barh) (maxi 0 (Math.floor (/ (- barh ink) 2.0)))))
+;; 收字号：从 px 逐 1 收到实测宽 ≤ maxw（下限 8）
+(define fit_px
+  (lambda (px maxw s)
+    (define p px)
+    (while (and (> p 8) (> (twp p s) maxw)) { (set! p (- p 1)) })
+    p))
+
+;; 顶栏标题：基名固定，主题后缀由 theme_set 拼一次（不在每帧拼）
+(define title_base "三维迷宫")
+(define theme_suffix " · 浅色")
+
+;; ---- 版面现算（启动一次；从后台/设置页返回时再算一次）----------------------
+
+;; 由中号字号 px 推两条栏高与画面区（字号可在极端情况下被 layout_init 收小）
+(define lay_metrics
+  (lambda (px)
+    {
+      (set! PM px)
+      (set! LM (line_h_of PM 15))
+      (set! IM (ink_h_of PM 11))
+      ;; 两条栏高 = round(1.6 × 中号行高)；下限是右上角「退出」按钮高（字号远大于
+      ;; 分辨率档位时按钮会按字行高撑开，见 app/lib/exit.scm）
+      (set! BAR_H (maxi (rndi (* 1.6 LM)) EX.btn_h))
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+      (set! VY TOP_H)
+      (set! VH (- (- SH TOP_H) BOT_H))
+      #t }))
+
+(define layout_init
+  (lambda ()
+    (define kx 0.0) (define ky 0.0) (define kf 0.0)
+    (define pxm 12) (define pxl 16)
+    (define maxw 0) (define est_l 0) (define est_r 0)
+    {
+      ;; ---- ① 屏尺寸 / 比例 / 有效字号 ----
+      (set! SW (maxi (rndi (Gfx.width)) 1))
+      (set! SH (maxi (rndi (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) DW))
+      (set! ky (/ (* 1.0 SH) DH))
+      (set! SC (maxi (mini kx ky) 0.01))
+      (set! pxm (maxi (rndi (Gfx.font_role_px 1)) 8))
+      (set! pxl (maxi (rndi (Gfx.font_role_px 2)) 8))
+      (if (< pxl pxm) (set! pxl pxm) #f)
+      (set! kf (maxi (/ (* 1.0 pxm) 12.0) (/ (* 1.0 pxl) 16.0)))
+      (set! K (mini (maxi (mini kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+
+      ;; ---- ② 两条栏（先让 exit.scm 按当前字号重算按钮几何 → 拿到 EX.btn_h）----
+      (EX.set_bar_h 0)
+      (lay_metrics (mini pxm (maxi (rndi (* 12.0 K)) 8)))
+      ;; 极端字号（如 320×240 + 中号 48px）：两条栏会把画面挤没 → 逐 px 收小中号
+      ;; 字号，直到画面区至少还有 3 条栏高。
+      (while (and (> PM 8) (< VH (* 3 BAR_H))) { (lay_metrics (- PM 1)) })
+
+      ;; ---- ③ 竖条 / 焦距：竖向构图与 320×240 基准 1:1（焦距 = 160/224 × 画面高）----
+      (set! COLPX (maxi (u 2) 1))
+      (set! NCOL (maxi (rndi (+ (/ (* 1.0 SW) (+ COLPX 0.0)) 0.499)) 8))
+      (set! FOCAL (maxi (rndi (* (/ 160.0 224.0) (+ VH 0.0))) 8))
+      (set! PLANE (/ (* SW 0.5) (+ FOCAL 0.0)))
+
+      ;; ---- ④ 小地图（贴着画面左上角，每格 u(3) px）----
+      (set! MMS (maxi (u 3) 1))
+      (set! MMX (u 4))
+      (set! MMY (+ VY (u 4)))
+      ;; 画面太矮时（极端字号）逐格收小，保证小地图不出画面、不压到底栏
+      (while (and (> MMS 1) (> (+ MMY (* MH MMS)) (- BOT_Y (u 4))))
+        { (set! MMS (- MMS 1)) })
+      (set! MMW (* MW MMS))
+      (set! MMH (* MH MMS))
+      (set! MCAM (maxi (u 3) 1))
+      (set! MHD (maxi (u 7) 2))
+
+      ;; ---- ⑤ 栏内文字：中号字，放不下就收小（标题先舍主题名，再收字号）----
+      (set! TT_X (u 4))
+      (set! maxw (- (- SW (+ EX.btn_w EX.btn_margin)) (* 2 (u 4))))
+      (set! TT_PX PM)
+      (set! TT_SHOW 1)
+      (if (> (+ (twp TT_PX title_base) (twp TT_PX theme_suffix)) maxw)
+          { (set! TT_SHOW 0)
+            (if (> (twp TT_PX title_base) maxw)
+                { (set! TT_PX (fit_px TT_PX maxw title_base)) }
+                #f) }
+          #f)
+      (set! TT_INK (ink_h_of TT_PX IM))
+      (set! TT_X2 (+ TT_X (twp TT_PX title_base)))
+      (set! HS_PX PM)
+      (set! est_l (twp HS_PX "第888局"))
+      (set! est_r (twp HS_PX "A* 888/888  888ms"))
+      (while (and (> HS_PX 8) (> (+ (+ est_l est_r) (* 4 (u 4))) SW))
+        { (set! HS_PX (- HS_PX 1))
+          (set! est_l (twp HS_PX "第888局"))
+          (set! est_r (twp HS_PX "A* 888/888  888ms")) })
+      (set! HS_INK (ink_h_of HS_PX IM))
+
+      ;; ---- ⑥ 右上角「退出」按钮在顶栏内垂直居中（热区也随这一步同步）----
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+    }))
+
+;; 诊断行（e2e 探针据此断言两条栏高与栏内居中；layout_init 每次一条）
+(define diag_layout
+  (lambda ()
+    {
+      (display "[maze3d] layout screen=") (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " rolem=") (display (Gfx.font_role_px 1))
+      (display " rolel=") (display (Gfx.font_role_px 2))
+      (display " pm=") (display PM)
+      (display " lhm=") (display LM)
+      (display " im=") (display IM)
+      (display " barh=") (display BAR_H)
+      (display " top=") (display TOP_H)
+      (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " vy=") (display VY)
+      (display " vh=") (display VH)
+      (display " colpx=") (display COLPX)
+      (display " ncol=") (display NCOL)
+      (display " focal=") (display FOCAL)
+      (display " plane=") (display (Math.to_fixed PLANE 3))
+      (display " mmx=") (display MMX)
+      (display " mmy=") (display MMY)
+      (display " mms=") (display MMS)
+      (display " mmw=") (display MMW)
+      (display " mmh=") (display MMH)
+      (display " mcam=") (display MCAM)
+      (display " mhd=") (display MHD)
+      (display " ttpx=") (display TT_PX)
+      (display " ttink=") (display TT_INK)
+      (display " ttshow=") (display TT_SHOW)
+      (display " hspx=") (display HS_PX)
+      (display " hsink=") (display HS_INK)
+      (display " exw=") (display EX.btn_w)
+      (display " exh=") (display EX.btn_h)
+      (display " exm=") (display EX.btn_margin)
+      (newline) }))
 
 ;; ---- 迷宫尺寸（格子数）-----------------------------------------------------
 
@@ -470,10 +696,11 @@
   (lambda ()
     (define i 0) (define y0 0) (define y1 0) (define y2 0)
     (define half 0) (define f 0.0) (define r 0) (define g 0) (define b 0)
-    (set! half (/ VIEW_H 2))          ; 112
+    (set! half (/ VH 2))
     ;; **分段边界必须先取整再用**：`/` 在本解释器里恒为浮点，若把浮点 y0/y1 直接交给
     ;; fill_rect，native 会各自截断——高度 (y1-y0) 截断后比 y 的差值小，于是每隔几段
     ;; 就漏掉一整行（黑线）。这里先 floor 到整数，再用 y1-y0 作为高度，保证首尾相接。
+    ;; y 坐标全部是**画面内**的（0..VH），画到屏上时再加 VY 偏移。
     (set! i 0)
     (while (< i 10) {
       (set! y0 (Math.floor (/ (* i half) 10)))
@@ -482,7 +709,7 @@
       (set! r (Math.floor (+ cAr (* (- cBr cAr) f))))
       (set! g (Math.floor (+ cAg (* (- cBg cAg) f))))
       (set! b (Math.floor (+ cAb (* (- cBb cAb) f))))
-      (Gfx.fill_rect 0 y0 W (- y1 y0) r g b)
+      (Gfx.fill_rect 0 (+ VY y0) SW (- y1 y0) r g b)
       (set! i (+ i 1)) })
     (set! i 0)
     (while (< i 10) {
@@ -492,7 +719,7 @@
       (set! r (Math.floor (+ fAr (* (- fBr fAr) f))))
       (set! g (Math.floor (+ fAg (* (- fBg fAg) f))))
       (set! b (Math.floor (+ fAb (* (- fBb fAb) f))))
-      (Gfx.fill_rect 0 y0 W (- y1 y0) r g b)
+      (Gfx.fill_rect 0 (+ VY y0) SW (- y1 y0) r g b)
       (set! i (+ i 1)) })))
 
 (define render
@@ -505,12 +732,15 @@
     (define shade 0.0) (define base 0) (define hh 0)
     (define wallx 0.0) (define stripe 0) (define hm 0) (define hm2 0)
     (define CX 0.0) (define CY 0.0)
+    (define x0 0) (define cw 0)
     (draw_backdrop)
     (set! CX (+ posx 0.0))
     (set! CY (+ posy 0.0))
     (set! col 0)
     (while (< col NCOL) {
-      (set! camx (- (/ (+ (* col 2.0) 1.0) (+ NCOL 0.0)) 1.0))
+      ;; 列中心在整个视场内的归一化位置 camx ∈ [-1, 1)（与基准 320×240 同一口径：
+      ;; 第 col 根竖条覆盖 [col·COLPX, (col+1)·COLPX)，取它的中心）
+      (set! camx (- (/ (* (+ col 0.5) 2.0) (+ NCOL 0.0)) 1.0))
       (set! rdx (+ dirx (* planex camx)))
       (set! rdy (+ diry (* planey camx)))
       (set! mx (Math.floor CX))
@@ -537,10 +767,15 @@
           { (set! pdist (- sy ddy)) })
       (if (< pdist 0.05) { (set! pdist 0.05) })
       (set! lh (/ FOCAL (+ pdist NEAR_DIST)))   ; 墙高投影：焦距/(距离+镜头半径)
-      (set! y0 (Math.floor (- (/ VIEW_H 2.0) (/ lh 2.0))))
-      (set! y1 (Math.floor (+ (/ VIEW_H 2.0) (/ lh 2.0))))
+      ;; y 是**画面内**坐标（0..VH），后面统一加 VY 偏移画到屏上
+      (set! y0 (Math.floor (- (/ VH 2.0) (/ lh 2.0))))
+      (set! y1 (Math.floor (+ (/ VH 2.0) (/ lh 2.0))))
       (if (< y0 0) { (set! y0 0) })
-      (if (> y1 VIEW_H) { (set! y1 VIEW_H) })
+      (if (> y1 VH) { (set! y1 VH) })
+      (set! y0 (+ VY y0))
+      (set! y1 (+ VY y1))
+      (set! x0 (* col COLPX))
+      (set! cw (mini COLPX (- SW x0)))   ; 最右一列可能不足 COLPX（屏宽不整除）
       ;; 墙色：格子哈希选基色，南北/东西面亮度不同，再加距离雾
       (set! base (mod (+ (* mx 5) (* my 3)) 4))
       (if (== base 0) { (set! r w0r) (set! g w0g) (set! b w0b) })
@@ -562,15 +797,15 @@
       (set! g (Math.floor (+ airg (* (- g airg) shade))))
       (set! b (Math.floor (+ airb (* (- b airb) shade))))
       (set! hh (- y1 y0))
-      (if (> hh 0)
+      (if (and (> hh 0) (> cw 0))
           {
             ;; 三段：顶部"顶角线"略暗、中段原色、下段"踢脚线"更暗
             (set! hm (+ y0 (Math.floor (* hh 0.08))))
-            (Gfx.fill_rect (* col COLPX) y0 COLPX (- hm y0)
+            (Gfx.fill_rect x0 y0 cw (- hm y0)
                            (Math.floor (* r crownk)) (Math.floor (* g crownk)) (Math.floor (* b crownk)))
             (set! hm2 (+ hm (Math.floor (* hh 0.54))))
-            (Gfx.fill_rect (* col COLPX) hm COLPX (- hm2 hm) r g b)
-            (Gfx.fill_rect (* col COLPX) hm2 COLPX (- y1 hm2)
+            (Gfx.fill_rect x0 hm cw (- hm2 hm) r g b)
+            (Gfx.fill_rect x0 hm2 cw (- y1 hm2)
                            (Math.floor (* r basek)) (Math.floor (* g basek)) (Math.floor (* b basek))) })
       (set! col (+ col 1)) })
     (draw_minimap)))
@@ -689,18 +924,21 @@
           (set! hudr 8) (set! hudg 14) (set! hudb 28)
           (set! hfgr 170) (set! hfgg 230) (set! hfgb 250)
           (set! hf2r 90) (set! hf2g 140) (set! hf2b 170) }
-        {})))
+        {})
+    ;; 顶栏标题的主题后缀只在这里拼一次（各主题名同为 2 字，宽度一致，
+    ;; 故换主题不需要重算版面）；draw_top 直接画这串。
+    (set! theme_suffix (cat3 " · " themename ""))))
 
-;; ---- 左上角迷宫全图 --------------------------------------------------------
-
-(define MMX 4) (define MMY 4) (define MMS 3)   ; 位置与每格像素
+;; ---- 左上角迷宫全图（贴在 3D 画面内左上角；每格 MMS px、外缘 MMX/MMY 由
+;;      layout_init 现算）--------------------------------------------------------
 
 (define draw_minimap
   (lambda ()
     (define mx 0) (define my 0) (define i 0) (define id 0) (define cx 0) (define cy 0)
     (define px 0) (define py 0) (define hx 0) (define hy 0)
+    (define co 0) (define bd 0)
     ;; 底板
-    (Gfx.fill_rect MMX MMY (* MW MMS) (* MH MMS) mbgr mbgg mbgb)
+    (Gfx.fill_rect MMX MMY MMW MMH mbgr mbgg mbgb)
     ;; 墙
     (set! my 0)
     (while (< my MH) {
@@ -721,30 +959,100 @@
       (set! i (+ i 1)) })
     ;; 目标格
     (Gfx.fill_rect (+ MMX (* (+ (* goalx 2) 1) MMS)) (+ MMY (* (+ (* goaly 2) 1) MMS)) MMS MMS mgolr mgolg mgolb)
-    ;; 摄像机：位置 + 朝向短线
+    ;; 摄像机：位置 + 朝向短线（尺寸随分辨率等比，摄像机点以像素中心对齐）
     (set! px (+ MMX (Math.floor (* posx MMS))))
     (set! py (+ MMY (Math.floor (* posy MMS))))
-    (Gfx.fill_rect (- px 1) (- py 1) 3 3 mcamr mcamg mcamb)
-    (set! hx (+ px (Math.floor (* dirx 7.0))))
-    (set! hy (+ py (Math.floor (* diry 7.0))))
+    (set! co (Math.floor (/ MCAM 2.0)))
+    (Gfx.fill_rect (- px co) (- py co) MCAM MCAM mcamr mcamg mcamb)
+    (set! hx (+ px (Math.floor (* dirx (+ MHD 0.0)))))
+    (set! hy (+ py (Math.floor (* diry (+ MHD 0.0)))))
     (Gfx.draw_line px py hx hy mhedr mhedg mhedb)
     ;; 边框
-    (Gfx.draw_rect (- MMX 1) (- MMY 1) (+ (* MW MMS) 2) (+ (* MH MMS) 2) mbdrr mbdrg mbdrb)))
+    (set! bd (u 1))
+    (Gfx.draw_rect (- MMX bd) (- MMY bd) (+ MMW (* 2 bd)) (+ MMH (* 2 bd)) mbdrr mbdrg mbdrb)))
 
-;; ---- HUD -------------------------------------------------------------------
+;; ---- 顶栏（标题 + 右上角「退出」按钮）--------------------------------------
 
-(define ds "")
+;; 栏底 + 内侧细线；标题按**墨迹盒**垂直居中（draw_text_px 的 y = 墨迹顶）。
+;; 主题名是独立一段（theme_set 拼好的 theme_suffix），放得下才画（layout_init
+;; 定 TT_SHOW），两段字串都是模块级常量/缓存，不在每帧拼字符串。
+(define draw_top
+  (lambda ()
+    (define ly 0)
+    {
+      (Gfx.fill_rect 0 0 SW TOP_H hudr hudg hudb)
+      (Gfx.fill_rect 0 (- TOP_H (u 1)) SW (u 1) mbdrr mbdrg mbdrb)
+      (set! ly (vcen TT_INK TOP_H))
+      (Gfx.draw_text_px TT_PX title_base TT_X ly hfgr hfgg hfgb)
+      (if (== TT_SHOW 1)
+          (Gfx.draw_text_px TT_PX theme_suffix TT_X2 ly hf2r hf2g hf2b)
+          #f)
+      #t }))
+
+;; ---- 底栏（信息带：第 N 局 + A* 进度/帧时）---------------------------------
+
 (define cat3 (lambda (a b c) (String.concat a (String.concat b c))))
 
-(define draw_hud
+;; 底栏两段文字缓存：只在数值变化时重拼（每帧拼短串会产生垃圾，见 manual §3.4）
+(define s_round "")
+(define s_stat "")
+(define l_round -1)
+(define l_pi -1)
+(define l_pn -1)
+(define l_ms -1)
+
+(define upd_hud_text
   (lambda ()
-    (Gfx.fill_rect 0 VIEW_H W HUD_H hudr hudg hudb)
-    (Gfx.draw_text (cat3 "三维迷宫 · " themename "" ) 4 (+ VIEW_H 2) hfgr hfgg hfgb)
-    (Gfx.draw_text (cat3 "第" (String.atom_to_string (+ rounds 1)) "局") 150 (+ VIEW_H 2) hfgr hfgg hfgb)
-    (set! ds (cat3 "A* " (String.atom_to_string path_i)
-                   (cat3 "/" (String.atom_to_string (length path))
-                         (cat3 "  " (String.atom_to_string frame_ms) "ms"))))
-    (Gfx.draw_text ds 220 (+ VIEW_H 2) hf2r hf2g hf2b)))
+    {
+      (if (== l_round rounds)
+          #f
+          { (set! l_round rounds)
+            (set! s_round (cat3 "第" (String.atom_to_string (+ rounds 1)) "局")) })
+      (if (and (== l_pi path_i) (and (== l_pn (length path)) (== l_ms frame_ms)))
+          #f
+          { (set! l_pi path_i)
+            (set! l_pn (length path))
+            (set! l_ms frame_ms)
+            (set! s_stat (cat3 "A* " (String.atom_to_string path_i)
+                               (cat3 "/" (String.atom_to_string l_pn)
+                                     (cat3 "  " (String.atom_to_string frame_ms) "ms")))) })
+      #t }))
+
+(define draw_bottom
+  (lambda ()
+    (define ly 0) (define lw 0) (define rw 0) (define rx 0)
+    {
+      (Gfx.fill_rect 0 BOT_Y SW BOT_H hudr hudg hudb)
+      (Gfx.fill_rect 0 BOT_Y SW (u 1) mbdrr mbdrg mbdrb)
+      (upd_hud_text)
+      (set! ly (+ BOT_Y (vcen HS_INK BOT_H)))
+      (set! lw (twp HS_PX s_round))
+      (Gfx.draw_text_px HS_PX s_round (u 4) ly hfgr hfgg hfgb)
+      (set! rw (twp HS_PX s_stat))
+      (set! rx (- (- SW (u 4)) rw))
+      ;; 放不下就不画右段（极端字号下宁可少一段字，也不要两段重叠）
+      (if (> rx (+ (+ (u 4) lw) (u 4)))
+          (Gfx.draw_text_px HS_PX s_stat rx ly hf2r hf2g hf2b)
+          #f)
+      #t }))
+
+;; 栏、按钮一把画完（EX 的「留下」补偿帧与从后台恢复时用）
+(define draw_bars
+  (lambda ()
+    {
+      (draw_top)
+      (draw_bottom)
+      (EX.draw_button)
+      #t }))
+
+;; 整屏重绘（不改状态）：退出确认框关掉后擦残影 / 从后台恢复时补一帧
+(define redraw
+  (lambda ()
+    {
+      (render)
+      (draw_bars)
+      (Gfx.refresh)
+      #t }))
 
 ;; ---- 主流程 ----------------------------------------------------------------
 
@@ -764,9 +1072,8 @@
     (while (< k 2) { (step_walk) (set! k (+ k 1)) })
     (render)
     (set! frame_ms (- (Diag.ms) t0))
-    (draw_hud)
-      (EX.draw_button)
-      (Gfx.refresh)
+    (draw_bars)
+    (Gfx.refresh)
     (set! tick_no (+ tick_no 1))
     (set! ticks_in_round (+ ticks_in_round 1))
     ;; 看门狗：一局走太久（正常几十拍就到终点）说明出了问题，强制换局
@@ -774,14 +1081,27 @@
 
 ;; ---- 启动 ------------------------------------------------------------------
 
+;; 重算全部相对几何后整屏重绘（从后台/设置页返回：字号可能变了）
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (redraw)
+      #t }))
+
 (pop map) (pop visited)
 (define q 0)
 (while (< q MSIZE) { (push map 1) (push visited 0) (set! q (+ q 1)) })
 (theme_set 0)
+;; 先算版面（栏高/字号/焦距/小地图）再启动：首帧就用缩放后的几何，
+;; 「退出」按钮的栏内居中也在 layout_init 里定下来。
+(layout_init)
 (astar_init)
 (new_maze)
 (set! _timer (System.set_interval TICK_MS tick_fn))
 
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
-;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 render 擦掉对话框残影）
-(EX.install_with render)
+;;  确认 → 宿主本帧末销毁本 App；留下 → 补一帧（redraw 抹掉对话框残影）。
+;;  从后台/设置页回来时用户可能改过字号 → 先重算版面再补帧。
+(EX.on_resume relayout)
+(EX.install_with redraw)
