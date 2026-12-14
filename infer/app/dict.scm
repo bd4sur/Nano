@@ -1,6 +1,6 @@
 ;@id=dict
 ;@title=词典
-;@version=2026-11-17
+;@version=2026-12-13
 ;; ============================================================================
 ;; 词典（Dict）—— 灵机应用程序 · 英汉词典（C 版 ui_dict.c 的灵机重实现）
 ;;
@@ -8,8 +8,15 @@
 ;;   · 前缀检索（大小写不敏感）：输入 "ab" 列出词典里所有以 ab 开头的词条；
 ;;   · 候选表最多 64 条（与 C 版 UI_DICT_MATCH_MAX 一致），点选/回车进入详情；
 ;;   · 详情页（与 C 版同构）：正文第一行是词条（青色）、接着音标与释义，
-;;     正文字体 16px 抗锯齿（其余界面 12px）；页脚「上一个 / 下一个」翻词条，
+;;     正文用宿主**大号**字模（其余界面用中号）；页脚「上一个 / 下一个」翻词条，
 ;;     支持按住连发；右上角「返回」回查询界面（硬 A/ESC 在本页同样是"上一层"）。
+;;
+;; 版面：**任意逻辑分辨率 / 任意字号**（2026-12-13 改造，见下方"版面"一节）。
+;;   以 320×240 + 中号 12px 的实测版面为设计基准，全部几何由 (layout_init) 现算：
+;;   K = min(W/320, H/240) 管厚度量（边距/间距/圆角/内衬），竖向行量跟字体行高，
+;;   **顶栏、输入栏、键盘按钮高都 = round(1.6 × 中号行高)**，栏内文字与按钮一律
+;;   按墨迹盒垂直居中；字号取宿主语义档位（中号 = 界面、大号 = 详情正文），
+;;   文字宽度一律问宿主实测（换矢量字体后不能再用"半角 7 / 全角 12"估算）。
 ;;
 ;; 与 C 版的差异，以及为什么（三条都是被灵机的运行环境"逼"出来的取舍）：
 ;;
@@ -24,7 +31,8 @@
 ;;
 ;;  2) **软键盘**：不复用 C 层 ui_softkbd.c，改为本文件内自绘的 QWERTY 键盘——
 ;;     26 字母 + 退格(DEL) + 输入(ENTER) + 空格(SPACE) + Shift，键帽是**分立的
-;;     圆角矩形**（圆角半径 2px，外圈 1px 描边），字模统一 12px 抗锯齿（字模 1）。
+;;     圆角矩形**（圆角半径 2 设计 px，外圈 1 设计 px 描边），键面字取中号档位
+;;     （键窄/字大放不下时自动收小字号，(fit_kf) 逐档试算）。
 ;;     触屏语义：按下武装（键帽高亮）→ 在同一键上松手才生效，按住拖走可取消。
 ;;     Shift 是"粘滞一格"：打出一个大写字母后自动松开（手机键盘惯例）。
 ;;
@@ -55,7 +63,7 @@
 
 (import EX "app/lib/exit.scm")         ; 硬 A/ESC → 全局退出确认框 + 右上角「退出」按钮
 (import ML "app/lib/menu_list.scm")    ; 候选表控件（高亮/滚动/点选）
-(import TXT "app/lib/chat_text.scm")   ; 硬换行 / 控制字符清理 / 全角判定
+(import TXT "app/lib/chat_text.scm")   ; 硬换行 / 控制字符清理（折行宽度由本文件按像素实测）
 (import DI "app/lib/dict_index.scm")   ; 词典数据层（稀疏索引 + 前缀查询 + 字段解析）
 
 ;; ============================================================================
@@ -63,39 +71,77 @@
 ;; ============================================================================
 
 (define PFX_MAX 31)              ; 前缀长度上限（词典最长词条 31 字节）
-(define FONT 1)                  ; 12px 抗锯齿字模（GFX_FONT_ALPHA_12）：界面其余部分
-(define FONT_BODY 2)             ; 16px 抗锯齿字模（GFX_FONT_ALPHA_16）：详情页正文（含词条）
-(define ROW_H 15)                ; 12px 抗锯齿字模的行高（gfx_font_line_height）
-(define HALF_W 7)                ; 12px 字模半角步进（像素）
-(define FULL_W 12)               ; 12px 字模全角步进（像素）
-(define BODY_HALF 9)             ; 16px 字模半角步进（(Gfx.font_info 2) 实测）
-(define BODY_ROW_H 18)           ; 16px 字模的行高
-(define DET_MAXU 34)             ; 详情正文每行半角单位数 = (320-12)/9
-
-;; 版式（320x240）：页眉 17 / 查询行 15 / 候选表 105（7 行）/ 键盘 4 行
-(define HDR_H 17)
-(define QRY_Y 17)
-(define LIST_Y 32)
-(define LIST_H 105)
-(define KB_Y0 141)
-(define KB_H 21)
-(define KB_STEP 25)
-(define KB_M 3)                  ; 键盘左右边距
-(define KB_G 3)                  ; 键间距
-(define DET_Y 19)                ; 详情正文起点（页眉 17 + 2）
-(define DET_LINES 11)            ; 详情一屏行数（16px：19 + 11*18 = 217）
-(define DET_FOOT_Y 222)          ; 详情页脚（翻词条按钮）
-(define DET_BTN_W 62)            ; 页脚按钮宽
-(define DET_BTN_H 15)            ; 页脚按钮高（= 12px 字模行高）
-(define BACK_W 36)               ; 详情页右上角「返回」按钮（与宿主退出按钮同尺寸）
-(define BACK_H 16)
-;; 页眉文字的垂直补偿：本地库现在把 (Gfx.draw_text) 的 y 当「墨迹顶」绘制
-;; （见 am_native_Gfx.c 的 native_text_top_gap，12px 抗锯齿字模的行顶空隙是 2px），
-;; 而本 App 的页眉是按旧口径（y = 行顶，墨迹再落 2px）调的；不补回去，标题（以及
-;; 同一行的状态文字）会帖到 17px 页眉的上沿。
-(define HDR_TXT_DY 2)
 (define REP_DELAY 380)           ; 按住翻词条：首次后的等待（ms）
 (define REP_PERIOD 130)          ; 按住翻词条：随后的连发周期（ms）
+
+;; ============================================================================
+;; 版面：以 320x240 + 中号 12px 为**设计基准**，任意分辨率 / 任意字号相对现算
+;;
+;; 口径（与 doc/AGENTS.md 各 App 的分辨率适配条目一致）：
+;;   · K = min(W/320, H/240) —— **厚度量**（边距/间距/圆角/内衬）的等比因子；
+;;   · 竖向「行量」跟**字体行高**：顶栏、输入栏、键盘按钮高一律
+;;     round(1.6 x 中号行高)，栏内文字与按钮一律**按墨迹盒垂直居中**；
+;;   · 字号取宿主**语义档位**：(Gfx.font_role_px 1) 中号（界面）、
+;;     (Gfx.font_role_px 2) 大号（详情正文）—— 320x240->12/16、480x360->18/24、
+;;     480x480->18/24、640x480->24/32、960x720->36/48，用户可在设置页再调；
+;;   · 文字一律 (Gfx.draw_text_px) 显式给字号，宽度问宿主实测
+;;     ((Gfx.text_width_px))：换矢量字体后「半角 7 / 全角 12」的估算必然错位；
+;;   · 下面每个量的**初值 = 320x240 + 中号 12px 下的现值**（退化情形——如
+;;     (Gfx.width) 读不到——仍有一份可用版面）；(layout_init) 在启动与从后台
+;;     恢复时按「画布尺寸 + 宿主字号」重算一遍。
+;; ============================================================================
+
+(define DW 320.0)                ; 设计基准宽
+(define DH 240.0)                ; 设计基准高
+
+(define PM 12)                   ; 中号字号（界面全局：页眉/查询行/候选表/键面/页脚）
+(define PM_WANT 12)              ; 宿主给的中号字号（未降档时 = PM）
+(define LH 15)                   ; 中号行高（候选表行高）
+(define IH 11)                   ; 中号墨高（「中」的基线上高 + 下深）
+(define GAPT 2)                  ; 中号字模「行顶 -> 墨迹」空隙（菜单控件居中补偿）
+(define BODY_PX 16)              ; 详情正文（宿主大号档位）
+(define BODY_LH 18)              ; 正文行高
+(define BODY_IH 15)              ; 正文墨高
+(define K 1.0)                   ; 设计 px -> 屏幕 px 的等比因子
+(define EK 1.0)                  ; 退出/返回按钮的缩放比 = max(1, K)（exit.scm 的口径）
+(define EXH 17)                  ; 右上角按钮高 = max(16EK, 中号行高 + 2EK)（镜像 exit.scm）
+
+(define BAR_H 24)                ; 顶栏 = 输入栏 = 键盘按钮高 = round(1.6 x 中号行高)
+(define HDR_H 24)                ; 页眉高（= BAR_H，沿用旧名）
+(define QRY_Y 24)                ; 查询行顶
+(define QRY_H 24)                ; 查询行高（= BAR_H）
+(define LIST_Y 48)               ; 候选表顶（= 页眉 + 查询行）
+(define LIST_H 75)               ; 候选表高（整行数 x LH）
+(define PLATE_Y 123)             ; 键盘底板顶（= 候选表下沿）
+(define KB_Y0 132)               ; 键盘首行顶
+(define KB_H 24)                 ; 键高（= BAR_H；极端字号下才压缩）
+(define KB_STEP 27)              ; 键行步进（= KB_H + 键间距）
+(define KB_M 3)                  ; 键盘左右边距
+(define KB_G 3)                  ; 键间距
+(define KB_KF 12)                ; 键面字号（放不下时 < PM）
+(define KB_KP 5)                 ; 键面文字左右内衬
+(define KB_TP 4)                 ; 键盘块顶部留白（底板顶 -> 首行键顶）
+(define KB_BM 3)                 ; 键盘块底部留白（末行键底 -> 屏底）
+(define DET_Y 26)                ; 详情正文起点（BAR_H + 2K）
+(define DET_LINES 10)            ; 详情一屏行数
+(define DET_FOOT_Y 216)          ; 详情页脚顶（= SH - BAR_H）
+(define DET_BTN_H 16)            ; 页脚按钮高
+(define DET_BTN_W 62)            ; 页脚按钮宽
+(define DET_BTN_Y 220)           ; 页脚按钮顶（页脚内垂直居中）
+(define DET_TP 4)                ; 页脚按钮上下内衬
+(define FOOT_L_X 4)              ; 「上一个」左边
+(define FOOT_R_X 254)            ; 「下一个」左边
+(define BACK_W 36)               ; 详情页右上角「返回」按钮（与宿主退出按钮同尺寸）
+(define BACK_H 17)
+(define BACK_X 280)
+(define BACK_Y 3)
+(define TXT_X 4)                 ; 页眉标题左缘
+(define STS_X 60)                ; 页眉状态文字左缘
+(define STS_MAXW 220)            ; 页眉状态文字可用宽（到「退出」按钮左缘为止）
+(define EXL 270)                 ; 右上角「退出」按钮的左缘（app/lib/exit.scm 的公式镜像）
+(define QRY_X 6)                 ; 查询行文字左缘
+(define DET_TX 6)                ; 正文左缘
+(define DET_MAXW 308)            ; 正文可用像素宽
 
 ;; 键的动作码：>= 32 是"上屏这个字符码"，其余是功能键
 (define K_SHIFT 1001)
@@ -153,6 +199,82 @@
 
 (define new_list (lambda () (cdr '(0))))
 (define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px -> 屏幕 px（**厚度量**：边距/间距/圆角/内衬）
+(define ksc (lambda (n) (Math.round (* (* 1.0 n) K))))
+
+;; ---- 宿主字模度量（一律现问宿主，不假设字模种类）----------------------
+;; 行高/基线来自 (Gfx.font_info_px px) -> (半角步进 全角步进 行高 基线)；
+;; 墨高与「行顶 -> 墨迹」空隙来自 (Gfx.glyph_metrics id 20013)（20013 = U+4E2D「中」）：
+;;   墨高 = 基线上高 + 下深；空隙 = 基线 - 基线上高。
+;; 空隙是给菜单控件（menu_list）做垂直居中补偿用的：它算出的 ty 是**行框顶**，
+;; 而 (Gfx.draw_text) 的 y 是**墨迹顶**（内部会减掉同样的空隙），两边对齐后
+;; 整列文字的墨迹才落在行框中线上。
+(define fpx (lambda (px) (+ 512 px)))   ; 显式像素字号的 font id（GFX_FONT_PX）
+(define font_lh
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (get_item fi 2)) (+ px 3))))
+(define font_ink
+  (lambda (px)
+    (define gm (Gfx.glyph_metrics (fpx px) 20013))
+    (if (list? gm) (max2 1 (+ (get_item gm 1) (get_item gm 2))) px)))
+(define font_gap
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (define gm (Gfx.glyph_metrics (fpx px) 20013))
+    (define g 0.0)
+    (if (if (list? fi) (list? gm) #f)
+        (set! g (- (get_item fi 3) (get_item gm 1)))
+        #f)
+    (if (< g 0.0) (set! g 0.0) #f)
+    (Math.round g)))
+(define font_half
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (get_item fi 0)) 7)))
+(define font_full
+  (lambda (px)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (get_item fi 1)) 12)))
+
+;; 在 [y, y+h) 里按**墨迹盒**垂直居中：返回 (Gfx.draw_text_px) 的 y（= 墨迹顶）。
+;; 按行框居中会整体偏上（CJK 行框含降部留白）。
+(define vtop (lambda (px y h) (+ y (Math.floor (/ (- h (font_ink px)) 2)))))
+
+;; 以 (cx,cy) 为**中心**画一行字（墨迹盒垂直居中 + 水平居中）；宽了就贴左缘。
+(define ctext
+  (lambda (px s cx cy r g b)
+    (define w (Gfx.text_width_px px s))
+    (Gfx.draw_text_px px s (- cx (Math.floor (/ w 2)))
+                       (- cy (Math.floor (/ (font_ink px) 2))) r g b)
+    #t))
+
+;; 按像素宽裁字（放得下原样返回，放不下以 … 收尾）：给「状态」这类可裁的文本用。
+;; 极端字号下（如 320x240 + 中号 24px）状态文字会顶到右上角的「退出」按钮上。
+(define clip_px
+  (lambda (px s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define w 0.0)
+    (define cw 0.0)
+    (define cut -1)
+    (if (<= (Gfx.text_width_px px s) maxw)
+        s
+        {
+          (while (and (< i n) (< cut 0)) {
+            (set! cw (* 1.0 (Gfx.text_width_px px (String.charAt s i))))
+            (if (> (+ w cw) maxw) (set! cut i) #t)
+            (set! w (+ w cw))
+            (set! i (+ i 1))
+          })
+          (if (< cut 1) "" (String.concat (String.slice s 0 cut) "…"))
+        })))
+
+;; 候选表控件（menu_list）注入的文本度量：字符串宽 / 单字宽（都问宿主实测）
+(define mtxt (lambda (s) (Gfx.text_width_px PM s)))
+(define mchr (lambda (cp) (Gfx.text_width_px PM (String.fromCharCode cp))))
 
 ;; 把 src 的全部元素追加到 dst 尾部（dst 被原地 push）
 (define push_all
@@ -166,10 +288,11 @@
     dst))
 
 ;; ---- 释义折行 ------------------------------------------------------------
-;; 复用 chat_text 的硬换行(TXT.hard_lines)、控制字符清理(TXT.clean) 与全角判定
-;; (TXT.is_wide)，只把"软折行"自己写一遍：TXT.wrap_lines 严格按半角单位切断，
-;; 会出现"上一行以（喂 结尾、下一行只剩一个 )"的孤字行（本词典释义里很常见）。
-;; 这里的规则是**不在收尾标点前断行**（右括号/右引号/句读等），允许该行略微超宽。
+;; 复用 chat_text 的硬换行(TXT.hard_lines) 与控制字符清理(TXT.clean)，只把"软折行"
+;; 自己写一遍：TXT.wrap_lines 严格按半角单位切断，会出现"上一行以（喂 结尾、下一行只剩
+;; 一个 )"的孤字行（本词典释义里很常见）。这里按**像素宽**折行：对每个字符问宿主实测
+;; 字宽（不用「半角 n 个单位」的估算，矢量字体下必错），且**不在收尾标点前断行**
+;; （右括号/右引号/句读等），允许该行略微超宽。
 
 (define is_tail
   (lambda (c)
@@ -200,21 +323,23 @@
           (else #f))))
 
 (define wrap_para
-  (lambda (line maxu out)
+  (lambda (line maxw out)
     (define n (String.length line))
     (define i 0)
-    (define u 0)
+    (define u 0.0)
     (define start 0)
     (define c 0)
-    (define w 1)
+    (define w 0.0)
+    (define g "")
     (while (< i n) {
+      (set! g (String.charAt line i))   ; 注意：charAt 是（串 下标），charCodeAt 是（下标 串）
       (set! c (String.charCodeAt i line))
-      (set! w (if (TXT.is_wide c) 2 1))
-      (if (and (> (+ u w) maxu) (> i start) (not (is_tail c)))
+      (set! w (* 1.0 (Gfx.text_width_px BODY_PX g)))
+      (if (and (> (+ u w) maxw) (> i start) (not (is_tail c)))
           {
             (push out (String.slice line start i))
             (set! start i)
-            (set! u 0)
+            (set! u 0.0)
           }
           #f)
       (set! u (+ u w))
@@ -225,14 +350,14 @@
     out))
 
 (define wrap_text
-  (lambda (s maxu)
+  (lambda (s maxw)
     (define hs (TXT.hard_lines s))
     (define n (length hs))
     (define i 0)
     (define out (new_list))
-    (if (< maxu 1) (set! maxu 1) #f)
+    (if (< maxw 1) (set! maxw 1) #f)
     (while (< i n) {
-      (set! out (wrap_para (TXT.clean (get_item hs i)) maxu out))
+      (set! out (wrap_para (TXT.clean (get_item hs i)) maxw out))
       (set! i (+ i 1))
     })
     out))
@@ -303,7 +428,7 @@
                                   "（输入前缀以检索）"
                                   "（无匹配词条）")
                               150 158 172 0 0 150 158 172))
-          (ML.reset rows ROW_H)
+          (ML.reset rows LH)
         }
         {
           (set! i 0)
@@ -312,8 +437,13 @@
                                 205 214 230 0 0 255 255 255))
             (set! i (+ i 1))
           })
-          (ML.reset rows ROW_H)
+          (ML.reset rows LH)
         })
+    ;; 诊断行（浏览器探针据此验证检索结果，不必去认帧缓冲里的字）
+    (display "[dict] query pfx=") (display pfx)
+    (display " n=") (display n)
+    (display " status=") (display status)
+    (newline)
     (set! dirty 1)
     #t))
 
@@ -332,7 +462,7 @@
         (set! ph ""))
     (push d_lines ph)
     (push d_lines "")
-    (push_all d_lines (wrap_text d_def DET_MAXU))
+    (push_all d_lines (wrap_text d_def DET_MAXW))
     #t))
 
 ;; 打开展示候选表第 idx 条
@@ -362,6 +492,11 @@
     (build_detail)
     (set! page 1)
     (set! dirty 1)
+    ;; 诊断行（浏览器探针据此验证详情页与折行，不必去认帧缓冲里的字）
+    (display "[dict] detail idx=") (display d_idx)
+    (display " word=") (display d_word)
+    (display " lines=") (display (length d_lines))
+    (newline)
     ;; 详情页右上角是「返回」：撤掉宿主登记的退出按钮热区，否则点它会变成退出请求
     (App.set_exit_button 0 0 0 0)
     #t))
@@ -449,6 +584,34 @@
              '(4 2.2) (+ KB_Y0 (* 3 KB_STEP)))
     #t))
 
+;; 键面标签在当前字号下是否都放得下（键宽 − 两侧内衬）
+(define kf_fits
+  (lambda ()
+    (define n (length keys))
+    (define i 0)
+    (define ok 1)
+    (define k #null)
+    (define room 0)
+    (while (and (< i n) (== ok 1)) {
+      (set! k (get_item keys i))
+      (set! room (- (get_item k 4) (* 2 KB_KP)))
+      (if (> (Gfx.text_width_px KB_KF (get_item k 0)) room) (set! ok 0) #f)
+      (set! i (+ i 1))
+    })
+    ok))
+
+;; 键面字号：默认中号；键高装不下一行字、或标签宽超键宽，就逐档收小，
+;; 下限 8px（字体系统的 FONT_SCALE_MIN_PX）。正常字号/分辨率下 KB_KF = PM。
+(define fit_kf
+  (lambda ()
+    (define vp (max2 1 (ksc 2)))     ; 键面文字上下最小留白
+    (set! KB_KF PM)
+    (while (and (> KB_KF 8) (> (font_lh KB_KF) (- KB_H (* 2 vp))))
+      (set! KB_KF (- KB_KF 1)))
+    (while (and (> KB_KF 8) (== (kf_fits) 0))
+      (set! KB_KF (- KB_KF 1)))
+    #t))
+
 ;; 屏幕坐标 → 键下标（不在任何键上返回 -1）
 (define kb_hit
   (lambda (px py)
@@ -524,16 +687,20 @@
 (define draw_header
   (lambda (title)
     (Gfx.fill_rect 0 0 SW HDR_H C_HDR_R C_HDR_G C_HDR_B)
-    (Gfx.draw_text title 4 (+ 1 HDR_TXT_DY) C_TXT_R C_TXT_G C_TXT_B)
+    ;; 栏内文字按**墨迹盒**垂直居中（见 vtop）；左缘 4 设计 px
+    (Gfx.draw_text_px PM title TXT_X (vtop PM 0 HDR_H) C_TXT_R C_TXT_G C_TXT_B)
     #t))
 
-;; 一个键帽：外圈 1px 描边 + 内凹圆角矩形（圆角半径 2px；"分立圆角矩形"的要求）
+;; 一个键帽：外圈 1px 描边 + 内凹圆角矩形（圆角半径 2 设计 px；"分立圆角矩形"的要求）
+;; 键面字取 (KB_KF)（中号档位，放不下时由 (fit_kf) 收小），墨迹盒居中于键帽。
 (define draw_key
   (lambda (k on)
     (define x (get_item k 2))
     (define y (get_item k 3))
     (define w (get_item k 4))
     (define h (get_item k 5))
+    (define rr (max2 1 (ksc 2)))
+    (define e (max2 1 (ksc 1)))
     (define fr C_KEY_R)
     (define fg C_KEY_G)
     (define fb C_KEY_B)
@@ -542,12 +709,10 @@
       (set! fg C_KON_G)
       (set! fb C_KON_B)
     } #f)
-    (Gfx.rounded_rect x y w h 2 2 2 2 C_EDG_R C_EDG_G C_EDG_B 1)
-    (Gfx.rounded_rect (+ x 1) (+ y 1) (- w 2) (- h 2) 2 2 2 2 fr fg fb 1)
-    (Gfx.draw_text_centered FONT (get_item k 0)
-                            (+ x (Math.floor (/ w 2)))
-                            (+ y (Math.floor (/ h 2)))
-                            C_TXT_R C_TXT_G C_TXT_B 1)
+    (Gfx.rounded_rect x y w h rr rr rr rr C_EDG_R C_EDG_G C_EDG_B 1)
+    (Gfx.rounded_rect (+ x e) (+ y e) (- w (* 2 e)) (- h (* 2 e)) rr rr rr rr fr fg fb 1)
+    (ctext KB_KF (get_item k 0) (+ x (Math.floor (/ w 2))) (+ y (Math.floor (/ h 2)))
+           C_TXT_R C_TXT_G C_TXT_B)
     #t))
 
 (define draw_kb
@@ -557,8 +722,8 @@
     (define k #null)
     (define a 0)
     (define on 0)
-    ;; 键盘底板：与候选区分色，并盖掉候选表最后一个半行（若有）
-    (Gfx.fill_rect 0 (+ LIST_Y LIST_H) SW (- SH (+ LIST_Y LIST_H)) 20 23 30)
+    ;; 键盘底板：从候选表下沿铺到屏底（与候选区分色，并盖掉候选表下边界的半行）
+    (Gfx.fill_rect 0 PLATE_Y SW (- SH PLATE_Y) 20 23 30)
     (while (< i n) {
       (set! k (get_item keys i))
       (set! a (get_item k 1))
@@ -573,16 +738,19 @@
 (define draw_query
   (lambda ()
     (Gfx.fill_rect 0 0 SW SH C_BG_R C_BG_G C_BG_B)
-    (Gfx.set_font FONT)
+    ;; 候选表控件用**进程级字模**（(Gfx.draw_text)）绘制：先切到中号 px 字模，
+    ;; 与 (layout_init) 喂给 (ML.metrics) 的度量同源。
+    (Gfx.set_font (fpx PM))
     ;; 绘制顺序即叠加顺序（图形层没有裁剪矩形）：候选表控件的视口边界是"半行"，
     ;; 滚动时它会画出视口上/下各一个半行，因此必须先画候选表，再用页眉、查询行、
     ;; 键盘底板把它们盖掉（menu_list 的约定：「边界上的半行由调用方随后覆盖绘制」）。
     (ML.draw)
     (draw_header "电子词典")
-    (Gfx.draw_text status 60 (+ 1 HDR_TXT_DY) C_DIM_R C_DIM_G C_DIM_B)
+    (Gfx.draw_text_px PM (clip_px PM status STS_MAXW) STS_X (vtop PM 0 HDR_H)
+                      C_DIM_R C_DIM_G C_DIM_B)
     ;; 查询行（前缀 + 光标）
-    (Gfx.fill_rect 0 QRY_Y SW ROW_H 22 26 34)
-    (Gfx.draw_text qline 6 (+ QRY_Y 1) C_QRY_R C_QRY_G C_QRY_B)
+    (Gfx.fill_rect 0 QRY_Y SW QRY_H 22 26 34)
+    (Gfx.draw_text_px PM qline QRY_X (vtop PM QRY_Y QRY_H) C_QRY_R C_QRY_G C_QRY_B)
     ;; 软键盘（内部先铺底板，盖掉候选表下边界的半行）
     (draw_kb)
     (EX.draw_button)
@@ -597,26 +765,28 @@
 
 ;; 详情页右上角「返回」按钮（回词条查询界面）：与宿主退出按钮同尺寸同位置，
 ;; 但语义是"上一层"，故不用 (EX.draw_button)——那枚按钮会把点按变成**退出请求**。
+;; 几何（位置/宽/高）由 (layout_init) 现算，并在**页眉内垂直居中**。
 (define draw_back_btn
   (lambda ()
-    (define bx (- SW (+ BACK_W 4)))
+    (define rr (max2 1 (ksc 2)))
     (if (== d_btn 3)
-        (Gfx.rounded_rect bx 2 BACK_W BACK_H 2 2 2 2 C_KON_R C_KON_G C_KON_B 1)
-        (Gfx.rounded_rect bx 2 BACK_W BACK_H 2 2 2 2 C_KEY_R C_KEY_G C_KEY_B 1))
-    (Gfx.draw_text_centered FONT "返回" (+ bx (Math.floor (/ BACK_W 2)))
-                            (+ 2 (Math.floor (/ BACK_H 2))) C_TXT_R C_TXT_G C_TXT_B 1)
+        (Gfx.rounded_rect BACK_X BACK_Y BACK_W BACK_H rr rr rr rr C_KON_R C_KON_G C_KON_B 1)
+        (Gfx.rounded_rect BACK_X BACK_Y BACK_W BACK_H rr rr rr rr C_KEY_R C_KEY_G C_KEY_B 1))
+    (ctext PM "返回" (+ BACK_X (Math.floor (/ BACK_W 2)))
+           (+ BACK_Y (Math.floor (/ BACK_H 2)))
+           C_TXT_R C_TXT_G C_TXT_B)
     #t))
 
-;; 页脚按钮：**无边框**的圆角矩形（半径 2px），按住时换底色（连发期间持续高亮）
+;; 页脚按钮：**无边框**的圆角矩形，按住时换底色（连发期间持续高亮）。bx 是左缘。
 (define draw_foot_btn
-  (lambda (id label cx)
-    (define x (- cx 31))
+  (lambda (id label bx)
+    (define rr (max2 1 (ksc 2)))
     (if (== d_btn id)
-        (Gfx.rounded_rect x DET_FOOT_Y DET_BTN_W DET_BTN_H 2 2 2 2 C_KON_R C_KON_G C_KON_B 1)
-        (Gfx.rounded_rect x DET_FOOT_Y DET_BTN_W DET_BTN_H 2 2 2 2 C_KEY_R C_KEY_G C_KEY_B 1))
-    (Gfx.draw_text_centered FONT label cx
-                            (+ DET_FOOT_Y (Math.floor (/ DET_BTN_H 2)))
-                            C_TXT_R C_TXT_G C_TXT_B 1)
+        (Gfx.rounded_rect bx DET_BTN_Y DET_BTN_W DET_BTN_H rr rr rr rr C_KON_R C_KON_G C_KON_B 1)
+        (Gfx.rounded_rect bx DET_BTN_Y DET_BTN_W DET_BTN_H rr rr rr rr C_KEY_R C_KEY_G C_KEY_B 1))
+    (ctext PM label (+ bx (Math.floor (/ DET_BTN_W 2)))
+           (+ DET_BTN_Y (Math.floor (/ DET_BTN_H 2)))
+           C_TXT_R C_TXT_G C_TXT_B)
     #t))
 
 (define draw_detail
@@ -624,55 +794,54 @@
     (define i d_scroll)
     (define n (length d_lines))
     (define y DET_Y)
-    (define lim (+ DET_Y (* DET_LINES BODY_ROW_H)))
+    (define lim (+ DET_Y (* DET_LINES BODY_LH)))
     (define ln "")
     (define idx_txt "")
     (Gfx.fill_rect 0 0 SW SH C_BG_R C_BG_G C_BG_B)
-    ;; 页眉、页脚、按钮统一 12px；正文（含词条）用 16px 抗锯齿
-    (Gfx.set_font FONT)
+    ;; 页眉、页脚、按钮用中号档位；正文（含词条）用大号档位
     (draw_header "电子词典")
     (draw_back_btn)
-    (Gfx.set_font FONT_BODY)
     (while (and (< i n) (< y lim)) {
       (set! ln (get_item d_lines i))
       ;; 正文第 0 行是词条（青色）、第 1 行是音标（暗色），其余是释义
       (if (== i 0)
-          (Gfx.draw_text ln 6 y C_WRD_R C_WRD_G C_WRD_B)
+          (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
+                            C_WRD_R C_WRD_G C_WRD_B)
           (if (== i 1)
-              (Gfx.draw_text ln 6 y C_DIM_R C_DIM_G C_DIM_B)
-              (Gfx.draw_text ln 6 y C_TXT_R C_TXT_G C_TXT_B)))
-      (set! y (+ y BODY_ROW_H))
+              (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
+                                C_DIM_R C_DIM_G C_DIM_B)
+              (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
+                                C_TXT_R C_TXT_G C_TXT_B)))
+      (set! y (+ y BODY_LH))
       (set! i (+ i 1))
     })
-    (Gfx.set_font FONT)
-    ;; 页脚：上一个 / 序号 / 下一个
+    ;; 页脚：上一个 / 序号 / 下一个（页脚 = 底栏，高 = 1.6 x 中号行高）
     (Gfx.fill_rect 0 DET_FOOT_Y SW (- SH DET_FOOT_Y) 24 28 38)
-    (draw_foot_btn 1 "上一个" 35)
-    (draw_foot_btn 2 "下一个" 285)
+    (draw_foot_btn 1 "上一个" FOOT_L_X)
+    (draw_foot_btn 2 "下一个" FOOT_R_X)
     (set! idx_txt (String.concat (String.atom_to_string (+ d_idx 1))
                                  (String.concat "/" (String.atom_to_string (length matches)))))
-    (Gfx.draw_text_centered FONT idx_txt 160
-                            (+ DET_FOOT_Y (Math.floor (/ DET_BTN_H 2)))
-                            C_DIM_R C_DIM_G C_DIM_B 1)
+    (ctext PM idx_txt (Math.floor (/ SW 2))
+           (+ DET_FOOT_Y (Math.floor (/ (- SH DET_FOOT_Y) 2)))
+           C_DIM_R C_DIM_G C_DIM_B)
     (Gfx.refresh)
     #t))
 
 (define draw_error
   (lambda ()
-    (Gfx.set_font FONT)
+    (define cy (Math.floor (/ SH 2)))
     (Gfx.fill_rect 0 0 SW SH C_BG_R C_BG_G C_BG_B)
     (draw_header "电子词典")
-    (Gfx.draw_text_centered FONT err_line1 160 100 C_TXT_R C_TXT_G C_TXT_B 1)
-    (Gfx.draw_text_centered FONT err_line2 160 124 C_DIM_R C_DIM_G C_DIM_B 1)
+    (ctext PM err_line1 (Math.floor (/ SW 2)) (- cy (ksc 16)) C_TXT_R C_TXT_G C_TXT_B)
+    (ctext PM err_line2 (Math.floor (/ SW 2)) (+ cy (ksc 8)) C_DIM_R C_DIM_G C_DIM_B)
     (EX.draw_button)
     (Gfx.refresh)
     #t))
 
 (define draw_splash
   (lambda (msg)
-    (Gfx.set_font FONT)
     (Gfx.fill_rect 0 0 SW SH C_BG_R C_BG_G C_BG_B)
-    (Gfx.draw_text_centered FONT msg 160 112 C_TXT_R C_TXT_G C_TXT_B 1)
+    (ctext PM msg (Math.floor (/ SW 2)) (Math.floor (/ SH 2)) C_TXT_R C_TXT_G C_TXT_B)
     (Gfx.refresh)
     #t))
 
@@ -701,19 +870,18 @@
     } #f)
     #t))
 
-;; 详情页按钮命中：0 无 / 1 上一个 / 2 下一个 / 3 返回
+;; 详情页按钮命中：0 无 / 1 上一个 / 2 下一个 / 3 返回（几何全部取自 (layout_init) 现算）
 (define det_hit
   (lambda (px py)
-    (define bx (- SW (+ BACK_W 4)))
     (define r 0)
-    (if (and (>= py DET_FOOT_Y) (< py (+ DET_FOOT_Y DET_BTN_H)))
-        (if (and (>= px 4) (< px (+ 4 DET_BTN_W)))
+    (if (and (>= py DET_BTN_Y) (< py (+ DET_BTN_Y DET_BTN_H)))
+        (if (and (>= px FOOT_L_X) (< px (+ FOOT_L_X DET_BTN_W)))
             (set! r 1)
-            (if (and (>= px 254) (< px (+ 254 DET_BTN_W)))
+            (if (and (>= px FOOT_R_X) (< px (+ FOOT_R_X DET_BTN_W)))
                 (set! r 2)))
         #f)
-    (if (and (== r 0) (>= px bx) (< px (+ bx BACK_W)))
-        (if (and (>= py 2) (< py (+ 2 BACK_H))) (set! r 3) #f)
+    (if (and (== r 0) (>= px BACK_X) (< px (+ BACK_X BACK_W)))
+        (if (and (>= py BACK_Y) (< py (+ BACK_Y BACK_H))) (set! r 3) #f)
         #f)
     r))
 
@@ -849,22 +1017,192 @@
     #t))
 
 ;; ============================================================================
+;; 版面现算：设计基准（320x240 / 中号 12px） -> 画布尺寸 + 宿主字号
+;;
+;; 启动与从后台/设置页恢复时各算一次（幂等）。全部几何量都在这里被 set!，
+;; 绘制与命中测试一律读这些量，代码里不再出现写死的坐标。
+;; 320x240 + 中号 12px 下每条公式都化简回改造前的原值（见各变量的初值）。
+;; ============================================================================
+
+;; 按给定字号算一遍全套几何（PM / BODY_PX 由调用方给，其余量全在这里 set!）。
+;; 返回键高 KB_H —— 「极端字号降档」循环据它判断键盘是否还点得动。
+(define layout_try
+  (lambda (pm bpx)
+    (define kbh 0)
+    (define need 0)
+    (define rows 0)
+    (define rpad 0)
+    ;; ② 字号与字模度量：中号管界面、大号管详情正文（宿主语义档位，钳在 8..48）
+    (set! PM pm)
+    (set! BODY_PX bpx)
+    (set! LH (font_lh PM))
+    (set! IH (font_ink PM))
+    (set! GAPT (font_gap PM))
+    (set! BODY_LH (font_lh BODY_PX))
+    (set! BODY_IH (font_ink BODY_PX))
+    ;; ③ 顶栏 = 输入栏 = 键盘按钮高 = round(1.6 x 中号行高)
+    ;;    另加两条下限（与 cnn/bird/vcodec/emergence 的顶栏同一处理）：
+    ;;      ① 装得下一行字（IH + 2）；
+    ;;      ② 装得下右上角「退出」按钮——它的高由 app/lib/exit.scm 按
+    ;;         k = max(1, min(W/320,H/240)) 算成 max(16k, 中号行高 + 2k) 并在栏内居中。
+    ;;         字号远小于分辨率时（如 960x720 + 12px 字）它比 1.6 行高更高，
+    ;;         此时宁可栏高一点，也不让按钮越出栏外。
+    ;;    注意：EXH 按**宿主给的中号档位**（PM_WANT）算——那枚按钮的字号由 exit.scm
+    ;;    固定取语义中号，不跟本 App 的降档走，栏高必须容得下它。
+    (set! EXH (max2 (Math.round (* 16.0 EK))
+                    (+ (font_lh PM_WANT) (Math.round (* 2.0 EK)))))
+    (set! BAR_H (max2 (max2 (Math.round (* 1.6 LH)) (+ IH 2))
+                      (+ EXH (Math.round (* 2.0 EK)))))
+    (set! HDR_H BAR_H)
+    (set! QRY_Y BAR_H)
+    (set! QRY_H BAR_H)
+    (set! LIST_Y (+ QRY_Y QRY_H))
+    ;; ④ 键盘（4 行）：厚度量跟 K；键高先取 BAR_H，两栏 + 一行候选都放不下
+    ;;    （小屏 + 超大字号）时才压键高，宁可键矮也不让键盘跑出屏外
+    (set! KB_G (max2 1 (ksc 3)))
+    (set! KB_M (max2 1 (ksc 3)))
+    (set! KB_KP (max2 2 (ksc 5)))
+    (set! KB_TP (max2 2 (ksc 4)))
+    (set! KB_BM (max2 1 (ksc 3)))
+    (set! KB_H BAR_H)
+    (set! need (- (- SH (* 2 BAR_H)) (+ (+ LH KB_TP) (+ KB_BM (* 3 KB_G)))))
+    (set! kbh (Math.floor (/ need 4.0)))
+    (if (< kbh KB_H) (set! KB_H (max2 1 kbh)) #f)
+    (set! KB_STEP (+ KB_H KB_G))
+    (set! KB_Y0 (- (- SH KB_BM) (+ (* 4 KB_H) (* 3 KB_G))))
+    ;; ⑤ 候选表：吃顶栏与键盘之间的全部剩余高度，**整行数**（余数留给键盘上方留白）
+    (set! rows (Math.floor (/ (- KB_Y0 (+ LIST_Y KB_TP)) (* 1.0 LH))))
+    (if (< rows 1) (set! rows 1) #f)
+    (set! LIST_H (* rows LH))
+    (if (> (+ LIST_Y LIST_H) (- KB_Y0 KB_TP))
+        (set! LIST_H (max2 1 (- (- KB_Y0 KB_TP) LIST_Y)))
+        #f)
+    (set! PLATE_Y (+ LIST_Y LIST_H))
+    ;; ⑥ 详情页：正文区在「顶栏下 -> 页脚上」之间，页脚 = 底栏（同样 1.6 行高）
+    (set! DET_Y (+ BAR_H (max2 1 (ksc 2))))
+    (set! DET_FOOT_Y (- SH BAR_H))
+    (set! DET_TP (max2 1 (ksc 4)))
+    (set! DET_BTN_H (max2 (+ IH 2) (- BAR_H (* 2 DET_TP))))
+    (set! DET_BTN_Y (+ DET_FOOT_Y (Math.floor (/ (- BAR_H DET_BTN_H) 2))))
+    (set! rpad (max2 3 (ksc 8)))
+    (set! DET_BTN_W (max2 (ksc 62) (+ (Gfx.text_width_px PM "上一个") (* 2 rpad))))
+    (set! FOOT_L_X (max2 1 (ksc 4)))
+    (set! FOOT_R_X (- (- SW FOOT_L_X) DET_BTN_W))
+    (set! DET_LINES (max2 1 (Math.floor (/ (- DET_FOOT_Y DET_Y) (* 1.0 BODY_LH)))))
+    ;; ⑦ 详情页右上角「返回」：与「退出」同尺寸同位置（同一套 EK/EXH 公式），页眉内居中
+    (set! BACK_H EXH)
+    (set! BACK_W (max2 (Math.round (* 36.0 EK))
+                       (+ (Gfx.text_width_px PM "返回") (* 2 (max2 3 (Math.round (* 6.0 EK)))))))
+    (set! BACK_X (- (- SW (max2 1 (Math.round (* 4.0 EK)))) BACK_W))
+    (set! BACK_Y (max2 0 (Math.floor (/ (- BAR_H BACK_H) 2))))
+    ;; ⑧ 文字左缘（厚度量）与正文可用宽
+    (set! TXT_X (max2 1 (ksc 4)))
+    (set! QRY_X (max2 1 (ksc 6)))
+    (set! DET_TX (max2 1 (ksc 6)))
+    (set! STS_X (+ (+ TXT_X (Gfx.text_width_px PM "电子词典")) (max2 4 (ksc 8))))
+    ;; 右上角「退出」按钮的左缘：exit.scm 按 k = max(1, min(W/320,H/240)) 放大
+    ;; （宽 = max(46k, 「退出」宽 + 8k)、距右缘 4k），这里镜像同一公式，用于给状态
+    ;; 文字留出可用宽——极端字号下状态才不会被按钮压住。
+    (set! EXL (- (- SW (Math.round (* 4.0 EK)))
+                 (max2 (Math.round (* 46.0 EK))
+                       (+ (Gfx.text_width_px PM "退出") (Math.round (* 8.0 EK))))))
+    (set! STS_MAXW (max2 8 (- (- EXL (max2 4 (ksc 4))) STS_X)))
+    (set! DET_MAXW (max2 8 (- SW (* 2 DET_TX))))
+    ;; ⑨ 候选表控件：几何按 K 放大；度量喂**中号 px 字模**（墨高居中 + 行顶空隙补偿）
+    (ML.set_scale K)
+    (ML.metrics (font_half PM) (font_full PM) IH 0 GAPT)
+    (ML.set_measure mtxt mchr)
+    (ML.geom 0 LIST_Y SW LIST_H)
+    KB_H))
+
+;; 现算全套版面：画布 + 宿主字号 -> (layout_try) -> 极端字号降档 -> 键位/键面字号 -> 诊断行
+(define layout_init
+  (lambda ()
+    (define pm0 12)
+    (define bpx0 16)
+    ;; ① 画布与厚度比
+    (set! SW (max2 1 (Math.round (Gfx.width))))
+    (set! SH (max2 1 (Math.round (Gfx.height))))
+    (set! K (min2 (/ (* 1.0 SW) DW) (/ (* 1.0 SH) DH)))
+    (if (< K 0.1) (set! K 0.1) #f)
+    (set! EK (max2 K 1.0))
+    ;; ② 宿主语义档位（钳在字体系统的 8..48）
+    (set! pm0 (clampv (Math.round (Gfx.font_role_px 1)) 8 48))
+    (set! bpx0 (clampv (Math.round (Gfx.font_role_px 2)) 8 48))
+    (set! PM_WANT pm0)
+    (layout_try pm0 bpx0)
+    ;; ③ 极端字号降档（小屏 + 超大字号，如 320x240 + 中号 48px）：三条栏都按 1.6 行高
+    ;;    会高到把键盘挤成一条缝（实测键高只剩 1px，完全点不动）。此时**逐 px 收回界面
+    ;;    字号**（正文按同比例收），直到键高够一根手指——与 airport/vcodec/bird 的
+    ;;    「字号降档兜底」同一处理。正常搭配下 KB_H = BAR_H ≫ 下限，循环一次都不跑。
+    ;;    下限 = max(中号墨高 + 2, 16 设计 px)，**每次重算**（字号在变小，墨高也在变）。
+    (while (and (> PM 8) (< KB_H (max2 (+ IH 2) (ksc 16))))
+      (layout_try (- PM 1)
+                  (clampv (Math.round (* 1.0 (* bpx0 (/ (- PM 1) pm0)))) 8 48)))
+    ;; ⑩ 软键盘键位与键面字号
+    (build_keys)
+    (fit_kf)
+    (diag)
+    #t))
+
+;; 从后台 / 设置页（可能刚改过字号）回到本 App：重算版面 + 重建候选表 + 重绘
+(define relayout_resume
+  (lambda ()
+    (layout_init)
+    (EX.set_bar_h HDR_H)
+    (rebuild)
+    (draw_current)
+    #t))
+
+;; 诊断行（浏览器探针 / 宿主回归台据此核对几何，不必自己重算公式）
+(define diag
+  (lambda ()
+    (display "[dict] layout screen=") (display SW) (display "x") (display SH)
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pm=") (display PM)
+    (display " pmw=") (display PM_WANT)
+    (display " lh=") (display LH)
+    (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " qry=") (display QRY_Y) (display ",") (display QRY_H)
+    (display " list=") (display LIST_Y) (display ",") (display LIST_H)
+    (display " plate=") (display PLATE_Y)
+    (display " kby=") (display KB_Y0)
+    (display " kbh=") (display KB_H)
+    (display " kbs=") (display KB_STEP)
+    (display " kbm=") (display KB_M)
+    (display " kbg=") (display KB_G)
+    (display " kf=") (display KB_KF)
+    (display " dety=") (display DET_Y)
+    (display " detn=") (display DET_LINES)
+    (display " bpx=") (display BODY_PX)
+    (display " blh=") (display BODY_LH)
+    (display " bih=") (display BODY_IH)
+    (display " foot=") (display DET_FOOT_Y)
+    (display " btn=") (display DET_BTN_W) (display ",") (display DET_BTN_H)
+    (display " btny=") (display DET_BTN_Y)
+    (display " btns=") (display FOOT_L_X) (display ",") (display FOOT_R_X)
+    (display " back=") (display BACK_X) (display ",") (display BACK_Y)
+    (display ",") (display BACK_W) (display ",") (display BACK_H)
+    (display " exh=") (display EXH)
+    (display " sts=") (display STS_X) (display ",") (display STS_MAXW)
+    (display " exl=") (display EXL)
+    (display " qx=") (display QRY_X) (display " tx=") (display DET_TX)
+    (display " maxw=") (display DET_MAXW)
+    (newline)
+    #t))
+
+;; ============================================================================
 ;; 启动
 ;; ============================================================================
 
 (define boot
   (lambda ()
-    (define fi #null)
-    (set! SW (Gfx.width))
-    (set! SH (Gfx.height))
-    (Gfx.set_font FONT)                      ; 12px 抗锯齿字模（整个 App 统一）
-    ;; 菜单控件的字模度量（半角步进 / 全角步进 / 墨高 12 / 字模框顶内缩 1 / 行顶空隙 2）
-    (set! fi (Gfx.font_info FONT))
-    (if (null? fi)
-        (ML.metrics HALF_W FULL_W 12 1 2)
-        (ML.metrics (get_item fi 0) (get_item fi 1) 12 1 2))
-    (ML.geom 0 LIST_Y SW LIST_H)
-    (build_keys)
+    (layout_init)
+    ;; 右上角「退出」按钮在页眉内垂直居中（exit.scm 自己算 floor((栏高 − 按钮高)/2)）
+    (EX.set_bar_h HDR_H)
+    ;; 从后台 / 设置页（可能刚改过字号）回来：重算版面 + 重建候选表 + 重绘
+    (EX.on_resume relayout_resume)
     (if (< (DI.open) 0)
         {
           (set! page 2)
