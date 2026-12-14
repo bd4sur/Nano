@@ -1,8 +1,13 @@
 ;@id=hwr
 ;@title=手写汉字识别
-;@version=2026-12-07
+;@version=2026-12-14
 ;; ============================================================================
 ;; hwr.scm —— 手写汉字识别（双算法，Nano「灵机应用程序」，纯 Scheme + WASM）
+;;
+;; **任意分辨率 / 任意字号**（2026-12-14 改造）：版面以 **320x240 + 中号 12px** 为设计
+;;   基准，运行时按「现测的屏尺寸 + 宿主字号档位」现算成屏幕 px（见下方「版面」段与
+;;   (layout_init)）；顶栏高 = 1.6 × 中号字体行高，栏内文字与按钮一律垂直居中。
+;;   量出来的相对比例与验证记录见 doc/AGENTS.md 的 2026-12-14 条目。
 ;;
 ;; 用手指在屏幕上写一个汉字，抬笔静置即识别，给出候选字；点按候选即上屏。
 ;; 本 App 内置两套识别算法，可在标题栏的「图像1000 / 在线3755」按钮间切换：
@@ -66,17 +71,54 @@
 
 (define load_err 0)
 
-;; ---- 布局常量 -------------------------------------------------------------
+;; ---- 版面：设计基准（320×240 + 中号 12px）+ 运行时现算（任意分辨率 / 任意字号）----
+;;
+;; 本 App 原按 **320×240 固定分辨率 + 固定 12px 字模** 写死了全部几何。现全部改成以
+;; 320×240 的版面比例为基准、「画布尺寸 + 宿主语义字号」现算的相对尺寸：一切屏幕 px
+;; 几何都在 (layout_init) 里定下来（启动一次；从后台/设置页返回时经 (EX.on_resume)
+;; 再算一次——用户可能先在设置里改了字号），draw_* 只读这些模块级变量。
+;;
+;; 量出来的相对比例（320×240 + 中号 12px / 行高 15 / 墨高 11 基准）：
+;;   顶栏 18 → **1.6 × 中号行高**（需求；下限 = 右上角「退出」按钮高）；栏内文字按
+;;     **墨迹盒**、按钮按矩形、右上角「退出」由 (EX.set_bar_h) 一并在栏内垂直居中；
+;;   第二行（已输入 + 退格/全清）紧贴顶栏：行高 = max(墨高 + 2×内缩, 中号行高)；
+;;   绘图板 128（64 格 × 2px）@(4,43)（= 第二行底 + 外框）、外框内缩 2；
+;;   候选列左界 138（= 板右缘 + 框 + 4）；
+;;   候选格 20 宽 × 22 高、列距 22、行距 24（由「一个汉字的实测宽 + 2×4 内缩」驱动）；
+;;   置信度条 长 130 / 行距 15 / 高 10 / 百分比列 +134；
+;;   底部可视化：归一化 32×32（格 = 方向图格/4）、4 张 8×8 方向图（格 6、列距 52）@x=44；
+;;      在线算法 8 张 8×8 方向图（格 4、列距 34，= 图宽 + 2）。
+;;
+;; 换算口径：
+;;   · 比例 K = min(max(min(W/320, H/240), 中号px/12), H/240)：分辨率比例优先；用户把
+;;     字号调大时版面跟着字长；但设计高 240 必须放得下（K ≤ H/240）。
+;;   · 厚度量（边距/内缩/框线/格距）一律 ×K：u(n) = max(1, round(n×K))。
+;;   · 字号取宿主语义档位（本 App 只有正文 = 中号），版面装不下时收小到 round(12K)；
+;;     文字一律 (Gfx.draw_text_px) **显式字号**绘制，不依赖 (Gfx.set_font) 的宿主单例
+;;     状态（共用控件 EX 也会改它）。
+;;   · 宽度一律问宿主实测：(tw str) = (Gfx.text_width_px PM str)。非基准分辨率下宿主
+;;     切到矢量字体 MiSans，ASCII 步进与等宽字模差 50% 以上，「每字定宽」的推算必错。
+;;   · 弹性：绘图板格边长受「候选列必须装得下」与「底部可视化至少 1px 格」双向钳制；
+;;     底部可视化的格边长受宽度与剩余高度钳制；多出来的高度留在绘图板与可视化之间
+;;     （表现为间距变大），不够时先收可视化、再收绘图板。
 
-(define SW (Gfx.width))
 (define TICK_MS 20)                       ; 输入采样/重绘周期（≈50Hz）
 
-(define PAD_X 4)                          ; 绘图板左上角（屏幕像素）
-(define PAD_Y 36)
-(define INK 64)                           ; 墨迹网格边长（格）
-(define CELLPX 2)                         ; 每格屏幕像素（64*2 = 128）
-(define PAD_PX (* INK CELLPX))
+(define DW 320)                           ; 设计基准宽
+(define DH 240)                           ; 设计基准高
+(define SW 320)                           ; 屏宽（屏幕 px，(layout_init) 现测）
+(define SH 240)                           ; 屏高（同上）
+(define SC 1.0)                           ; min(SW/320, SH/240)：共用控件（EX）的缩放口径
+(define K 1.0)                            ; 设计 → 屏幕比例（跟字号走）
+(define PM 12)                            ; 中号有效字号（px）
+(define LM 15)                            ; 中号行高（px）
+(define IM 11)                            ; 中号墨高（px）
+(define MB 2)                             ; 通用内缩 / 块间距（基准 2）
+(define CW1 12)                           ; 一个汉字（「字」）的实测宽（px）
+(define FRM 2)                            ; 绘图板 / 可视化外框内缩（基准 2）
+(define FRW 1)                            ; 外框线宽（draw_rect 的 1px 外扩）
 
+(define INK 64)                           ; 墨迹网格边长（格）—— 算法固定，与分辨率无关
 (define NOUT 26)                          ; 归一化目标边长（墨迹包围盒 → 26×26）
 (define NOFF 3)                           ; 居中放进 32×32 的偏移
 (define GRID 32)
@@ -86,29 +128,68 @@
 (define BRUSH 2.0)                        ; 笔刷半径（墨迹格，1 格 = 2px）
 (define PEN_STEP 0.5)                     ; 采样点之间的插值步长（格）
 
+;; 绘图板（PAD_PX = INK × CELLPX，恒为正方形）
+(define CELLPX 2)                         ; 每格屏幕像素（64×2 = 128）
+(define PAD_PX 128)                       ; 绘图板边长
+(define PAD_X 4)                          ; 绘图板左上角（格区）
+(define PAD_Y 41)
+
+;; 顶栏 / 第二行（已输入 + 退格/全清）
+(define TOP_H 24)                         ; 顶栏高 = round(1.6 × 中号行高)（下限「退出」按钮高）
+(define TXT_Y 6)                          ; 顶栏文字墨迹顶（按墨迹盒垂直居中）
+(define BTN_Y 2)                          ; 顶栏按钮顶（按矩形垂直居中）
+(define BTN_H 20)                         ; 顶栏按钮高
+(define HDR_BTN_X 84)                     ; 「清屏」左界
+(define HDR_BTN_W 40)                     ; 其宽
+(define ALG_BTN_X 128)                    ; 算法切换按钮（标题栏）左界
+(define ALG_BTN_W 64)                     ; 其宽
+(define ALG_STATUS_X 196)                 ; 标题栏状态文字左界
+(define LINE_Y 26)                        ; 第二行顶
+(define B2_H 15)                          ; 第二行高
+(define LINE_TY 28)                       ; 第二行文字墨迹顶
+(define TX_X 52)                          ; 「已输入」文本左界
+(define TX_MAXC 16)                       ; 文本最多显示的字符数
+(define BS_X 252)                         ; 「退格」左界
+(define BS_W 32)                          ; 其宽
+(define CL_X 286)                         ; 「全清」左界
+(define CL_W 30)                          ; 其宽
+
+;; 候选区 + 置信度条
 (define CX 138)                           ; 候选区左边界
-(define CY 56)                            ; 第一行候选的顶边
-(define CCELL 22)                         ; 候选格间距
-(define CBOX 20)                          ; 候选格外框
+(define CAND_LY 45)                       ; 「候选（点按上屏）」墨迹顶
+(define PAGE_X 300)                       ; 「/2」左界（右对齐到候选列右缘）
+(define CY 61)                            ; 第一行候选的顶边
+(define CBOX 20)                          ; 候选格宽（格高 = CCELL）
+(define CCELL 22)                         ; 候选格高 / 列距
+(define CROW_H 24)                        ; 候选行距
+(define COLS_C 8)                         ; 每行候选数（设计基准 8；高屏改 4 列 × 2 行）
+(define ROWS_C 1)                         ; 每页候选行数（= PAGE_N / COLS_C）
 (define NTOP 16)                          ; 候选总数（两页 × 8）
 (define PAGE_N 8)
+(define CAND_PRE "候选（点按上屏） ")       ; 候选行前缀（列窄时换成短标签）
+(define PAGE_SHOW 1)                      ; 「/2」是否还有地方画
+(define CONF_LY 113)                      ; 「置信度」墨迹顶
+(define BAR_Y0 129)                       ; 第一条置信度条顶
+(define BAR_P 13)                         ; 条行距
+(define BAR_H 10)                         ; 条高
+(define BAR_W 130)                        ; 条长
+(define PCT_X 272)                        ; 百分比文字左界
 
-(define VIZ_LY 167)                       ; 底部说明文字行
-(define VIZ_Y 183)                        ; 底部图像顶边
-(define NORM_S 1)                         ; 归一化输入每格像素（32*1 = 32）
-(define FMAP_X 44)                        ; 特征图左边界
-(define FMAP_P 52)                        ; 特征图列间距
-(define FMAP_S 6)                         ; 特征图每格像素（8*6 = 48）
+;; 底部可视化（图像算法：归一化 32×32 + 4 张 8×8 方向图）
+(define VIZ_LY 174)                       ; 底部说明文字墨迹顶
+(define VIZ_Y 190)                        ; 底部内容顶
+(define VIZ_H 48)                         ; 底部内容高（= 8 × max(FMAP_S, O_VS)）
+(define NORM_X 4)                         ; 归一化网格左界
+(define NORM_S 1)                         ; 归一化网格每格像素（32×1 = 32）
+(define FMAP_X 44)                        ; 方向图左界
+(define FMAP_P 52)                        ; 方向图列距（= 图宽 + u(4)）
+(define FMAP_S 6)                         ; 方向图每格像素（8×6 = 48）
 
-(define HDR_BTN_X 84)
-(define HDR_BTN_W 40)
-(define ALG_BTN_X 128)                     ; 算法切换按钮（标题栏）
-(define ALG_BTN_W 64)
-(define ALG_STATUS_X 196)                  ; 标题栏状态文字
-(define BS_X 252)                         ; 「退格」
-(define BS_W 32)
-(define CL_X 286)                         ; 「全清」
-(define CL_W 30)
+;; 在线算法的方向图（8 张 8×8）
+(define O_MX 44)                          ; 方向图左界（在线）
+(define O_VS 4)                           ; 每格像素（8×4 = 32）
+(define O_VP 34)                          ; 列距（= 图宽 + u(2)）
+(define O_NS 1)                           ; 归一化网格每格像素（在线）
 
 ;; ---- 在线算法常量 --------------------------------------------------------
 (define O_NG 64)                          ; 特征图分辨率（= 墨迹网格）
@@ -137,17 +218,27 @@
     acc
   }))
 
-;; 文本宽度（像素）：ASCII 等字符步进 7，CJK（U+2E80 起）步进 12
-(define tw
-  (lambda (s) {
-    (define w 0)
-    (define i 0)
-    (define n (String.length s))
-    (while (< i n) {
-      (set! w (+ w (if (< (String.charCodeAt i s) 11904) 7 12)))
-      (set! i (+ i 1))
-    })
-    w
+(define rnd (lambda (x) (Math.round x)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+
+;; 设计 px → 屏幕 px（尺寸/厚度/间距用；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 (rnd (* n K)) 1))))
+
+;; 文本宽度（px）：交给宿主按**当前字号**实测（不假设 7/12 步进——非基准分辨率下宿主
+;; 切到矢量字体 MiSans，ASCII 步进比等宽字模宽 50% 以上，任何“每字定宽”的推算都会错）。
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+
+;; 字模度量（布局期用）：行高 / 墨高（墨高 = CJK「中」的基线上高 + 基线下深）
+(define line_h_of
+  (lambda (px fb) {
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 (rnd (get_item fi 2)) 1) fb)
+  }))
+(define ink_h_of
+  (lambda (px fb) {
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+    (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb)
   }))
 
 ;; 概率 → "12.3%"
@@ -170,6 +261,231 @@
     (if (and (>= px x) (< px (+ x w)))
         (if (and (>= py y) (< py (+ y h))) 1 0)
         0)))
+
+;; ============================================================================
+;; 版面现算（启动一次；从后台/设置页返回时经 (EX.on_resume) 再算一次）
+;; 一切屏幕 px 几何都在这里定下来，draw_* / hit_at / pad_cell_* 只读。
+;; ============================================================================
+
+(define layout_init
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define kf 0.0)
+    (define pxm 12)
+    (define cboxmin 0)
+    (define vizmin 8)
+    (define cnp 0)
+    (define loop 0)
+    (define wfit 0)
+    (define avail 0)
+    (define vav 0)
+    (define vfit 0)
+    (define gav 0)
+    {
+      ;; ---- ① 屏尺寸 / 比例 K / 有效字号 ----
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! ky (/ (* 1.0 SH) (* 1.0 DH)))
+      (set! SC (max2 (min2 kx ky) 0.01))
+      (set! pxm (max2 (rnd (Gfx.font_role_px 1)) 8))
+      (set! kf (/ (* 1.0 pxm) 12.0))
+      ;; K：分辨率比例优先；字号比它大时版面跟着字长；但设计高 240 必须放得下
+      (set! K (min2 (max2 (min2 kx ky) kf) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      ;; 有效字号：宿主字号 ≤ 设计字号 × K 就用宿主的；否则收小到版面装得下
+      (set! PM (min2 pxm (max2 (rnd (* 12.0 K)) 8)))
+      (set! LM (line_h_of PM 15))
+      (set! IM (ink_h_of PM 11))
+      (set! MB (max2 (rnd (* 2.0 K)) 1))
+      (set! FRM (u 2))
+      (set! FRW (u 1))
+      (set! CW1 (max2 (rnd (Gfx.text_width_px PM "字")) 1))
+
+      ;; ---- ② 顶栏：高 = 1.6 × 中号行高（下限：装得下右上角「退出」按钮）----
+      ;; 先 (EX.set_bar_h 0) 让 exit.scm 用**当前字号**重算按钮几何（拿到 btn_h），
+      ;; 再定栏高，最后 (EX.set_bar_h 栏高) 让按钮在栏内**垂直居中**。
+      (EX.set_bar_h 0)
+      (set! TOP_H (max2 (rnd (* 1.6 LM)) EX.btn_h))
+      (EX.set_bar_h TOP_H)
+      ;; 栏内文字：按**墨迹盒**垂直居中（draw_text_px 的 y = 墨迹顶）
+      (set! TXT_Y (max2 0 (Math.floor (/ (- TOP_H IM) 2.0))))
+      ;; 栏内按钮：按矩形垂直居中
+      (set! BTN_H (max2 1 (- TOP_H (* 2 MB))))
+      (set! BTN_Y (max2 0 (Math.floor (/ (- TOP_H BTN_H) 2.0))))
+      (set! HDR_BTN_W (+ (tw "清屏") (* 2 (u 8))))
+      (set! HDR_BTN_X (+ (+ (u 4) (tw "手写汉字识别")) (u 8)))
+      (set! ALG_BTN_W (+ (max2 (tw "图像1000") (tw "在线3755")) (* 2 (u 6))))
+      (set! ALG_BTN_X (+ (+ HDR_BTN_X HDR_BTN_W) (u 4)))
+      (set! ALG_STATUS_X (+ (+ ALG_BTN_X ALG_BTN_W) (u 4)))
+
+      ;; ---- ③ 第二行（已输入 + 退格/全清）：行高跟字体行高，按钮右侧对齐 ----
+      (set! B2_H (max2 LM (+ IM (* 2 MB))))
+      (set! LINE_Y (+ TOP_H MB))
+      (set! LINE_TY (+ LINE_Y (max2 0 (Math.floor (/ (- B2_H IM) 2.0)))))
+      (set! TX_X (+ (+ (u 4) (tw "已输入")) (u 12)))
+      (set! CL_W (+ (tw "全清") (* 2 (u 3))))
+      (set! CL_X (- (- SW (u 4)) CL_W))
+      (set! BS_W (+ (tw "退格") (* 2 (u 4))))
+      (set! BS_X (- (- CL_X (u 4)) BS_W))
+      (set! TX_MAXC (max2 4 (Math.floor (/ (* 1.0 (- (- BS_X (u 4)) TX_X)) (* 1.0 CW1)))))
+
+      ;; ---- ④ 候选列数：4:3 横屏用设计基准的 8 列 × 1 行；比 4:3 更高的屏用
+      ;;      4 列 × 2 行（同样 8 个/页）——列宽减半，省下的横向空间全给绘图板 ----
+      (if (> (* (* 1.0 SH) DW) (* 1.02 (* (* 1.0 SW) DH)))
+          (set! COLS_C 4)
+          (set! COLS_C 8))
+      (set! ROWS_C (Math.floor (/ (* 1.0 PAGE_N) (* 1.0 COLS_C))))
+
+      ;; ---- ⑤ 候选格最小边长：「一个汉字 + 2×2 内缩」（设计值另加 2×4）----
+      (set! cboxmin (+ CW1 (* 2 (u 2))))
+
+      ;; ---- ⑥ 底部可视化：格边长先按**宽度**钳一遍（竖向要等绘图板定下来）----
+      (set! FMAP_S (max2 (rnd (* 6.0 K)) 2))
+      (set! O_VS (max2 (rnd (* 4.0 K)) 2))
+      ;; 图像算法：4 张图 + 3 个列间距，左边还有 32×NORM_S 的归一化网格
+      (set! wfit (Math.floor (/ (- SW (+ (u 44) (* 4 (u 4)))) 32.0)))
+      (if (< FMAP_S wfit) #f (set! FMAP_S wfit))
+      (set! wfit (Math.floor (/ (- SW (* 5 (u 4))) 40.0)))
+      (if (< FMAP_S wfit) #f (set! FMAP_S wfit))
+      ;; 在线算法：8 张图 + 7 个列间距
+      (set! wfit (Math.floor (/ (- SW (+ (u 44) (+ (u 4) (* 7 (u 2))))) 64.0)))
+      (if (< O_VS wfit) #f (set! O_VS wfit))
+      (set! wfit (Math.floor (/ (- SW (+ (* 3 (u 4)) (* 7 (u 2)))) 72.0)))
+      (if (< O_VS wfit) #f (set! O_VS wfit))
+      (if (< FMAP_S 1) (set! FMAP_S 1) #f)
+      (if (< O_VS 1) (set! O_VS 1) #f)
+      ;; 富余高度优先给书写区，但可视化至少要留住设计大小（容差一格）
+      (set! vizmin (max2 (- (* 8 (max2 FMAP_S O_VS)) 8) 8))
+
+      ;; ---- ⑦ 绘图板：格边长先按比例；先缩到「装得下」，再用富余高度放大 ----
+      (set! PAD_X (+ FRM (u 2)))
+      (set! PAD_Y (+ (+ LINE_Y B2_H) FRM))
+      (set! CELLPX (max2 (rnd (* 2.0 K)) 1))
+      (set! PAD_PX (* INK CELLPX))
+      (set! CX (+ (+ (+ PAD_X PAD_PX) FRM) (u 4)))
+      (set! vav (- (- SH (u 2)) (+ (+ PAD_Y PAD_PX) (+ FRM (+ (+ (u 1) IM) (u 5))))))
+      (while (and (> CELLPX 1)
+                  (or (> (+ (* COLS_C (+ cboxmin (u 2))) (u 4)) (- SW CX))
+                      (< vav 8))) {
+        (set! CELLPX (- CELLPX 1))
+        (set! PAD_PX (* INK CELLPX))
+        (set! CX (+ (+ (+ PAD_X PAD_PX) FRM) (u 4)))
+        (set! vav (- (- SH (u 2)) (+ (+ PAD_Y PAD_PX) (+ FRM (+ (+ (u 1) IM) (u 5))))))
+      })
+      (set! loop 1)
+      (while (== loop 1) {
+        (set! cnp (+ CELLPX 1))
+        (set! PAD_PX (* INK cnp))
+        (set! CX (+ (+ (+ PAD_X PAD_PX) FRM) (u 4)))
+        (set! vav (- (- SH (u 2)) (+ (+ PAD_Y PAD_PX) (+ FRM (+ (+ (u 1) IM) (u 5))))))
+        (if (and (<= (+ (* COLS_C (+ cboxmin (u 2))) (u 4)) (- SW CX))
+                 (>= vav vizmin))
+            (set! CELLPX cnp)
+            (set! loop 0))
+      })
+      ;; 循环里试算的是「+1 格」那一轮，这里回到最终格边长的几何
+      (set! PAD_PX (* INK CELLPX))
+      (set! CX (+ (+ (+ PAD_X PAD_PX) FRM) (u 4)))
+      (set! vav (- (- SH (u 2)) (+ (+ PAD_Y PAD_PX) (+ FRM (+ (+ (u 1) IM) (u 5))))))
+
+      ;; ---- ⑧ 候选列（COLS_C × ROWS_C）与置信度条 ----
+      (set! avail (- (- SW (u 4)) CX))
+      ;; 候选格宽：设计值「一个汉字 + 2×4 内缩」；装不下时收（下限：放得下一个字）
+      (set! CCELL (min2 (+ (+ CW1 (* 2 (u 4))) (u 2)) (Math.floor (/ (* 1.0 avail) (* 1.0 COLS_C)))))
+      (set! CCELL (max2 CCELL (+ CW1 (u 2))))
+      (set! CBOX (- CCELL (u 2)))
+      (set! CROW_H (+ CCELL (u 2)))
+      (set! CAND_LY (+ PAD_Y (u 4)))
+      (set! CY (+ (+ CAND_LY LM) (u 1)))
+      (set! PAGE_X (- (+ CX (* COLS_C CCELL)) (tw "/2")))
+      ;; 「候选（点按上屏） N」这一行：4 列档列窄，长标签会压到「/2」→ 换短标签；
+      ;; 连短标签都放不下就不画「/2」（页码已在前缀里）。
+      (set! CAND_PRE "候选（点按上屏） ")
+      (if (> (+ (+ CX (tw (String.concat CAND_PRE "1"))) (u 4)) PAGE_X)
+          (set! CAND_PRE "候选 ")
+          #f)
+      (if (> (+ (+ CX (tw (String.concat CAND_PRE "1"))) (u 4)) PAGE_X)
+          (set! PAGE_SHOW 0)
+          (set! PAGE_SHOW 1))
+      ;; 候选块至少留两行高（设计基准：8 列 × 1 行时第二行是留白，让置信度条贴绘图板底）
+      (set! CONF_LY (+ (+ CY (* (max2 ROWS_C 2) CROW_H)) (u 4)))
+      (set! BAR_Y0 (+ (+ CONF_LY IM) (u 5)))
+      (set! BAR_W (max2 (min2 (u 130) (- avail (+ (u 6) (tw "99.9%")))) (u 20)))
+      (set! PCT_X (+ (+ CX BAR_W) (u 4)))
+      ;; 置信度条行距/条高：剩余高 ÷ 3（到绘图板底），不够时保底 3px 行距
+      (set! gav (- (+ PAD_Y PAD_PX) BAR_Y0))
+      (set! BAR_P (max2 (min2 LM (Math.floor (/ (* 1.0 gav) 3.0))) 3))
+      (set! BAR_H (max2 (min2 (u 10) (- BAR_P (u 2))) 2))
+
+      ;; ---- ⑨ 底部可视化：竖向再钳一次；整个带贴屏底 ----
+      (set! vfit (Math.floor (/ (* 1.0 vav) 8.0)))
+      (if (< FMAP_S vfit) #f (set! FMAP_S vfit))
+      (if (< O_VS vfit) #f (set! O_VS vfit))
+      (if (< FMAP_S 1) (set! FMAP_S 1) #f)
+      (if (< O_VS 1) (set! O_VS 1) #f)
+      (set! NORM_X (u 4))
+      (set! NORM_S (max2 (Math.floor (/ (* 1.0 FMAP_S) 4.0)) 1))
+      (set! O_NS (max2 (Math.floor (/ (* 1.0 O_VS) 4.0)) 1))
+      (set! FMAP_X (max2 (u 44) (+ (+ NORM_X (* 32 NORM_S)) (u 4))))
+      (set! O_MX (max2 (u 44) (+ (+ NORM_X (* 32 O_NS)) (u 4))))
+      (set! FMAP_P (+ (* 8 FMAP_S) (u 4)))
+      (set! O_VP (+ (* 8 O_VS) (u 2)))
+      (set! VIZ_H (* 8 (max2 FMAP_S O_VS)))
+      (set! VIZ_Y (- (- SH (u 2)) VIZ_H))
+      (set! VIZ_LY (- (- VIZ_Y (u 5)) IM))
+
+      (layout_log)
+      #t
+    }))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda () {
+    (display "[hwr] layout=")
+    (display SW) (display "x") (display SH)
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " pm=") (display PM)
+    (display " lm=") (display LM)
+    (display " im=") (display IM)
+    (display " mb=") (display MB)
+    (display " cw=") (display CW1)
+    (display " top=") (display TOP_H)
+    (display " txt=") (display TXT_Y)
+    (display " btn=") (display BTN_Y) (display ",") (display BTN_H)
+    (display " clr=") (display HDR_BTN_X) (display ",") (display HDR_BTN_W)
+    (display " alg=") (display ALG_BTN_X) (display ",") (display ALG_BTN_W)
+    (display " st=") (display ALG_STATUS_X)
+    (display " ex=") (display (Math.round EX.btn_w)) (display ",")
+    (display (Math.round EX.btn_h)) (display ",") (display (Math.round EX.btn_y))
+    (display " line=") (display LINE_Y) (display ",") (display B2_H)
+    (display ",") (display LINE_TY)
+    (display " tx=") (display TX_X) (display ",") (display TX_MAXC)
+    (display " bs=") (display BS_X) (display ",") (display BS_W)
+    (display " cl=") (display CL_X) (display ",") (display CL_W)
+    (display " pad=") (display PAD_X) (display ",") (display PAD_Y)
+    (display ",") (display CELLPX) (display ",") (display PAD_PX)
+    (display " frm=") (display FRM)
+    (display " cand=") (display CX) (display ",") (display CAND_LY)
+    (display ",") (display CY) (display ",") (display CBOX)
+    (display ",") (display CCELL) (display ",") (display CROW_H)
+    (display " cc=") (display COLS_C) (display ",") (display ROWS_C)
+    (display " page=") (display PAGE_X)
+    (display " conf=") (display CONF_LY)
+    (display " bar=") (display BAR_Y0) (display ",") (display BAR_P)
+    (display ",") (display BAR_H) (display ",") (display BAR_W)
+    (display ",") (display PCT_X)
+    (display " viz=") (display VIZ_LY) (display ",") (display VIZ_Y)
+    (display ",") (display VIZ_H)
+    (display " norm=") (display NORM_X) (display ",") (display NORM_S)
+    (display " fmap=") (display FMAP_X) (display ",") (display FMAP_P)
+    (display ",") (display FMAP_S)
+    (display " omap=") (display O_MX) (display ",") (display O_VP)
+    (display ",") (display O_VS) (display ",") (display O_NS)
+    (newline)
+  }))
 
 ;; ---- 缓冲区与状态 --------------------------------------------------------
 
@@ -1181,20 +1497,24 @@
   (lambda () {
     (define i 0)
     (define j 0)
-    (Gfx.draw_text "归一化" 4 VIZ_LY 120 126 142)
-    (Gfx.draw_text "8 方向响应（8×8）" 44 VIZ_LY 120 126 142)
+    (define ns 0)
+    (set! ns O_NS)
+    (Gfx.draw_text_px PM "归一化" NORM_X VIZ_LY 120 126 142)
+    (Gfx.draw_text_px PM "8 方向响应（8×8）" O_MX VIZ_LY 120 126 142)
     (set! o_dv_i 0)
     (while (< o_dv_i 32) {
       (set! o_dv_j 0)
       (while (< o_dv_j 32) {
         (set! o_dv_v (minf 1.0 (maxf 0.0 (get_item o_nrm (+ (* (* o_dv_i 2) O_NG) (* o_dv_j 2))))))
         (set! o_dv_l (Math.round (- 255.0 (* 255.0 o_dv_v))))
-        (Gfx.fill_rect (+ 4 o_dv_j) (+ VIZ_Y o_dv_i) 1 1 o_dv_l o_dv_l o_dv_l)
+        (Gfx.fill_rect (+ NORM_X (* o_dv_j ns)) (+ VIZ_Y (* o_dv_i ns))
+                       ns ns o_dv_l o_dv_l o_dv_l)
         (set! o_dv_j (+ o_dv_j 1))
       })
       (set! o_dv_i (+ o_dv_i 1))
     })
-    (Gfx.draw_rect 3 (- VIZ_Y 1) 34 34 205 210 220)
+    (Gfx.draw_rect (- NORM_X FRW) (- VIZ_Y FRW)
+                   (+ (* 32 ns) (* 2 FRW)) (+ (* 32 ns) (* 2 FRW)) 205 210 220)
     (set! o_dv_d 0)
     (while (< o_dv_d 8) {
       (set! o_dv_mx 0.0001)
@@ -1212,12 +1532,12 @@
           (set! o_dv_v (minf 1.0 (maxf 0.0 (/ (get_item o_fproj (+ (* o_dv_d 64) (+ (* o_dv_i O_GRID) o_dv_j))) o_dv_mx))))
           (set! o_dv_l (Math.round (- 252.0 (* 3.0 o_dv_v))))
           (if (< o_dv_v 0.5)
-              (Gfx.fill_rect (+ (+ 44 (* o_dv_d 34)) (* o_dv_j 4)) (+ VIZ_Y (* o_dv_i 4))
-                             4 4 o_dv_l
+              (Gfx.fill_rect (+ (+ O_MX (* o_dv_d O_VP)) (* o_dv_j O_VS)) (+ VIZ_Y (* o_dv_i O_VS))
+                             O_VS O_VS o_dv_l
                              (Math.round (- 250.0 (* 125.0 o_dv_v)))
                              (Math.round (- 247.0 (* 382.0 o_dv_v))))
-              (Gfx.fill_rect (+ (+ 44 (* o_dv_d 34)) (* o_dv_j 4)) (+ VIZ_Y (* o_dv_i 4))
-                             4 4
+              (Gfx.fill_rect (+ (+ O_MX (* o_dv_d O_VP)) (* o_dv_j O_VS)) (+ VIZ_Y (* o_dv_i O_VS))
+                             O_VS O_VS
                              (Math.round (- 255.0 (* 90.0 (- (* 2.0 o_dv_v) 1.0))))
                              (Math.round (- 190.0 (* 150.0 (- (* 2.0 o_dv_v) 1.0))))
                              (Math.round (- 60.0 (* 20.0 (- (* 2.0 o_dv_v) 1.0))))))
@@ -1225,7 +1545,9 @@
         })
         (set! o_dv_i (+ o_dv_i 1))
       })
-      (Gfx.draw_rect (- (+ 44 (* o_dv_d 34)) 1) (- VIZ_Y 1) 34 34 205 210 220)
+      (Gfx.draw_rect (- (+ O_MX (* o_dv_d O_VP)) FRW) (- VIZ_Y FRW)
+                     (+ (* O_GRID O_VS) (* 2 FRW)) (+ (* O_GRID O_VS) (* 2 FRW))
+                     205 210 220)
       (set! o_dv_d (+ o_dv_d 1))
     })
   }))
@@ -1280,24 +1602,36 @@
     (set! dirty_y1 -1)
   }))
 
+;; 按钮：圆角底 + 1px 描边 + 居中标签（标签按实测宽度水平居中、按墨迹盒垂直居中）
 (define draw_btn
   (lambda (x y w h label) {
     (Gfx.fill_rect x y w h 226 229 236)
     (Gfx.draw_rect x y w h 170 176 190)
-    (Gfx.draw_text label (+ x (Math.round (/ (- w (tw label)) 2.0))) (+ y 2) 45 50 70)
+    (Gfx.draw_text_px PM label
+                       (+ x (max2 0 (Math.floor (/ (- w (tw label)) 2.0))))
+                       (+ y (max2 0 (Math.floor (/ (- h IM) 2.0))))
+                       45 50 70)
+  }))
+
+;; 顶栏右侧状态文字（识别耗时 / 提示）；放不下就不画（窄屏 + 大字号时给按钮让位）
+(define hdr_status
+  (lambda () {
+    (define s "")
+    (if (> infer_ms 0)
+        (set! s (String.concat (String.concat "识别 " (i2s infer_ms)) "ms"))
+        (set! s (if (== algo 0) "松手即识别" "静置即识别")))
+    (if (<= (+ ALG_STATUS_X (tw s)) (- (- SW EX.btn_w) (+ EX.btn_margin (u 2))))
+        (Gfx.draw_text_px PM s ALG_STATUS_X TXT_Y 150 155 172)
+        #f)
   }))
 
 (define draw_header
   (lambda () {
-    (Gfx.fill_rect 0 0 SW 18 248 249 252)
-    (Gfx.draw_text "手写汉字识别" 4 3 40 44 62)
-    (draw_btn HDR_BTN_X 2 HDR_BTN_W 14 "清屏")
-    (draw_btn ALG_BTN_X 2 ALG_BTN_W 14 (if (== algo 0) "图像1000" "在线3755"))
-    (if (> infer_ms 0)
-        (Gfx.draw_text (String.concat (String.concat "识别 " (i2s infer_ms)) "ms")
-                       ALG_STATUS_X 4 150 155 172)
-        (Gfx.draw_text (if (== algo 0) "松手即识别" "静置即识别")
-                       ALG_STATUS_X 4 150 155 172))
+    (Gfx.fill_rect 0 0 SW TOP_H 248 249 252)
+    (Gfx.draw_text_px PM "手写汉字识别" (u 4) TXT_Y 40 44 62)
+    (draw_btn HDR_BTN_X BTN_Y HDR_BTN_W BTN_H "清屏")
+    (draw_btn ALG_BTN_X BTN_Y ALG_BTN_W BTN_H (if (== algo 0) "图像1000" "在线3755"))
+    (hdr_status)
   }))
 
 (define draw_candidates
@@ -1307,40 +1641,46 @@
     (define y 0)
     (define ci 0)
     (define hot 0)
-    (Gfx.draw_text (String.concat "候选（点按上屏） " (i2s (+ page 1))) CX 40 55 62 88)
-    (Gfx.draw_text "/2" 296 40 150 155 172)
+    (Gfx.draw_text_px PM (String.concat CAND_PRE (i2s (+ page 1))) CX CAND_LY 55 62 88)
+    (if (== PAGE_SHOW 1)
+        (Gfx.draw_text_px PM "/2" PAGE_X CAND_LY 150 155 172)
+        #f)
     (while (< i PAGE_N) {
-      (set! x (+ CX (* i CCELL)))
-      (set! y (+ CY (* 24 (Math.floor (/ i 8.0)))))
+      (set! x (+ CX (* CCELL (mod i COLS_C))))
+      (set! y (+ CY (* CROW_H (Math.floor (/ (* 1.0 i) (* 1.0 COLS_C))))))
       (set! ci (+ (* page PAGE_N) i))
       (if (< ci cand_n)
           {
             (set! hot (if (and (== page 0) (== i 0)) 1 0))
             (if (== hot 1)
-                (Gfx.fill_rect x y CBOX 22 214 231 250)
-                (Gfx.fill_rect x y CBOX 22 242 244 248))
-            (Gfx.draw_rect x y CBOX 22 198 204 216)
-            (Gfx.draw_text (cls_at (get_item topk ci)) (+ x 4) (+ y 4)
-                           (if (== hot 1) 20 60 160)
-                           (if (== hot 1) 70 70 100)
-                           (if (== hot 1) 190 90 100))
+                (Gfx.fill_rect x y CBOX CCELL 214 231 250)
+                (Gfx.fill_rect x y CBOX CCELL 242 244 248))
+            (Gfx.draw_rect x y CBOX CCELL 198 204 216)
+            (Gfx.draw_text_px PM (cls_at (get_item topk ci))
+                               (+ x (max2 0 (Math.floor (/ (- CBOX CW1) 2.0))))
+                               (+ y (max2 0 (Math.floor (/ (- CCELL IM) 2.0))))
+                               (if (== hot 1) 20 60 160)
+                               (if (== hot 1) 70 70 100)
+                               (if (== hot 1) 190 90 100))
           }
           #f)
       (set! i (+ i 1))
     })
     ;; 置信度条（前 3 名）
-    (Gfx.draw_text "置信度" CX 108 120 126 142)
+    (Gfx.draw_text_px PM "置信度" CX CONF_LY 120 126 142)
     (set! i 0)
     (while (< i 3) {
-      (set! y (+ 124 (* i 15)))
-      (Gfx.fill_rect CX y 130 10 235 238 243)
-      (Gfx.fill_rect CX y (Math.round (* 130.0 (get_item topv i))) 10 90 140 210)
-      (Gfx.draw_text (fmt_pct (get_item topv i)) (+ CX 134) y 100 106 124)
+      (set! y (+ BAR_Y0 (* i BAR_P)))
+      (Gfx.fill_rect CX y BAR_W BAR_H 235 238 243)
+      (Gfx.fill_rect CX y (Math.round (* (* 1.0 BAR_W) (get_item topv i))) BAR_H 90 140 210)
+      (Gfx.draw_text_px PM (fmt_pct (get_item topv i)) PCT_X
+                         (+ y (max2 0 (Math.floor (/ (- BAR_H IM) 2.0))))
+                         100 106 124)
       (set! i (+ i 1))
     })
   }))
 
-;; 底部：归一化输入 32×32（1px/格）+ 4 张方向梯度特征图（6px/格）
+;; 底部：归一化输入 32×32 + 4 张方向梯度特征图（格 NORM_S / FMAP_S）
 (define draw_viz_img
   (lambda () {
     (define i 0)
@@ -1349,19 +1689,20 @@
     (define v 0.0)
     (define mx 0.0)
     (define l 0)
-    (Gfx.draw_text "归一化" 4 VIZ_LY 120 126 142)
-    (Gfx.draw_text "4 方向梯度特征（8×8）" 44 VIZ_LY 120 126 142)
+    (Gfx.draw_text_px PM "归一化" NORM_X VIZ_LY 120 126 142)
+    (Gfx.draw_text_px PM "4 方向梯度特征（8×8）" FMAP_X VIZ_LY 120 126 142)
     (while (< i GRID) {
       (set! j 0)
       (while (< j GRID) {
         (set! v (minf 1.0 (maxf 0.0 (get_item nimg (+ (* i GRID) j)))))
         (set! l (Math.round (- 255.0 (* 255.0 v))))
-        (Gfx.fill_rect (+ 4 (* j NORM_S)) (+ VIZ_Y (* i NORM_S)) NORM_S NORM_S l l l)
+        (Gfx.fill_rect (+ NORM_X (* j NORM_S)) (+ VIZ_Y (* i NORM_S)) NORM_S NORM_S l l l)
         (set! j (+ j 1))
       })
       (set! i (+ i 1))
     })
-    (Gfx.draw_rect 3 (- VIZ_Y 1) (+ (* GRID NORM_S) 2) (+ (* GRID NORM_S) 2) 205 210 220)
+    (Gfx.draw_rect (- NORM_X FRW) (- VIZ_Y FRW)
+                   (+ (* GRID NORM_S) (* 2 FRW)) (+ (* GRID NORM_S) (* 2 FRW)) 205 210 220)
     (set! d 0)
     (while (< d 4) {
       (set! mx 0.0001)
@@ -1391,8 +1732,9 @@
         })
         (set! i (+ i 1))
       })
-      (Gfx.draw_rect (- (+ FMAP_X (* d FMAP_P)) 1) (- VIZ_Y 1)
-                     (+ (* NCELL FMAP_S) 2) (+ (* NCELL FMAP_S) 2) 205 210 220)
+      (Gfx.draw_rect (- (+ FMAP_X (* d FMAP_P)) FRW) (- VIZ_Y FRW)
+                     (+ (* NCELL FMAP_S) (* 2 FRW)) (+ (* NCELL FMAP_S) (* 2 FRW))
+                     205 210 220)
       (set! d (+ d 1))
     })
   }))
@@ -1407,20 +1749,22 @@
 (define draw_textline
   (lambda () {
     (define n (String.length text))
-    (Gfx.draw_text "已输入" 4 22 90 96 115)
+    (Gfx.draw_text_px PM "已输入" (u 4) LINE_TY 90 96 115)
     (if (> n 0)
-        (Gfx.draw_text (String.slice text (if (> n 16) (- n 16) 0) n) 52 22 25 35 70)
-        (Gfx.draw_text "（点候选字上屏）" 52 22 175 182 196))
-    (draw_btn BS_X 20 BS_W 15 "退格")
-    (draw_btn CL_X 20 CL_W 15 "全清")
+        (Gfx.draw_text_px PM (String.slice text (if (> n TX_MAXC) (- n TX_MAXC) 0) n)
+                           TX_X LINE_TY 25 35 70)
+        (Gfx.draw_text_px PM "（点候选字上屏）" TX_X LINE_TY 175 182 196))
+    (draw_btn BS_X LINE_Y BS_W B2_H "退格")
+    (draw_btn CL_X LINE_Y CL_W B2_H "全清")
   }))
 
 (define draw_load_err
   (lambda () {
     (Gfx.fill_white)
-    (Gfx.draw_text "手写汉字识别" 4 3 40 44 62)
-    (Gfx.draw_text "模型数据缺失" 8 60 200 60 40)
-    (Gfx.draw_text "请确认 app/lib/hwr/ 与 app/lib/hwr2/ 数据目录已随 App 拷贝" 8 84 90 96 115)
+    (Gfx.draw_text_px PM "手写汉字识别" (u 4) TXT_Y 40 44 62)
+    (Gfx.draw_text_px PM "模型数据缺失" (u 8) (+ (+ TOP_H B2_H) (u 30)) 200 60 40)
+    (Gfx.draw_text_px PM "请确认 app/lib/hwr/ 与 app/lib/hwr2/" (u 8) (+ (+ TOP_H B2_H) (u 54)) 90 96 115)
+    (Gfx.draw_text_px PM "数据目录已随 App 拷贝" (u 8) (+ (+ TOP_H B2_H) (u 78)) 90 96 115)
     (EX.draw_button)
     (Gfx.refresh)
   }))
@@ -1431,7 +1775,7 @@
     (draw_header)
     (draw_textline)
     (draw_pad_full ink)
-    (Gfx.draw_rect (- PAD_X 2) (- PAD_Y 2) (+ PAD_PX 4) (+ PAD_PX 4) 205 210 220)
+    (Gfx.draw_rect (- PAD_X FRM) (- PAD_Y FRM) (+ PAD_PX (* 2 FRM)) (+ PAD_PX (* 2 FRM)) 205 210 220)
     (draw_candidates)
     (draw_viz)
     (EX.draw_button)
@@ -1447,19 +1791,20 @@
     (define cx 0)
     (define cy -1)
     (define i 0)
-    (if (== (hit_rect px py HDR_BTN_X 2 HDR_BTN_W 14) 1) (set! q 1) #f)
-    (if (== (hit_rect px py ALG_BTN_X 2 ALG_BTN_W 14) 1) (set! q 5) #f)
-    (if (== (hit_rect px py BS_X 20 BS_W 15) 1) (set! q 2) #f)
-    (if (== (hit_rect px py CL_X 20 CL_W 15) 1) (set! q 3) #f)
-    (if (== (hit_rect px py CX 38 178 16) 1) (set! q 4) #f)
-    (if (and (>= px CX) (< px 314))
+    (if (== (hit_rect px py HDR_BTN_X BTN_Y HDR_BTN_W BTN_H) 1) (set! q 1) #f)
+    (if (== (hit_rect px py ALG_BTN_X BTN_Y ALG_BTN_W BTN_H) 1) (set! q 5) #f)
+    (if (== (hit_rect px py BS_X LINE_Y BS_W B2_H) 1) (set! q 2) #f)
+    (if (== (hit_rect px py CL_X LINE_Y CL_W B2_H) 1) (set! q 3) #f)
+    ;; 翻页热区 = 「候选（点按上屏） 1 /2」那一行（文字带高 LM，上下各留 mb）
+    (if (== (hit_rect px py CX (- CAND_LY MB) (* COLS_C CCELL) (+ LM (* 2 MB))) 1) (set! q 4) #f)
+    (if (and (>= px CX) (< px (+ CX (* COLS_C CCELL))))
         {
           (set! cx (Math.floor (/ (- px CX) CCELL)))
-          (if (and (>= py CY) (< py (+ CY 22))) (set! cy 0) #f)
-          (if (and (>= py (+ CY 24)) (< py (+ CY 46))) (set! cy 1) #f)
-          (if (>= cy 0)
+          (if (and (>= py CY) (< py (+ CY CCELL))) (set! cy 0) #f)
+          (if (and (>= py (+ CY CROW_H)) (< py (+ (+ CY CROW_H) CCELL))) (set! cy 1) #f)
+          (if (and (>= cy 0) (< cx COLS_C))
               {
-                (set! i (+ (* cy 8) cx))
+                (set! i (+ (* cy COLS_C) cx))
                 (if (< i PAGE_N)
                     (if (< (+ (* page PAGE_N) i) cand_n)
                         (set! q (+ 10 i))
@@ -1617,7 +1962,7 @@
         (if (>= (System.timestamp) (+ up_ms PEND_MS))
             {
               (set! up_ms 0)
-              (Gfx.draw_text "识别中…" ALG_STATUS_X 4 200 120 40)
+              (Gfx.draw_text_px PM "识别中…" ALG_STATUS_X TXT_Y 200 120 40)
               (EX.draw_button)
               (Gfx.refresh)
               (if (== algo 0) (img_recognize) (o_recognize))
@@ -1714,6 +2059,18 @@
       (set! i (+ i 1))
     })
   }))
+
+;; 从设置页改完字号 / 从后台或别的 App 回来：重排 + 重绘（由 (EX.on_resume) 调用）
+(define relayout
+  (lambda () {
+    (layout_init)
+    (render)
+  }))
+
+;; 先算版面（含 (EX.set_bar_h 顶栏高) 的按钮居中），再 install（它按当前字号重算按钮几何），
+;; 最后才画首帧——顺序反了首帧就会用旧的（未缩放的）退出按钮位置。
+(layout_init)
+(EX.on_resume relayout)
 
 (img_load_model)
 (o_load_model)
