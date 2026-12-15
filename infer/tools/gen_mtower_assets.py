@@ -13,7 +13,9 @@
      ImageData.java 里的别名 id（115→15、119/129→0、301/302→13、303/304→14、
      305→5）在这里**落成真实文件**，于是 Scheme 侧不需要任何别名表。
   2) 玩家：res/player/{down,left,right,up}.png（72x72 RGBA）→ app/mt/p{0..3}.png
-     （20x20 RGBA，保留透明通道，App 用 Gfx.draw_sprite 叠在地图格上）。
+     （20x20 RGBA，保留透明通道；**RGB 已预先叠在地面贴图 t0/0.png 上**，见 gen_player 的
+     说明。App 用 (Gfx.draw_image) 把它和图块一样缩放到整格——任意分辨率下玩家都填满
+     一格；draw_sprite（按原始尺寸画）同样可用）。
   3) 关卡数据：解析上游 src/com/mymt/data/MapData.java 的 LvMap / initPos / finPos，
      生成 infer/app/lib/mtower_maps.scm（27 层 × 121 格，行优先展平）。
      只做数据搬运与展平，不做任何取舍：楼层编号、上下楼梯落点与上游一致。
@@ -168,12 +170,30 @@ def gen_tiles(src_res, out_root, tile):
 
 
 def gen_player(src_res, out_root, tile):
+    """玩家四向精灵：
+
+    产物是**已经叠在地面贴图上**的 20x20 RGBA（保留原来的 alpha 通道）。
+    为什么这么干：灵机 App 要适配任意分辨率，玩家精灵必须跟图块一起缩放到
+    「每格 TILE 像素」，而 (Gfx.draw_sprite) 只能按**原始尺寸**画（没有缩放版接口）。
+    走 (Gfx.draw_image)（缩放到目标矩形，但丢弃 alpha）时，alpha=0 的像素会按
+    它们存的 RGB 画出来（导出的 PNG 里是黑）。所以这里把「透明像素」预先填成
+    它脚下的地面贴图（t0/0.png，也是 App 里玩家实际站的那几格 0/119/129 的图），
+    这样：
+      · draw_image 缩放到整格 → 与图块同尺度、透明边界不显黑；
+      · 保留的 alpha 通道还能让 draw_sprite 按原尺寸混合绘制（两种用法都对）。
+    """
     from PIL import Image
+    ground = Image.open(os.path.join(out_root, "t0", "0.png")).convert("RGBA")
+    if ground.size != (tile, tile):
+        ground = ground.resize((tile, tile), Image.LANCZOS)
     n = 0
     for i, fn in enumerate(PLAYER_SRC):
         sp = os.path.join(src_res, "player", fn)
         im = Image.open(sp).convert("RGBA").resize((tile, tile), Image.LANCZOS)
-        im.save(os.path.join(out_root, "p%d.png" % i), optimize=True)
+        comp = Image.alpha_composite(ground, im).convert("RGB")
+        out = Image.merge("RGBA", (comp.getchannel("R"), comp.getchannel("G"),
+                                  comp.getchannel("B"), im.getchannel("A")))
+        out.save(os.path.join(out_root, "p%d.png" % i), optimize=True)
         n += 1
     return n
 
