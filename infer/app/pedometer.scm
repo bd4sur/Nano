@@ -1,6 +1,6 @@
 ;@id=pedometer
 ;@title=计步器
-;@version=2026-11-17
+;@version=2026-12-15
 ;; ============================================================================
 ;; 计步器（Pedometer）—— 灵机应用程序
 ;;
@@ -54,6 +54,24 @@
 ;;      超过容差 0.3 → 一半窗口被当成“抖动”丢弃（实测 10s 只计 10 步，而实际约 18 步）。
 ;;      间隔不足 2 个时退回 C 版的窗口计数。
 ;;
+;; **任意分辨率 / 任意字号**（2026-12-15 改造）：原实现按 **320x240 固定分辨率 + 固定
+;;   12px/16px 字模** 写死了全部几何（页眉 20、大字数字 y=27、统计两行 62/80、波形区
+;;   100..180（高 80、每点 2px、40px 半高）、「清零」按钮 56x18 @(8,188)、提示文字 @72）。
+;;   现以 **320x240 + 中号 12px / 行高 15** 的版面为设计基准，运行时按「现测的屏尺寸 +
+;;   宿主语义字号」现算全部几何（见 layout_init），口径与 spectrogram/gomoku/vcodec 等一致：
+;;     · 设计比例 K = min(max(min(W/320,H/240), 中号px/12), H/240)，几何一律 ×K
+;;       （`(u n)` = round(n·K)，下限 1）；
+;;     · 字号取宿主语义档位（正文 = **中号** `(Gfx.font_role_px 1)`、步数大字 = **大号**
+;;       `(Gfx.font_role_px 2)`），版面装不下时收小；文字一律走 `Gfx.draw_text_px` /
+;;       `Gfx.text_width_px`（显式字号），不再依赖 `(Gfx.set_font)` 的进程单例，宽度也不再
+;;       假设「半角 7 / 全角 12」（非基准分辨率下宿主切矢量字体，该推算差 50% 以上）；
+;;     · **顶栏 / 底栏高都 = round(1.6 × 中号行高)**，栏内文字按**墨迹盒**垂直居中、按钮按
+;;       矩形居中、右上角「退出」经 `(EX.set_bar_h 栏高)` 居中 —— 全落在同一条中轴线上；
+;;     · 纵向弹性：三行文字（大字数字 + 两行统计）的高度由字模定，波形区**吃掉顶栏与底栏
+;;       之间的全部剩余高度**（档位越高波形越高），波形幅值按区高折算（0.3g = 半高）；
+;;     · 横向弹性：波形按 `SW/WAVE_N` 把最近 160 点拉伸铺满；「清零」按钮宽 = 标签实测宽
+;;       + 2×16K、高 = max(18K, 墨高 + 4K)，与右侧提示文字串接在底栏内居中。
+;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数、无一元取负（写 (- 0 x)）；
 ;; `/` 与 `mod` 恒返回浮点（下标一律 Math.floor）；无 let/list/map/append/case/do/for；
 ;; `cond` 每子句只接受单个表达式；块 `{...}` 内不 define（define 只出现在 lambda 体
@@ -92,19 +110,66 @@
 (define TS_WRAP         134217727) ; System.timestamp 在 32 位宿主上的回绕周期 2^27（取 -1
                                    ; 避免超出无符号整数的 27 位逻辑宽度；差 1ms 无影响）
 
-;; ---- 版面 ------------------------------------------------------------------
+;; ---- 版面：设计基准（320x240 + 中号 12px / 行高 15 / 墨高 11 下的基准 px）------
+;; 下面 D_* 是 320x240 基准的像素值（= 改造前写死的版面）；真正的屏幕 px 几何由
+;; (layout_init) 在启动时与从后台/设置页返回时按「现测的屏尺寸 + 宿主字号」重算，
+;; 存在不带 D_ 前缀的模块级变量里（单位一律是**屏幕 px**；设计值 × K = 屏幕 px）。
+(define DW 320)                   ; 设计基准宽
+(define DH 240)                   ; 设计基准高
+(define D_PAD 6)                  ; 屏左右内边距（标题/统计行/提示）
+(define D_NUM_DY 7)               ; 顶栏下沿 → 大字数字墨迹顶
+(define D_UNIT_GAP 4)             ; 数字 → 单位「步」
+(define D_L1_DY 16)               ; 大字行框底 → 第一行统计文字
+(define D_ROW_DY 18)              ; 两行统计的行距
+(define D_WAVE_DY 20)             ; 第二行统计 → 波形区上沿
+(define D_WAVE_GAP 6)             ; 波形区下沿 → 底栏上沿
+(define D_CLR_X 8)                ; 「清零」按钮左端
+(define D_CLR_W 56)               ; 按钮宽（中号「清零」24px + 两侧各 16px）
+(define D_CLR_H 18)               ; 按钮高
+(define D_HINT_GAP 8)             ; 按钮右缘 → 提示文字
+(define D_MISS_Y1 0.30)           ; 「无加速度数据」在波形区内的纵向比例
+(define D_MISS_Y2 0.52)           ; 「姿态开启」提示的纵向比例
+(define WAVE_N 160)               ; 波形显示点数（横向铺满屏宽）
+(define MISS1 "无加速度数据")
+(define MISS2 "网页：点右下角「姿态」开启（需 HTTPS）")
+(define TXT_STEPS_UNIT "步")
 
-(define SW 320)
-(define SH 240)
-(define TOP_H 20)                 ; 页眉高
-(define WAVE_Y0 100)              ; 波形区上沿
-(define WAVE_H 80)                ; 波形区高
-(define WAVE_N 160)               ; 波形显示点数（每点 2px）
-(define WAVE_SCALE (/ 40.0 0.3))  ; 幅值 0.3g → 半高 40px
+;; ---- 版面：屏幕 px（(layout_init) 现算；初值 = 320x240 + 中号 12px 基准）--------
+(define SW 320)                   ; 屏宽（px）
+(define SH 240)                   ; 屏高（px）
+(define SC 1.0)                   ; min(SW/320, SH/240)：纯分辨率缩放比
+(define K 1.0)                    ; 设计 → 屏幕比例（跟字号走，见 layout_init）
+(define PM 12)                    ; 中号有效字号（正文，px）
+(define LHM 15)                   ; 中号行高（px，宿主字模度量）
+(define INKM 11)                  ; 中号墨高（基线上高 + 基线下深）
+(define PFB 16)                   ; 大字（步数 / 「步」）字号（px）
+(define LHL 19)                   ; 大字行高
+(define INKL 15)                  ; 大字墨高
+(define NUM_PX 16)                ; 大字数字的**实际**字号（装不下可用宽时逐 px 收小）
+(define BAR_H 24)                 ; 顶栏 / 底栏高 = round(1.6 × 中号行高)
+(define TOP_H 24)                 ; 顶栏高（= BAR_H）
+(define BOT_Y 216)                ; 底栏上沿
+(define PAD 6)                    ; 屏左右内边距
+(define TITLE_Y 6)                ; 标题墨迹顶（栏内垂直居中）
+(define NUM_Y 31)                 ; 大字数字墨迹顶
+(define UNIT_GAP 4)               ; 数字 → 「步」的间隙
+(define NUM_MAXW 308)             ; 大字数字 + 单位可用的最大宽
+(define L1_Y 66)                  ; 第一行统计（步频）墨迹顶
+(define L2_Y 84)                  ; 第二行统计（主频/SFM）墨迹顶
+(define ST_X 260)                 ; 右侧状态词左端（贴右缘，宽度实测）
+(define WAVE_Y0 104)              ; 波形区上沿
+(define WAVE_H 106)               ; 波形区高（吃掉顶/底栏之间的剩余高度）
+(define WAVE_MID 157)             ; 零线（波形区中线）
+(define WAVE_SCALE 176.0)         ; 幅值 → px（0.3g = 波形区半高）
+(define WAVE_STEP 2)              ; 每样本横向步进（= SW / WAVE_N）
+(define WAVE_BOT 210)             ; 波形区下沿（不含）
 (define CLR_X 8)                  ; 「清零」按钮
-(define CLR_Y 188)
+(define CLR_Y 219)
 (define CLR_W 56)
 (define CLR_H 18)
+(define HINT_X 72)                ; 提示文字左端
+(define MISS_Y1 136)              ; 「无加速度数据」墨迹顶
+(define MISS_Y2 159)              ; 「姿态开启」提示墨迹顶
 
 ;; ---- 工具 ------------------------------------------------------------------
 
@@ -117,18 +182,68 @@
     l))
 
 (define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
 
-;; 字符步进（12px 抗锯齿字模：半角 7px、全角 12px，与 album/menu_list 同口径）
-(define char_w (lambda (cp) (if (>= cp 11904) 12 7)))
+;; ---- 版面：设计 px → 屏幕 px -------------------------------------------------
+;; 尺寸/厚度一律 ×K（下限 1，0 仍为 0）；坐标必须整数（填充与文本偏移都要 int）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (Math.round (* n K))))))
 
-(define text_w
-  (lambda (s)
+;; ---- 文本度量与绘制 ---------------------------------------------------------
+;; 文字一律用**显式字号**（_px 系列），不用 (Gfx.set_font) 的进程级单例：
+;; 「退出」按钮控件会改那个单例，靠它排版会串扰（见 doc/AGENTS.md 2026-11-14）。
+;; (Gfx.draw_text_px) 的 y 是**墨迹顶**（宿主已把行框顶空隙补偿掉），因此
+;; 「在高度 h 的带里垂直居中」就写成 (h − 墨高)/2。
+(define tw (lambda (s) (Gfx.text_width_px PM s)))                    ; 中号文本宽（px）
+(define dt (lambda (s x y r g b) (Gfx.draw_text_px PM s x y r g b)))  ; 中号，y = 墨迹顶
+(define twb (lambda (px s) (Gfx.text_width_px px s)))                ; 指定字号的文本宽
+(define dtb (lambda (px s x y r g b) (Gfx.draw_text_px px s x y r g b)))
+
+;; 带内文字的墨迹顶（在高度 h 的带里垂直居中）
+(define vcenter (lambda (h) (max2 0 (Math.floor (/ (- h INKM) 2)))))
+
+;; 字模度量：行高 / 墨高（基线上高 + 下深）。一律向宿主要，不写死 15/11 ——
+;; 字号与字体（预置点阵/矢量）变了版面也能跟上。
+(define line_h_of
+  (lambda (px fb)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 (Math.round (get_item fi 2)) 1) fb)))
+(define ink_h_of
+  (lambda (px fb)
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ;; U+4E2D「中」
+    (if (list? gm) (max2 (Math.round (+ (get_item gm 1) (get_item gm 2))) 1) fb)))
+
+;; 按像素宽裁剪（放得下就原样返回，否则以「…」收尾）：逐字取实测步进
+(define clip_px
+  (lambda (s maxw)
     (define n (String.length s))
     (define i 0)
     (define w 0)
-    (while (< i n)
-      { (set! w (+ w (char_w (String.charCodeAt i s)))) (set! i (+ i 1)) })
-    w))
+    (define cw 0)
+    (define ell (tw "…"))
+    (define stop 0)
+    (define cut -1)
+    (if (<= (tw s) maxw)
+        s
+        {
+          (while (and (< i n) (== stop 0))
+            {
+              (set! cw (tw (String.charAt s i)))
+              (if (> (+ (+ w cw) ell) maxw)
+                  { (set! cut i) (set! stop 1) }
+                  { (set! w (+ w cw)) (set! i (+ i 1)) })
+            })
+          (if (< cut 0)
+              s
+              (if (== cut 0) "…" (String.concat (String.slice s 0 cut) "…")))
+        })))
+
+;; 从 px0 起逐 px 收小字号，直到文本放得进 maxw（下限 8px）
+(define fit_px
+  (lambda (s maxw px0)
+    (define px px0)
+    (while (and (> px 8) (> (Gfx.text_width_px px s) maxw))
+      (set! px (- px 1)))
+    px))
 
 ;; 两位小数格式化（Math.to_fixed 返回数字，1.9 会显示成 "1.9"；这里补齐成 "1.90"）
 (define fmt2
@@ -208,6 +323,14 @@
 (define st_r 140)
 (define st_g 140)
 (define st_b 140)
+;; 当行**实际绘制**的文本（按可用宽裁剪后；空格放不下时就是原串）
+(define l1_show "步频 0 步/分")
+(define l2_show "主频 0.00 Hz   SFM 1.00")
+(define st_show "无数据")
+(define hint_show "D / ENTER 也可清零")
+(define miss1 MISS1)
+(define miss2 MISS2)
+(define t_dirty 1)                ; 1 = 文本缓存变了，需重算裁剪结果
 
 ;; ---- 状态：DSP 常量表 ------------------------------------------------------
 
@@ -486,6 +609,7 @@
         {
           (set! cache_steps total_steps)
           (set! txt_steps (String.atom_to_string total_steps))
+          (set! t_dirty 1)
         }
         #f)
     (if (not (== cad_i cache_cad))
@@ -493,6 +617,7 @@
           (set! cache_cad cad_i)
           (set! txt_l1 (String.concat "步频 "
                         (String.concat (String.atom_to_string cad_i) " 步/分")))
+          (set! t_dirty 1)
         }
         #f)
     (if (not (and (== dom_i cache_dom) (== sfm_i cache_sfm)))
@@ -503,6 +628,7 @@
                         (String.concat (fmt2 dom_freq)
                           (String.concat " Hz   SFM "
                             (fmt2 sfm)))))
+          (set! t_dirty 1)
         }
         #f)
     (if (not (== st cache_st))
@@ -512,8 +638,169 @@
                 ((== st 1) { (set! txt_st "行走")   (set! st_r 0)   (set! st_g 200) (set! st_b 64) })
                 ((== st 2) { (set! txt_st "未确认") (set! st_r 255) (set! st_g 160) (set! st_b 0) })
                 (else      { (set! txt_st "静止")   (set! st_r 140) (set! st_g 140) (set! st_b 140) }))
+          (set! t_dirty 1)
         }
+        #f)
+    ;; 文本变了就重算「裁剪后的实际绘制串」与大字数字的字号（不每帧算，见 fit_texts）
+    (if (== t_dirty 1)
+        { (set! t_dirty 0) (num_fit) (fit_texts) }
         #f)))
+
+;; ---- 文本适应（宽 / 字号）--------------------------------------------------
+
+;; 大字数字 + 单位「步」放不进可用宽 → 逐 px 收小字号（下限 8px）
+(define num_fit
+  (lambda ()
+    (define px 8)
+    {
+      (set! px (fit_px txt_steps (- NUM_MAXW (+ UNIT_GAP (twb PFB TXT_STEPS_UNIT))) PFB))
+      (set! NUM_PX px)
+      #t }))
+
+;; 每行文本按可用宽裁剪（放得下就原样返回、不分配）：状态词贴右缘，剩下的给第一行统计
+(define fit_texts
+  (lambda ()
+    (define room 0)
+    (define stw 0)
+    {
+      (set! st_show (clip_px txt_st (max2 (u 24) (- (- SW (* 2 PAD)) (u 32)))))
+      (set! stw (tw st_show))
+      (set! ST_X (- SW (+ PAD stw)))
+      (if (< ST_X PAD) (set! ST_X PAD) #f)
+      (set! room (- ST_X (+ PAD (u 6))))
+      (set! l1_show (clip_px txt_l1 (max2 (u 24) room)))
+      (set! l2_show (clip_px txt_l2 (max2 (u 24) (- SW (* 2 PAD)))))
+      ;; 底栏：按钮右侧剩下的宽度给提示文字（放不下就整条不画）
+      (set! room (- (- SW PAD) HINT_X))
+      (set! hint_show (if (> room (u 24)) (clip_px "D / ENTER 也可清零" room) ""))
+      ;; 波形区里的两行提示（水平居中由 draw_wave 现算）
+      (set! miss1 (clip_px MISS1 (- SW (* 2 PAD))))
+      (set! miss2 (clip_px MISS2 (- SW (* 2 PAD))))
+      #t }))
+
+;; ---- 版面计算（屏尺寸 + 宿主字号 → 全部几何量；单位一律是**屏幕 px**）----------
+;;
+;; 量出来的相对比例（320x240 + 中号 12px / 行高 15 基准）：
+;;   顶栏 = 底栏 = round(1.6 × 中号行高)（基准 24）；栏内标题、状态词、按钮、提示文字
+;;     一律按**墨迹盒**垂直居中（(栏高 − 墨高)/2），右上角「退出」经 (EX.set_bar_h) 居中；
+;;   标题 x = 6K；大字数字墨迹顶 = 顶栏下 + 7K；数字与「步」间隙 = 4K（作为一组水平居中）；
+;;   两行统计：第一行 = 大字行框底 + 16K，第二行再下 18K（但不小于行高 + 3K）；
+;;   波形区 = 第二行之下（间隔 max(20K, 行高 + 5K)）到「底栏上沿 − 6K」，
+;;     吃掉剩余高度；零线居中，幅值 0.3g = 区半高，波形横向铺满（160 点，每点 SW/160）；
+;;   底栏：「清零」按钮 56×18 @ (8K, 栏内居中)，宽/高按标签实测宽与墨高撑开；
+;;     提示文字接在按钮右侧（8K），放不下时裁剪。
+(define layout_init
+  (lambda ()
+    (define kx 0.0)
+    (define ky 0.0)
+    (define pxm 12)
+    {
+      ;; ---- ① 屏尺寸、设计比例 K、有效字号与字模度量 ----
+      (set! SW (Gfx.width))
+      (set! SH (Gfx.height))
+      (if (< SW 1) (set! SW DW) #f)
+      (if (< SH 1) (set! SH DH) #f)
+      (set! kx (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! ky (/ (* 1.0 SH) (* 1.0 DH)))
+      (set! SC (min2 kx ky))
+      (set! pxm (max2 (Math.round (Gfx.font_role_px 1)) 8))
+      ;; K：分辨率比例优先；字号比它大时版面跟着字长；但设计高 240 必须放得下（K ≤ SH/240）
+      (set! K (min2 (max2 (min2 kx ky) (/ (* 1.0 pxm) 12.0)) ky))
+      (if (< K 0.35) (set! K 0.35) #f)
+      ;; 有效字号：宿主字号 ≤ 设计字号 × K 就用宿主的；否则收小到版面装得下
+      (set! PM (max2 (min2 pxm (max2 (Math.round (* 12.0 K)) 8)) 8))
+      (set! LHM (line_h_of PM 15))
+      (set! INKM (ink_h_of PM 11))
+      ;; 大字：宿主语义「大号」（320x240 基准 16px）；装不下由 num_fit 再收
+      (set! PFB (max2 (min2 (Math.round (Gfx.font_role_px 2)) 48) 8))
+      (if (< PFB (+ PM 1)) (set! PFB (+ PM 1)) #f)
+      (if (> PFB 48) (set! PFB 48) #f)
+      (set! LHL (line_h_of PFB 19))
+      (set! INKL (ink_h_of PFB 15))
+
+      ;; ---- ② 顶栏 / 底栏：等高 = round(1.6 × 中号行高)；「退出」按钮在栏内居中 ----
+      ;; 先 (EX.set_bar_h 0) 让 exit.scm 用**当前字号**重算按钮几何（拿到 EX.btn_h），
+      ;; 再定栏高，最后 (EX.set_bar_h BAR_H) 让「退出」按钮在栏内垂直居中。
+      (EX.set_bar_h 0)
+      (set! BAR_H (max2 (Math.round (* 1.6 LHM)) EX.btn_h))
+      (set! TOP_H BAR_H)
+      (set! BOT_Y (- SH BAR_H))
+      (EX.set_bar_h BAR_H)
+
+      ;; ---- ③ 横向：内边距、标题、大字数字的可用宽 ----
+      (set! PAD (u D_PAD))
+      (set! TITLE_Y (vcenter TOP_H))
+      (set! NUM_MAXW (- SW (* 2 PAD)))
+      (set! UNIT_GAP (u D_UNIT_GAP))
+
+      ;; ---- ④ 纵向：大字数字 → 两行统计 → 波形区（吃掉剩余高度）→ 底栏 ----
+      (set! NUM_Y (+ TOP_H (u D_NUM_DY)))
+      (set! L1_Y (+ (+ NUM_Y LHL) (u D_L1_DY)))
+      (set! L2_Y (+ L1_Y (max2 (u D_ROW_DY) (+ LHM (u 3)))))
+      (set! WAVE_Y0 (+ L2_Y (max2 (u D_WAVE_DY) (+ LHM (u 5)))))
+      (set! WAVE_BOT (- BOT_Y (u D_WAVE_GAP)))
+      ;; 极端组合（小屏 + 大字号）下给波形区留个最小高，宁可上移也不越过底栏
+      (if (> WAVE_Y0 (- WAVE_BOT (u 24))) (set! WAVE_Y0 (- WAVE_BOT (u 24))) #f)
+      (if (< WAVE_Y0 0) (set! WAVE_Y0 0) #f)
+      (set! WAVE_H (max2 (- WAVE_BOT WAVE_Y0) 1))
+      (set! WAVE_MID (+ WAVE_Y0 (Math.floor (/ WAVE_H 2))))
+      (set! WAVE_SCALE (/ (/ (* 1.0 WAVE_H) 2.0) 0.3))      ; 0.3g = 半高
+      (set! WAVE_STEP (max2 1 (Math.round (/ (* 1.0 SW) (* 1.0 WAVE_N)))))
+      (set! MISS_Y1 (+ WAVE_Y0 (Math.round (* D_MISS_Y1 (* 1.0 WAVE_H)))))
+      (set! MISS_Y2 (+ WAVE_Y0 (Math.round (* D_MISS_Y2 (* 1.0 WAVE_H)))))
+
+      ;; ---- ⑤ 底栏：左端「清零」按钮（宽/高跟字号撑开）+ 右侧提示文字 ----
+      (set! CLR_X (u D_CLR_X))
+      (set! CLR_W (max2 (u D_CLR_W) (+ (tw "清零") (u 16))))
+      (set! CLR_W (min2 CLR_W (max2 (- SW (* 2 CLR_X)) 8)))
+      (set! CLR_H (max2 (u D_CLR_H) (+ INKM (u 4))))
+      (set! CLR_H (min2 CLR_H (max2 (- BAR_H (u 2)) (+ INKM 1))))
+      (set! CLR_Y (+ BOT_Y (max2 0 (Math.floor (/ (- BAR_H CLR_H) 2)))))
+      (set! HINT_X (+ (+ CLR_X CLR_W) (u D_HINT_GAP)))
+
+      ;; ---- ⑥ 文本适应（大字字号、各行裁剪）+ 诊断行 ----
+      (num_fit)
+      (fit_texts)
+      (diag_layout)
+      #t }))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式；每次 layout_init 一条）
+(define diag_layout
+  (lambda ()
+    {
+      (display "[pedometer] layout screen=") (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " pm=") (display PM)
+      (display " lhm=") (display LHM) (display " inkm=") (display INKM)
+      (display " pfb=") (display PFB) (display " lhl=") (display LHL)
+      (display " inkl=") (display INKL) (display " numpx=") (display NUM_PX)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " ty=") (display TITLE_Y)
+      (display " exw=") (display EX.btn_w) (display " exh=") (display EX.btn_h)
+      (display " numy=") (display NUM_Y) (display " unit=") (display UNIT_GAP)
+      (display " l1=") (display L1_Y) (display " l2=") (display L2_Y)
+      (display " lx=") (display PAD) (display " statx=") (display ST_X)
+      (display " wave=") (display WAVE_Y0) (display ",") (display WAVE_H)
+      (display ",") (display WAVE_MID) (display ",") (display WAVE_STEP)
+      (display ",") (display WAVE_N)
+      (display " wbot=") (display WAVE_BOT)
+      (display " bot=") (display BOT_Y) (display ",") (display BAR_H)
+      (display " clr=") (display CLR_X) (display ",") (display CLR_Y)
+      (display ",") (display CLR_W) (display ",") (display CLR_H)
+      (display " hint=") (display HINT_X)
+      (display " miss=") (display MISS_Y1) (display ",") (display MISS_Y2)
+      (newline)
+      #t }))
+
+;; 从后台/设置页返回：用户可能改过字号/分辨率，重排版面并重画
+(define relayout
+  (lambda ()
+    {
+      (set! t_dirty 1)
+      (layout_init)
+      (draw)
+      #t }))
 
 ;; ---- 绘制 ------------------------------------------------------------------
 
@@ -526,16 +813,42 @@
 (define draw_clear_button
   (lambda ()
     (define bg (if (== t_arm 1) 74 52))
-    (Gfx.fill_rect CLR_X CLR_Y CLR_W CLR_H bg (+ bg 2) (+ bg 12))
-    (Gfx.draw_rect CLR_X CLR_Y CLR_W CLR_H 112 118 132)
-    (Gfx.draw_text "清零" (+ CLR_X 16) (+ CLR_Y 3) 225 228 235)))
+    {
+      (Gfx.fill_rect CLR_X CLR_Y CLR_W CLR_H bg (+ bg 2) (+ bg 12))
+      (Gfx.draw_rect CLR_X CLR_Y CLR_W CLR_H 112 118 132)
+      ;; 标签：水平居中（实测宽）、垂直居中（墨迹盒）
+      (dt "清零"
+          (+ CLR_X (Math.floor (/ (- CLR_W (tw "清零")) 2)))
+          (+ CLR_Y (vcenter CLR_H))
+          225 228 235)
+    }))
 
-;; 波形区：零线、阈值线、最近 WAVE_N 个采样（每点 2px）、峰值标记
+;; 顶栏（标题 + 右上角「退出」按钮，两者都在栏内垂直居中）
+(define draw_top
+  (lambda ()
+    {
+      (Gfx.fill_rect 0 0 SW TOP_H 24 28 36)
+      (dt "计步器" PAD TITLE_Y 150 210 255)
+      (EX.draw_button)
+    }))
+
+;; 底栏（「清零」按钮 + 提示文字，两者都在栏内垂直居中）
+(define draw_bottom
+  (lambda ()
+    {
+      (Gfx.fill_rect 0 BOT_Y SW BAR_H 24 28 36)
+      (draw_clear_button)
+      (if (String.equals hint_show "")
+          #f
+          (dt hint_show HINT_X (+ BOT_Y (vcenter BAR_H)) 110 118 130))
+    }))
+
+;; 波形区：零线、阈值线、最近 WAVE_N 个采样（横向铺满屏宽）、峰值标记
 (define draw_wave
   (lambda ()
     (define wy0 WAVE_Y0)
     (define wy1 (+ WAVE_Y0 WAVE_H))
-    (define wym (+ WAVE_Y0 (/ WAVE_H 2)))
+    (define wym WAVE_MID)
     (define i 0)
     (define k 0)
     (define v0 0.0)
@@ -545,79 +858,84 @@
     (define ty 0)
     (define rel 0)
     (define px 0)
-    (Gfx.fill_rect 0 wy0 SW WAVE_H 10 12 16)
-    (Gfx.draw_line 0 wym (- SW 1) wym 58 60 66)
-    ;; 阈值线（超过它才算候选点）
-    (set! ty (- wym (Math.floor (* peak_thresh WAVE_SCALE))))
-    (if (< ty wy0) (set! ty wy0) #f)
-    (if (> ty wy1) (set! ty wy1) #f)
-    (Gfx.draw_line 0 ty (- SW 1) ty 92 46 46)
-    ;; 波形（尚无任何样本时不画，否则会得到一条假的零值直线）
-    (set! k (- sample_total WAVE_N))
-    (if (== sample_total 0) (set! i (- WAVE_N 1)) #f)   ; 无样本：i 直接置到循环终点，跳过波形
-    (while (< i (- WAVE_N 1))
-      {
-        (set! v0 (ring_at (+ k i)))
-        (set! v1 (ring_at (+ k (+ i 1))))
-        (set! ya (- wym (Math.floor (* v0 WAVE_SCALE))))
-        (set! yb (- wym (Math.floor (* v1 WAVE_SCALE))))
-        (if (< ya wy0) (set! ya wy0) #f)
-        (if (> ya wy1) (set! ya wy1) #f)
-        (if (< yb wy0) (set! yb wy0) #f)
-        (if (> yb wy1) (set! yb wy1) #f)
-        (Gfx.draw_line (* i 2) ya (+ (* i 2) 2) yb 0 200 255)
-        (set! i (+ i 1))
-      })
-    ;; 峰值标记（橙色竖线；marks 存的是候选点当时的绝对样本序号）
-    (set! i 0)
-    (while (< i 20)
-      {
-        (set! k (get_item marks i))
-        (if (>= k 0)
-            {
-              (set! rel (- sample_total k))
-              (if (and (>= rel 0) (< rel WAVE_N))
-                  {
-                    (set! px (* (- (- WAVE_N 1) rel) 2))
-                    (Gfx.draw_line px (+ wy0 4) px (+ wy0 12) 255 96 0)
-                  }
-                  #f)
-            }
-            #f)
-        (set! i (+ i 1))
-      })
-    (if (== has_data 0)
+    (define mtop 0)
+    (define mbot 0)
+    {
+      (Gfx.fill_rect 0 wy0 SW WAVE_H 10 12 16)
+      (Gfx.draw_line 0 wym (- SW 1) wym 58 60 66)
+      ;; 阈值线（超过它才算候选点）
+      (set! ty (- wym (Math.floor (* peak_thresh WAVE_SCALE))))
+      (if (< ty wy0) (set! ty wy0) #f)
+      (if (> ty wy1) (set! ty wy1) #f)
+      (Gfx.draw_line 0 ty (- SW 1) ty 92 46 46)
+      ;; 波形（尚无任何样本时不画，否则会得到一条假的零值直线）
+      (set! k (- sample_total WAVE_N))
+      (if (== sample_total 0) (set! i (- WAVE_N 1)) #f)   ; 无样本：i 直接置到循环终点，跳过波形
+      (while (< i (- WAVE_N 1))
         {
-          (Gfx.draw_text "无加速度数据" 104 (+ wy0 26) 220 226 236)
-          (Gfx.draw_text "网页：点右下角「姿态」开启（需 HTTPS）" 20 (+ wy0 46) 150 158 172)
-        }
-        #f)))
+          (set! v0 (ring_at (+ k i)))
+          (set! v1 (ring_at (+ k (+ i 1))))
+          (set! ya (- wym (Math.floor (* v0 WAVE_SCALE))))
+          (set! yb (- wym (Math.floor (* v1 WAVE_SCALE))))
+          (if (< ya wy0) (set! ya wy0) #f)
+          (if (> ya wy1) (set! ya wy1) #f)
+          (if (< yb wy0) (set! yb wy0) #f)
+          (if (> yb wy1) (set! yb wy1) #f)
+          (Gfx.draw_line (* i WAVE_STEP) ya (* (+ i 1) WAVE_STEP) yb 0 200 255)
+          (set! i (+ i 1))
+        })
+      ;; 峰值标记（橙色竖线；marks 存的是候选点当时的绝对样本序号）
+      (set! mtop (+ wy0 (u 4)))
+      (set! mbot (+ wy0 (u 12)))
+      (if (> mbot wy1) { (set! mtop wy0) (set! mbot (min2 wy1 (+ wy0 1))) } #f)
+      (set! i 0)
+      (while (< i 20)
+        {
+          (set! k (get_item marks i))
+          (if (>= k 0)
+              {
+                (set! rel (- sample_total k))
+                (if (and (>= rel 0) (< rel WAVE_N))
+                    {
+                      (set! px (* (- (- WAVE_N 1) rel) WAVE_STEP))
+                      (Gfx.draw_line px mtop px mbot 255 96 0)
+                    }
+                    #f)
+              }
+              #f)
+          (set! i (+ i 1))
+        })
+      (if (== has_data 0)
+          {
+            (dt miss1 (Math.floor (/ (- SW (tw miss1)) 2)) MISS_Y1 220 226 236)
+            (dt miss2 (Math.floor (/ (- SW (tw miss2)) 2)) MISS_Y2 150 158 172)
+          }
+          #f)
+    }))
 
 (define draw
   (lambda ()
     (define nw 0)
+    (define uw 0)
     (define x0 0)
     (refresh_text)
     (Gfx.fill_rect 0 0 SW SH 12 14 18)
-    ;; 页眉
-    (Gfx.fill_rect 0 0 SW TOP_H 24 28 36)
-    (Gfx.draw_text "计步器" 6 3 150 210 255)
-    (EX.draw_button)
-    ;; 总步数：16px 大字与单位「步」作为一组居中（16px 字模半角步进 9、全角 16）
-    (set! nw (* 9 (String.length txt_steps)))
-    (set! x0 (Math.floor (/ (- SW (+ (+ nw 4) 16)) 2)))
-    (Gfx.set_font 2)
-    (Gfx.draw_text txt_steps x0 27 120 220 255)
-    (Gfx.draw_text "步" (+ x0 (+ nw 4)) 27 190 200 210)
-    (Gfx.set_font 1)
-    ;; 两行统计 + 右侧状态词
-    (Gfx.draw_text txt_l1 6 62 205 210 220)
-    (Gfx.draw_text txt_l2 6 80 150 160 175)
-    (Gfx.draw_text txt_st (- SW (+ 6 (text_w txt_st))) 62 st_r st_g st_b)
-    ;; 波形 + 交互
+    ;; 顶栏（标题 + 右上角「退出」，两者都在栏内垂直居中）
+    (draw_top)
+    ;; 总步数：大字与单位「步」作为一组水平居中（宽度实测，不用「9px/字」推算）
+    (set! nw (twb NUM_PX txt_steps))
+    (set! uw (twb NUM_PX TXT_STEPS_UNIT))
+    (set! x0 (Math.floor (/ (- SW (+ (+ nw UNIT_GAP) uw)) 2)))
+    (if (< x0 0) (set! x0 0) #f)
+    (dtb NUM_PX txt_steps x0 NUM_Y 120 220 255)
+    (dtb NUM_PX TXT_STEPS_UNIT (+ x0 (+ nw UNIT_GAP)) NUM_Y 190 200 210)
+    ;; 两行统计 + 右侧状态词（同一行、同一基线高度）
+    (dt l1_show PAD L1_Y 205 210 220)
+    (dt l2_show PAD L2_Y 150 160 175)
+    (dt st_show ST_X L1_Y st_r st_g st_b)
+    ;; 波形 + 底栏（「清零」按钮 + 提示文字）
     (draw_wave)
-    (draw_clear_button)
-    (Gfx.draw_text "D / ENTER 也可清零" 72 192 110 118 130)
+    (draw_bottom)
     (Gfx.refresh)))
 
 ;; ---- 输入 ------------------------------------------------------------------
@@ -760,10 +1078,12 @@
 
 ;; ---- 启动 ------------------------------------------------------------------
 
-(set! SW (Gfx.width))
-(set! SH (Gfx.height))
+;; 启动作业：先现算版面（屏尺寸 + 宿主字号 → 全部几何、含「退出」按钮在栏内居中），
+;; 于是首帧就用正确的几何；再装退出通道并开定时器。
+(layout_init)
 (init_tables)
 (EX.install_with draw)
+(EX.on_resume relayout)   ; 从后台/设置页回来：用户可能改过字号/分辨率 → 重排 + 重画
 (EX.on_exit stop)
 (set! prev_now (System.timestamp))
 (set! clk 0)
