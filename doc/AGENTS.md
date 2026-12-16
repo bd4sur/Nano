@@ -29489,3 +29489,41 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` �
   逐字节一致）。
 - 同步：`infer/app/glass.scm` → `/home/bd4sur/linglong/app/glass.scm`，更新
   `infer/webgui/manifest.json` 对应 size。
+
+# 2026-12-17 灵机 App 哥德尔证明（app/goedel.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/goedel.scm`（`;@id=goedel` / `;@title=哥德尔证明` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模**写死版面
+（顶栏 15 / 正文 x=4,y=19 / 页脚 y=226 / 行距 14 / 宽度按 6·12 步进估算）。现以
+320×240 + 中号 12px / 行高 15 为设计基准，由画布尺寸与宿主语义中号字号
+`(Gfx.font_role_px 1)` 现算全部几何；只涉及 Nano-WASM-GUI 目标，只改 `.scm` 运行时资源。
+
+## 实现要点
+
+- **版面现算**（`layout_init`）：`K = min(SW/320, SH/240)`；边距/坐标按 `u(n)=max(1,round(nK))`；
+  字号取宿主语义中号，行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`；极端字号下
+  逐 px 收小有效 `PM`（下限 8）直到正文至少放得下一行。
+- **顶栏 / 底栏**：高均为 `max(round(1.6×中号行高), 墨高+2u(2), 退出按钮高)`；底栏贴屏底。
+  顶栏标题、页码与底栏提示、状态均按**墨迹盒**垂直居中（`vcen`）；右上角「退出」由
+  `(EX.set_bar_h BAR_H)` 在栏内居中并实际 `(EX.draw_button)` 绘制。页码右对齐到按钮左侧，
+  页眉标题按可用宽裁剪，页脚提示按状态左侧剩余宽裁剪。
+- **正文**：一律 `Gfx.draw_text_px PM` 绘制并裁剪在 `[BODY_Y, BOT_Y)`；`wrap1` 改为逐字符
+  用 `Gfx.text_width_px PM` 实测折行（比例字体准确），续行缩进也按实测宽；行距
+  `round(14/15×行高)`，若 14 行能放下且保留墨高余量则略收（基准 13）。`build-pages`
+  按当前 `CAP=floor(BODY_H/LH)` 自动把超长逻辑页切成续页（标题带「续N」），因此任意
+  分辨率/字号都不裁切；启动与 `(EX.on_resume)` 恢复时都会重排。
+- **诊断行**：`[goedel] layout screen=WxH k= pmw= pm= lhm= ink= bar= boy=x,y,w,h
+  lh= cap= hy= fy= exl= ex=w,h`；原 `[goedel]` 启动校验与 `pagelines` 行保留。
+- 元数据：`;@version=2026-12-17`（id/title 未变）。
+
+## 验证（真 WASM + headless Chromium，本地静态服务 8651，未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）各 22 项全 PASS
+  （合计 110/110）：实测 `bar = 26/37/37/48/72`（均 = round(1.6×行高)）、正文不越入底栏、
+  顶栏标题/退出按钮与底栏文字垂直居中误差 ≤0.5~1px、17 页 CRC 互不相同、循环/回退正常、
+  无 pageerror。
+- **任意字号**（`data/font_scale.txt` + 矢量字体）：320×240+中号20（55 页）、
+  480×360+10、480×480+24（21 页）、640×480+40（54 页）、960×720+12 各 22 项全 PASS。
+- `python3 infer/tools/check_scm_arity.py infer/app/goedel.scm`：0 处问题。
+- 同步：`infer/app/goedel.scm` → `/home/bd4sur/linglong/app/goedel.scm`，更新
+  `infer/webgui/manifest.json` 对应 size。

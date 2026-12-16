@@ -1,6 +1,6 @@
 ;@id=goedel
 ;@title=哥德尔证明
-;@version=2026-12-01
+;@version=2026-12-17
 ;; ============================================================================
 ;; goedel.scm —— 哥德尔第一不完全性定理：**可执行**的形式化证明（灵机应用程序）
 ;;
@@ -13,7 +13,13 @@
 ;;   · 不动点：ψ ↦ m=⌈ψ⌉ ↦ σ=ψ[ṁ] ↦ 实算 sub(m,m)=⌈σ⌉（自指成立）
 ;;   · 五条推导 D1..D5 与两个元定理的组装（内核逐条复核）
 ;; 本文件只做两件事：① 启动时把上面全部算一遍并收好结果；② 把结果排版成可翻页的
-;; 页面（320x240、12px 字模），不要再用文字重复第二遍证明。
+;; 页面，不要再用文字重复第二遍证明。
+;;
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：原实现按 320x240 + 固定 12px 字模写死
+;; 版面；现以 320x240 + 中号 12px / 行高 15 为设计基准，由画布尺寸与宿主语义中号字号
+;; 现算全部几何。顶栏、底栏高都 = round(1.6 × 中号行高)，栏内文字按墨迹盒垂直居中、
+;; 右上角「退出」按钮经 (EX.set_bar_h) 同样居中；正文按实测字宽折行，行数超过当前一页
+;; 容量时自动续页，保证任意分辨率/字号下不裁切、不压栏。
 ;;
 ;; 页面上凡是标 [假设] 的地方，就是本程序**没有**重做的部分（哥德尔原著的 β 函数 /
 ;; 中国剩余定理那一大段可表示性证明）；但用到的每个具体实例都做了数值校验。
@@ -36,37 +42,135 @@
 ;; 0. 布局与字体度量
 ;; ---------------------------------------------------------------------------
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-
-(define TITLE_H 15)
+;; 设计基准（320x240 + 中号 12px / 行高 15）量出的相对比例：
+;;   顶栏 / 底栏高 = round(1.6 × 中号行高)（基准 24）
+;;   正文左/右边距 4K；正文顶 = 顶栏底 + 4K；正文底 = 底栏顶
+;;   正文行距 = round(14/15 × 中号行高)，必要时略收以保住基准 14 行/页（基准 13）
+;;   页眉标题左缘 3K、页码右缘 = 退出按钮左缘 − 4K；页脚左缘 3K、状态右对齐到 W − 4K
+(define DW 320)
+(define DH 240)
+(define SW 320)
+(define SH 240)
+(define K 1.0)                  ; min(SW/320, SH/240)：边距/坐标比例
+(define PMW 12)                 ; 宿主语义中号 px
+(define PM 12)                  ; 中号有效 px（极端字号下逐 px 收小，下限 8）
+(define LHM 15)                 ; 中号行高（宿主度量）
+(define INK 11)                 ; 中号墨高（「中」基线上高 + 下深）
+(define BAR_H 24)               ; 顶栏 / 底栏高 = round(1.6 × LHM)
+(define BOT_Y 216)              ; 底栏上沿
 (define BODY_X 4)
-(define BODY_Y 19)
-(define BODY_W (- W 8))
-(define FOOT_Y (- H 14))
-(define BODY_H (- FOOT_Y BODY_Y))
+(define BODY_Y 28)
+(define BODY_W 312)
+(define BODY_H 188)
+(define LH 13)                  ; 正文行距（px）
+(define CAP 14)                 ; 每页最多行数 = floor(BODY_H / LH)
+(define HEAD_X 3)
+(define FOOT_X 3)
+(define RIGHT_PAD 4)
+(define HEAD_TY 6)
+(define FOOT_TY 222)
+(define EXL 270)                ; 右上「退出」按钮左缘
+(define INFO_R 266)             ; 页眉页码右缘（按钮左侧留白）
+(define FOOT_R 316)             ; 页脚状态右缘（贴屏右缘留白）
+(define TITLE_MAXW 220)         ; 页眉标题可用宽（避开页码与按钮）
 
 (define TICK_MS 60)
 
-;; 字模固定 12px 抗锯齿（与通用按钮一致）；半角/全角步进与行高从字形信息取，
-;; 免得把 6/12/14 写死（换个字模也不用改排版）。
-(Gfx.set_font 1)
-(define FI (Gfx.font_info 1))
-(define HALF (if (null? FI) 6 (Math.round (get_item FI 0))))
-(define FULL (if (null? FI) 12 (Math.round (get_item FI 1))))
-;; 行距：12px 字模的「行高」（FI 第 3 项）偏大（16），塞不下推导表；
-;; 正文统一 14px 行距（12px 字形 + 2px 行间），一屏 14 行。
-(define LH 14)
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define rnd (lambda (x) (Math.round x)))
 
-;; 数学符号的字形是否齐备（12px 字模里 ¬∀∃→≈⊥⊢ 未必有；缺字返回位图宽 0）
+;; 设计 px → 屏幕 px（尺寸/边距用；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+
+;; 字模度量（布局期现测，不写死 15/11）
+(define line_h_of
+  (lambda (px fb)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)))
+(define ink_h_of
+  (lambda (px fb)
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+    (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)))
+;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h INK) 2.0))))))
+
+(define layout_init
+  (lambda ()
+    (define l_iter 1)
+    (define l_p14 14)
+    (begin
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! K (max2 (min2 (/ (* 1.0 SW) (* 1.0 DW))
+                          (/ (* 1.0 SH) (* 1.0 DH))) 0.01))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号重算「退出」按钮几何（拿 btn_h），再定栏高
+      (EX.set_bar_h 0)
+      (set! l_iter 1)
+      (while (== l_iter 1)
+        {
+          (set! LHM (line_h_of PM 15))
+          (set! INK (ink_h_of PM 11))
+          (set! BAR_H (max2 (rnd (* 1.6 LHM))
+                            (max2 (+ INK (* 2 (u 2))) (rnd EX.btn_h))))
+          (set! BODY_X (u 4))
+          (set! BODY_Y (+ BAR_H (u 4)))
+          (set! BOT_Y (- SH BAR_H))
+          (set! BODY_W (max2 1 (- SW (* 2 BODY_X))))
+          (set! BODY_H (max2 1 (- BOT_Y BODY_Y)))
+          (if (and (< BODY_H LHM) (> PM 8))
+              (set! PM (- PM 1))
+              (set! l_iter 0))
+        })
+      (EX.set_bar_h BAR_H)
+      ;; 正文行距：基准 14/15 行高；若 14 行能放下且仍留出墨高余量，则收 1~几 px
+      (set! LH (max2 1 (rnd (/ (* LHM 14.0) 15.0))))
+      (set! l_p14 (max2 1 (Math.floor (/ (* 1.0 BODY_H) 14.0))))
+      (if (and (>= l_p14 (+ INK 1)) (< l_p14 LH))
+          (set! LH (max2 1 l_p14))
+          #f)
+      (set! CAP (max2 1 (Math.floor (/ (* 1.0 BODY_H) (* 1.0 LH)))))
+      (set! HEAD_X (u 3))
+      (set! FOOT_X (u 3))
+      (set! RIGHT_PAD (u 4))
+      (set! HEAD_TY (vcen 0 BAR_H))
+      (set! FOOT_TY (+ BOT_Y (vcen 0 BAR_H)))
+      (set! EXL (rnd (EX.bx)))
+      (set! INFO_R (- EXL RIGHT_PAD))
+      (set! FOOT_R (- SW RIGHT_PAD))
+      (display "[goedel] layout screen=") (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lhm=") (display LHM) (display " ink=") (display INK)
+      (display " bar=") (display BAR_H)
+      (display " boy=") (display BODY_X) (display ",") (display BODY_Y)
+      (display ",") (display BODY_W) (display ",") (display BODY_H)
+      (display " lh=") (display LH) (display " cap=") (display CAP)
+      (display " hy=") (display HEAD_TY) (display " fy=") (display FOOT_TY)
+      (display " exl=") (display EXL)
+      (display " ex=") (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (newline)
+      #t)))
+
+;; 先初始化退出按钮几何与首版版面（页面构建时要用 PM / BODY_W / 字形能力）
+(EX.install)
+(layout_init)
+
+;; 数学符号的字形是否齐备（缺字符号位图宽为 0；按当前字号现测）
 (define gok?
   (lambda (cp)
-    (define m (Gfx.glyph_metrics 1 cp))
+    (define m (Gfx.glyph_metrics (+ 512 PM) cp))
     (if (null? m) #f (> (get_item m 3) 0))))
 
 (define utf? (and (gok? 172) (gok? 8704) (gok? 8705) (gok? 8594)
                   (gok? 8776) (gok? 8869) (gok? 8866)))
 (G.set_unicode utf?)
+(define FI (Gfx.font_info_px PM))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. 小工具：空表、排版（按字符宽度折行）
@@ -128,7 +232,7 @@
 ;; 字模支持全套数学符号就原样保留，否则翻成 ASCII
 (define fx (lambda (str) (if utf? str (fx1 str))))
 
-;; 单段文本 → 行表（CJK 按全角步进算宽，超宽处硬折行）
+;; 单段文本 → 行表（逐字符向宿主要实测像素宽，超宽处硬折行；比例字体也准确）
 ;;   ind：续行左侧缩进（推导/代码行的续行缩进对齐，免得折行的公式看起来像新的一行）
 (define wrap1
   (lambda (str ind)
@@ -139,15 +243,18 @@
     (define out (el))
     (define ch "")
     (define cw 0)
-    (define wn (* (Math.round (* ind 1)) HALF))
+    (define pre "")
+    (define wn 0)
+    (set! pre (if (> ind 0) (cont-ind ind) ""))
+    (set! wn (if (> ind 0) (Gfx.text_width_px PM pre) 0))
     (while (< i n)
       {
         (set! ch (String.charAt str i))
-        (set! cw (if (> (String.charCodeAt i str) 127) FULL HALF))
-        (if (> (+ w cw) BODY_W)
+        (set! cw (Gfx.text_width_px PM ch))
+        (if (and (> w 0) (> (+ w cw) BODY_W))
             {
               (push out acc)
-              (set! acc (if (> ind 0) (String.concat (cont-ind ind) ch) ch))
+              (set! acc (String.concat pre ch))
               (set! w (+ wn cw))
             }
             {
@@ -466,21 +573,9 @@
 ;; ---------------------------------------------------------------------------
 
 (define PAGES (el))
+(define PAGE-HEAD (el))
+(define PAGE-LABELS (el))
 (define n-pages 0)
-
-;; PAGE-LIST 目前是「后进先出」的累积顺序：ni 是每页的行表，倒过来就是阅读顺序。
-(define build-pages
-  (lambda ()
-    (define k 0)
-    (define p #f)
-    (while (< k (length PAGE-LIST))
-      {
-        (set! p (get_item PAGE-LIST k))
-        (push PAGES (l2 (get_item p 0) (blocks->lines (get_item p 1))))
-        (set! k (+ k 1))
-      })
-    (set! n-pages (length PAGES))
-    n-pages))
 
 (define blocks->lines
   (lambda (bs)
@@ -501,7 +596,120 @@
       })
     out))
 
+(define slice-lines
+  (lambda (ls a b)
+    (define out (el))
+    (define k a)
+    (while (< k b)
+      {
+        (if (< k (length ls)) (push out (get_item ls k)) #f)
+        (set! k (+ k 1))
+      })
+    out))
+
+(define cont-title
+  (lambda (title part)
+    (if (<= part 1)
+        title
+        (String.concat title
+          (String.concat "（续" (String.concat (String.atom_to_string part) "）"))))))
+
+;; 一个逻辑页的行数超过当前版面容量 CAP 时，自动切成多张物理页（续页标题带「续N」）
+(define add-page
+  (lambda (title lines)
+    (define n (length lines))
+    (define a 0)
+    (define b 0)
+    (define part 1)
+    (if (<= n CAP)
+        (push PAGES (l2 title lines))
+        {
+          (set! part 1)
+          (while (< a n)
+            {
+              (set! b (+ a CAP))
+              (if (> b n) (set! b n) #f)
+              (push PAGES (l2 (if (== part 1) title (cont-title title part))
+                              (slice-lines lines a b)))
+              (set! a b)
+              (set! part (+ part 1))
+            })
+        })))
+
+;; 版式固定后重排全部页面（启动与从设置页改字号返回时都会调用）
+(define build-pages
+  (lambda ()
+    (define k 0)
+    (define p #f)
+    (define lines #f)
+    (define maxlab 0)
+    (define labw 0)
+    (begin
+      (set! PAGES (el))
+      (set! PAGE-HEAD (el))
+      (set! PAGE-LABELS (el))
+      (set! k 0)
+      (while (< k (length PAGE-LIST))
+        {
+          (set! p (get_item PAGE-LIST k))
+          (set! lines (blocks->lines (get_item p 1)))
+          (add-page (get_item p 0) lines)
+          (set! k (+ k 1))
+        })
+      (set! n-pages (length PAGES))
+      ;; 生成页码串并求其最大宽，用来裁页眉标题（避开页码与「退出」按钮）
+      (set! k 0)
+      (while (< k n-pages)
+        {
+          (push PAGE-LABELS
+            (String.concat (String.atom_to_string (+ k 1))
+              (String.concat "/" (String.atom_to_string n-pages))))
+          (set! k (+ k 1))
+        })
+      (set! maxlab 0)
+      (set! k 0)
+      (while (< k (length PAGE-LABELS))
+        {
+          (set! labw (Gfx.text_width_px PM (get_item PAGE-LABELS k)))
+          (if (> labw maxlab) (set! maxlab labw) #f)
+          (set! k (+ k 1))
+        })
+      (set! TITLE_MAXW (max2 0 (- INFO_R (+ (+ HEAD_X (u 4)) maxlab))))
+      (set! k 0)
+      (while (< k n-pages)
+        {
+          (set! p (get_item PAGES k))
+          (push PAGE-HEAD (clip_px (get_item p 0) TITLE_MAXW))
+          (set! k (+ k 1))
+        })
+      n-pages)))
+
 (define page 0)
+
+;; 按像素宽裁剪（放得下原样返回；否则以「…」收尾）
+(define clip_px
+  (lambda (s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define w 0)
+    (define cw 0)
+    (define ell (Gfx.text_width_px PM "…"))
+    (define stop 0)
+    (define cut -1)
+    (if (<= (Gfx.text_width_px PM s) maxw)
+        s
+        {
+          (while (and (< i n) (== stop 0))
+            {
+              (set! cw (Gfx.text_width_px PM (String.charAt s i)))
+              (if (> (+ (+ w cw) ell) maxw)
+                  { (set! cut i) (set! stop 1) }
+                  { (set! w (+ w cw)) (set! i (+ i 1)) })
+            })
+          (if (< cut 0)
+              s
+              (if (== cut 0) "…" (String.concat (String.slice s 0 cut) "…")))
+        })))
 
 ;; 颜色（按样式设模块级 CR/CG/CB，避免每行造表）
 (define CR 214) (define CG 218) (define CB 226)
@@ -521,32 +729,43 @@
     (define lines #f)
     (define k 0)
     (define y 0)
-    (Gfx.clear)
-    ;; 标题栏
-    (Gfx.fill_rect 0 0 W TITLE_H 26 30 42)
-    (set! p (get_item PAGES page))
-    (Gfx.draw_text (get_item p 0) 3 2 156 200 255)
-    (Gfx.draw_text (String.concat (String.atom_to_string (+ page 1))
-                    (String.concat "/" (String.atom_to_string n-pages)))
-                   (- W 36) 2 120 130 150)
-    ;; 正文（裁剪防越界）
-    (Gfx.set_clip 0 BODY_Y W BODY_H)
-    (set! lines (get_item p 1))
-    (set! y BODY_Y)
-    (while (< k (length lines))
-      {
-        (setc (get_item (get_item lines k) 0))
-        (Gfx.draw_text (get_item (get_item lines k) 1) BODY_X y CR CG CB)
-        (set! y (+ y LH))
-        (set! k (+ k 1))
-      })
-    (Gfx.reset_clip)
-    ;; 页脚
-    (Gfx.draw_text "点按左半屏/右半屏翻页" 3 FOOT_Y 96 104 122)
-    (if ALLOK
-        (Gfx.draw_text "全通过" (- W 40) FOOT_Y 60 140 88)
-        (Gfx.draw_text "有失败" (- W 40) FOOT_Y 200 80 80))
-    (Gfx.refresh)))
+    (define lab "")
+    (define st "")
+    (define stw 0)
+    (define avail 0)
+    (begin
+      (Gfx.clear)
+      ;; 顶栏（高 = round(1.6 × 中号行高)）：标题与页码都按墨迹盒垂直居中
+      (Gfx.fill_rect 0 0 SW BAR_H 26 30 42)
+      (set! p (get_item PAGES page))
+      (Gfx.draw_text_px PM (get_item PAGE-HEAD page) HEAD_X HEAD_TY 156 200 255)
+      (set! lab (get_item PAGE-LABELS page))
+      (Gfx.draw_text_px PM lab (- INFO_R (Gfx.text_width_px PM lab)) HEAD_TY 120 130 150)
+      ;; 正文（裁剪防越界）
+      (Gfx.set_clip 0 BODY_Y SW BODY_H)
+      (set! lines (get_item p 1))
+      (set! y BODY_Y)
+      (while (< k (length lines))
+        {
+          (setc (get_item (get_item lines k) 0))
+          (Gfx.draw_text_px PM (get_item (get_item lines k) 1) BODY_X y CR CG CB)
+          (set! y (+ y LH))
+          (set! k (+ k 1))
+        })
+      (Gfx.reset_clip)
+      ;; 底栏（与顶栏等高、贴屏底）：提示与状态都按墨迹盒垂直居中
+      (Gfx.fill_rect 0 BOT_Y SW BAR_H 26 30 42)
+      (set! st (if ALLOK "全通过" "有失败"))
+      (set! stw (Gfx.text_width_px PM st))
+      (set! avail (max2 0 (- (- FOOT_R stw) (+ FOOT_X (u 4)))))
+      (Gfx.draw_text_px PM (clip_px "点按左半屏/右半屏翻页" avail)
+                        FOOT_X FOOT_TY 96 104 122)
+      (if ALLOK
+          (Gfx.draw_text_px PM st (- FOOT_R stw) FOOT_TY 60 140 88)
+          (Gfx.draw_text_px PM st (- FOOT_R stw) FOOT_TY 200 80 80))
+      ;; 右上角统一「退出」按钮（已由 (EX.set_bar_h BAR_H) 在顶栏内垂直居中）
+      (EX.draw_button)
+      (Gfx.refresh))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. 交互：左半屏/右半屏翻页（按下即响应，不等松手）
@@ -565,7 +784,7 @@
   (lambda () {
     (EX.check)
     (if (Touch.take_press)
-        (if (>= (Touch.x) (/ W 2)) (goto (+ page 1)) (goto (- page 1)))
+        (if (>= (Touch.x) (/ SW 2.0)) (goto (+ page 1)) (goto (- page 1)))
         #f)
   }))
 
@@ -573,8 +792,21 @@
 ;; 6. 启动
 ;; ---------------------------------------------------------------------------
 
+;; 从设置页改完字号 / 从后台回来：重排版面并重排页面（字号变化可能改变折行与分页）
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (build-pages)
+      (if (>= page n-pages) (set! page 0) #f)
+      (render)
+    }))
+
+(EX.install_with render)
+(EX.on_resume relayout)
 (build-pages)
-(display "[goedel] fi=") (display FI) (display " lh=") (display LH) (newline)
+(display "[goedel] fi=") (display FI) (display " lh=") (display LH)
+(display " cap=") (display CAP) (newline)
 (display "[goedel] checks=") (display NP)
 (display "/") (display NC)
 (display " pages=") (display n-pages)
@@ -596,5 +828,3 @@
 
 (render)
 (define _timer (System.set_interval TICK_MS tick))
-
-(EX.install_with render)
