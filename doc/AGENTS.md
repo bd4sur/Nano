@@ -29390,3 +29390,52 @@ Scheme，与 `infer/web/`（LLM-only 路线）无关。**只改 .scm（运行时
 
 验证：五档重建 `exit=0`、无新增告警（仅剩既有 `ll_scene.c:755`）；连抓 6 帧右簇区域
 `max diff 0`；960 亮/暗、480、320 截图核对。
+
+# 2026-12-17 灵机 App 像素鸟（app/flappy.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/flappy.scm`（`;@id=flappy` / `;@title=像素鸟` / `;@version=2026-12-17`）
+原按 **320×240 固定分辨率 + 固定 12px 字模** 写死全部几何（HUD 200×30 / 地面条
+y=208 高 32 / 按钮 64×24 @y=212 / 小鸟 r9 / 管道宽 46 · 缝隙 120 · 间距 170）。
+改为**以 320×240 版面比例为基准、由画布尺寸 + 宿主语义字号现算的相对尺寸**；按要求
+**顶栏（HUD）、底栏（地面+按钮）高度都 = round(1.6 × 中号行高)**（下限装得下右上角
+「退出」按钮），且栏内文字/按钮一律按墨迹盒/矩形垂直居中。只涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关；
+**只改 `.scm` 运行时资源**，无需重编 wasm。
+
+## 实现要点
+
+- **顶栏 / 底栏 / 飞行区**：`TOP_H = BOT_H = max(round(1.6×LH), IH+2u(2), EX.btn_h)`
+  （默认五档实测 26 / 37 / 37 / 48 / 72，正是 1.6×行高）；`BOT_Y = SH - BOT_H`；
+  飞行区 = `[TOP_H, BOT_Y)`。顶栏全宽深底，左「分数/最佳」、右模式状态（按可用宽
+  `clip_px` 裁剪，不压「退出」按钮），文字墨迹顶 `vcen(0, TOP_H)`；右上角「退出」经
+  `(EX.set_bar_h TOP_H)` 在同一条栏中线居中。底栏整条为地面色，5 个按钮均分整宽、
+  矩形高 `TOP_H - 2u(4)` 且上下居中、标签按 `vcen(BTN_Y, BTN_H)` 居中。
+- **游戏内核零改动**：物理、碰撞、Q 表（112 状态）、模型格式仍在内核的 **320×208
+  逻辑场地**里运行（模型完全兼容、AI 行为跨分辨率一致）；绘制与命中只经
+  `SX = W/320`、`SY = PLAY_H/208` 映射到屏幕，圆形图元用 `GB = (SX+SY)/2`。
+  天空色带/云/管道/管口/小鸟/地面线全部按映射绘制，并保留负坐标裁剪。
+- **输入**：底栏命中按均分列宽 + 按钮矩形 y 范围判定（松开也在同一按钮矩形内才结算）；
+  手动扇翅只在飞行区内触发（顶栏/底栏不误触）。
+- **字号与退化**：取 `(Gfx.font_role_px 1)`，行高/墨高问 `font_info_px` /
+  `glyph_metrics U+4E2D`，文本一律 `Gfx.draw_text_px`、宽度一律 `text_width_px`
+  实测；极端字号下逐 px 收小有效 `PM`（下限 8）直到按钮标签放得下、飞行区 ≥35% 屏高。
+  启动顺序：`EX.install_with render` → `EX.on_resume relayout` → `layout_init` →
+  载模型/重置 → 首帧/定时器。诊断行：
+  `[flappy] layout=WxH k= pm= pmw= lh= ih= top= bot= boty= ex=w,h exl= hud=x,r
+   play=top,boty,playh sx= sy= btn=y,h,cw tty= bty=`。
+- 元数据：`;@version=2026-12-17`（id/title 未变）。
+
+## 验证
+
+- 新增 `infer/tools/e2e/browser/probe_flappy_res.js`（不入库）：① 版式公式自洽
+  （两栏高 = 1.6×行高、栏内文字/按钮/退出按钮居中、场地映射比例、按钮均分）；② 帧
+  缓冲实测（顶/底栏底色带高、栏内墨迹中线、退出按钮与 5 个按钮矩形/标签中线、天空/
+  管道/小鸟像素与小鸟 x≈64/320 屏宽）；③ 真触屏：点「训练」→ mode=2 且 ep 增长 →
+  再点切 AI mode=1 → 点「手动」mode=0 → 点飞行区扇翅 → Esc 确认退出。
+- **五档默认字号**：320×240 / 480×360 / 480×480 / 640×480 / 960×720 **26×5 =
+  130/130 PASS**；交互档（320×240 / 960×720）**64/64 PASS**。
+- **任意字号**（`FLAPPY_FONT` 写 `data/font_scale.txt` + 矢量字体）：320×240+中号 20、
+  480×360+10、480×480+24、640×480+40、960×720+12 各 **27/27 PASS**。
+- `python3 infer/tools/check_scm_arity.py infer/app/flappy.scm`：0 处问题。
+- 同步：`infer/app/flappy.scm` → `/home/bd4sur/linglong/app/flappy.scm`，并更新
+  `infer/webgui/manifest.json` 中该条目 size；9002 服务全程未启停。

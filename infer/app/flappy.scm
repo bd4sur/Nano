@@ -1,8 +1,16 @@
 ;@id=flappy
 ;@title=像素鸟
-;@version=2026-11-17
+;@version=2026-12-17
 ;; ============================================================================
 ;; Flappy Bird（像素鸟）+ 强化学习 AI —— Nano「灵机应用程序」Scheme App
+;;
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：原版按 320x240 固定分辨率 + 固定
+;;   12px 字模写死全部几何（HUD 200x30 / 地面条 y=208 高 32 / 按钮 64x24 @y=212 /
+;;   小鸟 r9 / 管道宽 46 · 缝隙 120 · 间距 170）。现在以 320x240 的版面比例为基准，
+;;   由「现测画布尺寸 + 宿主语义字号」现算屏幕几何；顶栏（HUD）与底栏（地面+按钮）高
+;;   都 = round(1.6 × 中号行高)（至少装得下右上角「退出」按钮），栏内文字与按钮按
+;;   墨迹盒/矩形在栏内垂直居中。游戏内核仍以 320x208 的逻辑场地运行（物理、Q 表、
+;;   模型格式完全不变），绘制时经 SX/SY 映射到「顶栏下沿 ~ 底栏上沿」的飞行区。
 ;;
 ;; 三个模块（分工同 tetris / 2048 的惯例）：
 ;;   · app/lib/flappy_core.scm —— 纯游戏逻辑（鸟的竖直物理、三根管道滚动/回收、
@@ -62,19 +70,38 @@
 ;; 这样每拍（30 拍/s）推进 4500 个决策，1000 局（≈3~4 万决策）十秒内完成。
 
 ;; ---- 布局 ---------------------------------------------------------------
-;; 画面 320x240：0..207 是飞行区（天空+管道），208..239 是地面条（放 5 个按钮）。
-;; 顶部 0..29 叠一块 HUD 面板（分数/最佳/训练进度）——鸟撞到天花板（y<8）即死，
-;; 所以 HUD 只在鸟"临死"那几帧挡住它一点，不影响操作。
-(define SW (Gfx.width))
-(define SH (Gfx.height))
-(define GROUND_Y FL.PLAY_H)          ; 208：地面线（与内核一致）
-(define BAR_Y 208)                   ; 按钮条起点
-(define BAR_H (- SH BAR_Y))          ; 32
-(define BTN_W (Math.floor (/ SW 5))); 64
-(define BTN_H 24)
-(define BTN_Y (+ BAR_Y 4))           ; 212
-(define HUD_W 200)
-(define HUD_H 30)
+;; 设计基准 320x240（中号 12px / 行高 15 / 墨高 11）：
+;;   顶栏（HUD）高 = round(1.6×中号行高)，全宽，含左「分数/最佳」与右模式状态，
+;;     右上角「退出」按钮由 exit.scm 在同一栏内垂直居中；
+;;   底栏（地面 + 5 个按钮）同高、贴屏底；按钮均分整宽，按钮矩形与标签均在栏内垂直居中；
+;;   飞行区 = 顶栏下沿 ~ 底栏上沿：把核心 320×208 的逻辑场地按 SX/SY 映射进去
+;;     （物理/碰撞/Q 表/模型完全沿用内核坐标，不改 RL 语义）。
+(define DW 320)
+(define DH 240)
+(define D_PLAY_H 208)
+(define SW 320)              ; 屏宽（layout_init 现测）
+(define SH 240)              ; 屏高
+(define K 1.0)               ; min(SW/320, SH/240)：厚度量（边距/线宽）比例
+(define PMW 12)              ; 宿主语义中号字号（诊断用）
+(define PM 12)               ; 有效中号字号（极端字号下逐 px 收小）
+(define LH 15)               ; 中号行高（现问宿主）
+(define IH 11)               ; 中号墨高（「中」基线上高+下深）
+(define TOP_H 24)            ; 顶栏高 = max(round(1.6×LH), 墨高+2u(2), 退出按钮高)
+(define BOT_H 24)            ; 底栏高（与顶栏等高）
+(define BOT_Y 216)           ; 底栏上沿 / 地面线（屏幕 px）
+(define GROUND_Y 216)        ; 同上（输入判定用）
+(define PLAY_H 192)          ; 飞行区高度 = BOT_Y - TOP_H
+(define SX 1.0)              ; 逻辑场地 x → 屏幕 x
+(define SY 0.923)            ; 逻辑场地 y → 屏幕 y
+(define GB 0.962)            ; 小鸟等圆形图元的统一半径比例（SX/SY 均值）
+(define TOP_TY 6)            ; 顶栏文字墨迹顶
+(define BTN_Y 220)           ; 底栏按钮矩形上沿
+(define BTN_H 16)            ; 底栏按钮矩形高
+(define BTN_TY 222)          ; 底栏按钮文字墨迹顶
+(define BTN_CW 64.0)         ; 底栏单格宽（SW/5）
+(define HUD_X 6)             ; 顶栏文字左缘
+(define EXL 270)             ; 右上角「退出」按钮左缘
+(define HUD_R 266)           ; 顶栏内容右缘（退出按钮左缘 - u(4)）
 
 ;; ---- 模式 ---------------------------------------------------------------
 
@@ -104,6 +131,14 @@
 (define d_i 0) (define d_x 0) (define d_y 0) (define d_w 0) (define d_h 0)
 (define d_g 0.0) (define d_t 0.0)
 (define hud_s "")
+(define hud_stat "")
+(define hud_r 235) (define hud_g 240) (define hud_b 250)
+(define hud_sx 0)
+(define btn_s "")
+(define btn_tw 0)
+;; 管道绘制临时量
+(define q_x0 0) (define q_x1 0) (define q_g0 0) (define q_g1 0)
+(define q_edge 0) (define q_off 0) (define q_h 0)
 
 (define MODEL_PATH "data/flappy_q.txt")
 
@@ -111,35 +146,79 @@
 ;; 小工具
 ;; ============================================================================
 
-;; 文本像素宽度（12px 字模：ASCII/拉丁 ≈ 7px、CJK 12px；同 svm/markdown 的度量）
-(define tw
-  (lambda (s)
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+
+;; 设计 px → 屏幕 px（厚度/边距/线宽；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 (rnd (* n K)) 1))))
+
+;; 文本像素宽度：交给宿主按当前字号实测（不按 12px 等宽字模估算）
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+
+;; 字模度量：行高 / 墨高（「中」U+4E2D 的基线上高 + 下深）
+(define line_h_of
+  (lambda (px fb)
     {
-      (define i 0)
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 (rnd (get_item fi 2)) 1) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+      (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+
+;; 逻辑场地坐标（320×208）→ 屏幕 px
+(define gx (lambda (x) (Math.round (* x SX))))
+(define gy (lambda (y) (+ TOP_H (Math.round (* y SY)))))
+
+;; 按像素宽裁剪（放得下原样返回，不分配）
+(define clip_px
+  (lambda (s maxw)
+    {
       (define n (String.length s))
-      (define w 0)
-      (define cp 0)
-      (while (< i n)
-        {
-          (set! cp (String.charCodeAt i s))
-          (set! w (+ w (if (< cp 11904) 7 12)))
-          (set! i (+ i 1))
-        })
-      w
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
     }))
 
 ;; 带 1px 黑色阴影的文字（压在天空/管道上也看得清）
 (define text_sh
   (lambda (s x y r g b)
     {
-      (Gfx.draw_text s (+ x 1) (+ y 1) 0 0 0)
-      (Gfx.draw_text s x y r g b)
+      (Gfx.draw_text_px PM s (+ x 1) (+ y 1) 0 0 0)
+      (Gfx.draw_text_px PM s x y r g b)
     }))
 
-;; 居中对齐画文字（cx = 水平中心，y = 行框上沿）
+;; 居中对齐画文字（cx = 水平中心，y = 墨迹顶）
 (define text_c
   (lambda (s cx y r g b)
-    (Gfx.draw_text s (- cx (Math.floor (/ (tw s) 2))) y r g b)))
+    (Gfx.draw_text_px PM s (- cx (Math.floor (/ (tw s) 2))) y r g b)))
 
 ;; 三位定点格式（wasm32 的 %g 会打出 0.135000005 之类，见 am_native_Time.h 的精度说明）
 ;; 只用于把 ε 显示成 "0.35" 这种两位小数：整数化后自己拼。
@@ -165,95 +244,266 @@
 ;; 绘制
 ;; ============================================================================
 
-;; 一根管道（上下两段 + 管口）。x 可能为负（正在移出屏幕）→ 先裁剪再画，
+;; ============================================================================
+;; 版面现算（启动一次；从后台/设置页返回时经 (EX.on_resume) 再算一次）
+;; 一切屏幕 px 几何都在这里定下来，draw_* / 输入命中只读这些模块级变量。
+;; ============================================================================
+
+(define layout_init
+  (lambda ()
+    {
+      (define kx 0.0)
+      (define ky 0.0)
+      (define done 0)
+      (define inner 0)
+      (define maxlbl 0)
+      (define playh 0)
+      ;; ---- ① 画布尺寸 / 比例 K / 宿主语义字号 ----
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! ky (/ (* 1.0 SH) (* 1.0 DH)))
+      (set! K (max2 (min2 kx ky) 0.01))
+      (set! PMW (max2 (min2 (rnd (Gfx.font_role_px 1)) 48) 8))
+      (set! PM PMW)
+      ;; 先让 exit.scm 用**当前字号**重算按钮几何（拿到 btn_h），再定栏高
+      (EX.set_bar_h 0)
+
+      ;; ---- ② 顶/底栏高 = max(round(1.6×中号行高), 墨高+2u(2), 退出按钮高) ----
+      ;; 极端「字号远大于屏」时逐 px 收小有效字号（下限 8px），保证底栏按钮标签
+      ;; 放得下、飞行区仍占屏高 ≥35%；正常五档预设字号一次都不收缩。
+      (set! done 0)
+      (while (== done 0)
+        {
+          (metrics)
+          (set! TOP_H (max2 (rnd (* 1.6 LH))
+                            (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+          (set! BOT_H TOP_H)
+          (set! BTN_CW (/ (* 1.0 SW) 5.0))
+          (set! inner (- BTN_CW (+ (u 1) (u 2))))
+          (set! maxlbl (max2 (tw "手动")
+                        (max2 (tw "AI")
+                         (max2 (tw "训练")
+                          (max2 (tw "存盘") (tw "清零"))))))
+          (set! playh (- SH (* 2 TOP_H)))
+          (if (and (> PM 8)
+                   (or (> (+ maxlbl (* 2 (u 2))) inner)
+                       (< playh (* SH 0.35))))
+              (set! PM (- PM 1))
+              (set! done 1))
+        })
+
+      ;; ---- ③ 两条栏 / 飞行区 / 场地映射 ----
+      (set! BOT_Y (- SH BOT_H))
+      (set! GROUND_Y BOT_Y)
+      (set! PLAY_H (max2 1 (- BOT_Y TOP_H)))
+      (set! SX (/ (* 1.0 SW) (* 1.0 DW)))
+      (set! SY (/ (* 1.0 PLAY_H) (* 1.0 D_PLAY_H)))
+      (set! GB (/ (+ SX SY) 2.0))
+      (if (< GB 0.01) (set! GB 0.01) #f)
+      (EX.set_bar_h TOP_H)
+
+      ;; ---- ④ 顶栏文字 / 底栏按钮几何 ----
+      (set! HUD_X (u 6))
+      (set! TOP_TY (vcen 0 TOP_H))
+      (set! EXL (rnd (EX.bx)))
+      (set! HUD_R (- EXL (u 4)))
+      (set! BTN_Y (+ BOT_Y (u 4)))
+      (set! BTN_H (- BOT_H (* 2 (u 4))))
+      (if (< BTN_H 1) (set! BTN_H 1) #f)
+      (set! BTN_TY (vcen BTN_Y BTN_H))
+
+      (layout_log)
+      #t }))
+
+;; 版面诊断行（e2e 探针据此断言，不必自己重算公式）
+(define layout_log
+  (lambda ()
+    {
+      (display "[flappy] layout=")
+      (display SW) (display "x") (display SH)
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pm=") (display PM)
+      (display " pmw=") (display PMW)
+      (display " lh=") (display LH)
+      (display " ih=") (display IH)
+      (display " top=") (display TOP_H)
+      (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " ex=") (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " exl=") (display EXL)
+      (display " hud=") (display HUD_X) (display ",") (display HUD_R)
+      (display " play=") (display TOP_H) (display ",") (display BOT_Y) (display ",") (display PLAY_H)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " btn=") (display BTN_Y) (display ",") (display BTN_H) (display ",")
+                       (display (Math.to_fixed BTN_CW 2))
+      (display " tty=") (display TOP_TY)
+      (display " bty=") (display BTN_TY)
+      (newline)
+      #t }))
+
+;; 从后台/设置页返回（可能改过字号）→ 重算版面并重绘
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (render)
+    }))
+
+;; 一根管道（上下两段 + 管口）。核心坐标（320×208 场地）经 SX/SY 映射到
+;; 「顶栏下沿 ~ 底栏上沿」的飞行区；x 可能为负（正在移出屏幕）→ 先裁剪再画，
 ;; 因为 Gfx 的坐标是 uint32，负值会被当成天文数字（见 svm 的同一处踩坑记录）。
 (define draw_pipe
   (lambda (pxx pgg)
     {
-      (set! d_g (- pgg FL.GAP_HH))          ; 缝隙上沿
-      (set! d_t (+ pgg FL.GAP_HH))          ; 缝隙下沿
-      ;; 上段
-      (if (< pxx SW)
-          (if (> (+ pxx FL.PIPE_W) 0)
+      (set! q_g0 (gy (- pgg FL.GAP_HH)))    ; 缝隙上沿（屏幕 y）
+      (set! q_g1 (gy (+ pgg FL.GAP_HH)))    ; 缝隙下沿（屏幕 y）
+      (set! q_x0 (gx pxx))
+      (set! q_x1 (gx (+ pxx FL.PIPE_W)))
+      (set! d_x (max2 q_x0 0))
+      (set! d_w (- (min2 q_x1 SW) d_x))
+      (set! q_edge (max2 1 (rnd (* 6.0 SX))))
+      ;; 上段：从飞行区顶到缝隙上沿
+      (if (> d_w 0)
+          (if (> (- q_g0 TOP_H) 0)
               {
-                (set! d_x (if (< pxx 0) 0 pxx))
-                (set! d_w (- (+ pxx FL.PIPE_W) d_x))
-                (Gfx.fill_rect d_x 0 d_w d_g 62 150 62)
-                (Gfx.fill_rect d_x 0 6 d_g 46 122 48)          ; 左侧暗边
-                (Gfx.fill_rect (- (+ d_x d_w) 6) 0 6 d_g 88 176 88)
+                (Gfx.fill_rect d_x TOP_H d_w (- q_g0 TOP_H) 62 150 62)
+                (Gfx.fill_rect d_x TOP_H (min2 q_edge d_w) (- q_g0 TOP_H) 46 122 48)
+                (set! q_h (- d_w q_edge))
+                (if (> q_h 0)
+                    (Gfx.fill_rect (+ d_x q_h) TOP_H q_edge (- q_g0 TOP_H) 88 176 88)
+                    #f)
               }
               #f)
           #f)
-      (if (< pxx SW)
-          (if (> (+ pxx FL.PIPE_W) 0)
+      ;; 下段：从缝隙下沿到地面线
+      (if (> d_w 0)
+          (if (> (- BOT_Y q_g1) 0)
               {
-                (set! d_x (if (< pxx 0) 0 pxx))
-                (set! d_w (- (+ pxx FL.PIPE_W) d_x))
-                (Gfx.fill_rect d_x d_t d_w (- GROUND_Y d_t) 62 150 62)
-                (Gfx.fill_rect d_x d_t 6 (- GROUND_Y d_t) 46 122 48)
-                (Gfx.fill_rect (- (+ d_x d_w) 6) d_t 6 (- GROUND_Y d_t) 88 176 88)
+                (Gfx.fill_rect d_x q_g1 d_w (- BOT_Y q_g1) 62 150 62)
+                (Gfx.fill_rect d_x q_g1 (min2 q_edge d_w) (- BOT_Y q_g1) 46 122 48)
+                (set! q_h (- d_w q_edge))
+                (if (> q_h 0)
+                    (Gfx.fill_rect (+ d_x q_h) q_g1 q_edge (- BOT_Y q_g1) 88 176 88)
+                    #f)
               }
               #f)
           #f)
-      ;; 管口（略宽一点，视觉上像"管子的沿"）
-      (if (< (+ (+ pxx FL.PIPE_W) 4) 0)
-          #f
-          (if (> pxx SW)
-              #f
-              {
-                (set! d_x (- pxx 2))
-                (if (< d_x 0) (set! d_x 0) #f)
-                (Gfx.fill_rect d_x (- d_g 10) (+ FL.PIPE_W 4) 10 88 176 88)
-                (Gfx.fill_rect d_x d_t (+ FL.PIPE_W 4) 10 88 176 88)
-              }))
+      ;; 管口（略宽一点，视觉上像"管子的沿"）：宽 PIPE_W+4、高 10（逻辑场地 px）
+      (set! q_x0 (gx (- pxx 2.0)))
+      (set! q_x1 (gx (+ pxx (+ FL.PIPE_W 2.0))))
+      (set! d_x (max2 q_x0 0))
+      (set! d_w (- (min2 q_x1 SW) d_x))
+      (set! q_off (max2 1 (rnd (* 10.0 SY))))
+      (if (> d_w 0)
+          {
+            (set! q_h (- q_g0 q_off))
+            (if (< q_h TOP_H) (set! q_h TOP_H) #f)
+            (set! q_h (- q_g0 q_h))
+            (if (> q_h 0) (Gfx.fill_rect d_x (- q_g0 q_h) d_w q_h 88 176 88) #f)
+            (set! q_h (min2 (+ q_g1 q_off) BOT_Y))
+            (set! q_h (- q_h q_g1))
+            (if (> q_h 0) (Gfx.fill_rect d_x q_g1 d_w q_h 88 176 88) #f)
+          }
+          #f)
     }))
 
-;; 小鸟（程序化绘制：身体 + 翅膀 + 眼 + 喙）
+;; 小鸟（程序化绘制：身体 + 翅膀 + 眼 + 喙），逻辑坐标经 SX/SY 映射
 (define draw_bird
   (lambda ()
     {
       (set! d_t FL.bird_y)
-      (if (< d_t 0) (set! d_t 0) #f)
-      (if (> d_t 240) (set! d_t 240) #f)
-      (Gfx.fill_circle FL.BIRD_X (+ d_t 1) 9 214 168 34)        ; 身体
-      (Gfx.fill_circle (- FL.BIRD_X 3) (+ d_t 3) 4 250 214 96)  ; 翅膀
-      (Gfx.fill_circle (+ FL.BIRD_X 4) (- d_t 3) 3 255 255 255) ; 眼白
-      (Gfx.fill_circle (+ FL.BIRD_X 5) (- d_t 3) 2 24 26 34)    ; 瞳孔
-      (Gfx.fill_rect (+ FL.BIRD_X 7) (+ d_t 1) 7 4 240 132 40)  ; 喙
+      (set! d_x (gx FL.BIRD_X))
+      (Gfx.fill_circle d_x (gy (+ d_t 1.0)) (max2 1 (rnd (* 9.0 GB))) 214 168 34)
+      (Gfx.fill_circle (gx (- FL.BIRD_X 3.0)) (gy (+ d_t 3.0))
+                       (max2 1 (rnd (* 4.0 GB))) 250 214 96)
+      (Gfx.fill_circle (gx (+ FL.BIRD_X 4.0)) (gy (- d_t 3.0))
+                       (max2 1 (rnd (* 3.0 GB))) 255 255 255)
+      (Gfx.fill_circle (gx (+ FL.BIRD_X 5.0)) (gy (- d_t 3.0))
+                       (max2 1 (rnd (* 2.0 GB))) 24 26 34)
+      (Gfx.fill_rect (gx (+ FL.BIRD_X 7.0)) (gy (+ d_t 1.0))
+                     (max2 1 (rnd (* 7.0 SX)))
+                     (max2 1 (rnd (* 4.0 SY)))
+                     240 132 40)
     }))
 
 (define draw_ground
   (lambda ()
     {
-      (Gfx.fill_rect 0 GROUND_Y SW BAR_H 96 158 72)
-      (Gfx.fill_rect 0 GROUND_Y SW 3 132 196 104)
+      (Gfx.fill_rect 0 GROUND_Y SW BOT_H 96 158 72)
+      (Gfx.fill_rect 0 GROUND_Y SW (min2 BOT_H (u 3)) 132 196 104)
     }))
 
-;; HUD 面板（在天空之上、管道/鸟之下画会看不清，故放在最后画，压在最上层）
+;; 顶栏（全宽 HUD）：左侧「分数/最佳」、右侧模式状态，均按墨迹盒在栏内垂直居中；
+;; 右上角「退出」按钮由 exit.scm 经 (EX.set_bar_h TOP_H) 在同一条栏中线居中。
 (define draw_hud
   (lambda ()
     {
-      (Gfx.fill_rect 0 0 HUD_W HUD_H 16 20 30)
-      (Gfx.draw_rect 0 0 HUD_W HUD_H 44 52 70)
+      (Gfx.fill_rect 0 0 SW TOP_H 16 20 30)
+      (set! d_h (max2 1 (rnd K)))
+      (if (< d_h TOP_H)
+          (Gfx.fill_rect 0 (- TOP_H d_h) SW d_h 44 52 70)
+          #f)
+      ;; 左：分数 / 最佳
       (set! hud_s (String.concat "分数 " (String.atom_to_string FL.score)))
-      (set! hud_s (String.concat hud_s "  最佳 "))
-      (set! hud_s (String.concat hud_s (String.atom_to_string (if (> Q.best best_play) Q.best best_play))))
-      (text_sh hud_s 6 3 235 240 250)
+      (set! hud_s (String.concat hud_s " 最佳 "))
+      (set! hud_s (String.concat hud_s
+                   (String.atom_to_string (if (> Q.best best_play) Q.best best_play))))
+      (set! d_w (- HUD_R HUD_X))
+      (if (< d_w 0) (set! d_w 0) #f)
+      (set! hud_s (clip_px hud_s (Math.floor (* d_w 0.55))))
+      (Gfx.draw_text_px PM hud_s HUD_X TOP_TY 235 240 250)
+      ;; 右：当前模式 / 训练进度
       (if (== mode MODE_TRAIN)
           {
-            (set! hud_s "训练 局")
-            (set! hud_s (String.concat hud_s (String.atom_to_string Q.episodes)))
-            (set! hud_s (String.concat hud_s " ε"))
-            (set! hud_s (String.concat hud_s (fmt2 Q.eps)))
-            (text_sh hud_s 6 16 150 230 170)
+            (set! hud_stat "训练 局")
+            (set! hud_stat (String.concat hud_stat (String.atom_to_string Q.episodes)))
+            (set! hud_stat (String.concat hud_stat " ε"))
+            (set! hud_stat (String.concat hud_stat (fmt2 Q.eps)))
+            (set! hud_r 150)
+            (set! hud_g 230)
+            (set! hud_b 170)
           }
           (if (== mode MODE_AI)
               (if (> Q.episodes 0)
-                  (text_sh "AI 自动飞行" 6 16 140 200 255)
-                  (text_sh "AI：还没训练（先按「训练」）" 6 16 250 190 120))
+                  {
+                    (set! hud_stat "AI 自动飞行")
+                    (set! hud_r 140)
+                    (set! hud_g 200)
+                    (set! hud_b 255)
+                  }
+                  {
+                    (set! hud_stat "AI：还没训练")
+                    (set! hud_r 250)
+                    (set! hud_g 190)
+                    (set! hud_b 120)
+                  })
               (if (> Q.episodes 0)
-                  (text_sh "手动：点屏幕扇翅" 6 16 200 200 210)
-                  (text_sh "未训练：先按「训练」" 6 16 250 190 120))))
+                  {
+                    (set! hud_stat "手动：点屏幕扇翅")
+                    (set! hud_r 200)
+                    (set! hud_g 200)
+                    (set! hud_b 210)
+                  }
+                  {
+                    (set! hud_stat "未训练：先按「训练」")
+                    (set! hud_r 250)
+                    (set! hud_g 190)
+                    (set! hud_b 120)
+                  })))
+      (set! d_w (- (- HUD_R HUD_X) (+ (tw hud_s) (u 8))))
+      (if (> d_w 0)
+          {
+            (set! hud_stat (clip_px hud_stat d_w))
+            (if (> (String.length hud_stat) 0)
+                {
+                  (set! hud_sx (- HUD_R (tw hud_stat)))
+                  (Gfx.draw_text_px PM hud_stat hud_sx TOP_TY hud_r hud_g hud_b)
+                }
+                #f)
+          }
+          #f)
     }))
 
 ;; 底部 5 个按钮：手动 / AI / 训练 / 存盘 / 清零
@@ -276,17 +526,25 @@
       (set! d_i 0)
       (while (< d_i 5)
         {
-          (set! d_x (* d_i BTN_W))
+          (set! d_x (Math.floor (* d_i BTN_CW)))
+          (set! d_w (- (Math.floor (* (+ d_i 1) BTN_CW)) d_x))
+          (set! d_x (+ d_x (u 1)))
+          (set! d_w (- d_w (+ (u 1) (u 2))))
+          (if (< d_w 1) (set! d_w 1) #f)
           (if (btn_active d_i)
               {
-                (Gfx.fill_rect (+ d_x 1) BTN_Y (- BTN_W 3) BTN_H 34 118 78)
-                (Gfx.draw_rect (+ d_x 1) BTN_Y (- BTN_W 3) BTN_H 96 210 150)
+                (Gfx.fill_rect d_x BTN_Y d_w BTN_H 34 118 78)
+                (Gfx.draw_rect d_x BTN_Y d_w BTN_H 96 210 150)
               }
               {
-                (Gfx.fill_rect (+ d_x 1) BTN_Y (- BTN_W 3) BTN_H 52 56 68)
-                (Gfx.draw_rect (+ d_x 1) BTN_Y (- BTN_W 3) BTN_H 24 26 34)
+                (Gfx.fill_rect d_x BTN_Y d_w BTN_H 52 56 68)
+                (Gfx.draw_rect d_x BTN_Y d_w BTN_H 24 26 34)
               })
-          (text_c (btn_label d_i) (+ d_x (Math.floor (/ BTN_W 2))) (+ BTN_Y 6) 232 236 244)
+          (set! btn_s (clip_px (btn_label d_i) (- d_w (* 2 (u 1)))))
+          (set! btn_tw (tw btn_s))
+          (Gfx.draw_text_px PM btn_s
+            (+ d_x (max2 0 (Math.floor (/ (- d_w btn_tw) 2.0))))
+            BTN_TY 232 236 244)
           (set! d_i (+ d_i 1))
         })
     }))
@@ -294,16 +552,30 @@
 (define render
   (lambda ()
     {
-      ;; 天空：四条横向色带（比逐像素渐变便宜得多）
-      (Gfx.fill_rect 0 0 SW 60 92 164 226)
-      (Gfx.fill_rect 0 60 SW 55 116 186 236)
-      (Gfx.fill_rect 0 115 SW 50 148 206 244)
-      (Gfx.fill_rect 0 165 SW (- GROUND_Y 165) 176 222 248)
+      ;; 天空：四条横向色带（映射到飞行区；比逐像素渐变便宜得多）
+      (set! d_y (gy 60.0))
+      (if (> (- d_y TOP_H) 0)
+          (Gfx.fill_rect 0 TOP_H SW (- d_y TOP_H) 92 164 226)
+          #f)
+      (set! d_g (gy 115.0))
+      (if (> (- d_g d_y) 0)
+          (Gfx.fill_rect 0 d_y SW (- d_g d_y) 116 186 236)
+          #f)
+      (set! d_t (gy 165.0))
+      (if (> (- d_t d_g) 0)
+          (Gfx.fill_rect 0 d_g SW (- d_t d_g) 148 206 244)
+          #f)
+      (if (> (- BOT_Y d_t) 0)
+          (Gfx.fill_rect 0 d_t SW (- BOT_Y d_t) 176 222 248)
+          #f)
       ;; 云（三团，装饰；位置随时间缓慢右移，视觉上不那么死板）
       (set! d_x (- 300 (Math.floor (* 20 (mod (/ now_ms 40) 12)))))
-      (Gfx.fill_circle d_x 40 12 236 244 252)
-      (Gfx.fill_circle (+ d_x 14) 40 9 236 244 252)
-      (Gfx.fill_circle (- d_x 30) 74 10 236 244 252)
+      (Gfx.fill_circle (gx d_x) (gy 40.0)
+                       (max2 1 (rnd (* 12.0 GB))) 236 244 252)
+      (Gfx.fill_circle (gx (+ d_x 14.0)) (gy 40.0)
+                       (max2 1 (rnd (* 9.0 GB))) 236 244 252)
+      (Gfx.fill_circle (gx (- d_x 30.0)) (gy 74.0)
+                       (max2 1 (rnd (* 10.0 GB))) 236 244 252)
       ;; 管道 + 鸟
       (draw_pipe FL.px0 FL.pg0)
       (draw_pipe FL.px1 FL.pg1)
@@ -312,10 +584,13 @@
       (draw_ground)
       (draw_buttons)
       (draw_hud)
-      ;; 提示条（存盘反馈等）
+      ;; 提示条（存盘反馈等，显示在顶栏下方居中）
       (if (> (String.length toast) 0)
           (if (< (- now_ms toast_at) 1200)
-              (text_sh toast 220 16 250 230 140)
+              {
+                (set! d_x (max2 HUD_X (Math.floor (/ (- SW (tw toast)) 2.0))))
+                (text_sh toast d_x (+ TOP_H (u 4)) 250 230 140)
+              }
               (set! toast ""))
           #f)
       (EX.draw_button)
@@ -486,13 +761,16 @@
           #f)
     }))
 
-;; 命中哪个按钮（-1 = 不在按钮条内）
+;; 命中哪个按钮（-1 = 不在按钮条内）；按钮均分整宽，纵向只在按钮矩形内有效
 (define hit_button
   (lambda (x y)
     (if (< y BTN_Y) -1
         (if (>= y (+ BTN_Y BTN_H))
             -1
-            (Math.floor (/ x BTN_W))))))
+            (if (< x 0) -1
+                (if (>= x SW)
+                    -1
+                    (min2 4 (Math.floor (/ x BTN_CW)))))))))
 
 (define handle_input
   (lambda ()
@@ -503,10 +781,12 @@
             (set! press_x (Touch.x))
             (set! press_y (Touch.y))
             (set! arm_btn (hit_button press_x press_y))
-            ;; 飞行区的按下沿：手动模式立即扇翅（即时反馈）
+            ;; 飞行区的按下沿：手动模式立即扇翅（即时反馈；顶栏/底栏不触发）
             (if (== arm_btn -1)
                 (if (== mode MODE_MANUAL)
-                    (if (< press_y GROUND_Y) (FL.flap) #f)
+                    (if (>= press_y TOP_H)
+                        (if (< press_y GROUND_Y) (FL.flap) #f)
+                        #f)
                     #f)
                 #f)
           }
@@ -514,8 +794,7 @@
       (if (Touch.take_release)
           {
             (if (>= arm_btn 0)
-                (if (== (in_rect (Touch.x) (Touch.y)
-                                 (* arm_btn BTN_W) BTN_Y BTN_W BTN_H) 1)
+                (if (== (hit_button (Touch.x) (Touch.y)) arm_btn)
                     (do_button arm_btn)
                     #f)
                 #f)
@@ -569,6 +848,14 @@
 ;; 启动
 ;; ============================================================================
 
+;; ---- 退出：确认后先落盘，再销毁（见 app/lib/exit.scm）----
+;; 先安装退出模块：scale_geom 会用当前字号算好 EX.btn_h，layout_init 才能把
+;; 顶栏高抬到至少装得下它，并让按钮在栏内垂直居中。
+(EX.install_with render)
+(EX.on_resume relayout)
+(EX.on_exit save_model)
+
+(layout_init)
 (load_model)
 (FL.reset)
 (Q.reset_play)
@@ -580,7 +867,3 @@
 (display " best=") (display Q.best) (newline)
 (render)
 (set! timer_id (System.set_interval TICK_MS tick))
-
-;; ---- 退出：确认后先落盘，再销毁（见 app/lib/exit.scm）----
-(EX.install_with render)
-(EX.on_exit save_model)
