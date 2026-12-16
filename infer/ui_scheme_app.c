@@ -7,6 +7,7 @@
 #include "ui_color.h"   // UI_COLOR_LIGHT/DARK（主题切换；本文件按主题配 Flip 初值）
 
 #include "graphics.h"
+#include "font_scale.h"  // 语义字号 / 任意字号适配
 #include "hal_key.h"
 #include "nano_key_events.h"
 #include "hal_fs.h"
@@ -973,6 +974,88 @@ static void ilc_store(const char *app_id, ilc_ctx_t *ctx, am_module_t *mod) {
 #endif  // MB_ILCACHE_ENABLE
 
 // ===============================================================================
+// 宿主 UI 的相对版面：320×240 + 中号 12px / 大号 16px 设计基准 → 基准单位 a
+//
+// 本文件的三块宿主 UI（App 启动提示、加载失败页、运行期错误叠加）原来按 320×240
+// 与固定 12/16px 字号写死坐标。这里沿用 ui_settings.c / ui.c 确认框 /
+// ui_linglong_ctrl.c 的同一口径：设计值保留 320×240 下的像素值，运行时统一按
+//     像素 = round(设计值 × a / 12)
+// 换算；a 取「分辨率基准、当前中号字、当前大号字 × 3/4」三者最大。默认字体下 a
+// 为 12/18/18/24/36（320×240、480×360、480×480、640×480、960×720），版面随
+// 分辨率/字号等比放大；用户改字号时控件与文字一起缩放。
+// ===============================================================================
+#define SA_BASE_PX       (12)
+#define SA_BASE_LARGE_PX (16)
+
+// 设计值 → 当前像素（四舍五入；负值对称处理，C 的整除是向零截断）
+static inline int32_t sa_da(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + SA_BASE_PX / 2) / SA_BASE_PX;
+    return -(((-design) * a + SA_BASE_PX / 2) / SA_BASE_PX);
+}
+
+static inline int32_t sa_da1(int32_t design, int32_t a) {
+    int32_t v = sa_da(design, a);
+    return (v < 1) ? 1 : v;
+}
+
+// 分辨率基准字号：k2 = 2 × min(W/320, H/240)，a = round(12 × k2 / 2)
+// 与 font_scale.c 的预置表同一口径（320→12、480x360→18、480x480→18、640x480→24、
+// 960x720→36；非 4:3 取短边）。
+static int32_t sa_screen_unit(const Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : (int32_t)SCREEN_WIDTH;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : (int32_t)SCREEN_HEIGHT;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (SA_BASE_PX * k2 + 1) / 2;
+    return (a < 1) ? 1 : a;
+}
+
+// 版面基准 a：分辨率、当前中号字、当前大号字的 3/4，三者取最大。
+static int32_t sa_base_unit(const Nano_GFX *gfx) {
+    int32_t a = sa_screen_unit(gfx);
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    if (medium < 1) medium = SA_BASE_PX;
+    if (large < 1) large = SA_BASE_LARGE_PX;
+    int32_t large_a = (large * 3 + 2) / 4;   // 标题 16px = 4a/3 → a = 3/4 大号字
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    return (a < 1) ? 1 : a;
+}
+
+// 在 [FONT_SCALE_MIN_PX, max_px] 里找最大的像素字号，使「行高 + extra」能放进
+// avail_h。默认字体/正常版面下第一轮即命中；只有用户字号远大于版面时才逐级降级，
+// 保证文字不溢出所在区域。
+static int32_t sa_fit_px(int32_t max_px, int32_t avail_h, int32_t extra) {
+    if (max_px > FONT_SCALE_MAX_PX) max_px = FONT_SCALE_MAX_PX;
+    if (max_px < FONT_SCALE_MIN_PX) max_px = FONT_SCALE_MIN_PX;
+    for (int32_t px = max_px; px > FONT_SCALE_MIN_PX; px--) {
+        if (gfx_font_line_height(GFX_FONT_PX(px)) + extra <= avail_h) return px;
+    }
+    return FONT_SCALE_MIN_PX;
+}
+
+// 再按可用宽度收字号：单行文本在任意字号下都不越出左右边距（默认字号通常第一轮即
+// 命中，不改变改造前的落点）。返回可直接用于绘制的像素字号 font id。
+static uint32_t sa_fit_text_px(int32_t max_px, const wchar_t *text, int32_t max_w) {
+    if (max_px > FONT_SCALE_MAX_PX) max_px = FONT_SCALE_MAX_PX;
+    if (max_px < FONT_SCALE_MIN_PX) max_px = FONT_SCALE_MIN_PX;
+    if (max_w < 1) max_w = 1;
+    int32_t px = max_px;
+    if (text != NULL && text[0] != L'\0') {
+        while (px > FONT_SCALE_MIN_PX
+               && gfx_font_measure_text(GFX_FONT_PX(px), (wchar_t *)text) > max_w) {
+            px--;
+        }
+    }
+    return GFX_FONT_PX(px);
+}
+
+// ===============================================================================
 // 通用「正在启动」画面（所有灵机 App 共用；宿主侧机制，App 一行不用写）
 //
 // 为什么需要：App 冷启动前段全是**不可中断的同步调用**（读源码 / 装 IL 缓存 /
@@ -990,21 +1073,70 @@ static void app_draw_start_screen(Nano_GFX *gfx, const wchar_t *title, int32_t f
     if (gfx == NULL) return;
     int32_t w = (int32_t)gfx->width;
     int32_t h = (int32_t)gfx->height;
+    if (w < 1 || h < 1) return;
     int32_t cx = w / 2;
+    int32_t a = sa_base_unit(gfx);
+    int32_t margin = sa_da1(8, a);
+    int32_t gap = sa_da1(5, a);
+
+    // 标题 / 副标题的中心位置（320×240 + 12px 下：h/2-22、h/2+2）
+    int32_t title_cy = h / 2 - sa_da(22, a);
+    int32_t sub_cy   = h / 2 + sa_da(2, a);
+    int32_t bar_y    = h / 2 + sa_da(24, a);
+
+    // 字号走语义档位（默认 16/12），并按可用高度逐 px 降级，避免大字压出屏幕/互相压字。
+    int32_t px_title = font_scale_px(FONT_ROLE_LARGE);
+    int32_t px_sub   = font_scale_px(FONT_ROLE_MEDIUM);
+    if (px_title < 1) px_title = SA_BASE_LARGE_PX;
+    if (px_sub < 1) px_sub = SA_BASE_PX;
+
+    // 标题可用高度 = 顶部边距 → 副标题行顶（默认 16px 字时可用 100+px，不会降级）。
+    int32_t sub_lh = gfx_font_line_height(GFX_FONT_PX(px_sub));
+    int32_t sub_top = sub_cy - sub_lh / 2;
+    int32_t title_avail = sub_top - gap - margin;
+    if (title_avail < 1) title_avail = 1;
+    int32_t title_px = sa_fit_px(px_title, title_avail, 0);
+    int32_t title_lh = gfx_font_line_height(GFX_FONT_PX(title_px));
+
+    // 用户把字号调得很大时，原设计位置（屏幕中线偏上）可能让标题顶出屏幕：
+    // 优先把整行下移到边距内（不缩字号）；缩字号只在标题+副标题真的放不下时发生。
+    if (title_cy - title_lh / 2 < margin) title_cy = margin + title_lh / 2;
+
+    // 副标题可用高度 = 标题行底 → 忙条上方（默认 12px 字时上下都富余）。
+    int32_t sub_above = 2 * (sub_cy - (title_cy + title_lh / 2) - gap);
+    int32_t sub_below = 2 * ((bar_y - gap) - sub_cy);
+    int32_t sub_avail = (sub_above < sub_below) ? sub_above : sub_below;
+    if (sub_avail < 1) sub_avail = 1;
+    int32_t sub_px = sa_fit_px(px_sub, sub_avail, 0);
+    const wchar_t *sub_text = first_time ? L"正在启动…（首次启动需准备，请稍候）" : L"正在启动…";
+    int32_t text_max_w = w - 2 * margin;
+    uint32_t font_title = sa_fit_text_px(title_px, title, text_max_w);
+    uint32_t font_sub = sa_fit_text_px(sub_px, sub_text, text_max_w);
 
     gfx_draw_rectangle(gfx, 0, 0, (uint32_t)w, (uint32_t)h, 14, 17, 22, 1);   // 与阅读页同底色
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16, (wchar_t *)title,
-                               cx, h / 2 - 22, 236, 242, 250, 1);
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12,
-                               first_time ? L"正在启动…（首次启动需准备，请稍候）" : L"正在启动…",
-                               cx, h / 2 + 2, 150, 168, 190, 1);
+    gfx_font_draw_text_centered(gfx, font_title, (wchar_t *)title,
+                               cx, title_cy, 236, 242, 250, 1);
+    gfx_font_draw_text_centered(gfx, font_sub, (wchar_t *)sub_text,
+                               cx, sub_cy, 150, 168, 190, 1);
+
     // 忙条：底槽 + 亮段（静态；单线程下无法做动画，但它明确表示「在干活」）
+    // 宽度 = max(2W/5, 60×a/12)，再夹到左右边距内；高度/纵向间距同比例。
     int32_t bar_w = (w * 2) / 5;
-    if (bar_w < 60) bar_w = 60;
-    gfx_draw_rectangle(gfx, (uint32_t)(cx - bar_w / 2), (uint32_t)(h / 2 + 24),
-                       (uint32_t)bar_w, 3, 40, 48, 62, 1);
-    gfx_draw_rectangle(gfx, (uint32_t)(cx - bar_w / 2), (uint32_t)(h / 2 + 24),
-                       (uint32_t)(bar_w / 3), 3, 96, 160, 235, 1);
+    int32_t bar_min_w = sa_da(60, a);
+    if (bar_w < bar_min_w) bar_w = bar_min_w;
+    int32_t bar_max_w = w - 2 * margin;
+    if (bar_max_w < 1) bar_max_w = 1;
+    if (bar_w > bar_max_w) bar_w = bar_max_w;
+    if (bar_w < 1) bar_w = 1;
+    int32_t bar_h = sa_da1(3, a);
+    int32_t bar_x = (w - bar_w) / 2;
+    if (bar_y < 0) bar_y = 0;
+    if (bar_y + bar_h > h) bar_y = h - bar_h;
+    if (bar_y < 0) bar_y = 0;
+    gfx_draw_rectangle(gfx, (uint32_t)bar_x, (uint32_t)bar_y,
+                       (uint32_t)bar_w, (uint32_t)bar_h, 40, 48, 62, 1);
+    gfx_draw_rectangle(gfx, (uint32_t)bar_x, (uint32_t)bar_y,
+                       (uint32_t)(bar_w / 3), (uint32_t)bar_h, 96, 160, 235, 1);
     gfx_refresh(gfx);
 }
 
@@ -1472,20 +1604,125 @@ static void app_drain_output_fifo(void) {
 //
 // 加载失败实例没有 Scheme 运行时，不能依赖 App 自己画“退出”热区。按钮几何在绘制与
 // 事件命中之间共用；点击走 s_host_exit_request 的帧末退出漏斗（与硬 A 同一条路径）。
+// 几何按 320×240 设计值 × a/12 现算（a 见文件前部的 sa_base_unit），绘制与命中同源。
 // ===============================================================================
-#define SCHEME_ERR_BACK_BTN_W (64)
-#define SCHEME_ERR_BACK_BTN_H (28)
-#define SCHEME_ERR_BACK_BTN_MARGIN (8)
+typedef struct {
+    int32_t a, margin;
+    int32_t px_title, px_body, px_instr, px_btn;  // 各自允许的最大 px（宽度适配用）
+    int32_t title_max_w, body_max_w;              // 可用宽度
+    int32_t title_y;
+    int32_t title_lh;
+    int32_t reason_y;
+    int32_t hint_y;
+    int32_t body_lh;
+    int32_t instr_y;
+    int32_t instr_lh;
+
+    int32_t back_x, back_y, back_w, back_h;
+    int32_t back_radius_outer, back_radius_inner, back_border;
+    int32_t chevron_x, chevron_tip, chevron_dy;
+    int32_t back_text_cx;
+} Scheme_Err_Geom;
+
+static void scheme_err_geom(const Nano_GFX *gfx, Scheme_Err_Geom *g) {
+    memset(g, 0, sizeof(*g));
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : (int32_t)SCREEN_WIDTH;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : (int32_t)SCREEN_HEIGHT;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t a = sa_base_unit(gfx);
+    // 屏幕装不下整套错误页时收缩几何基准（默认字号/五档分辨率下不触发）；
+    // 文字随后再按各自可用高度逐 px 降级。
+    int32_t a_max_w = (w * SA_BASE_PX) / 80;    // 左右边距 + 返回按钮
+    int32_t a_max_h = (h * SA_BASE_PX) / 220;   // 标题→原因→提示→底部操作提示
+    int32_t a_max = (a_max_w < a_max_h) ? a_max_w : a_max_h;
+    if (a_max < 1) a_max = 1;
+    if (a > a_max) a = a_max;
+    if (a < 1) a = 1;
+    g->a = a;
+
+    g->margin = sa_da1(8, a);
+    int32_t gap = sa_da1(5, a);
+    g->title_y = g->margin;
+
+    // 返回按钮（默认 64×28、右上边距 8、圆角 8/7、描边 1、chevron 12→17、文字中心 40）
+    g->back_w = sa_da1(64, a);
+    g->back_h = sa_da1(28, a);
+    g->back_x = w - g->margin - g->back_w;
+    g->back_y = g->margin;
+    g->back_radius_outer = sa_da1(8, a);
+    g->back_radius_inner = sa_da1(7, a);
+    g->back_border = sa_da1(1, a);
+    g->chevron_x = sa_da(12, a);
+    g->chevron_tip = sa_da(17, a);
+    g->chevron_dy = sa_da(5, a);
+    g->back_text_cx = sa_da(40, a);
+
+    int32_t px_medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t px_large = font_scale_px(FONT_ROLE_LARGE);
+    if (px_medium < 1) px_medium = SA_BASE_PX;
+    if (px_large < 1) px_large = SA_BASE_LARGE_PX;
+
+    // 提示行固定在屏幕中线（320×240 下 y=120），原因行紧贴其上方一行；
+    // 两者共用同一个字号，行距 = 行高 + 设计 gap（默认 15+5=20，与改造前一致）。
+    g->hint_y = h / 2;
+    int32_t min_body_lh = gfx_font_line_height(GFX_FONT_PX(FONT_SCALE_MIN_PX));
+
+    // 标题先按「中线以上、给正文留出最小一行」收缩，避免大字标题吃掉整个上半屏。
+    int32_t title_avail = g->hint_y - g->title_y - 2 * gap - min_body_lh;
+    if (title_avail < 1) title_avail = 1;
+    int32_t title_px = sa_fit_px(px_large, title_avail, 0);
+    g->title_lh = gfx_font_line_height(GFX_FONT_PX(title_px));
+    g->px_title = title_px;
+    g->title_max_w = g->back_x - g->margin - gap;
+    if (g->title_max_w < 1) g->title_max_w = 1;
+    g->body_max_w = w - 2 * g->margin;
+    if (g->body_max_w < 1) g->body_max_w = 1;
+
+    // 原因 + 提示：保证提示行顶部与标题底部之间放得下（默认不收缩）。
+    int32_t body_avail = g->hint_y - (g->title_y + g->title_lh + gap) - gap;
+    if (body_avail < 1) body_avail = 1;
+    int32_t body_px = sa_fit_px(px_medium, body_avail, 0);
+    g->body_lh = gfx_font_line_height(GFX_FONT_PX(body_px));
+    g->px_body = body_px;
+    g->reason_y = g->hint_y - g->body_lh - gap;
+    if (g->reason_y < g->title_y + g->title_lh + gap) {
+        g->reason_y = g->title_y + g->title_lh + gap;
+    }
+
+    // 底部操作提示：下边留白 25×a/12（默认 25px），并向上升级到提示行之下。
+    int32_t bottom_margin = sa_da1(25, a);
+    int32_t instr_avail = h - bottom_margin - (g->hint_y + g->body_lh + gap);
+    if (instr_avail < 1) instr_avail = 1;
+    int32_t instr_px = sa_fit_px(px_medium, instr_avail, 0);
+    g->instr_lh = gfx_font_line_height(GFX_FONT_PX(instr_px));
+    g->px_instr = instr_px;
+    g->instr_y = h - bottom_margin - g->instr_lh;
+    if (g->instr_y < g->hint_y + g->body_lh + gap) {
+        g->instr_y = g->hint_y + g->body_lh + gap;
+    }
+    if (g->instr_y + g->instr_lh > h) g->instr_y = h - g->instr_lh;
+    if (g->instr_y < 0) g->instr_y = 0;
+
+    // 返回按钮文字：按按钮内高降级（默认中号 12px，不降级）。
+    int32_t btn_pad = sa_da1(1, a);
+    int32_t btn_avail = g->back_h - 2 * btn_pad;
+    if (btn_avail < 1) btn_avail = 1;
+    int32_t btn_px = sa_fit_px(px_medium, btn_avail, 0);
+    g->px_btn = btn_px;
+}
 
 typedef struct {
     int32_t x, y, w, h;
 } Scheme_Error_Back_Rect;
 
 static void scheme_error_back_rect(const Nano_GFX *gfx, Scheme_Error_Back_Rect *r) {
-    r->w = SCHEME_ERR_BACK_BTN_W;
-    r->h = SCHEME_ERR_BACK_BTN_H;
-    r->x = (int32_t)gfx->width - SCHEME_ERR_BACK_BTN_MARGIN - r->w;
-    r->y = SCHEME_ERR_BACK_BTN_MARGIN;
+    Scheme_Err_Geom g;
+    scheme_err_geom(gfx, &g);
+    r->x = g.back_x;
+    r->y = g.back_y;
+    r->w = g.back_w;
+    r->h = g.back_h;
 }
 
 static int32_t scheme_error_back_hit(const Nano_GFX *gfx, int32_t x, int32_t y) {
@@ -1494,22 +1731,41 @@ static int32_t scheme_error_back_hit(const Nano_GFX *gfx, int32_t x, int32_t y) 
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
+// 细线：宽度随 a 放大（默认 1px；高分辨率下 2~3px，避免 chevron 相对过细）。
+static void scheme_err_thick_line(Nano_GFX *gfx, int32_t x1, int32_t y1,
+                                  int32_t x2, int32_t y2, int32_t t) {
+    if (t < 1) t = 1;
+    for (int32_t i = 0; i < t; i++) {
+        gfx_draw_line(gfx, (uint32_t)x1, (uint32_t)(y1 + i),
+                      (uint32_t)x2, (uint32_t)(y2 + i), 255, 255, 255, 1);
+    }
+}
+
 static void scheme_error_draw_back_button(Nano_GFX *gfx) {
-    Scheme_Error_Back_Rect r;
-    scheme_error_back_rect(gfx, &r);
+    Scheme_Err_Geom g;
+    scheme_err_geom(gfx, &g);
 
     // 深色描边 + 高饱和蓝底 + 左侧 chevron，保证在黑色错误页上醒目且像可点击按钮。
-    gfx_draw_rounded_rectangle(gfx, r.x - 1, r.y - 1, r.w + 2, r.h + 2,
-                               8, 8, 8, 8, 11, 42, 82, 1);
-    gfx_draw_rounded_rectangle(gfx, r.x, r.y, r.w, r.h,
-                               7, 7, 7, 7, 23, 105, 210, 1);
-    const int32_t cy = r.y + r.h / 2;
-    gfx_draw_line(gfx, (uint32_t)(r.x + 17), (uint32_t)(cy - 5),
-                  (uint32_t)(r.x + 12), (uint32_t)cy, 255, 255, 255, 1);
-    gfx_draw_line(gfx, (uint32_t)(r.x + 12), (uint32_t)cy,
-                  (uint32_t)(r.x + 17), (uint32_t)(cy + 5), 255, 255, 255, 1);
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_12, (wchar_t *)L"返回",
-                                r.x + 40, cy, 255, 255, 255, 1);
+    int32_t b = g.back_border;
+    gfx_draw_rounded_rectangle(gfx, g.back_x - b, g.back_y - b,
+                               g.back_w + 2 * b, g.back_h + 2 * b,
+                               g.back_radius_outer, g.back_radius_outer,
+                               g.back_radius_outer, g.back_radius_outer,
+                               11, 42, 82, 1);
+    gfx_draw_rounded_rectangle(gfx, g.back_x, g.back_y, g.back_w, g.back_h,
+                               g.back_radius_inner, g.back_radius_inner,
+                               g.back_radius_inner, g.back_radius_inner,
+                               23, 105, 210, 1);
+    const int32_t cy = g.back_y + g.back_h / 2;
+    int32_t t = sa_da1(1, g.a);
+    scheme_err_thick_line(gfx, g.back_x + g.chevron_tip, cy - g.chevron_dy,
+                          g.back_x + g.chevron_x, cy, t);
+    scheme_err_thick_line(gfx, g.back_x + g.chevron_x, cy,
+                          g.back_x + g.chevron_tip, cy + g.chevron_dy, t);
+    int32_t label_max_w = g.back_w - 2 * g.back_border - g.chevron_tip;
+    uint32_t font_label = sa_fit_text_px(g.px_btn, L"返回", label_max_w);
+    gfx_font_draw_text_centered(gfx, font_label, (wchar_t *)L"返回",
+                                g.back_x + g.back_text_cx, cy, 255, 255, 255, 1);
 }
 
 int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_state) {
@@ -1530,20 +1786,28 @@ int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_st
     if (s_app->load_failed) {
         // 失败画面：黑底，标题 + 原因 + 提示（每实例只画一次，等 A 退出）
         if (!s_app->error_drawn) {
-            gfx_soft_clear(gfx);
-            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_16,
-                               s_app->title,
-                               8, 8, 255, 255, 255, 1);
-            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12,
-                               (s_app->err_load[0] != L'\0') ? s_app->err_load : L"Scheme 程序加载失败",
-                               8, 100, 255, 80, 80, 1);
+            Scheme_Err_Geom eg;
+            scheme_err_geom(gfx, &eg);
+            const wchar_t *reason_text = (s_app->err_load[0] != L'\0')
+                                       ? s_app->err_load : L"Scheme 程序加载失败";
             wchar_t hint_rel_w[64];
             am_mbstowcs(hint_rel_w, s_app->source_rel, (uint32_t)strlen(s_app->source_rel));
             wchar_t hint[160];
             swprintf(hint, 160, L"请检查资源目录 %ls", hint_rel_w);
-            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12, hint, 8, 120, 180, 180, 180, 1);
-            gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12,
-                               L"点右上角「返回」或按 A 退出", 8, 200, 180, 180, 180, 1);
+            const wchar_t *instr_text = L"点右上角「返回」或按 A 退出";
+            uint32_t font_title = sa_fit_text_px(eg.px_title, s_app->title, eg.title_max_w);
+            uint32_t font_reason = sa_fit_text_px(eg.px_body, reason_text, eg.body_max_w);
+            uint32_t font_hint = sa_fit_text_px(eg.px_body, hint, eg.body_max_w);
+            uint32_t font_instr = sa_fit_text_px(eg.px_instr, instr_text, eg.body_max_w);
+            gfx_soft_clear(gfx);
+            gfx_font_draw_text(gfx, font_title, s_app->title,
+                               eg.margin, eg.title_y, 255, 255, 255, 1);
+            gfx_font_draw_text(gfx, font_reason, (wchar_t *)reason_text,
+                               eg.margin, eg.reason_y, 255, 80, 80, 1);
+            gfx_font_draw_text(gfx, font_hint, hint,
+                               eg.margin, eg.hint_y, 180, 180, 180, 1);
+            gfx_font_draw_text(gfx, font_instr, (wchar_t *)instr_text,
+                               eg.margin, eg.instr_y, 180, 180, 180, 1);
             scheme_error_draw_back_button(gfx);
             gfx_refresh(gfx);
             s_app->error_drawn = 1;
@@ -1574,7 +1838,10 @@ int32_t ui_scheme_app_render_frame(Key_Event *key_event, Global_State *global_st
 
     // 运行期错误一次性叠加提示（虚拟机报错后进程停机，Scheme 帧不再更新）
     if (s_app->err_buf[0] != L'\0' && !s_app->err_buf_shown) {
-        gfx_font_draw_text(gfx, GFX_FONT_ALPHA_12, s_app->err_buf, 2, 2, 255, 80, 80, 1);
+        int32_t a = sa_base_unit(gfx);
+        int32_t margin = sa_da1(2, a);
+        gfx_font_draw_text(gfx, GFX_FONT_MEDIUM, s_app->err_buf,
+                           margin, margin, 255, 80, 80, 1);
         gfx_refresh(gfx);
         s_app->err_buf_shown = 1;
     }
