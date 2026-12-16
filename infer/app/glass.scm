@@ -1,6 +1,6 @@
 ;@id=glass
 ;@title=液态玻璃
-;@version=2026-12-07
+;@version=2026-12-17
 ;; ============================================================================
 ;; 液态玻璃（Liquid Glass）—— 灵机应用程序（唯一入口，双算法）
 ;;
@@ -114,6 +114,66 @@
 (define SH (Gfx.height))
 (define TICK_MS 33)
 
+;; ---- 版面：320×240 + 中号 12px / 行高 15 为设计基准，layout_init 现算 ----------
+;; 320×240 基准上的几何（其余量均为相对于屏宽/屏高或字体行高的比例）：
+;;   顶栏 / 底栏 / 参数面板页眉高 = round(1.6 × 中号行高)（下限：容下退出按钮），栏内文字按墨迹盒、
+;;     按钮按矩形垂直居中；右上角「退出」经 (EX.set_bar_h) 同栏居中；
+;;   底栏三枚按钮：高 = 行高 + 4 设计 px（基准 19）、宽 = 标签宽 + 左右各 11 设计 px
+;;     （基准 46）、左边距/间距 4、贴底、在底栏内垂直居中；
+;;   参数面板：页眉 + 七行滑块（行高 = 中号行高）+ 底部 5 设计 px；轨道 x 按屏宽
+;;     84..236 / 320 与 236/320 比例，标签 x=8、数值 x=244 同比例；旋钮半径 4 设计 px；
+;;   提示条：按钮条上方 26 设计 px，高 = 墨高 + 上下 3 设计 px，文字墨迹居中；
+;;   玻璃圆盘与物理边界按分辨率比例 SC=min(W/320,H/240) 缩放（参数表仍存设计值）。
+(define DW 320.0)
+(define DH 240.0)
+(define SX 1.0)                  ; SW / 320
+(define SY 1.0)                  ; SH / 240
+(define SC 1.0)                  ; min(SX, SY)：画布/玻璃视觉几何比例
+(define K 1.0)                   ; max(SC, PM/12) 上限 SY：控件厚度比例
+(define KS 1.0)                  ; PM / 12（字号比例）
+(define PMW 12)                  ; 宿主语义中号 px
+(define PM 12)                   ; 有效中号 px（极端字号下逐 px 收小，下限 8）
+(define PLW 16)                  ; 宿主语义大号 px
+(define PL 16)                   ; 有效大号 px（错误页标题）
+(define LHM 15)                  ; 中号行高
+(define INKM 11)                 ; 中号墨高（「中」基线上高 + 下深）
+(define LHL 18)                  ; 大号行高
+(define INKL 13)                 ; 大号墨高
+(define BAR_H 24)                ; 顶栏 / 底栏 / 面板页眉高 = round(1.6 × LHM)，下限 EX.btn_h
+(define TOP_H 24)                ; 顶栏高（= BAR_H）
+(define BOT_H 24)                ; 底栏高（= BAR_H）
+(define BOT_Y 216)               ; 底栏上沿
+(define PANEL_Y 106)             ; 参数面板上沿
+(define PANEL_H 134)             ; 参数面板高
+(define PANEL_PAD_B 5)           ; 面板底部留白
+(define ROW_Y0 130)              ; 首个滑块行上沿
+(define ROW_H 15)                ; 滑块行高
+(define TX0 84.0)                ; 滑轨左端
+(define TX1 236.0)               ; 滑轨右端
+(define VALUE_X 244.0)           ; 数值文字左端
+(define LABEL_X 8.0)             ; 滑块标签左端
+(define TITLE_X 8.0)             ; 面板标题左端
+(define KNOB_R 4.0)              ; 滑块旋钮半径
+(define TRACK_TH 1)              ; 滑轨线宽
+(define COL_X 268)               ; 「收起」按钮矩形
+(define COL_Y 110)
+(define COL_W 46)
+(define COL_H 15)
+(define COL_PAD 11)              ; 按钮标签左右留白
+(define BTN_N 3)                 ; 底部按钮数（参数 / 底图 / 算法）
+(define BTN_GAP 4)               ; 按钮间距
+(define BTN_MX 4)                ; 左边距
+(define BTN_PAD 11)              ; 按钮标签左右留白
+(define BTN_W 46)                ; 按钮宽
+(define BTN_H 19)                ; 按钮高
+(define BTN_Y 218)               ; 按钮上沿（底栏内垂直居中）
+(define MSG_Y 190)               ; 提示条上沿（底栏上沿 − 26 设计 px）
+(define MSG_H 17)                ; 提示条高（墨高 + 上下各 3 设计 px）
+(define MSG_PADX 5)              ; 提示文字左留白
+(define MSG_EXTRA 8)             ; 提示条左右内边距合计（基准 8）
+(define MSG_PADY 3)              ; 提示条上下留白
+(define INIT_POS 0)              ; 1 = 初始圆心已按分辨率设过
+
 ;; 可选的底图扩展名（stb_image 能解码的常见格式，与 app/album.scm 的 ext_ok 同口径）。
 ;; 文件选择器的过滤串是"逗号分隔、不带点"（见 app/lib/fsx.scm 的 ext_match）。
 (define IMG_EXTS "png,jpg,jpeg,bmp,gif,tga")
@@ -153,6 +213,62 @@
 (define smoothstep
   (lambda (t)
     (if (< t 0.0) 0.0 (if (> t 1.0) 1.0 (* t (* t (- 3.0 (* 2.0 t))))))))
+
+;; ---- 版面工具（文本度量 / 设计 px 比例 / 墨迹垂直居中 / 按宽裁剪） -------------
+
+;; 设计 px → 屏幕 px：厚度/边距/圆角按 K 缩放（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (mx 1 (Math.round (* n K))))))
+;; 文本像素宽（向宿主实测；非基准分辨率下是比例字体，不能按 7/12 估算）
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+;; 字模行高 / 墨高（「中」U+4E2D 的基线上高 + 下深）
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (mx 1 (Math.round (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+      (if (list? gm) (mx 1 (Math.round (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LHM (line_h_of PM 15))
+      (set! INKM (ink_h_of PM 11))
+      (set! LHL (line_h_of PL 18))
+      (set! INKL (ink_h_of PL 13))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (mx 0 (Math.floor (/ (- h INKM) 2.0))))))
+(define vcen_l
+  (lambda (y h)
+    (+ y (mx 0 (Math.floor (/ (- h INKL) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回，不分配）
+(define clip_px
+  (lambda (s maxw)
+    {
+      (define n (String.length s))
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
+    }))
 
 ;; ---- mip 链（5 级）：每级的行跨度 / 行数 / 采样缩放 / 三张通道表 -----------------
 
@@ -234,8 +350,9 @@
 (define apply_params
   (lambda () {
     (define size (pv 0))
-    (set! RAD (* size 0.5))
-    (set! DEPTH (mn (* (pv 1) RAD) 36.0))
+    ;; 参数表存 320×240 基准下的设计值，屏幕 px 几何按分辨率比例 SC 缩放
+    (set! RAD (* (* size 0.5) SC))
+    (set! DEPTH (mn (* (pv 1) RAD) (* 36.0 SC)))
     (set! REACH (* 0.5 (* (pv 2) DEPTH)))
     (set! DISP (pv 3))
     (set! SPLIT (* 0.2 DISP))
@@ -243,7 +360,8 @@
     (set! FROST (pv 5))
     (set! SOFT (Math.log2 (mx 1.0 (* 2.5 FROST))))
     (set! SHINE (* (pv 6) (+ 1.0 (* 0.25 PRESS))))
-    (set! LZ (mx 1.5 (* 0.07 size)))
+    (set! LX (* 1.5 SC))
+    (set! LZ (* (mx 1.5 (* 0.07 size)) SC))
   }))
 
 ;; ============================================================================
@@ -389,39 +507,155 @@
   }))
 
 ;; ============================================================================
-;; 六、参数面板（七个滑块）
+;; 六、版面现算 + 参数面板 / 底部按钮 / 提示条
+;;
+;; 以 320×240 + 中号 12px / 行高 15 的版面比例为设计基准：宽度方向按 SW/320、竖向
+;; 行量跟中号行高、厚度/边距按 K=max(SC,PM/12)（上限 SH/240）。极端字号下 layout_init
+;; 逐 px 收小有效 PM（下限 8），保证面板、按钮与右上角「退出」都放得下。
 ;; ============================================================================
 
-(define PANEL_Y 112)
-(define ROW_Y0 130)
-(define ROW_H 15)
-(define TX0 84.0)
-(define TX1 236.0)
+;; 对当前 PM 计算一遍全部几何；返回 1 = 放得下，0 = 需要 layout_init 收小字号
+(define layout_calc
+  (lambda ()
+    {
+      (define title_w 0)
+      (define lmax 0)
+      (define vmax 0)
+      (define slot 0)
+      (define ok 1)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (mn (mx SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
 
-;; ---- 底部按钮条（左下角：参数 / 底图 / 算法）--------------------------------
-;; **位置与尺寸全由屏幕与字模算出来，不写死像素**：任意分辨率下都贴在左下角，
-;; 三枚按钮永不出屏。
-;;   · 高度 = 字模行高 + 4（12px 抗锯齿字模 ⇒ 19，与原固定值一致）；
-;;   · 宽度 = 两个全角字 + 左右各 11px 留白（⇒ 46 @320x240）；窄屏时按可用宽度压缩；
-;;   · 底边距 / 左边距 / 按钮间距 = 5 / 4 / 4 px（同为原值）；
-;;   · 文字一律用 (Gfx.draw_text_centered) 在按钮中心绘制（不再手算偏移）。
-(define BTN_N 3)                 ; 按钮数（参数 / 底图 / 算法）
-(define BTN_GAP 4)               ; 按钮间距（px）
-(define BTN_MX 4)                ; 左边距（px）
-(define BTN_MY 5)                ; 底边距（px）
-(define BTN_FONT 1)              ; 按钮文字用的字模（与 App 其余文字一致）
-(define FI (Gfx.font_info BTN_FONT))          ; (半角步进 全角步进 行高 基线)
-(define BTN_LH (if (null? FI) 15.0 (get_item FI 2)))
-(define BTN_FA (if (null? FI) 12.0 (get_item FI 1)))
-(define BTN_H (+ BTN_LH 4.0))                 ; 行高 + 上下各 2px
-(define BTN_Y (- SH (+ BTN_H BTN_MY)))
-(define BTN_W
-  (mn (+ (* 2.0 BTN_FA) 22.0)                 ; 两个全角字 + 左右各 11px
-      (Math.floor (/ (- SW (+ (* 2.0 BTN_MX) (* BTN_GAP (- BTN_N 1)))) BTN_N))))
-(define BTN_CY (+ BTN_Y (* BTN_H 0.5)))       ; 按钮行框中心（垂直居中基准）
-(define BTN_TY -1.0)                          ; 光学微调：12px 抗锯齿字模的墨迹在行框内
-                                             ; 偏下，上移 1px 后上下留白才均等
-(define MSG_Y (- BTN_Y 26.0))                 ; 提示条：贴在按钮条上方 26px
+      ;; ---- 顶栏 / 底栏 / 面板页眉：高 = round(1.6 × 中号行高)（下限：容下退出按钮）----
+      (set! BAR_H (mx (Math.round (* 1.6 LHM)) (Math.round EX.btn_h)))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; ---- 底栏按钮：在底栏内矩形垂直居中，标签再在按钮内墨迹居中 ----
+      (set! BTN_GAP (u 4))
+      (set! BTN_MX (u 4))
+      (set! BTN_PAD (u 11))
+      (set! lmax (mx (tw "参数") (mx (tw "底图") (mx (tw "加速") (tw "参考")))))
+      (set! slot (Math.floor (/ (- (- SW (* 2 BTN_MX)) (* BTN_GAP (- BTN_N 1))) BTN_N)))
+      (if (< slot 1) (set! slot 1) #f)
+      (set! BTN_W (Math.round (mn (+ lmax (* 2 BTN_PAD)) slot)))
+      (set! BTN_H (Math.round (mn BAR_H (+ LHM (u 4)))))
+      (if (< BTN_H 1) (set! BTN_H 1) #f)
+      (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BAR_H BTN_H) 2))))
+
+      ;; ---- 提示条：底栏上沿 − 26 设计 px；高 = 墨高 + 上下各 3 设计 px ----
+      (set! MSG_PADX (u 5))
+      (set! MSG_EXTRA (u 8))
+      (set! MSG_PADY (u 3))
+      (set! MSG_H (+ INKM (* 2 MSG_PADY)))
+      (set! MSG_Y (mx TOP_H (- BOT_Y (u 26))))
+
+      ;; ---- 参数面板：页眉（= 栏高）+ 七行滑块（行高 = 中号行高）+ 底部留白 ----
+      (set! PANEL_PAD_B (u 5))
+      (set! ROW_H (mx LHM (+ INKM (* 2 (u 1)))))
+      (set! PANEL_H (+ (+ BAR_H (* ROW_H SLIDER_N)) PANEL_PAD_B))
+      (set! PANEL_Y (- SH PANEL_H))
+      (set! ROW_Y0 (+ PANEL_Y BAR_H))
+
+      ;; ---- 面板横向：轨道/数值按 320 基准的屏宽比例，边距按 K ----
+      (set! LABEL_X (u 8))
+      (set! TITLE_X (u 8))
+      (set! TX0 (Math.round (* (* 1.0 SW) (/ 84.0 320.0))))
+      (set! TX1 (Math.round (* (* 1.0 SW) (/ 236.0 320.0))))
+      (set! VALUE_X (Math.round (* (* 1.0 SW) (/ 244.0 320.0))))
+      (set! KNOB_R (mx 1.5 (* 4.0 K)))
+      (set! TRACK_TH (mx 1 (Math.round K)))
+
+      ;; ---- 面板页眉右上的「收起」按钮（矩形在页眉内垂直居中）----
+      (set! COL_PAD (u 11))
+      (set! COL_W (Math.round (+ (tw "收起") (* 2 COL_PAD))))
+      (set! COL_H LHM)
+      (set! COL_X (- (- SW (u 6)) COL_W))
+      (set! COL_Y (+ PANEL_Y (Math.floor (/ (- BAR_H COL_H) 2))))
+
+      ;; ---- 放得下吗？ ----
+      (set! title_w (tw "液态玻璃 · 参数"))
+      (set! vmax (mx (tw "120") (mx (tw "3.00") (mx (tw "12.0") (tw "0.80")))))
+      (if (> (+ (+ TITLE_X title_w) (u 6)) COL_X) (set! ok 0) #f)
+      (if (> (+ lmax (* 2 (u 4))) slot) (set! ok 0) #f)
+      (if (> (+ (+ LABEL_X lmax) (u 6)) TX0) (set! ok 0) #f)
+      (if (> (+ VALUE_X vmax) (- SW (u 4))) (set! ok 0) #f)
+      (if (< PANEL_Y (+ TOP_H (u 4))) (set! ok 0) #f)
+      (if (< COL_X 0) (set! ok 0) #f)
+      (if (< TX1 (+ TX0 1)) (set! ok 0) #f)
+      ok
+    }))
+
+;; 版面诊断行（e2e / 宿主回归据此核对几何，不写死基准坐标）
+(define diag_layout
+  (lambda () {
+    (display "[glass] layout screen=") (display SW) (display "x") (display SH)
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " pl=") (display PL)
+    (display " lh=") (display LHM) (display " ih=") (display INKM)
+    (display " bar=") (display BAR_H) (display " top=") (display TOP_H)
+    (display " bot=") (display BOT_H) (display " boty=") (display BOT_Y)
+    (display " ex=") (display (Math.round EX.btn_w)) (display ",")
+    (display (Math.round EX.btn_h)) (display ",") (display (Math.round EX.btn_y))
+    (display " panel=") (display PANEL_Y) (display ",") (display PANEL_H)
+    (display " row=") (display ROW_Y0) (display ",") (display ROW_H)
+    (display " track=") (display TX0) (display ",") (display TX1)
+    (display " col=") (display COL_X) (display ",") (display COL_Y)
+    (display ",") (display COL_W) (display ",") (display COL_H)
+    (display " btn=") (display BTN_Y) (display ",") (display BTN_H)
+    (display ",") (display BTN_W)
+    (display " msg=") (display MSG_Y) (display ",") (display MSG_H)
+    (newline)
+    #t
+  }))
+
+;; 版面初始化（启动 / 从后台或设置页恢复时重算；分辨率是编译期常量，字号可变）
+(define layout_init
+  (lambda () {
+    (define done 0)
+    (set! SW (mx 1 (Math.round (Gfx.width))))
+    (set! SH (mx 1 (Math.round (Gfx.height))))
+    (set! SX (/ (+ 0.0 SW) 320.0))
+    (set! SY (/ (+ 0.0 SH) 240.0))
+    (set! SC (mx 0.01 (mn SX SY)))
+    (set! PMW (mx 8 (mn 48 (Math.round (Gfx.font_role_px 1)))))
+    (set! PLW (mx 8 (mn 48 (Math.round (Gfx.font_role_px 2)))))
+    (set! PM PMW)
+    (set! PL (mx PLW PMW))
+    ;; 先让 exit.scm 以当前宿主字号算好按钮几何（btn_h 是栏高下限）
+    (EX.set_bar_h 0)
+    (while (== done 0)
+      {
+        (set! done (layout_calc))
+        (if (== done 1)
+            #f
+            (if (> PM 8)
+                { (set! PM (- PM 1)) (set! PL (mx PL PM)) }
+                (set! done 1)))
+      })
+    (EX.set_bar_h BAR_H)
+    ;; 首次初始化：圆心按 320×240 基准的相对位置（120/320, 128/240）落到实际屏幕
+    (if (== INIT_POS 0)
+        {
+          (set! INIT_POS 1)
+          (set! GX (* 120.0 SX))
+          (set! GY (* 128.0 SY))
+          (set! X0 GX)
+          (set! Y0 GY)
+          (set! TGX GX)
+          (set! TGY GY)
+        }
+        #f)
+    (set! LX (* 1.5 SC))
+    (diag_layout)
+    #t
+  }))
 
 ;; 第 i 枚按钮的左边界
 (define btn_x (lambda (i) (+ BTN_MX (* i (+ BTN_W BTN_GAP)))))
@@ -449,11 +683,16 @@
 (define draw_buttons
   (lambda () {
     (define i 0)
+    (define s "")
+    (define tw1 0)
     (while (< i BTN_N) {
-      (Gfx.rounded_rect (btn_x i) BTN_Y BTN_W BTN_H 6 6 6 6 0 0 0 120)
-      (Gfx.draw_text_centered BTN_FONT (btn_label i)
-                              (Math.round (+ (btn_x i) (* BTN_W 0.5))) (Math.round (+ BTN_CY BTN_TY))
-                              235 240 248 1)
+      (set! s (btn_label i))
+      (set! tw1 (tw s))
+      (Gfx.rounded_rect (btn_x i) BTN_Y BTN_W BTN_H (u 6) (u 6) (u 6) (u 6) 0 0 0 120)
+      (Gfx.draw_text_px PM s
+          (Math.round (+ (btn_x i) (mx 0 (Math.floor (/ (- BTN_W tw1) 2.0)))))
+          (vcen BTN_Y BTN_H)
+          235 240 248)
       (set! i (+ i 1))
     })
   }))
@@ -471,32 +710,19 @@
     (set! FORCE 1)
   }))
 
-;; 文本宽度估算（12px 字模：半角 7px / 全角 12px；只用于提示条，精度要求低）
-(define txt_w
-  (lambda (s)
-    {
-      (define n (String.length s))
-      (define i 0)
-      (define w 0)
-      (while (< i n) {
-        (define cp (String.charCodeAt i s))
-        (set! w (+ w (if (>= cp 11904) 12 7)))
-        (set! i (+ i 1))
-      })
-      w
-    }))
-
 ;; 底部提示行（换底图/切算法的结果，约 2s 后自动消失；未激活时不画）
-;; y 由按钮条推算（MSG_Y = 按钮顶 − 26），换分辨率时不会飘到屏幕中间。
+;; y 由底栏上沿推算（MSG_Y = BOT_Y − 26 设计 px），换分辨率时不会飘到屏幕中间。
 (define draw_msg
   (lambda ()
     (if (and (> MSGT 0.0) (< (Diag.ms) MSGT))
         {
-          (define w (+ 8 (txt_w MSG)))
-          (define bw (if (> w SW) (- SW 4) w))
-          (define bx (/ (- SW bw) 2))
-          (Gfx.rounded_rect bx MSG_Y bw 17 5 5 5 5 0 0 0 200)
-          (Gfx.draw_text MSG (+ bx 5) (+ MSG_Y 3) 235 240 250)
+          (define w (+ (tw MSG) MSG_EXTRA))
+          (define bw (Math.round (mn w (mx 1 (- SW (u 4))))))
+          (define bx (Math.floor (/ (- SW bw) 2.0)))
+          (define maxw (mx 1 (- bw MSG_EXTRA)))
+          (define show (clip_px MSG maxw))
+          (Gfx.rounded_rect bx MSG_Y bw MSG_H (u 5) (u 5) (u 5) (u 5) 0 0 0 200)
+          (Gfx.draw_text_px PM show (+ bx MSG_PADX) (vcen MSG_Y MSG_H) 235 240 250)
         }
         #f)))
 
@@ -508,20 +734,29 @@
       (define hi (get_item SMAX i))
       (define f (cl01 (/ (- v lo) (- hi lo))))
       (define kx (+ TX0 (* f (- TX1 TX0))))
-      (Gfx.draw_text (get_item SNAME i) 8 (+ y 1) 210 216 226)
-      (Gfx.draw_line TX0 (+ y 8) TX1 (+ y 8) 76 82 96)
-      (Gfx.draw_line TX0 (+ y 8) kx (+ y 8) 118 176 236)
-      (Gfx.fill_dot_aa_mode kx (+ y 8) 4.0 226 236 250 255)
-      (Gfx.draw_text (fmt_num v (get_item SPREC i)) 244 (+ y 1) 226 232 244)
+      (define ky (+ y (Math.round (* ROW_H 0.5))))
+      (define kxi (Math.round kx))
+      (define thi (Math.floor (/ TRACK_TH 2.0)))
+      (Gfx.draw_text_px PM (get_item SNAME i) LABEL_X (vcen y ROW_H) 210 216 226)
+      (Gfx.fill_rect TX0 (- ky thi) (mx 1 (- TX1 TX0)) TRACK_TH 76 82 96)
+      (if (> kxi TX0)
+          (Gfx.fill_rect TX0 (- ky thi) (mx 1 (- kxi TX0)) TRACK_TH 118 176 236)
+          #f)
+      (Gfx.fill_dot_aa_mode kx ky KNOB_R 226 236 250 255)
+      (Gfx.draw_text_px PM (fmt_num v (get_item SPREC i)) VALUE_X (vcen y ROW_H) 226 232 244)
     }))
 
 (define draw_panel
   (lambda () {
-    (Gfx.rounded_rect 0 PANEL_Y SW (- SH PANEL_Y) 8 8 0 0 12 14 18 226)
-    (Gfx.draw_text "液态玻璃 · 参数" 8 (+ PANEL_Y 2) 150 196 240)
-    (Gfx.rounded_rect 268 (+ PANEL_Y 1) 46 15 4 4 4 4 60 62 74 255)
-    (Gfx.draw_text "收起" 277 (+ PANEL_Y 2) 225 228 235)
+    (define cw (tw "收起"))
     (define i 0)
+    (Gfx.rounded_rect 0 PANEL_Y SW PANEL_H (u 8) (u 8) 0 0 12 14 18 226)
+    (Gfx.draw_text_px PM "液态玻璃 · 参数" TITLE_X (vcen PANEL_Y BAR_H) 150 196 240)
+    (Gfx.rounded_rect COL_X COL_Y COL_W COL_H (u 4) (u 4) (u 4) (u 4) 60 62 74 255)
+    (Gfx.draw_text_px PM "收起"
+        (+ COL_X (mx 0 (Math.floor (/ (- COL_W cw) 2.0))))
+        (vcen COL_Y COL_H)
+        225 228 235)
     (while (< i SLIDER_N) {
       (draw_slider i (+ ROW_Y0 (* i ROW_H)))
       (set! i (+ i 1))
@@ -559,7 +794,7 @@
 
 (define row_of
   (lambda (y)
-    (if (< y (- ROW_Y0 2))
+    (if (< y ROW_Y0)
         -1
         {
           (define i (Math.floor (/ (- y ROW_Y0) ROW_H)))
@@ -585,7 +820,7 @@
     (if press_edge
         (if (== PANEL 1)
             (if (>= ty PANEL_Y)
-                (if (and (>= tx 268) (< tx 314) (< ty (+ PANEL_Y 18)))
+                (if (and (>= tx COL_X) (< tx (+ COL_X COL_W)) (< ty (+ (+ PANEL_Y BAR_H) (u 2))))
                     { (set! PANEL 0) (set! SEL -1) }
                     {
                       (set! SEL (row_of ty))
@@ -599,8 +834,8 @@
                     (set! PANEL 1)
                     (set! SEL -1)
                     (set! GRAB 0)
-                    (if (> (+ GY RAD) (- PANEL_Y 4.0))
-                        { (set! TGX GX) (set! TGY (- PANEL_Y (+ RAD 6.0))) (set! GLD 1) }
+                    (if (> (+ GY RAD) (- PANEL_Y (* 4.0 SC)))
+                        { (set! TGX GX) (set! TGY (- PANEL_Y (+ RAD (* 6.0 SC)))) (set! GLD 1) }
                         #f)
                   }
                   #f)
@@ -612,7 +847,7 @@
               (if (== bi 2) (toggle_algo) #f)
               ;; ④ 不是按钮：盘内 → 拖动，盘外 → 滑过去
               (if (== bi -1)
-                  (if (< (dist2 tx ty) (* (+ RAD 10.0) (+ RAD 10.0)))
+                  (if (< (dist2 tx ty) (* (+ RAD (* 10.0 SC)) (+ RAD (* 10.0 SC))))
                       {
                         (set! GRAB 1)
                         (set! OFFX (- GX tx))
@@ -664,7 +899,7 @@
               {
                 (define ddx (- TGX GX))
                 (define ddy (- TGY GY))
-                (if (and (< (absf ddx) 0.7) (< (absf ddy) 0.7))
+                (if (and (< (absf ddx) (* 0.7 SC)) (< (absf ddy) (* 0.7 SC)))
                     { (set! GX TGX) (set! GY TGY) (set! GLD 0) }
                     {
                       (set! GX (+ GX (* ddx (- 1.0 kk))))
@@ -672,7 +907,7 @@
                     })
               }
               #f)
-          (if (or (> (absf VX) 0.35) (> (absf VY) 0.35))
+          (if (or (> (absf VX) (* 0.35 SC)) (> (absf VY) (* 0.35 SC)))
               {
                 (set! GX (+ GX (* VX sk)))
                 (set! GY (+ GY (* VY sk)))
@@ -691,7 +926,7 @@
           (set! VY (+ (* VY 0.55) (* 0.45 (* (- GY Y0) vr))))
         }
         #f)
-    (define m 14.0)
+    (define m (* 14.0 SC))
     (if (< GX m) { (set! GX m) (set! VX 0.0) } #f)
     (if (> GX (- SW m)) { (set! GX (- SW m)) (set! VX 0.0) } #f)
     (if (< GY m) { (set! GY m) (set! VY 0.0) } #f)
@@ -893,13 +1128,17 @@
 
 (define draw_error
   (lambda () {
+    (define x0 (u 6))
+    (define maxw (mx 1 (- SW (* 2 x0))))
+    (define y1 (Math.round (* (* 1.0 SH) (/ 100.0 240.0))))
+    (define y2 (Math.round (* (* 1.0 SH) (/ 120.0 240.0))))
+    (define y3 (Math.round (* (* 1.0 SH) (/ 220.0 240.0))))
+    (define err_s (String.concat "读取 " (String.concat IMG " 失败")))
     (Gfx.clear)
-    (Gfx.set_font 2)
-    (Gfx.draw_text "液态玻璃" 6 2 255 255 255)
-    (Gfx.set_font 1)
-    (Gfx.draw_text (String.concat "读取 " (String.concat IMG " 失败")) 6 100 255 80 80)
-    (Gfx.draw_text "请将图片放入资源根目录" 6 120 180 180 180)
-    (Gfx.draw_text "A返回" 6 220 180 180 180)
+    (Gfx.draw_text_px PL "液态玻璃" x0 (vcen_l 0 BAR_H) 255 255 255)
+    (Gfx.draw_text_px PM (clip_px err_s maxw) x0 y1 255 80 80)
+    (Gfx.draw_text_px PM (clip_px "请将图片放入资源根目录" maxw) x0 y2 180 180 180)
+    (Gfx.draw_text_px PM "A返回" x0 y3 180 180 180)
     (EX.draw_button)
     (Gfx.refresh)
   }))
@@ -934,7 +1173,19 @@
     (set! SMIN lo) (set! SMAX hi) (set! SSTEP st) (set! SNAME nm) (set! SPREC pr) (set! PV vv)
   }))
 
+;; 从后台/设置页恢复：字号可能变过 → 重排版面并强制重画（分辨率是编译期常量）
+(define relayout
+  (lambda () {
+    (layout_init)
+    (apply_params)
+    (set! FORCE 1)
+    (set! DGX -9999.0)
+    #t
+  }))
+
 (EX.install_with force_redraw)
+(EX.on_resume relayout)
+(layout_init)
 
 (if (null? (Gfx.image_size IMG))
     {

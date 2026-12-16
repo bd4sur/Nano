@@ -29439,3 +29439,53 @@ y=208 高 32 / 按钮 64×24 @y=212 / 小鸟 r9 / 管道宽 46 · 缝隙 120 · 
 - `python3 infer/tools/check_scm_arity.py infer/app/flappy.scm`：0 处问题。
 - 同步：`infer/app/flappy.scm` → `/home/bd4sur/linglong/app/flappy.scm`，并更新
   `infer/webgui/manifest.json` 中该条目 size；9002 服务全程未启停。
+
+# 2026-12-17 灵机 App 液态玻璃（app/glass.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/glass.scm`（`;@id=glass` / `;@title=液态玻璃` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px/16px 字体** 写死参数
+面板、底部按钮条、提示条、错误页与玻璃几何。改为以 320×240 + 中号 12px / 行高 15
+为设计基准，由「画布尺寸 + 宿主语义字号」在 `layout_init` 现算全部屏幕几何；只涉及
+Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` 无关；只改 `.scm`
+运行时资源，无需重编 wasm。
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`（画布/玻璃视觉比例）、
+  `K=min(max(SC, PM/12), SY)`（控件厚度比例，`u(n)=max(1,round(n·K))`）。字号一律取
+  宿主语义档位 `(Gfx.font_role_px 1/2)`，行高/墨高问 `font_info_px` / `glyph_metrics`
+  「中」，文字一律 `Gfx.draw_text_px` + `Gfx.text_width_px` 实测（不再按 7/12 估算宽，
+  也不依赖 `Gfx.set_font` 单例）。极端字号下逐 px 收小有效 `PM`（下限 8），保证面板、
+  按钮与退出按钮都放得下。
+- **顶栏 / 底栏 / 面板页眉**：高均为 `round(1.6 × 中号行高)`（下限 `EX.btn_h`，正常
+  五档恰好等于 1.6×行高）；顶栏「退出」经 `(EX.set_bar_h 栏高)` 居中，面板页眉标题
+  按墨迹盒居中、「收起」按钮矩形居中且标签墨迹居中，底栏三枚按钮（参数/底图/算法）
+  矩形在底栏内垂直居中、标签在按钮内墨迹居中。
+- **参数面板**：页眉 + 7 行滑块（行高 = 中号行高）+ 底部 5 设计 px；轨道 x
+  `84/320..236/320` 按屏宽比例，标签 x=8、数值 x=244 同比例；轨道线宽/旋钮半径/圆角
+  按 K 缩放；「收起」按钮宽 = 标签实测宽 + 左右各 11 设计 px、高 = 行高。提示条在底栏
+  上沿 −26 设计 px，高 = 墨高 + 上下 3 设计 px，文字墨迹居中并按宽裁剪。
+- **玻璃几何**：参数表仍存 320×240 设计值（diag `p=` 不变），`apply_params` 把
+  `RAD/DEPTH/REACH/LX/LZ` 按 `SC` 缩放（`DEPTH` 上限 36×SC、`LZ` 下限 1.5×SC）；初始
+  圆心按 `(120/320, 128/240)` 屏幕比例；拖拽判定/滑行阈值/边界 margin 14×SC 同步缩放。
+  320×240 上场景值与改造前一致，两套算法（native Glass / `glass_ref.scm`）仍逐字节相同。
+- **错误页**：标题用大号 `PL` 在顶栏墨迹居中，正文用 `PM` 按屏高比例定位并按宽裁剪。
+- **诊断行**：新增 `[glass] layout screen=WxH sc= k= pmw= pm= pl= lh= ih= bar= top= bot=
+  boty= ex=w,h,y panel=y,h row=y,h track=x0,x1 col=x,y,w,h btn=y,h,w msg=y,h`；
+  原 `[glass] x=… a=…` 行保持不变。登记 `(EX.on_resume relayout)` 在字号变化恢复时重排。
+- 元数据：`;@version=2026-12-17`（id/title 未变）。
+
+## 验证（真 WASM + headless Chromium，本地静态服务 8651，未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）版面公式自洽、
+  面板开合、滑块改值、玻璃拖动、无 pageerror 全部通过；五档布局诊断实测：
+  bar = 26 / 37 / 37 / 48 / 72，均为 `round(1.6×行高)`；`EX.btn_y`、面板页眉标题/
+  「收起」按钮、底栏按钮/标签中线误差 ≤0.5px（320×240 帧缓冲逐像素核对：title/
+  collapse 中心均 y=110，底栏按钮与标签中心均 y=227，顶栏退出按钮中心 y=13）。
+- **任意字号**（`data/font_scale.txt` + 矢量字体）：320×240+中号20（收小至17）、
+  480×360+10、480×480+24、640×480+40（收小至36）、960×720+12 全部通过（133/133 断言）。
+- `python3 infer/tools/check_scm_arity.py infer/app/glass.scm`：0 处问题。
+- 既有 `regress_glass_algo.js` 回归 **16/16 PASS**（含 320×240 两套算法 8809/8809
+  逐字节一致）。
+- 同步：`infer/app/glass.scm` → `/home/bd4sur/linglong/app/glass.scm`，更新
+  `infer/webgui/manifest.json` 对应 size。
