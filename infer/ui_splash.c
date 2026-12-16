@@ -62,7 +62,6 @@ typedef struct {
     int32_t hero_px;    // 大字时间
     int32_t row_px;     // 日期 / 农历
     int32_t hint_px;    // 「轻触进入」
-    int32_t brand_px;   // 「LLOS」字标
 } SplashMetrics;
 
 // 基准设计值（960×720 下的 px）→ 当前屏幕像素
@@ -143,19 +142,6 @@ static void sp_scrim_bottom(Nano_GFX *g, int32_t y_top, int32_t y_bot,
     float span = (float)(y_bot - y_top);
     for (int32_t y = y_top; y < y_bot; y++) {
         float t = (float)(y - y_top) / span;
-        if (ease != 1.0f) t = powf(t, ease);
-        uint8_t a = (uint8_t)((float)a_max * t + 0.5f);
-        if (a) sp_hline(g, 0, (int32_t)g->width, y, c, a);
-    }
-}
-
-// 顶部渐隐（上最实 → 下透明）
-static void sp_scrim_top(Nano_GFX *g, int32_t y_top, int32_t y_bot,
-                         SpRGB c, uint8_t a_max, float ease) {
-    if (y_bot <= y_top) return;
-    float span = (float)(y_bot - y_top);
-    for (int32_t y = y_top; y < y_bot; y++) {
-        float t = 1.0f - (float)(y - y_top) / span;
         if (ease != 1.0f) t = powf(t, ease);
         uint8_t a = (uint8_t)((float)a_max * t + 0.5f);
         if (a) sp_hline(g, 0, (int32_t)g->width, y, c, a);
@@ -414,17 +400,8 @@ static void sp_clock(Global_State *gs, SpClock *c) {
 }
 
 // ---------------------------------------------------------------------------
-// 通用元件：品牌 / 电量 / 提示（括号内数字均为 960×720 基准值）
+// 通用元件：电量胶囊 / 「轻触进入」提示（括号内数字均为 960×720 基准值）
 // ---------------------------------------------------------------------------
-
-static void sp_brand(Nano_GFX *g, int32_t x, int32_t y_top, const SplashMetrics *m,
-                     const SpTheme *t, uint8_t a) {
-    int32_t d = sp_u(m, 15);                                  // 5 × 3
-    sp_rect(g, x, y_top + sp_u(m, 9), d, d, t->accent, sp_a(235, a / 255.0f));
-    uint32_t font = GFX_FONT_PX((uint32_t)m->brand_px);
-    sp_text_f(g, font, L"LLOS", x + d + sp_u(m, 18), y_top, t->text,
-              sp_a(150, a / 255.0f), sp_u(m, 4.8f));
-}
 
 // 电量胶囊（右上）：仅在带 UPS 的机型上绘制
 #ifdef UPS_ENABLED
@@ -491,11 +468,11 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
     m_local.hero_px  = sp_bump_px(mi, mi->hero_px);
     m_local.row_px   = sp_bump_px(mi, mi->row_px);
     m_local.hint_px  = sp_bump_px(mi, mi->hint_px);
-    m_local.brand_px = sp_bump_px(mi, mi->brand_px);
     const SplashMetrics *m = &m_local;
 
     int32_t W = m->W, H = m->H;
-    int32_t M = sp_u(m, 48);
+    int32_t M = sp_u(m, 48);           // 右侧边距（电量胶囊 / 版面右界）
+    int32_t ML = sp_u(m, 72);          // 左侧边距：信息块整体右移，左边留更多空（1.5×M）
 
     // 信息带遮罩。底栏样式没有顶栏（无品牌字标、无顶部渐变），只保留右上角电量胶囊。
     // 暗色沿用「浮动卡片」底栏背景那种柔和强度（0.62H 起、最大 alpha 130），别压太黑。
@@ -525,7 +502,7 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
     }
     int32_t need_w;
     for (;;) {
-        need_w = M + SP_TIME_SLOTS * sp_slot_w(sp_hero_font(hero_px), hero_px) + gap_ruler + 1 + gap_cluster
+        need_w = ML + SP_TIME_SLOTS * sp_slot_w(sp_hero_font(hero_px), hero_px) + gap_ruler + 1 + gap_cluster
                + cluster_w + M;
         if (need_w <= W) break;
         if (hero_px > 12) {
@@ -564,10 +541,10 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
     // 时间（粗体、等宽格子）。亮色风格下用 80% 不透明度的黑（叠加在壁纸上），
     // 与日期/农历的文字浓度更协调；暗色风格仍为纯白。
     uint8_t hero_a = t->dark ? 255 : 204;
-    sp_time_draw(g, &mm, c->digits, M, ink_cy, t->text, hero_a);
+    sp_time_draw(g, &mm, c->digits, ML, ink_cy, t->text, hero_a);
 
     // 竖细线 + 右簇
-    int32_t hair_x = M + time_w + gap_ruler;
+    int32_t hair_x = ML + time_w + gap_ruler;
     sp_rect(g, hair_x, ink_cy - sp_u(m, 39), 1, sp_u(m, 78), t->text, 135);
     int32_t cx = hair_x + 1 + gap_cluster;
     int32_t row_gap = sp_u(m, 15);
@@ -588,15 +565,13 @@ static void sp_draw_card(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     int32_t W = m->W, H = m->H;
     int32_t M = sp_u(m, 48);
 
+    // 卡片样式同样没有顶栏（无字标、无顶部渐变），只有卡片本身 + 右上角电量胶囊
     if (t->dark) {
         sp_scrim_bottom(g, (int32_t)(H * 0.62f), H, t->scrim, 130, 1.0f);
-        sp_scrim_top(g, 0, (int32_t)(H * 0.20f), t->scrim, 170, 0.70f);
     } else {
         sp_scrim_bottom(g, (int32_t)(H * 0.62f), H, t->scrim, 120, 1.0f);
-        sp_scrim_top(g, 0, (int32_t)(H * 0.20f), t->scrim, 115, 0.70f);
     }
 
-    sp_brand(g, M, M - sp_u(m, 6), m, t, 255);
 #ifdef UPS_ENABLED
     sp_battery(g, W - M, M - sp_u(m, 6), m, t, gs);
 #endif
@@ -605,7 +580,7 @@ static void sp_draw_card(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     int32_t card_w = W - 2 * M;
     int32_t max_w = sp_u(m, 804);
     if (card_w > max_w) card_w = max_w;
-    int32_t card_h = sp_u(m, 174);
+    int32_t card_h = sp_u(m, 150);
     int32_t card_x = (W - card_w) / 2;
     int32_t card_y = H - sp_u(m, 93) - card_h;
     int32_t rad = sp_u(m, 27);
@@ -650,11 +625,8 @@ static void sp_draw_card(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     mm.row_px = row_px;
     int32_t time_w = sp_time_w(&mm);
 
-    // 卡片底 + 1px 描边 + 左侧强调条
+    // 卡片底（无描边）+ 左侧强调条
     uint8_t card_a = t->dark ? 168 : 200;
-    gfx_draw_rounded_rectangle(g, card_x - 1, card_y - 1, card_w + 2, card_h + 2,
-                               rad + 1, rad + 1, rad + 1, rad + 1,
-                               t->text.r, t->text.g, t->text.b, 45);
     gfx_draw_rounded_rectangle(g, card_x, card_y, card_w, card_h, rad, rad, rad, rad,
                                t->card.r, t->card.g, t->card.b, card_a);
     gfx_draw_rounded_rectangle(g, card_x + sp_u(m, 9), card_y + sp_u(m, 27),
@@ -702,7 +674,6 @@ void ui_splash_draw_overlay(Key_Event *key_event, Global_State *global_state) {
     m.hero_px  = sp_font_px(&m, 48.0f);
     m.row_px   = sp_font_px(&m, 24.0f);
     m.hint_px  = sp_font_px(&m, 24.0f);
-    m.brand_px = sp_font_px(&m, 24.0f);
 
     SpTheme t = sp_theme(global_state);
     SpClock c;
