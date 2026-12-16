@@ -417,9 +417,28 @@ void gfx_draw_image_buffer(Nano_GFX *gfx, uint8_t *img_buffer, uint32_t buffer_s
 // 返回值: 解码后的 RGBA 像素缓冲区（platform_malloc 分配，调用者负责 free）；失败返回 NULL
 uint8_t *gfx_decode_image_rgba(uint8_t *img_buffer, uint32_t buffer_size, int32_t *out_width, int32_t *out_height);
 
+// 等比“覆盖”解码尺寸：给定原图（仅读头部，不解码像素）与目标矩形 target_w×target_h，
+// 返回**保持原图宽高比**、以最小放大倍数覆盖目标矩形所需的解码尺寸（*out_w ≥ target_w
+// 且 *out_h ≥ target_h）。调用方据此分配 RGB888 缓冲区，用 gfx_decode_image_buffer 解码到
+// 该尺寸，再用 gfx_draw_rgb888_buffer_region 居中裁剪出目标矩形——即“等比铺满 + 居中”，
+// 与“拉伸铺满”（直接把 req 宽高设为目标矩形）相对。
+// 返回 0 成功、-1 失败（参数非法/头部解析失败）。
+int32_t gfx_image_cover_size(const uint8_t *img_buffer, uint32_t buffer_size,
+                            uint32_t target_w, uint32_t target_h,
+                            uint32_t *out_w, uint32_t *out_h);
+
 int32_t gfx_decode_image_buffer(uint8_t *img_buffer, uint32_t buffer_size, uint32_t req_width, uint32_t req_height, uint8_t *out_rgb888, uint32_t *out_width, uint32_t *out_height);
 
 void gfx_draw_rgb888_buffer(Nano_GFX *gfx, uint8_t *rgb888_buffer, uint32_t img_width, uint32_t img_height, uint32_t x0, uint32_t y0);
+
+// 把 RGB888 缓冲区中的一块子矩形 ([src_x,src_y) 起，宽 width 高 height) 画到目标位置
+// (x0,y0)，源矩形/目标矩形都自动裁剪到缓冲区/屏幕边界（不放大、不缩小，逐像素拷贝）。
+// gfx_draw_rgb888_buffer 即本函数的 src_x=src_y=0、width=buf_width、height=buf_height 特例。
+void gfx_draw_rgb888_buffer_region(Nano_GFX *gfx, const uint8_t *rgb888_buffer,
+                                   uint32_t buf_width, uint32_t buf_height,
+                                   uint32_t src_x, uint32_t src_y,
+                                   uint32_t x0, uint32_t y0,
+                                   uint32_t width, uint32_t height);
 
 // ===========================================================================
 // 精灵（透明背景贴图）绘制

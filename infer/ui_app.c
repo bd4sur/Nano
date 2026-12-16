@@ -92,6 +92,7 @@ static size_t s_image_file_size = 0;
 static char s_image_filename_buffer[128]; // 缓存图像文件名，用于确定是否要重新读取、重新解码
 // 壁纸图像解码后的 RGB888 像素缓冲区（避免每次渲染都重新解码）
 static uint8_t *s_image_rgb888_buffer = NULL;
+static size_t s_image_rgb888_capacity = 0; // 缓冲区字节数（换壁纸时按新解码尺寸扩容）
 static uint32_t s_image_width = 0;
 static uint32_t s_image_height = 0;
 static uint8_t s_image_decode_ready = 0;
@@ -385,7 +386,16 @@ void ui_init(Key_Event *key_event, Global_State *global_state) {
 }
 
 
+// 绘制壁纸（splash 背景）。拉伸策略：**等比铺满 + 居中**——
+//   保持原图宽高比不变，取“刚好能覆盖整个屏幕”的最小放大倍数，让图像中心与屏幕中心重合，
+//   超出屏幕的部分左右（或上下）对称裁掉（即 CSS 的 object-fit: cover，而非拉伸变形的 fill）。
+// 实现分两步：① gfx_image_cover_size 只读图像头部，算出覆盖屏幕所需的解码尺寸
+// （≥ 屏幕，保持原比例）；② 解码到该尺寸后，用 gfx_draw_rgb888_buffer_region 从源图
+// ((宽-屏宽)/2, (高-屏高)/2) 取一块与屏幕同样大的区域落到 (0,0)，即居中裁剪。
 void ui_draw_image(Key_Event *key_event, Global_State *global_state, const char *img_path, int32_t is_reload) {
+
+    const uint32_t gfx_w = global_state->gfx->width;
+    const uint32_t gfx_h = global_state->gfx->height;
 
     int32_t is_new_image_file = (strcmp(img_path, s_image_filename_buffer) != 0);
 
@@ -401,6 +411,7 @@ void ui_draw_image(Key_Event *key_event, Global_State *global_state, const char 
         if (s_image_rgb888_buffer != NULL) {
             free(s_image_rgb888_buffer);
             s_image_rgb888_buffer = NULL;
+            s_image_rgb888_capacity = 0;
         }
     }
 
@@ -412,19 +423,40 @@ void ui_draw_image(Key_Event *key_event, Global_State *global_state, const char 
 
     // 首次解码：将图像文件解码到 RGB888 像素缓冲区（避免每次渲染都重新解码）
     if (s_image_file_buffer != NULL && s_image_file_size > 0 && !s_image_decode_ready) {
-        if (s_image_rgb888_buffer == NULL) {
-            s_image_rgb888_buffer = (uint8_t *)platform_malloc(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
+        // 等比铺满屏幕所需的解码尺寸（保持原图比例，最小放大倍数，结果 ≥ 屏幕）
+        uint32_t decode_w = gfx_w;
+        uint32_t decode_h = gfx_h;
+        if (gfx_image_cover_size(s_image_file_buffer, (uint32_t)s_image_file_size,
+                                 gfx_w, gfx_h,
+                                 &decode_w, &decode_h) != 0) {
+            // 读不到原图尺寸（格式不支持等）：退化为旧的“拉伸铺满”
+            printf("gfx_image_cover_size failed, fallback to stretch\n");
+            decode_w = gfx_w;
+            decode_h = gfx_h;
+        }
+        size_t need_bytes = (size_t)decode_w * (size_t)decode_h * 3;
+        if (s_image_rgb888_buffer == NULL || s_image_rgb888_capacity < need_bytes) {
+            if (s_image_rgb888_buffer != NULL) {
+                free(s_image_rgb888_buffer);
+                s_image_rgb888_buffer = NULL;
+                s_image_rgb888_capacity = 0;
+            }
+            s_image_rgb888_buffer = (uint8_t *)platform_malloc(need_bytes);
+            if (s_image_rgb888_buffer != NULL) {
+                s_image_rgb888_capacity = need_bytes;
+            }
         }
         if (s_image_rgb888_buffer != NULL) {
             int32_t ret = gfx_decode_image_buffer(
                 s_image_file_buffer, s_image_file_size,
-                SCREEN_WIDTH, SCREEN_HEIGHT,
+                decode_w, decode_h,
                 s_image_rgb888_buffer,
                 &s_image_width, &s_image_height
             );
             if (ret == 0) {
                 s_image_decode_ready = 1;
-                printf("gfx_decode_image_buffer ok, %dx%d\n", s_image_width, s_image_height);
+                printf("gfx_decode_image_buffer ok, %dx%d -> cover %dx%d\n",
+                       gfx_w, gfx_h, s_image_width, s_image_height);
             } else {
                 printf("gfx_decode_image_buffer failed\n");
             }
@@ -433,13 +465,18 @@ void ui_draw_image(Key_Event *key_event, Global_State *global_state, const char 
 
     // 优先使用已解码的 RGB888 缓冲区绘制壁纸
     if (s_image_decode_ready && s_image_rgb888_buffer != NULL) {
-        gfx_draw_rgb888_buffer(
+        // 居中裁剪：解码尺寸 ≥ 屏幕，从源图中心取与屏幕同大的一块（多余部分两边对称舍弃）
+        const uint32_t crop_x = (s_image_width  > gfx_w) ? (s_image_width  - gfx_w)  / 2 : 0;
+        const uint32_t crop_y = (s_image_height > gfx_h) ? (s_image_height - gfx_h) / 2 : 0;
+        gfx_draw_rgb888_buffer_region(
             global_state->gfx, s_image_rgb888_buffer,
             s_image_width, s_image_height,
-            0, 0
+            crop_x, crop_y,
+            0, 0,
+            gfx_w, gfx_h
         );
     }
-    // 若解码尚未完成或失败，回退到原始方式（带实时解码）
+    // 若解码尚未完成或失败，回退到原始方式（带实时解码；此路径仍为拉伸铺满，仅作兜底）
     else if (s_image_file_buffer != NULL && s_image_file_size > 0) {
         gfx_draw_image_buffer(global_state->gfx, s_image_file_buffer, s_image_file_size, 0, 0, 0, 0);
         printf("gfx_draw_image_buffer\n");

@@ -3739,10 +3739,45 @@ static void gfx_decode_image_buffer_task(void *param) {
     p->result = 0;
 }
 
+// 等比“覆盖”目标矩形的解码尺寸（保持原图宽高比，取最小放大倍数）。
+// 只读图像头部（stbi_info），不分配/解码像素，供调用方据此分配输出缓冲区。
+int32_t gfx_image_cover_size(const uint8_t *img_buffer, uint32_t buffer_size,
+                             uint32_t target_w, uint32_t target_h,
+                             uint32_t *out_w, uint32_t *out_h) {
+    if (img_buffer == NULL || buffer_size == 0 || buffer_size > INT32_MAX
+        || target_w == 0 || target_h == 0 || out_w == NULL || out_h == NULL) {
+        return -1;
+    }
+    int src_w = 0, src_h = 0, channels = 0;
+    if (!stbi_info_from_memory(img_buffer, (int)buffer_size, &src_w, &src_h, &channels)) {
+        return -1;
+    }
+    if (src_w <= 0 || src_h <= 0) return -1;
+
+    // 比例比较用交叉相乘（纯整数，不引入浮点误差）：
+    //   src_w/src_h ≥ target_w/target_h  → 原图相对更“宽” → 受**高度**约束
+    const uint64_t sw = (uint64_t)src_w, sh = (uint64_t)src_h;
+    const uint64_t tw = (uint64_t)target_w, th = (uint64_t)target_h;
+    uint32_t dst_w, dst_h;
+    if (sw * th >= sh * tw) {
+        // 高度对齐屏幕，宽度按比例向上取整（保证 ≥ target_w，不留下细缝）
+        dst_h = target_h;
+        uint64_t w64 = (sw * th + sh - 1) / sh;
+        dst_w = (uint32_t)(w64 < tw ? tw : w64);
+    } else {
+        dst_w = target_w;
+        uint64_t h64 = (sh * tw + sw - 1) / sw;
+        dst_h = (uint32_t)(h64 < th ? th : h64);
+    }
+    *out_w = dst_w;
+    *out_h = dst_h;
+    return 0;
+}
+
 // 从内存缓冲区解码图像到调用者预先分配的 RGB888 缓冲区
 // img_buffer: 图像文件数据（PNG/JPG/BMP等）
 // buffer_size: 缓冲区字节长度
-// req_width, req_height: 请求的输出宽高。若都为0，则按原始图像尺寸输出（调用者需确保out_rgb888足够大）。
+// req_width, req_height: 请求的输出宽高。若都为0，则按原始图像尺寸输出（调用者需确保 out_rgb888 足够大）。
 // out_rgb888: 调用者预先分配的 RGB888 缓冲区（3字节/像素）
 // out_width, out_height: 返回实际解码后的图像宽高
 // 返回: 0 成功，-1 失败
@@ -3816,27 +3851,41 @@ uint8_t *gfx_decode_image_rgba(uint8_t *img_buffer, uint32_t buffer_size, int32_
     return params.out_rgba;
 }
 
-// 将 RGB888 图像缓冲区绘制到 NanoGFX
+// 将 RGB888 缓冲区中的一块子矩形绘制到 NanoGFX（逐像素拷贝，不缩放）
 // rgb888_buffer: RGB888 像素数据（3字节/像素，按行优先连续存储）
-// img_width, img_height: 图像宽高
-// x0, y0: 绘制起始坐标
-void gfx_draw_rgb888_buffer(Nano_GFX *gfx, uint8_t *rgb888_buffer,
-                            uint32_t img_width, uint32_t img_height,
-                            uint32_t x0, uint32_t y0) {
-    if (rgb888_buffer == NULL || img_width == 0 || img_height == 0) {
-        return;
-    }
+// buf_width, buf_height: 整个缓冲区的宽高
+// src_x, src_y: 取图左上角在缓冲区内的坐标
+// x0, y0: 落屏左上角
+// width, height: 要画的宽高
+// 源矩形越界部分（→缓冲区边界）与目标越界部分（→屏幕边界）自动裁剪。
+void gfx_draw_rgb888_buffer_region(Nano_GFX *gfx, const uint8_t *rgb888_buffer,
+                                   uint32_t buf_width, uint32_t buf_height,
+                                   uint32_t src_x, uint32_t src_y,
+                                   uint32_t x0, uint32_t y0,
+                                   uint32_t width, uint32_t height) {
+    if (gfx == NULL || rgb888_buffer == NULL || buf_width == 0 || buf_height == 0) return;
+    if (width == 0 || height == 0) return;
+    if (src_x >= buf_width || src_y >= buf_height) return;
+    if (x0 >= gfx->width || y0 >= gfx->height) return;
 
-    uint32_t x_end = (x0 + img_width > gfx->width) ? gfx->width : x0 + img_width;
-    uint32_t y_end = (y0 + img_height > gfx->height) ? gfx->height : y0 + img_height;
+    // 源矩形裁剪到缓冲区（用 64 位比较，避免 width 取极大值时相加溢出）
+    if ((uint64_t)src_x + width > buf_width)   width  = buf_width - src_x;
+    if ((uint64_t)src_y + height > buf_height) height = buf_height - src_y;
+    // 目标矩形裁剪到屏幕
+    if ((uint64_t)x0 + width > gfx->width)   width  = gfx->width - x0;
+    if ((uint64_t)y0 + height > gfx->height) height = gfx->height - y0;
+    if (width == 0 || height == 0) return;
+
+    const uint32_t x_end = x0 + width;
+    const uint32_t y_end = y0 + height;
 
     // B1 快路径：RGB565 行直写（行指针每行一次，消除逐像素函数调用）
-    if (gfx->color_mode == GFX_COLOR_MODE_RGB565 && x_end > x0 && y_end > y0) {
+    if (gfx->color_mode == GFX_COLOR_MODE_RGB565) {
         gfx_dirty_expand(gfx, (int32_t)x0, (int32_t)y0, (int32_t)x_end, (int32_t)y_end);
         for (uint32_t y = y0; y < y_end; y++) {
             uint32_t off = 0;
             uint16_t *fb = gfx->rgb565_access(gfx, x0, y, &off);
-            const uint8_t *src = rgb888_buffer + ((y - y0) * img_width) * 3;
+            const uint8_t *src = rgb888_buffer + (((uint64_t)(src_y + (y - y0)) * buf_width) + src_x) * 3;
             for (uint32_t x = x0; x < x_end; x++) {
                 fb[off++] = rgb888_to_rgb565(src[0], src[1], src[2]);
                 src += 3;
@@ -3846,13 +3895,23 @@ void gfx_draw_rgb888_buffer(Nano_GFX *gfx, uint8_t *rgb888_buffer,
     }
 
     for (uint32_t y = y0; y < y_end; y++) {
+        const uint8_t *src_row = rgb888_buffer + ((uint64_t)(src_y + (y - y0)) * buf_width + src_x) * 3;
         for (uint32_t x = x0; x < x_end; x++) {
-            uint32_t src_x = x - x0;
-            uint32_t src_y = y - y0;
-            uint32_t src_idx = (src_y * img_width + src_x) * 3;
-            gfx_set_pixel(gfx, x, y, rgb888_buffer[src_idx], rgb888_buffer[src_idx + 1], rgb888_buffer[src_idx + 2]);
+            const uint8_t *p = src_row + (uint64_t)(x - x0) * 3;
+            gfx_set_pixel(gfx, x, y, p[0], p[1], p[2]);
         }
     }
+}
+
+// 将 RGB888 图像缓冲区绘制到 NanoGFX（整张图，从 (x0,y0) 起，超出屏幕部分被裁剪）
+// rgb888_buffer: RGB888 像素数据（3字节/像素，按行优先连续存储）
+// img_width, img_height: 图像宽高
+// x0, y0: 绘制起始坐标
+void gfx_draw_rgb888_buffer(Nano_GFX *gfx, uint8_t *rgb888_buffer,
+                            uint32_t img_width, uint32_t img_height,
+                            uint32_t x0, uint32_t y0) {
+    gfx_draw_rgb888_buffer_region(gfx, rgb888_buffer, img_width, img_height, 0, 0,
+                                  x0, y0, img_width, img_height);
 }
 
 
