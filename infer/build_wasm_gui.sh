@@ -287,6 +287,7 @@ build_one() {
     ui_button.c \
     ui.c \
     ui_app.c \
+    ui_splash.c \
     ui_dict.c \
     ui_ebook.c \
     ui_flip.c \

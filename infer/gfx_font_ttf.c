@@ -668,10 +668,14 @@ int32_t gfx_font_ttf_init_saved(void) {
 
     // 2) 没有持久化（首次开机/存档丢失）：
     //    320x240 基本分辨率 → 默认用预置字库（这是该分辨率下的标准字体）；
+    //    **Nano-WASM-GUI 例外**：一律用目录里的矢量字体——首屏要大字时间（32~48px），
+    //    而预置字库只有 12/16px 字模、且首屏不允许做字形缩放，画不出来；
     //    其它分辨率 → 用目录里第一个 family（小字号在高 DPI 屏上太糊）。
+#if !defined(NANO_WASM_GUI)
     if (SCREEN_WIDTH == 320 && SCREEN_HEIGHT == 240) {
         return gfx_font_ttf_select(0);
     }
+#endif
     if (s_family_count > 0) return gfx_font_ttf_select(1);
 
     // 3) 目录不可用：退回内置默认路径，失败则回落烧录字模

@@ -64,6 +64,8 @@
 
 #include "ui_water.h"
 
+#include "ui_splash.h"
+
 #include "ui_ebook.h"
 
 #include "ui_ofdm.h"
@@ -356,7 +358,9 @@ void ui_init(Key_Event *key_event, Global_State *global_state) {
     global_state->auto_shutdown_minutes = 0;
     global_state->auto_shutdown_deadline = 0;
     global_state->key_feedback_mode = 1;  // 按键提示（按键反馈方式）默认为灯光
-    global_state->splash_clock_style = SPLASH_CLOCK_SMALL;  // 启动画面时钟样式默认为“小”（时间并入顶部日期行）
+    global_state->splash_clock_style = SPLASH_CLOCK_SMALL;  // 首屏大字时间默认为“小”（HH:MM + 上标秒）
+    global_state->splash_style = SPLASH_STYLE_BAR;          // 首屏样式默认为“底栏渐隐”
+    global_state->splash_color_style = SPLASH_COLOR_LIGHT;  // 首屏颜色风格默认为“亮色”
 
     global_state->timestamp_last = 0;
     global_state->touch_x = 0;
@@ -589,15 +593,12 @@ static void ui_draw_copyright_notice(Key_Event *key_event, Global_State *global_
 }
 
 
-// 启动画面底部三行（自下而上：日期时间 / 农历 / 电量信息）的排版常量
-#define SPLASH_FOOTER_LINE_GAP      (6)  // 相邻两行之间的行间距（px）
-#define SPLASH_FOOTER_BOTTOM_MARGIN (11) // 最底一行行框下边界距屏幕底边的留白（px，沿用旧电量行的留白）
-// 是否在启动画面显示农历文本（1 = 显示，0 = 隐藏）。隐藏时农历不占行，
-// 电量信息行紧贴在日期时间行上方。
-#define SPLASH_SHOW_NONGLI          (1)
-
 // 启动画面：只绘制、不推屏。供正常 splash 刷新与开机叠化过渡（STATE_BOOT_FADE）
 // 抓取“splash 第一帧”共用；过渡期间不能因为这一次绘制就把硬切暴露出去。
+//
+// 分工（2026-12-16 首屏改版）：本函数只负责「清屏 + 壁纸」，
+// 时间 / 日期·星期 / 农历 / 提示这一层交给 ui_splash.c（两种样式 × 亮暗配色，
+// 版面由语义中号字号与屏幕宽高现算；见 ui_splash.h）。
 static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state) {
 
     // 清屏
@@ -608,177 +609,11 @@ static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state)
         gfx_soft_clear(global_state->gfx);
     }
 
-    // 绘制壁纸
+    // 绘制壁纸（等比铺满 + 居中裁剪）
     ui_draw_image(key_event, global_state, WALLPAPER_PATH, 0);
 
-    // Header
-    // ui_draw_header(key_event, global_state, L"Project Nano", 1);
-
-    // 时间
-    time_t rawtime;
-    struct tm *timeinfo;
-    time(&rawtime); // 获取当前时间戳
-    timeinfo = localtime(&rawtime); // 转换为本地时间
-
-    int32_t year = timeinfo->tm_year + 1900;
-    int32_t month = timeinfo->tm_mon + 1;
-    int32_t day = timeinfo->tm_mday;
-    int32_t hour = timeinfo->tm_hour;
-    int32_t minute = timeinfo->tm_min;
-    int32_t second = timeinfo->tm_sec;
-    double timezone = 8.0;
-    double longitude = 119.0;
-    double latitude = 32.0;
-
-    wchar_t datetime_wcs_buffer[33];
-    wchar_t nongli_wcs_buffer[33];
-
-    uint8_t time_red = 0, time_green = 0, time_blue = 0;
-    uint8_t nongli_red = 0, nongli_green = 0, nongli_blue = 0;
-    uint8_t sevenseg_red = 0, sevenseg_green = 0, sevenseg_blue = 0;
-    uint32_t sevenseg_shadow = 1;
-
-    if (global_state->ui_color_style == UI_COLOR_LIGHT) {
-        time_red = 255; time_green = 255; time_blue = 255;
-        nongli_red = 0xff; nongli_green = 0xfb; nongli_blue = 0;
-        sevenseg_red = 255; sevenseg_green = 255; sevenseg_blue = 255;
-        sevenseg_shadow = 1;
-    }
-    else if (global_state->ui_color_style == UI_COLOR_DARK) {
-        time_red = 255; time_green = 255; time_blue = 255;
-        nongli_red = 0xff; nongli_green = 0xfb; nongli_blue = 0;
-        sevenseg_red = 255; sevenseg_green = 255; sevenseg_blue = 255;
-        sevenseg_shadow = 1;
-    }
-
-    // 启动画面文本统一使用 12px alpha 平滑字体（GFX_FONT_ALPHA_12），与全局 ui_font（16px）
-    // 解耦，避免影响其他界面。
-    // 底部三行排版（按屏幕高度自适应）：最底一行是日期时间，其上一行是农历，
-    // 再上一行（仅 UPS_ENABLED）是电量信息；最底一行行框下边界距屏幕底边
-    // SPLASH_FOOTER_BOTTOM_MARGIN，相邻两行之间留 SPLASH_FOOTER_LINE_GAP 行间距。
-    // 农历隐藏（SPLASH_SHOW_NONGLI=0）时不占行，电量行直接接在日期时间行上方。
-    // 居中绘制时行框下边界 = 行框中心 + (行高 - 行高/2)（见 gfx_font_draw_text_centered）。
-    const int32_t nongli_line_h = gfx_font_line_height(GFX_FONT_ALPHA_12);
-    const int32_t datetime_line_h = gfx_font_line_height(GFX_FONT_ALPHA_12);
-    // 最底一行：日期时间（原农历所在位置）
-    const int32_t datetime_center_y = global_state->gfx->height - SPLASH_FOOTER_BOTTOM_MARGIN
-                                    - (datetime_line_h - datetime_line_h / 2);
-    // 农历行：日期时间行的上一行，行框上边界与日期时间行下边界隔 SPLASH_FOOTER_LINE_GAP；
-    // 农历隐藏时不占行（电量行的“农历行上一行”基准退化为日期时间行本身）。
-    const int32_t nongli_center_y = SPLASH_SHOW_NONGLI
-        ? (datetime_center_y - datetime_line_h / 2 - SPLASH_FOOTER_LINE_GAP
-           - (nongli_line_h - nongli_line_h / 2))
-        : datetime_center_y;
-
-    const wchar_t *weekdays[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
-    // 日期时间行固定使用 12px alpha 平滑字体（窄屏也可完整显示）；底部的时间与农历日期
-    // 一律用**粗体**（GFX_FONT_BOLD）：矢量字体有配套 Bold face 时用真粗体，否则绘制层做
-    // 1px 合成膨胀（见 graphics.c 的 gfx_font_alpha_accessor）。行高与 Regular 相同，
-    // 因此上面的行框/行距计算不变。
-    const uint32_t datetime_font = GFX_FONT_BOLD(GFX_FONT_ALPHA_12);
-    const uint32_t nongli_font = GFX_FONT_BOLD(GFX_FONT_ALPHA_12);
-    if (global_state->splash_clock_style == SPLASH_CLOCK_SMALL) {
-        // 小样式：日期与 hh:mm:ss 合成一个字符串，整体居中
-        swprintf(datetime_wcs_buffer, 33, L"%04d年%02d月%02d日 星期%ls %02d:%02d:%02d",
-                 year, month, day, weekdays[timeinfo->tm_wday], hour, minute, second);
-    }
-    else {
-        // 大样式：底部只显示日期，时间由画面中央的七段码时钟表现
-        swprintf(datetime_wcs_buffer, 33, L"%04d年%02d月%02d日 星期%ls", year, month, day, weekdays[timeinfo->tm_wday]);
-    }
-    // 背景（阴影）
-    gfx_font_draw_text_centered(global_state->gfx, datetime_font, datetime_wcs_buffer, global_state->gfx->width / 2 + 1, datetime_center_y + 1, 0x66, 0x66, 0x66, 1);
-    // 前景
-    gfx_font_draw_text_centered(global_state->gfx, datetime_font, datetime_wcs_buffer, global_state->gfx->width / 2, datetime_center_y, time_red, time_green, time_blue, 1);
-
-    // 农历日期（日期时间行的上一行，12px alpha 平滑字体；可用 SPLASH_SHOW_NONGLI 隐藏）
-    if (SPLASH_SHOW_NONGLI) {
-        LunarDate *nongli = lunar_calculate(year, month, day, hour, minute, second, timezone);
-        _mbstowcs(nongli_wcs_buffer, nongli->full_display, 33);
-        // 背景（阴影）
-        gfx_font_draw_text_centered(global_state->gfx, nongli_font, nongli_wcs_buffer, global_state->gfx->width / 2 + 1, nongli_center_y + 1, 0x66, 0x66, 0x66, 1);
-        // 前景
-        gfx_font_draw_text_centered(global_state->gfx, nongli_font, nongli_wcs_buffer, global_state->gfx->width / 2, nongli_center_y, nongli_red, nongli_green, nongli_blue, 1);
-    }
-
-    // 七段码时钟（仅“大”样式：绘制在画面中央）
-    if (global_state->splash_clock_style == SPLASH_CLOCK_BIG) {
-        wchar_t time7seg_str[10];
-        swprintf(time7seg_str, 10, L"%02d:%02d:%02d", hour, minute, second);
-        int32_t s7seg_width = 0.0f;
-        int32_t s7seg_height = 0.0f;
-        ui_draw_7seg_string_centered(key_event, global_state,
-            global_state->gfx->width / 2 + 6, 55,
-            time7seg_str, sevenseg_red, sevenseg_green, sevenseg_blue, 12.0f, 4.0f, 8.0f, sevenseg_shadow,
-            &s7seg_width, &s7seg_height);
-    }
-
-
-    // 玲珑仪（青春版）
-    // ui_linglong_draw_lite(key_event, global_state, (global_state->gfx->width - 128) / 2, 100,
-    //     year, month, day, hour, minute, second, longitude, latitude, timezone);
-
-
-    // Footer
-    // if (global_state->gfx->width > 128) {
-    //     ui_draw_footer(key_event, global_state, L"(c) 2025-2026 BD4SUR", 1);
-    // }
-    // else {
-    //     ui_draw_copyright_notice(key_event, global_state, 20, 53);
-    // }
-
-
-
-    // 时间戳
-    // wchar_t ts_text[100];
-    // swprintf(ts_text, 100, L"Timestamp: %llu | Ticks: %d", global_state->timestamp, global_state->timer);
-    // gfx_draw_textline_centered(global_state->gfx, ts_text, global_state->gfx->width/2, global_state->gfx->height-13*3-6, time_red, time_green, time_blue, 1);
-
-
-
-#ifdef UPS_ENABLED
-    // 电量信息行（农历行的上一行）：行框下边界 = 农历行行框上边界 - SPLASH_FOOTER_LINE_GAP
-    const int32_t battery_line_h = gfx_font_line_height(GFX_FONT_ALPHA_12);
-    int32_t battery_center_y = nongli_center_y - nongli_line_h / 2 - SPLASH_FOOTER_LINE_GAP
-                             - (battery_line_h - battery_line_h / 2);
-    if (battery_center_y < battery_line_h / 2) {
-        battery_center_y = battery_line_h / 2; // 极小屏兜底：不越出屏幕上边界
-    }
-
-    // 绘制电池电量
-    uint32_t icon_x = global_state->gfx->width - 17;
-    uint32_t icon_y = 3;
-    gfx_draw_line(global_state->gfx, (icon_x+1),  (icon_y),   (icon_x+14), (icon_y),   255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+14), (icon_y),   (icon_x+14), (icon_y+7), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+1),  (icon_y+7), (icon_x+14), (icon_y+7), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+1),  (icon_y),   (icon_x+1),  (icon_y+7), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x),    (icon_y+2), (icon_x),    (icon_y+5), 255, 255, 255, 1);
-
-    int32_t soc_bar_length = (int32_t)(10.0f * ((float)global_state->ups_soc / 100.0f));
-    soc_bar_length = (soc_bar_length > 9) ? 9 : soc_bar_length;
-    gfx_draw_line(global_state->gfx, (icon_x+12) - soc_bar_length, (icon_y+2), (icon_x+12), (icon_y+2), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+12) - soc_bar_length, (icon_y+3), (icon_x+12), (icon_y+3), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+12) - soc_bar_length, (icon_y+4), (icon_x+12), (icon_y+4), 255, 255, 255, 1);
-    gfx_draw_line(global_state->gfx, (icon_x+12) - soc_bar_length, (icon_y+5), (icon_x+12), (icon_y+5), 255, 255, 255, 1);
-
-    // 显示电量信息文字（若启用自动关机，在电量信息尾部追加关机倒计时 " | mm:ss"；
-    // splash 每 100ms 重绘，倒计时随之逐秒刷新）
-    wchar_t battery_info_buf[112];
-    wchar_t auto_shutdown_buf[24] = L"";
-    if (global_state->auto_shutdown_deadline != 0) {
-        uint64_t remain_ms = (global_state->timestamp < global_state->auto_shutdown_deadline)
-                           ? (global_state->auto_shutdown_deadline - global_state->timestamp) : 0;
-        uint32_t remain_s = (uint32_t)((remain_ms + 999) / 1000); // 向上取整，避免剩余不足1秒时显示 00:00
-        swprintf(auto_shutdown_buf, 24, L" | %02d:%02d", (int)(remain_s / 60), (int)(remain_s % 60));
-    }
-    swprintf(battery_info_buf, 112, L"电量:%d%% | %dmV | %dmA%ls%ls", global_state->ups_soc, global_state->ups_voltage, global_state->ups_current, (global_state->ups_is_charging ? L"  |  正在充电" : L""), auto_shutdown_buf);
-    // 背景（阴影）
-    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_12, battery_info_buf, global_state->gfx->width/2 + 1, battery_center_y + 1, 0x66, 0x66, 0x66, 1);
-    // 前景
-    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_12, battery_info_buf, global_state->gfx->width/2, battery_center_y, time_red, time_green, time_blue, 1);
-
-#endif
-
+    // 首屏信息层
+    ui_splash_draw_overlay(key_event, global_state);
 
 #ifdef ASR_ENABLED
     // 检查ASR服务状态，如果ASR服务未启动，则在屏幕左上角画一个闪烁的点，表示ASR服务启动中
@@ -790,7 +625,6 @@ static void ui_app_splash_draw(Key_Event *key_event, Global_State *global_state)
         gfx_draw_line(global_state->gfx, 4, 9, 7, 9, 255, 255, 255, v);
     }
 #endif
-
 }
 
 // 正常 splash 刷新：绘制 + 推屏（保持原有调用点语义不变）

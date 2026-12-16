@@ -30,9 +30,18 @@ struct Linglong_Config;
 typedef struct Nano_Context Nano_Context;
 typedef struct Nano_Session Nano_Session;
 
-// 启动画面时钟样式（Global_State.splash_clock_style，系统设置中切换）
-#define SPLASH_CLOCK_SMALL (0) // 小（默认）：不绘制七段码，hh:mm:ss 并入顶部日期行（整体居中）
-#define SPLASH_CLOCK_BIG   (1) // 大：七段码时钟绘制在画面中央
+// 启动画面时钟样式 —— 【已停用】2026-12-16 首屏第 2 版起，首屏时间统一为 hh:mm:ss，
+// 该设置项已从系统设置中移除；宏与字段保留只为兼容旧代码/存档。
+#define SPLASH_CLOCK_SMALL (0)
+#define SPLASH_CLOCK_BIG   (1)
+
+// 首屏样式（Global_State.splash_style，系统设置「首屏」段落）
+#define SPLASH_STYLE_BAR   (0) // 底栏渐隐（默认）：底部信息带 + 左侧大字时间
+#define SPLASH_STYLE_CARD  (1) // 浮动卡片：圆角半透明卡片居中贴底
+
+// 首屏颜色风格（Global_State.splash_color_style，系统设置「首屏」段落）
+#define SPLASH_COLOR_LIGHT (0) // 亮色（默认）：霜白遮罩/白卡 + 深色文字
+#define SPLASH_COLOR_DARK  (1) // 暗色：黑纱/黑卡 + 白字
 
 typedef struct Widget_Textarea_State Widget_Textarea_State;
 typedef struct Widget_Input_State Widget_Input_State;
@@ -134,7 +143,9 @@ typedef struct Global_State {
     int32_t auto_shutdown_minutes;   // 自动关机时长设置（分钟；0=关，可选 1/2/3/5/10/20/30/60）
     uint64_t auto_shutdown_deadline; // 自动关机到期时间戳（ms，对 timestamp；0=未启用）
     int32_t key_feedback_mode;       // 按键提示（按键反馈方式）设置：0=无，1=灯光，2=蜂鸣，3=灯光+蜂鸣；默认 1（灯光）（系统设置中循环切换）
-    int32_t splash_clock_style;      // 启动画面时钟样式：SPLASH_CLOCK_SMALL（默认，时间并入顶部日期行）/ SPLASH_CLOCK_BIG（七段码居中央）
+    int32_t splash_clock_style;      // 【已停用】首屏时间统一 hh:mm:ss（见 SPLASH_CLOCK_* 注释）
+    int32_t splash_style;            // 首屏样式：SPLASH_STYLE_BAR（默认，底栏渐隐）/ SPLASH_STYLE_CARD（浮动卡片）
+    int32_t splash_color_style;      // 首屏颜色风格：SPLASH_COLOR_LIGHT（默认，亮色）/ SPLASH_COLOR_DARK（暗色）
 
     // 玲珑天象仪全局配置
     Linglong_Config *linglong_cfg;

@@ -427,7 +427,8 @@ enum {
     ROW_FONT_RESET,
     ROW_FONT,
     ROW_THEME,
-    ROW_CLOCK,
+    ROW_SPLASH_STYLE,
+    ROW_SPLASH_COLOR,
     ROW_VOLUME,
     ROW_KEYFB,
     ROW_IMU,
@@ -441,6 +442,7 @@ enum {
 enum {
     SEC_TIME = 0,
     SEC_DISPLAY,
+    SEC_SPLASH,     // 「首屏」段落（2026-12-16 首屏改版新增）
     SEC_SOUND,
     SEC_SYSTEM,
     SEC_COUNT
@@ -464,7 +466,8 @@ static const SettingsRowDef SETTINGS_ROWS[ROW_COUNT] = {
     {SEC_DISPLAY, ROW_FONT_RESET, L"字号·恢复默认"},
     {SEC_DISPLAY, ROW_FONT,     L"字体"},
     {SEC_DISPLAY, ROW_THEME,    L"颜色风格"},
-    {SEC_DISPLAY, ROW_CLOCK,    L"时钟样式"},
+    {SEC_SPLASH,  ROW_SPLASH_STYLE, L"首屏样式"},
+    {SEC_SPLASH,  ROW_SPLASH_COLOR, L"首屏颜色风格"},
     {SEC_SOUND,   ROW_VOLUME,   L"音量"},
     {SEC_SOUND,   ROW_KEYFB,    L"按键提示"},
     {SEC_SYSTEM,  ROW_IMU,      L"姿态传感器"},
@@ -477,6 +480,7 @@ static const SettingsRowDef SETTINGS_ROWS[ROW_COUNT] = {
 static const wchar_t *SETTINGS_SECTION_TITLES[SEC_COUNT] = {
     L"时间与位置",
     L"显示",
+    L"首屏",
     L"声音与输入",
     L"系统与智能",
 };
@@ -597,7 +601,8 @@ static void settings_stepper_geom(const SettingsMetrics *m, int32_t *minus_x, in
 static int32_t settings_chip_count(int32_t id) {
     switch (id) {
         case ROW_THEME: return 2;
-        case ROW_CLOCK: return 2;
+        case ROW_SPLASH_STYLE: return 2;
+        case ROW_SPLASH_COLOR: return 2;
         case ROW_KEYFB: return 4;
         case ROW_TTS:   return 3;
         case ROW_ASR:   return 2;
@@ -607,14 +612,16 @@ static int32_t settings_chip_count(int32_t id) {
 
 static void settings_chip_text(int32_t id, int32_t idx, const wchar_t **out) {
     static const wchar_t *THEME[] = {L"亮色", L"暗色"};
-    static const wchar_t *CLOCK[] = {L"小", L"大"};
+    static const wchar_t *SPLASH_STYLE[] = {L"底栏渐隐", L"浮动卡片"};
+    static const wchar_t *SPLASH_COLOR[] = {L"亮色", L"暗色"};
     static const wchar_t *KEYFB[] = {L"无", L"灯光", L"蜂鸣", L"灯光+蜂鸣"};
     static const wchar_t *TTS[]   = {L"关闭", L"实时", L"统一"};
     static const wchar_t *ASR[]   = {L"编辑后提交", L"立刻提交"};
     *out = L"";
     switch (id) {
         case ROW_THEME: if (idx >= 0 && idx < 2) *out = THEME[idx]; break;
-        case ROW_CLOCK: if (idx >= 0 && idx < 2) *out = CLOCK[idx]; break;
+        case ROW_SPLASH_STYLE: if (idx >= 0 && idx < 2) *out = SPLASH_STYLE[idx]; break;
+        case ROW_SPLASH_COLOR: if (idx >= 0 && idx < 2) *out = SPLASH_COLOR[idx]; break;
         case ROW_KEYFB: if (idx >= 0 && idx < 4) *out = KEYFB[idx]; break;
         case ROW_TTS:   if (idx >= 0 && idx < 3) *out = TTS[idx]; break;
         case ROW_ASR:   if (idx >= 0 && idx < 2) *out = ASR[idx]; break;
@@ -625,7 +632,8 @@ static void settings_chip_text(int32_t id, int32_t idx, const wchar_t **out) {
 static int32_t settings_chip_selected(Global_State *gs, int32_t id) {
     switch (id) {
         case ROW_THEME: return (gs->ui_color_style == UI_COLOR_LIGHT) ? 0 : 1;
-        case ROW_CLOCK: return (gs->splash_clock_style == SPLASH_CLOCK_SMALL) ? 0 : 1;
+        case ROW_SPLASH_STYLE: return (gs->splash_style == SPLASH_STYLE_BAR) ? 0 : 1;
+        case ROW_SPLASH_COLOR: return (gs->splash_color_style == SPLASH_COLOR_LIGHT) ? 0 : 1;
         case ROW_KEYFB: return gs->key_feedback_mode & 3;
         case ROW_TTS:   return settings_clamp(gs->tts_req_mode, 0, 2);
         case ROW_ASR:   return (gs->is_auto_submit_after_asr != 0) ? 1 : 0;
@@ -1036,8 +1044,11 @@ static void settings_apply_chip(Global_State *gs, int32_t id, int32_t idx) {
         case ROW_THEME:
             gs->ui_color_style = (idx == 0) ? UI_COLOR_LIGHT : UI_COLOR_DARK;
             break;
-        case ROW_CLOCK:
-            gs->splash_clock_style = (idx == 0) ? SPLASH_CLOCK_SMALL : SPLASH_CLOCK_BIG;
+        case ROW_SPLASH_STYLE:
+            gs->splash_style = (idx == 0) ? SPLASH_STYLE_BAR : SPLASH_STYLE_CARD;
+            break;
+        case ROW_SPLASH_COLOR:
+            gs->splash_color_style = (idx == 0) ? SPLASH_COLOR_LIGHT : SPLASH_COLOR_DARK;
             break;
         case ROW_KEYFB:
             gs->key_feedback_mode = idx & 3;
@@ -1066,10 +1077,6 @@ static void settings_menu_cycle_key(Global_State *gs, int32_t key_code) {
             break;
         case NANO_KEY_0:
             gs->ui_color_style = (gs->ui_color_style == UI_COLOR_LIGHT) ? UI_COLOR_DARK : UI_COLOR_LIGHT;
-            break;
-        case NANO_KEY_left:
-            gs->splash_clock_style = (gs->splash_clock_style == SPLASH_CLOCK_SMALL)
-                ? SPLASH_CLOCK_BIG : SPLASH_CLOCK_SMALL;
             break;
         case NANO_KEY_right:
             gs->key_feedback_mode = (gs->key_feedback_mode + 1) & 3;
