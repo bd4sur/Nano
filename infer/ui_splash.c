@@ -38,6 +38,7 @@
 #include "ui_splash.h"
 #include "platform.h"
 #include "font_scale.h"
+#include "gfx_font_ttf.h"
 #include "nongli.h"
 #include "utils.h"
 
@@ -48,7 +49,7 @@
 // 时间排版：HH:MM:SS = 6 个数字 + 2 个冒号，共 8 个等宽格子
 #define SP_TIME_SLOTS (8)
 // 冒号圆点：半径与偏移都按字号/墨高比例取
-#define SP_COLON_R_RATIO    (0.058f)
+#define SP_COLON_R_RATIO    (0.072f)
 #define SP_COLON_DY_RATIO   (0.195f)
 
 // ---------------------------------------------------------------------------
@@ -254,16 +255,21 @@ static int32_t sp_y_for_ink_top(uint32_t font, int32_t ink_top) {
 // 时间：定宽格子排版（HH:MM:SS），冒号手绘圆点
 // ---------------------------------------------------------------------------
 
-// 一个时间格子的宽度 = 该字号下数字 '8' 的步进（等宽格子，保证后续元素 x 固定）
-static int32_t sp_slot_w(int32_t px) {
-    int32_t adv = gfx_font_char_advance_px((uint32_t)px, (uint32_t)'8');
+// 时间用**粗体**（时间语义上最重，不属于正文）
+static inline uint32_t sp_hero_font(int32_t px) {
+    return GFX_FONT_PX_BOLD((uint32_t)px);
+}
+
+// 一个时间格子的宽度 = 该字号下（粗体）数字 '8' 的步进（等宽格子，保证后续元素 x 固定）
+static int32_t sp_slot_w(uint32_t font, int32_t px) {
+    int32_t adv = gfx_font_char_advance(font, (uint32_t)'8');
     if (adv <= 0) adv = (px * 3) / 5;
     return adv;
 }
 
 // 时间字段总宽：8 个格子
 static int32_t sp_time_w(const SplashMetrics *m) {
-    return SP_TIME_SLOTS * sp_slot_w(m->hero_px);
+    return SP_TIME_SLOTS * sp_slot_w(sp_hero_font(m->hero_px), m->hero_px);
 }
 
 // 冒号：两个抗锯齿圆点，垂直对称于数字墨迹盒
@@ -278,21 +284,80 @@ static void sp_colon(Nano_GFX *g, int32_t slot_x, int32_t slot_w, int32_t ink_cy
     gfx_fill_dot_anti_aliasing(g, (float)cx, (float)(ink_cy + dy), (float)r, c.r, c.g, c.b, a);
 }
 
+// ---- 带全局 alpha 的字形绘制 ----
+// 引擎的 gfx_font_draw_char 把 mode 当"分支选择器"（mode>=4 只是走 alpha 分支），
+// 没有全局透明度参数；需要「80% 叠加」这类效果时，这里直接取字形位图自己混合。
+#define SP_GLYPH_BUF (56)      // 单字形位图缓冲（px ≤ 48 ⇒ 位图 ≤ 48×48）
+
+static Gfx_Font_Fetch_Fn sp_fetch_fn(int32_t px, int bold) {
+    if (gfx_font_ttf_usable()) {
+        Gfx_Font_Fetch_Fn fn = NULL;
+        if (bold) fn = gfx_font_ttf_fetch_for_px_w((uint32_t)px, GFX_TTF_WEIGHT_BOLD);
+        if (fn == NULL) fn = gfx_font_ttf_fetch_for_px((uint32_t)px);
+        if (fn != NULL) return fn;
+    }
+    switch (sp_nearest_native_px(px)) {
+        case 12: return (Gfx_Font_Fetch_Fn)gfx_font_12_get_glyph;
+        case 16: return (Gfx_Font_Fetch_Fn)gfx_font_16_get_glyph;
+        case 18: return (Gfx_Font_Fetch_Fn)gfx_font_18_get_glyph;
+        case 24: return (Gfx_Font_Fetch_Fn)gfx_font_24_get_glyph;
+        case 32: return (Gfx_Font_Fetch_Fn)gfx_font_32_get_glyph;
+        case 36: return (Gfx_Font_Fetch_Fn)gfx_font_36_get_glyph;
+        default: return NULL;
+    }
+}
+
+// 以 (pen_x, baseline_y) 为笔位、按全局 alpha `a` 混合绘制一个字符
+static void sp_draw_char_alpha(Nano_GFX *g, Gfx_Font_Fetch_Fn fn, uint32_t cp,
+                               int32_t pen_x, int32_t baseline_y, SpRGB c, uint8_t a) {
+    uint8_t w = 0, h = 0, adv = 0;
+    int8_t xo = 0, yo = 0;
+    if (fn == NULL) return;
+    if (!fn(cp, NULL, &w, &h, &xo, &yo, &adv)) return;          // 先取元数据
+    if (w == 0 || h == 0) return;
+    if ((int32_t)w > SP_GLYPH_BUF || (int32_t)h > SP_GLYPH_BUF) return;
+    uint8_t alpha[SP_GLYPH_BUF * SP_GLYPH_BUF];
+    if (!fn(cp, alpha, &w, &h, &xo, &yo, &adv)) return;          // 再取位图
+    int32_t dx = pen_x + (int32_t)xo;
+    int32_t dy = baseline_y - (int32_t)yo;
+    for (int32_t j = 0; j < (int32_t)h; j++) {
+        int32_t py = dy + j;
+        if (py < 0 || py >= (int32_t)g->height) continue;
+        const uint8_t *row = alpha + j * (int32_t)w;
+        for (int32_t i = 0; i < (int32_t)w; i++) {
+            uint8_t q = row[i];
+            if (q == 0) continue;
+            int32_t px = dx + i;
+            if (px < 0 || px >= (int32_t)g->width) continue;
+            uint32_t a8 = ((uint32_t)q * 17u * (uint32_t)a + 127u) / 255u;
+            if (a8 == 0) continue;
+            gfx_blend_pixel(g, (uint32_t)px, (uint32_t)py, c.r, c.g, c.b, (uint8_t)a8);
+        }
+    }
+}
+
 // 画 hh:mm:ss：digits 是 6 个数字（无冒号），ink_cy = 数字墨迹盒垂直中心
 static void sp_time_draw(Nano_GFX *g, const SplashMetrics *m, const wchar_t *digits,
                          int32_t x, int32_t ink_cy, SpRGB c, uint8_t a) {
-    uint32_t font = GFX_FONT_PX((uint32_t)m->hero_px);
-    int32_t slot = sp_slot_w(m->hero_px);
+    uint32_t font = sp_hero_font(m->hero_px);
+    int32_t slot = sp_slot_w(font, m->hero_px);
     float asc = 0, desc = 0;
     int32_t ink_h = sp_ink_metrics(font, &asc, &desc);
     int32_t y_top = sp_y_for_ink_top(font, ink_cy - ink_h / 2);
 
+    // 全局 alpha < 255（亮色风格下的"80% 叠加黑"）时用手绘字形，否则走引擎快路径
+    Gfx_Font_Fetch_Fn fn = (a < 255) ? sp_fetch_fn(m->hero_px, 1) : NULL;
+    int32_t baseline_y = y_top + gfx_font_baseline(font);
     static const int32_t SLOT_OF_DIGIT[6] = { 0, 1, 3, 4, 6, 7 };
     for (int32_t i = 0; i < 6; i++) {
         int32_t sx = x + SLOT_OF_DIGIT[i] * slot;
         int32_t adv = gfx_font_char_advance(font, (uint32_t)digits[i]);
         int32_t dx = sx + (slot - adv) / 2;         // 数字在格内居中（等宽格，位置稳定）
-        gfx_font_draw_char(g, font, (uint32_t)digits[i], dx, y_top, c.r, c.g, c.b, a);
+        if (fn != NULL) {
+            sp_draw_char_alpha(g, fn, (uint32_t)digits[i], dx, baseline_y, c, a);
+        } else {
+            gfx_font_draw_char(g, font, (uint32_t)digits[i], dx, y_top, c.r, c.g, c.b, a);
+        }
     }
     sp_colon(g, x + 2 * slot, slot, ink_cy, ink_h, m->hero_px, c, a);
     sp_colon(g, x + 5 * slot, slot, ink_cy, ink_h, m->hero_px, c, a);
@@ -393,18 +458,6 @@ static void sp_battery(Nano_GFX *g, int32_t x_right, int32_t y_top, const Splash
 }
 #endif
 
-static void sp_hint_right(Nano_GFX *g, int32_t x_right, int32_t y_bottom,
-                          const SplashMetrics *m, const SpTheme *t) {
-    uint32_t font = GFX_FONT_PX((uint32_t)m->hint_px);
-    int32_t lh = gfx_font_line_height(font);
-    const wchar_t *txt = L"轻触进入";
-    int32_t tw = sp_text_fw(font, txt, 0);
-    int32_t x = x_right - sp_u(m, 18) - sp_u(m, 15) - sp_u(m, 12) - tw;
-    if (x < 0) x = 0;
-    sp_text_f(g, font, txt, x, y_bottom - lh, t->text, 140, 0);
-    sp_chevron(g, x_right - sp_u(m, 18) - sp_u(m, 15), y_bottom - lh / 2, sp_u(m, 15), t->text, 170);
-}
-
 static void sp_hint_center(Nano_GFX *g, int32_t cx, int32_t y_bottom,
                            const SplashMetrics *m, const SpTheme *t) {
     uint32_t font = GFX_FONT_PX((uint32_t)m->hint_px);
@@ -421,21 +474,37 @@ static void sp_hint_center(Nano_GFX *g, int32_t cx, int32_t y_bottom,
 // 方案 A：底栏渐隐（方屏与长方形屏同一套横向版面）
 // ---------------------------------------------------------------------------
 
-static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
+// 底栏渐隐样式：文字统一在等比字号上再放大 ~2px（布局比例不变，只是"略大一号"）
+static int32_t sp_bump_px(const SplashMetrics *m, int32_t px) {
+    (void)m;
+    int32_t v = px + 2;
+    if (v > FONT_SCALE_MAX_PX) v = FONT_SCALE_MAX_PX;
+    if (v < 8) v = 8;
+    if (!sp_native_ok(v)) v = sp_nearest_native_px(v);
+    return v;
+}
+
+static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
                         const SpClock *c, const Global_State *gs) {
+    // 局部放大后的度量（只有底栏渐隐样式 +2px；浮动卡片样式仍用等比字号）
+    SplashMetrics m_local = *mi;
+    m_local.hero_px  = sp_bump_px(mi, mi->hero_px);
+    m_local.row_px   = sp_bump_px(mi, mi->row_px);
+    m_local.hint_px  = sp_bump_px(mi, mi->hint_px);
+    m_local.brand_px = sp_bump_px(mi, mi->brand_px);
+    const SplashMetrics *m = &m_local;
+
     int32_t W = m->W, H = m->H;
     int32_t M = sp_u(m, 48);
 
-    // 信息带遮罩：从 0.54H 起快速升到满强度（ease<1 = 前段就压住）
+    // 信息带遮罩。底栏样式没有顶栏（无品牌字标、无顶部渐变），只保留右上角电量胶囊。
+    // 暗色沿用「浮动卡片」底栏背景那种柔和强度（0.62H 起、最大 alpha 130），别压太黑。
     if (t->dark) {
-        sp_scrim_bottom(g, H - (int32_t)(H * 0.54f), H, t->scrim, 240, 0.45f);
-        sp_scrim_top(g, 0, (int32_t)(H * 0.26f), t->scrim, 200, 0.62f);
+        sp_scrim_bottom(g, (int32_t)(H * 0.62f), H, t->scrim, 130, 1.0f);
     } else {
         sp_scrim_bottom(g, H - (int32_t)(H * 0.54f), H, t->scrim, 205, 0.55f);
-        sp_scrim_top(g, 0, (int32_t)(H * 0.16f), t->scrim, 120, 0.80f);
     }
 
-    sp_brand(g, M, M - sp_u(m, 6), m, t, 255);
 #ifdef UPS_ENABLED
     sp_battery(g, W - M, M - sp_u(m, 6), m, t, gs);
 #endif
@@ -443,8 +512,10 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     // ---- 宽度保险：先收时间字号、再收日期行字号（基准版面本来留有余量，极少触发）----
     int32_t hero_px = m->hero_px;
     int32_t row_px = m->row_px;
-    int32_t gap_ruler = sp_u(m, 54);      // 时间 → 竖线
-    int32_t gap_cluster = sp_u(m, 36);    // 竖线 → 右簇
+    // 竖线左右两侧边距**对称**：同用一个 gap（时间字段边界 ↔ 竖线 ↔ 日期簇）。
+    // 位置仍只由「定宽时间字段」推出，不读实际文字宽度 ⇒ 秒数变化不会让布局跳动。
+    int32_t gap_ruler = sp_u(m, 45);
+    int32_t gap_cluster = gap_ruler;
     int32_t row_ls = sp_u(m, 0.9f);
     uint32_t row_font = GFX_FONT_PX((uint32_t)row_px);
     int32_t cluster_w = sp_text_fw(row_font, c->date_cn, row_ls);
@@ -454,7 +525,7 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     }
     int32_t need_w;
     for (;;) {
-        need_w = M + SP_TIME_SLOTS * sp_slot_w(hero_px) + gap_ruler + 1 + gap_cluster
+        need_w = M + SP_TIME_SLOTS * sp_slot_w(sp_hero_font(hero_px), hero_px) + gap_ruler + 1 + gap_cluster
                + cluster_w + M;
         if (need_w <= W) break;
         if (hero_px > 12) {
@@ -480,17 +551,20 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     mm.row_px = row_px;
     int32_t time_w = sp_time_w(&mm);
 
-    uint32_t hero_font = GFX_FONT_PX((uint32_t)hero_px);
+    uint32_t hero_font = sp_hero_font(hero_px);
     uint32_t hint_font = GFX_FONT_PX((uint32_t)m->hint_px);
     int32_t hint_h = gfx_font_line_height(hint_font);
     float h_asc = 0, h_desc = 0;
     int32_t hero_ink = sp_ink_metrics(hero_font, &h_asc, &h_desc);
     int32_t row_ink = sp_ink_metrics(row_font, NULL, NULL);
+    // 竖向位置沿用改版前的高度（等于仍在底部留出提示行那一行的空间，只是不再绘制提示）
     int32_t ink_bot = H - sp_u(m, 36) - hint_h - sp_u(m, 24);
     int32_t ink_cy = ink_bot - hero_ink / 2;
 
-    // 时间（非粗体、等宽格子）
-    sp_time_draw(g, &mm, c->digits, M, ink_cy, t->text, 255);
+    // 时间（粗体、等宽格子）。亮色风格下用 80% 不透明度的黑（叠加在壁纸上），
+    // 与日期/农历的文字浓度更协调；暗色风格仍为纯白。
+    uint8_t hero_a = t->dark ? 255 : 204;
+    sp_time_draw(g, &mm, c->digits, M, ink_cy, t->text, hero_a);
 
     // 竖细线 + 右簇
     int32_t hair_x = M + time_w + gap_ruler;
@@ -503,8 +577,6 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
               t->text, 228, row_ls);
     sp_text_f(g, row_font, c->lunar, cx, sp_y_for_ink_top(row_font, c_top + row_ink + row_gap),
               t->accent, 250, row_ls);
-
-    sp_hint_right(g, W - M, H - sp_u(m, 18), m, t);
 }
 
 // ---------------------------------------------------------------------------
@@ -553,7 +625,7 @@ static void sp_draw_card(Nano_GFX *g, const SplashMetrics *m, const SpTheme *t,
     }
     int32_t need_w;
     for (;;) {
-        need_w = sp_u(m, 6) + bar_w + pad + SP_TIME_SLOTS * sp_slot_w(hero_px)
+        need_w = sp_u(m, 6) + bar_w + pad + SP_TIME_SLOTS * sp_slot_w(sp_hero_font(hero_px), hero_px)
                + gap_hair + 1 + gap_cluster + cluster_w + pad;
         if (need_w <= card_w) break;
         if (hero_px > 12) {
