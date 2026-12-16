@@ -451,6 +451,29 @@ static void sp_hint_center(Nano_GFX *g, int32_t cx, int32_t y_bottom,
 // 方案 A：底栏渐隐（方屏与长方形屏同一套横向版面）
 // ---------------------------------------------------------------------------
 
+// 竖分割线：垂直居中于 ink_cy，长度 = 基准 78 的 1.5 倍（117）；
+// 逐行按 |dy|/半长 做**线性** alpha 过渡 —— 两端精确透明、中间（dy=0）完全不透明。
+static void sp_vline_fade(Nano_GFX *g, int32_t x, int32_t ink_cy, int32_t len,
+                          SpRGB c, uint8_t a_max) {
+    if (len < 2) len = 2;
+    int32_t half = len / 2;
+    int32_t y0 = ink_cy - half;
+    int32_t y1 = y0 + len - 1;
+    for (int32_t y = y0; y <= y1; y++) {
+        if (y < 0 || y >= (int32_t)g->height) continue;
+        if (x < 0 || x >= (int32_t)g->width) continue;
+        int32_t d = y - ink_cy;
+        if (d < 0) d = -d;
+        float t = 1.0f - (float)d / (float)half;   // 1（中间）→ 0（两端）
+        if (t <= 0.0f) continue;                   // 端点精确为 0
+        if (t > 1.0f) t = 1.0f;
+        uint8_t a = (uint8_t)((float)a_max * t + 0.5f);
+        if (a == 0) continue;
+        if (a >= 255) gfx_set_pixel(g, (uint32_t)x, (uint32_t)y, c.r, c.g, c.b);
+        else gfx_blend_pixel(g, (uint32_t)x, (uint32_t)y, c.r, c.g, c.b, a);
+    }
+}
+
 // 底栏渐隐样式：文字统一在等比字号上再放大 ~2px（布局比例不变，只是"略大一号"）
 static int32_t sp_bump_px(const SplashMetrics *m, int32_t px) {
     (void)m;
@@ -475,11 +498,12 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
     int32_t ML = sp_u(m, 72);          // 左侧边距：信息块整体右移，左边留更多空（1.5×M）
 
     // 信息带遮罩。底栏样式没有顶栏（无品牌字标、无顶部渐变），只保留右上角电量胶囊。
-    // 暗色沿用「浮动卡片」底栏背景那种柔和强度（0.62H 起、最大 alpha 130），别压太黑。
+    // 顶部必须从 alpha=0 起、用 ease>1 的缓入（淡出曲线）平滑爬升，否则屏幕中间会看到
+    // 一条「阴影边界」（此前亮色用 ease<1 前段抬得太快，暗色 0.62H 起步太陡）。
     if (t->dark) {
-        sp_scrim_bottom(g, (int32_t)(H * 0.62f), H, t->scrim, 130, 1.0f);
+        sp_scrim_bottom(g, (int32_t)(H * 0.46f), H, t->scrim, 150, 1.9f);
     } else {
-        sp_scrim_bottom(g, H - (int32_t)(H * 0.54f), H, t->scrim, 205, 0.55f);
+        sp_scrim_bottom(g, (int32_t)(H * 0.46f), H, t->scrim, 210, 1.9f);
     }
 
 #ifdef UPS_ENABLED
@@ -543,9 +567,9 @@ static void sp_draw_bar(Nano_GFX *g, const SplashMetrics *mi, const SpTheme *t,
     uint8_t hero_a = t->dark ? 255 : 204;
     sp_time_draw(g, &mm, c->digits, ML, ink_cy, t->text, hero_a);
 
-    // 竖细线 + 右簇
+    // 竖细线（1.5 倍长、两端透明中间实、线性过渡、垂直居中）+ 右簇
     int32_t hair_x = ML + time_w + gap_ruler;
-    sp_rect(g, hair_x, ink_cy - sp_u(m, 39), 1, sp_u(m, 78), t->text, 135);
+    sp_vline_fade(g, hair_x, ink_cy, sp_u(m, 117), t->text, 200);
     int32_t cx = hair_x + 1 + gap_cluster;
     int32_t row_gap = sp_u(m, 15);
     int32_t cluster_h = row_ink * 2 + row_gap;
