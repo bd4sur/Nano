@@ -1,6 +1,6 @@
 ;@id=mathjax
 ;@title=MathJax
-;@version=2026-12-10
+;@version=2026-12-17
 ;; ============================================================================
 ;; mathjax.scm —— 灵机「LaTeX 公式排版」（类 MathJax 的数学公式渲染器）
 ;;
@@ -62,14 +62,55 @@
 ;; 画布与配色
 ;; ---------------------------------------------------------------------------
 
+;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 16）-----------------------
+;; 全部版面以 320x240 固定版式为基准，按「画布尺寸 + 宿主语义中号字号」现算：
+;;   · 顶栏（标题 / 页码 / 退出按钮）与底栏（6 枚按钮）高 = round(1.6 × 中号行高)，
+;;     栏内文字按墨迹盒、按钮按矩形垂直居中；
+;;   · 公式视口 = 顶栏底 .. 底栏顶 − 源文本行（一行中号行高），公式基准字号随中号字号
+;;     等比缩放（原 320x240/12px 下 = 1），超宽/超高仍按原规则自动缩小重排；
+;;   · 所有边距 / 间距 / 线宽按厚度比例 K 缩放。
+(define DW 320.0)
+(define DH 240.0)
 (define SW 320)
 (define SH 240)
-(define TITLE_H 18)
-(define SRC_Y 203)          ;; 源文本行
-(define BTN_Y 220)
-(define BTN_H 18)
-(define VIEW_Y 19)
-(define VIEW_H 182)         ;; 公式视口 19..201
+(define SX 1.0)
+(define SY 1.0)
+(define SC 1.0)
+(define KS 1.0)
+(define K 1.0)
+(define PMW 12)             ;; 宿主语义中号字号
+(define PM 12)              ;; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)              ;; 中号行高
+(define IH 11)              ;; 中号墨高（U+4E2D「中」）
+(define BASE_EM 1.0)        ;; 公式基准字号倍率 = PM / 12
+
+(define TOP_H 26)           ;; 顶栏高 = round(1.6 × LH)
+(define BOT_H 26)           ;; 底栏高 = 顶栏高
+(define BOT_Y 214)          ;; 底栏上沿（贴屏底）
+(define SRC_H 16)           ;; 源文本行高（一行中号行高）
+(define SRC_X 4)            ;; 源文本左缘
+(define SRC_MAXW 312)       ;; 源文本可用宽
+(define SRC_Y 200)          ;; 源文本墨迹顶（在源文本行内垂直居中）
+(define VIEW_Y 26)          ;; 公式视口上沿
+(define VIEW_H 172)         ;; 公式视口高
+(define BORDER 1)           ;; 视口顶边线粗
+(define VY 27)              ;; 公式裁剪区顶（= VIEW_Y + BORDER）
+(define VHH 171)            ;; 公式裁剪区高（= VIEW_H - BORDER）
+(define VMARGIN 4)          ;; 公式自动适配时的留白
+(define TOP_TY 7)           ;; 顶栏文字墨迹顶（栏内垂直居中）
+(define LAB_R 264)          ;; 页码右缘（退出按钮左侧）
+
+(define BTN_MX 4)           ;; 底栏按钮左边距
+(define BTN_MR 1)           ;; 底栏按钮右边距
+(define BTN_GAP 3)          ;; 按钮间距
+(define BTN_W 50)           ;; 按钮宽
+(define BTN_H 18)           ;; 按钮高
+(define BTN_Y 218)          ;; 按钮上沿（底栏内垂直居中）
+(define BTN_PADX 6)         ;; 按钮标签左内边距
+(define BF 12)              ;; 按钮标签字号（放不下时收小，下限 8）
+(define BIH 11)             ;; 按钮标签墨高（对应 BF）
+(define VBTY 221)           ;; 按钮标签墨迹顶（按钮内垂直居中）
+(define TITLE "LaTeX 公式排版")
 
 (define COL_BG_R 18)
 (define COL_BG_G 20)
@@ -144,11 +185,191 @@
 (define tick #f)
 (define msg "")
 
-(define BTNX '(4 57 110 163 216 269))
-
 ;; 从后台/挂起恢复时补一次重绘（本 App 只在脏时推屏，否则画面会停在挂起前）
 (define mark_dirty (lambda () (set! dirty #t)))
 (define BTNS '("←" "→" "编辑" "-" "+" "1:1"))
+
+;; ---------------------------------------------------------------------------
+;; 版面小工具（相对尺寸 / 宿主度量 / 文字裁剪）
+;; ---------------------------------------------------------------------------
+
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+
+;; 中号字文本像素宽
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ;; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 16))
+      (set! IH (ink_h_of PM 11))
+    }))
+
+;; 在 [y, y+h) 内按给定墨高 ih 垂直居中 → draw_text_px 要的墨迹顶
+(define vcen_ih
+  (lambda (y h ih)
+    (+ y (max2 0 (Math.floor (/ (- h ih) 2.0))))))
+(define vcen (lambda (y h) (vcen_ih y h IH)))
+
+;; 底栏第 i 枚按钮的左缘（按钮等宽均分，余数留右侧）
+(define btn_x (lambda (i) (+ BTN_MX (* i (+ BTN_W BTN_GAP)))))
+
+;; 按像素宽裁剪（放得下原样返回；放不下以 … 收尾）
+(define clip_px
+  (lambda (s maxw px)
+    (define n (String.length s))
+    (define i 0)
+    (define acc "")
+    (define keep 1)
+    (define ell "…")
+    (define lim 0)
+    (if (<= maxw 0)
+        ""
+        (if (<= (Gfx.text_width_px px s) maxw)
+            s
+            {
+              (set! lim (- maxw (Gfx.text_width_px px ell)))
+              (if (< lim 0) (set! lim 0) #f)
+              (while (and (< i n) (== keep 1))
+                {
+                  (if (<= (Gfx.text_width_px px (String.concat acc (String.charAt s i))) lim)
+                      (set! acc (String.concat acc (String.charAt s i)))
+                      (set! keep 0))
+                  (set! i (+ i 1))
+                })
+              (if (== (String.length acc) 0) "" (String.concat acc ell))
+            }))))
+
+;; ---------------------------------------------------------------------------
+;; 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）
+;; ---------------------------------------------------------------------------
+
+(define layout_calc (lambda ()
+  (define ok 1)
+  (define limw 0)
+  (define padx 0)
+  {
+    (set! KS (/ (+ 0.0 PM) 12.0))
+    (set! K (min2 (max2 SC KS) SY))
+    (if (< K 0.05) (set! K 0.05) #f)
+    (metrics)
+    ;; 先让 exit.scm 用当前宿主字号重算「退出」按钮几何（拿 btn_h 作栏高下限）
+    (EX.set_bar_h 0)
+    (set! TOP_H (max2 (max2 (rnd (* 1.6 LH)) (+ IH (* 2 (u 2)))) (rnd EX.btn_h)))
+    (if (< TOP_H 1) (set! TOP_H 1) #f)
+    (set! BOT_H TOP_H)
+    (set! BOT_Y (- SH BOT_H))
+    (set! SRC_H LH)
+    (set! VIEW_Y TOP_H)
+    (set! BORDER (max2 1 (rnd K)))
+    (set! VIEW_H (max2 1 (- (- BOT_Y SRC_H) VIEW_Y)))
+    (set! VY (+ VIEW_Y BORDER))
+    (set! VHH (max2 1 (- VIEW_H BORDER)))
+    (set! VMARGIN (max2 1 (u 4)))
+    (set! SRC_X (u 4))
+    (set! SRC_MAXW (max2 1 (- SW (* 2 SRC_X))))
+    (set! SRC_Y (vcen (- BOT_Y SRC_H) SRC_H))
+    (set! TOP_TY (vcen 0 TOP_H))
+    ;; 底栏 6 枚按钮：按基准比例均分（320 宽下仍是 4/57/110/163/216/269、宽 50）
+    (set! BTN_MX (u 4))
+    (set! BTN_MR (u 1))
+    (set! BTN_GAP (u 3))
+    (set! BTN_W (max2 1 (Math.floor (/ (- (- (- SW BTN_MX) BTN_MR) (* 5 BTN_GAP)) 6.0))))
+    (set! padx (u 4))
+    (set! BTN_H (max2 1 (- BOT_H (* 2 padx))))
+    (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BOT_H BTN_H) 2.0))))
+    (set! BTN_PADX (u 6))
+    ;; 按钮标签字号：宽度放得下「编辑」且高度不出按钮（下限 8）
+    (set! BF PM)
+    (set! limw (- BTN_W (* 2 BTN_PADX)))
+    (if (< limw 1) (set! limw 1) #f)
+    (while (and (> BF 8) (> (Gfx.text_width_px BF "编辑") limw))
+      (set! BF (- BF 1)))
+    (while (and (> BF 8) (> (ink_h_of BF 11) (- BTN_H (u 2))))
+      (set! BF (- BF 1)))
+    (set! BIH (ink_h_of BF 11))
+    (set! VBTY (vcen_ih BTN_Y BTN_H BIH))
+    ;; 顶栏页码右缘 = 「退出」按钮左缘 − 间距（避免任意字号下重叠）
+    (set! LAB_R (- (EX.bx) (u 6)))
+    (if (< LAB_R 1) (set! LAB_R 1) #f)
+    ;; 视口至少留得下两行墨迹（极端字号下由 layout_init 逐 px 收小 PM）
+    (if (< VIEW_H (max2 (max2 (* 2 IH) (u 8)) 1)) (set! ok 0) #f)
+    ok
+  }))
+
+(define diag_layout (lambda ()
+  {
+    (display "[mathjax] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " view=") (display VIEW_Y) (display ",") (display VIEW_H)
+    (display " src=") (display SRC_Y) (display ",") (display SRC_H)
+    (display " btn=") (display BTN_Y) (display ",") (display BTN_H)
+    (display ",") (display BTN_W)
+    (display " bf=") (display BF)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (newline)
+    #t
+  }))
+
+(define layout_init (lambda ()
+  {
+    (define done 0)
+    (set! SW (max2 1 (rnd (Gfx.width))))
+    (set! SH (max2 1 (rnd (Gfx.height))))
+    (set! SX (/ (+ 0.0 SW) DW))
+    (set! SY (/ (+ 0.0 SH) DH))
+    (set! SC (max2 0.01 (min2 SX SY)))
+    (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+    (set! PM PMW)
+    (while (== done 0)
+      {
+        (set! done (layout_calc))
+        (if (== done 1)
+            #f
+            (if (> PM 8)
+                (set! PM (- PM 1))
+                (set! done 1)))
+      })
+    (EX.set_bar_h TOP_H)
+    (set! BASE_EM (/ (+ 0.0 PM) 12.0))
+    (diag_layout)
+    #t
+  }))
+
+(define relayout (lambda ()
+  {
+    (layout_init)
+    (do_layout)
+    #t
+  }))
 
 ;; ---------------------------------------------------------------------------
 ;; 排版
@@ -163,23 +384,28 @@
   (define kx 0.0)
   (define ky 0.0)
   (define k 0.0)
+  (define kmin 0.0)
+  (define em0 1.0)
   (set! ast (P.parse src))
-  (L.set_emul zoom)
+  ;; 基准字号随中号字号等比缩放（320x240 + 12px 下 = 1）；用户缩放叠加其上。
+  (set! em0 (* BASE_EM zoom))
+  (set! kmin (/ 0.28 (max2 1.0 BASE_EM)))
+  (L.set_emul em0)
   (set! box (L.layout ast 0))
   (set! w (get_item box 0))
   (set! h (get_item box 1))
   (set! d (get_item box 2))
-  (set! kx (/ (- SW 8.0) (B.mx w 1.0)))
-  (set! ky (/ (- VIEW_H 8.0) (B.mx (+ h d) 1.0)))
+  (set! kx (/ (max2 1.0 (- SW (* 2.0 VMARGIN))) (B.mx w 1.0)))
+  (set! ky (/ (max2 1.0 (- VHH (* 2.0 VMARGIN))) (B.mx (+ h d) 1.0)))
   (set! k (B.mn kx ky))
   (cond
     ((> k 1.0) (set! k 1.0))
-    ((< k 0.28) (set! k 0.28))
+    ((< k kmin) (set! k kmin))
     (else #f))
   (set! fit k)
   (if (< k 0.999)
       {
-        (L.set_emul (* zoom k))
+        (L.set_emul (* em0 k))
         (set! box (L.layout ast 0))
       }
       #f)
@@ -197,22 +423,19 @@
 ;; ---------------------------------------------------------------------------
 
 (define draw_button (lambda (i on)
-  (define x (get_item BTNX i))
+  (define x (btn_x i))
   (define bg (if on COL_ON_R COL_BTN_R))
   (define bg2 (if on COL_ON_G COL_BTN_G))
   (define bg3 (if on COL_ON_B COL_BTN_B))
-  (Gfx.fill_rect x BTN_Y 50 BTN_H bg bg2 bg3)
-  (Gfx.draw_rect x BTN_Y 50 BTN_H COL_EDGE_R COL_EDGE_G COL_EDGE_B)
-  (Gfx.draw_text (get_item BTNS i) (+ x 6) (+ BTN_Y 3) COL_FG_R COL_FG_G COL_FG_B)))
+  (Gfx.fill_rect x BTN_Y BTN_W BTN_H bg bg2 bg3)
+  (Gfx.draw_rect x BTN_Y BTN_W BTN_H COL_EDGE_R COL_EDGE_G COL_EDGE_B)
+  (Gfx.draw_text_px BF (get_item BTNS i) (+ x BTN_PADX) VBTY
+                    COL_FG_R COL_FG_G COL_FG_B)))
 
-;; 源文本（单行，超宽截断；CJK 宽度差异忽略不计——源串以 ASCII 为主）
+;; 源文本（单行，按当前字号实测宽裁剪）
 (define draw_src (lambda ()
-  (define n (String.length src))
-  (define s src)
-  (if (> n 43)
-      (set! s (String.concat (String.slice src 0 42) "…"))
-      #f)
-  (Gfx.draw_text s 4 SRC_Y COL_DIM_R COL_DIM_G COL_DIM_B)))
+  (Gfx.draw_text_px PM (clip_px src SRC_MAXW PM) SRC_X SRC_Y
+                    COL_DIM_R COL_DIM_G COL_DIM_B)))
 
 (define draw_all (lambda ()
   (define w 0.0)
@@ -222,28 +445,37 @@
   (define oy 0.0)
   (define lab "")
   (define num "")
-  ;; 背景与页眉
+  (define labw 0.0)
+  (define labx 0.0)
+  (define tx 0)
+  (define tmax 0)
+  ;; 背景与顶栏
   (Gfx.fill_rect 0 0 SW SH COL_BG_R COL_BG_G COL_BG_B)
-  (Gfx.draw_text "LaTeX 公式排版" 6 3 COL_FG_R COL_FG_G COL_FG_B)
   (set! num (String.atom_to_string (+ cur 1)))
   (set! lab (String.concat num (String.concat "/" (String.atom_to_string (length DEMOS)))))
-  (Gfx.draw_text lab (- 236 (String.length lab)) 3 COL_DIM_R COL_DIM_G COL_DIM_B)
+  (set! labw (Gfx.text_width_px PM lab))
+  (set! labx (max2 0 (- LAB_R labw)))
+  (set! tx (u 6))
+  (set! tmax (max2 0 (- (- labx tx) (u 4))))
+  (Gfx.draw_text_px PM (clip_px TITLE tmax PM) tx TOP_TY COL_FG_R COL_FG_G COL_FG_B)
+  (Gfx.draw_text_px PM lab labx TOP_TY COL_DIM_R COL_DIM_G COL_DIM_B)
   ;; 公式视口
   (Gfx.fill_rect 0 VIEW_Y SW VIEW_H COL_VIEW_R COL_VIEW_G COL_VIEW_B)
-  (Gfx.fill_rect 0 VIEW_Y SW 1 44 48 60)
-  (Gfx.set_clip 0 (+ VIEW_Y 1) SW (- VIEW_H 1))
-  (D.set_view 0 (+ VIEW_Y 1) SW (- VIEW_H 1))
+  (Gfx.fill_rect 0 VIEW_Y SW BORDER 44 48 60)
+  (Gfx.set_clip 0 VY SW VHH)
+  (D.set_view 0 VY SW VHH)
   (set! w (get_item box 0))
   (set! h (get_item box 1))
   (set! d (get_item box 2))
   (set! ox (+ (/ (- SW w) 2) panx))
-  (set! oy (+ (+ VIEW_Y (/ (- VIEW_H (+ h d)) 2)) h))
+  (set! oy (+ (+ VY (/ (- VHH (+ h d)) 2)) h))
   (set! oy (+ oy pany))
   (D.draw ox oy COL_FG_R COL_FG_G COL_FG_B)
   (Gfx.reset_clip)
-  ;; 源文本 + 按钮 + 退出
+  ;; 源文本 + 底栏按钮 + 退出
   (draw_src)
-  (Gfx.draw_text msg 4 (+ SRC_Y 0) COL_ON_R COL_ON_G COL_ON_B)
+  (Gfx.draw_text_px PM (clip_px msg SRC_MAXW PM) SRC_X SRC_Y
+                    COL_ON_R COL_ON_G COL_ON_B)
   (draw_button 0 #f)
   (draw_button 1 #f)
   (draw_button 2 #f)
@@ -289,7 +521,7 @@
   (define hit -1)
   (while (< i 6)
     {
-      (if (and (>= px (get_item BTNX i)) (< px (+ (get_item BTNX i) 50)))
+      (if (and (>= px (btn_x i)) (< px (+ (btn_x i) BTN_W)))
           (if (and (>= py BTN_Y) (< py (+ BTN_Y BTN_H)))
               (set! hit i)
               #f)
@@ -345,6 +577,8 @@
 ;; ---------------------------------------------------------------------------
 
 (EX.install_with mark_dirty)
+(EX.on_resume relayout)
+(layout_init)
 (set! cur 0)
 (set! src (get_item DEMOS 0))
 (do_layout)
