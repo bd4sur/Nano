@@ -109,6 +109,8 @@
 (define flip_dither 0.0)    ;; 小数节流值的帧间抖动累加器
 (define flip_ti 100)        ;; 本帧传给 Flip.step 的整数节流值
 (define flip_dt 0.01)       ;; 运行时物理步长（throttle 固定为 1，用 dt 平滑控速）
+(define flip_settle 0)      ;; 下班后让剩余沙子落到底的沉降帧计数
+(define flip_prev_working 0)
 (define now_sod_f 0.0)      ;; 连续秒（含亚秒），避免目标进度每秒跳变
 (define flip_dirty 1)
 (define flip_ready 0)
@@ -183,6 +185,7 @@
 (define kp_hint "")
 (define kp_error "")
 (define kp_press -1)
+(define kp_pos 0)           ;; 时间模式当前编辑位（0..3，对应 HHMM，自动跳过冒号）
 
 ;; 按钮（app/lib/button.scm 描述表）
 (define b_sal (BTN.new))
@@ -250,6 +253,13 @@
     (define h (AL.idiv s 3600))
     (define m (AL.idiv (- s (* h 3600)) 60))
     (String.concat (pad2 h) (String.concat ":" (pad2 m)))))
+
+;; 秒 → 4 位 HHMM 数字串（时间键盘编辑用，显示时自动补冒号）
+(define time_digits (lambda (sec)
+    (define s (if (< sec 0) 0 sec))
+    (define h (AL.idiv s 3600))
+    (define m (AL.idiv (- s (* h 3600)) 60))
+    (String.concat (pad2 h) (pad2 m))))
 
 ;; ---- 输入解析（全部纯整数，避免 wasm32 浮点精度影响）----------------------
 ;; 解析 s[a..b) 的十进制数字；无效返回 -1
@@ -447,13 +457,13 @@
           (set! txt_earned (String.concat (fmt_money ec) " 元"))
         }
         #f)
-    ;; 速率
-    (set! rv (Math.round (* cur_rate 10000.0)))
+    ;; 速率（精确到个位数：整数分/秒）
+    (set! rv (Math.round cur_rate))
     (if (or (not (== rv raw_rate)) (not (== working_now raw_rate_on)))
         {
           (set! raw_rate rv)
           (set! raw_rate_on working_now)
-          (set! txt_rate (String.concat (fmt_fixed4 cur_rate) " 分/秒"))
+          (set! txt_rate (String.concat (String.atom_to_string rv) " 分/秒"))
         }
         #f)
     ;; 日期时间
@@ -835,8 +845,8 @@
     (set! yb (+ ny nhh))
     (set! xl (- cx thf))
     (set! xr (+ cx thf))
-    (set! w (mx 6.4 (* 5.2 K)))
-    (set! wo (+ w (mx 4.0 (* 3.2 K))))
+    (set! w (mx 4.27 (* 3.47 K)))
+    (set! wo (+ w (mx 2.67 (* 2.13 K))))
     ;; ---- 第 1 遍：暗色外沿（所有线段 + 折点圆关节）----
     (line_aa xl y0 (- cx nh) yt wo 12 17 27 1)
     (line_aa (- cx nh) yt (- cx nh) yb wo 12 17 27 1)
@@ -981,6 +991,8 @@
     (set! flip_dither 0.0)
     (set! flip_dt (clampg (flip_ff_dt (/ (* 1.0 flip_total) (* (mx 1 work_sec) 30.0)))
                           0.0005 0.026))
+    (set! flip_settle 0)
+    (set! flip_prev_working 0)
     #undefined))
 
 (define flip_ensure (lambda ()
@@ -1003,6 +1015,7 @@
     (define err 0.0)
     (define delta 0.0)
     (define lim 0.0)
+    (define rate 0.0)
     (define sp 1)
     (define sg 0)
     (if (== flip_ready 1)
@@ -1010,8 +1023,14 @@
           (set! p (clampg progress 0.0 1.0))
           (set! targetf (* p flip_total))
           (set! flip_target (Math.floor (+ targetf 0.5)))
+          (set! rate (/ (* 1.0 flip_total) (* (mx 1 work_sec) 30.0)))
           (if (== working_now 1)
               {
+                ;; 刚进入上班时段：恢复前馈步长，避免从停止状态缓慢爬升
+                (if (not (== flip_prev_working 1))
+                    (set! flip_dt (clampg (flip_ff_dt rate) 0.0005 0.026))
+                    #f)
+                (set! flip_settle 0)
                 ;; 连续目标的亚粒子误差做缓慢反馈：dt 平滑伸缩，避免一段一段地开阀放沙
                 (set! err (- targetf flip_lower))
                 (set! delta 0.0)
@@ -1022,8 +1041,23 @@
                 (if (< delta (- 0 lim)) (set! delta (- 0 lim)) #f)
                 (set! flip_dt (clampg (+ flip_dt delta) 0.0005 0.026))
               }
-              ;; 非工作时段：极小步长几乎静止（重力仍持续向下，节流值保持 1）
-              (set! flip_dt 0.0005))
+              {
+                ;; 下班后若沙子没漏完：继续用正常步长把剩余沙子漏完，再短暂沉降
+                (if (== flip_prev_working 1) (set! flip_settle 60) #f)
+                (set! err (- targetf flip_lower))
+                (if (> err 0.5)
+                    {
+                      (set! flip_dt (clampg (mx flip_dt 0.012) 0.0005 0.026))
+                      (set! flip_settle 60)
+                    }
+                    (if (> flip_settle 0)
+                        {
+                          (set! flip_dt 0.015)
+                          (set! flip_settle (- flip_settle 1))
+                        }
+                        (set! flip_dt 0.0005)))
+              })
+          (set! flip_prev_working working_now)
           ;; 按模式显示粒子或网格
           (if (== flip_grid 1)
               { (set! sp 0) (set! sg 1) }
@@ -1056,13 +1090,9 @@
     (Gfx.fill_glow_aa cx ny (mx 10.0 (* 14.0 SC)) ACC_R ACC_G ACC_B 0.12)
     ;; 玻璃轮廓（侧壁 + 颈口 + 上下壁，完整连续抗锯齿折线）
     (draw_walls)
-    ;; 玻璃反光（半透明高光，mode=alpha）
-    (line_aa (- (- cx thf) (* 3.0 K)) (+ y0 (* 5.0 K))
-             (- cx nh) (- ny (* 6.0 K)) (mx 1.0 (* 1.4 K)) 170 206 242 38)
+    ;; 玻璃反光（仅保留内侧高光；去掉左上/左下斜边外的暗淡细线）
     (line_aa (+ (- cx thf) (* 5.0 K)) (+ y0 (* 6.0 K))
              (+ (- cx nh) (* 1.0 K)) (- ny (* 8.0 K)) (mx 1.0 (* 1.0 K)) 150 188 230 28)
-    (line_aa (- cx nh) (+ ny (* 8.0 K)) (- (- cx thf) (* 4.0 K)) (- y1 (* 5.0 K))
-             (mx 1.0 (* 1.2 K)) 170 206 242 24)
     #undefined))
 
 ;; 右卡片：数值信息面板
@@ -1181,7 +1211,7 @@
                 (if (== r 2)
                     (if (== c 0) "7" (if (== c 1) "8" "9"))
                     (if (== c 0)
-                        (if (== kp_mode 1) "." ":")
+                        (if (== kp_mode 1) "." "")
                         (if (== c 1) "0" "00"))))))))
 
 ;; 命中检测：返回键下标 r*4+c，未命中 -1
@@ -1222,6 +1252,7 @@
     (set! kp_title title)
     (set! kp_hint hint)
     (set! kp_text initial)
+    (set! kp_pos 0)
     (set! kp_error "")
     (set! kp_press -1)
     (EX.set_shown 0)
@@ -1230,6 +1261,7 @@
 
 (define kp_commit (lambda ()
     (define v -1)
+    (define ts "")
     (if (== kp_mode 1)
         {
           (set! v (parse_money kp_text))
@@ -1241,11 +1273,13 @@
                 (close_keypad)
               })
         }
-        (if (== kp_mode 2)
-            {
-              (set! v (parse_time kp_text))
+        {
+          (set! ts (String.concat (String.slice kp_text 0 2)
+                     (String.concat ":" (String.slice kp_text 2 4))))
+          (set! v (parse_time ts))
+          (if (== kp_mode 2)
               (if (< v 0)
-                  (set! kp_error "请输入 HH:MM，如 09:00")
+                  (set! kp_error "请输入有效时间，如 09:00")
                   (if (>= v end_sec)
                       (set! kp_error "上班时间必须早于下班时间")
                       {
@@ -1253,19 +1287,16 @@
                         (set! calc_st -1)
                         (close_keypad)
                       }))
-            }
-            {
-              (set! v (parse_time kp_text))
               (if (< v 0)
-                  (set! kp_error "请输入 HH:MM，如 18:00")
+                  (set! kp_error "请输入有效时间，如 18:00")
                   (if (<= v start_sec)
                       (set! kp_error "下班时间必须晚于上班时间")
                       {
                         (set! end_sec v)
                         (set! calc_en -1)
                         (close_keypad)
-                      }))
-            }))
+                      })))
+        })
     #undefined))
 
 (define kp_do_key (lambda (idx)
@@ -1274,33 +1305,66 @@
     (define lab "")
     (define n 0)
     (define lim 0)
+    (define i 0)
+    (define ch "")
     (set! c (AL.imod idx 4))
     (set! r (AL.idiv idx 4))
     (set! lab (kp_key_label c r))
     (set! n (String.length kp_text))
-    (set! lim (if (== kp_mode 1) 12 5))
-    (if (String.equals lab "删除")
-        {
-          (if (> n 0)
-              (set! kp_text (String.slice kp_text 0 (- n 1)))
-              (set! kp_text ""))
-        }
-        (if (String.equals lab "清空")
-            (set! kp_text "")
-            (if (String.equals lab "取消")
-                (close_keypad)
-                (if (String.equals lab "确定")
-                    (kp_commit)
+    (set! lim 12)
+    (if (String.equals lab "")
+        #f
+        (if (== kp_mode 1)
+            (if (String.equals lab "删除")
+                {
+                  (if (> n 0)
+                      (set! kp_text (String.slice kp_text 0 (- n 1)))
+                      (set! kp_text ""))
+                }
+                (if (String.equals lab "清空")
+                    (set! kp_text "")
+                    (if (String.equals lab "取消")
+                        (close_keypad)
+                        (if (String.equals lab "确定")
+                            (kp_commit)
+                            {
+                              (set! kp_error "")
+                              (if (and (String.equals lab ".") (has_char kp_text 46))
+                                  #f
+                                  (if (<= (+ n (String.length lab)) lim)
+                                      (set! kp_text (String.concat kp_text lab))
+                                      #f))
+                            }))))
+            ;; 时间模式：HHMM 四位覆盖式编辑，自动跳过冒号
+            (if (String.equals lab "删除")
+                (if (> kp_pos 0)
                     {
-                      (set! kp_error "")
-                      (if (and (String.equals lab ".") (has_char kp_text 46))
-                          #f
-                          (if (and (String.equals lab ":") (has_char kp_text 58))
-                              #f
-                              (if (<= (+ n (String.length lab)) lim)
-                                  (set! kp_text (String.concat kp_text lab))
-                                  #f)))
-                    }))))
+                      (set! kp_pos (- kp_pos 1))
+                      (set! kp_text (String.concat (String.slice kp_text 0 kp_pos)
+                                     (String.concat "0" (String.slice kp_text (+ kp_pos 1) 4))))
+                    }
+                    #f)
+                (if (String.equals lab "清空")
+                    {
+                      (set! kp_text "0000")
+                      (set! kp_pos 0)
+                    }
+                    (if (String.equals lab "取消")
+                        (close_keypad)
+                        (if (String.equals lab "确定")
+                            (kp_commit)
+                            {
+                              (set! kp_error "")
+                              (set! i 0)
+                              (while (and (< i (String.length lab)) (< kp_pos 4))
+                                {
+                                  (set! ch (String.charAt lab i))
+                                  (set! kp_text (String.concat (String.slice kp_text 0 kp_pos)
+                                                 (String.concat ch (String.slice kp_text (+ kp_pos 1) 4))))
+                                  (if (< kp_pos 3) (set! kp_pos (+ kp_pos 1)) #f)
+                                  (set! i (+ i 1))
+                                })
+                            }))))))
     #undefined))
 
 (define handle_keypad_touch (lambda ()
@@ -1379,6 +1443,19 @@
     (define sdisp "")
     (define twp 0)
     (define tx 0)
+    (define ty 0)
+    (define slotw 0.0)
+    (define colw 0.0)
+    (define totalw 0.0)
+    (define tx0 0.0)
+    (define dslot 0.0)
+    (define i 0)
+    (define ch "")
+    (define cw 0.0)
+    (define hi_h 0.0)
+    (define ci 0)
+    (define pre "")
+    (define prew 0.0)
     ;; 遮罩
     (Gfx.rounded_rect 0 0 SW SH 0 0 0 0 0 0 0 130)
     ;; 面板
@@ -1392,14 +1469,34 @@
     (set! by KP_INPUT_Y)
     (rr (- bx 1) (- by 1) (+ bw 2) (+ KP_INPUT_H 2) (u 6) EDGE_R EDGE_G EDGE_B 1)
     (rr bx by bw KP_INPUT_H (u 5) 12 17 27 1)
-    (set! sdisp kp_text)
-    (if (String.equals sdisp "")
-        (set! sdisp (if (== kp_mode 1) "0" "--:--"))
-        #f)
-    (set! twp (Gfx.text_width_px_w PL 1 sdisp))
-    (set! tx (- (+ bx bw) (+ (u 4) twp)))
-    (if (< tx (+ bx (u 4))) (set! tx (+ bx (u 4))) #f)
-    (draw_tb PL sdisp tx (vcen_l by KP_INPUT_H) TXT_R TXT_G TXT_B)
+    (if (== kp_mode 1)
+        {
+          ;; 月薪：字符串输入，右对齐
+          (set! sdisp kp_text)
+          (if (String.equals sdisp "") (set! sdisp "0") #f)
+          (set! twp (Gfx.text_width_px_w PL 1 sdisp))
+          (set! tx (- (+ bx bw) (+ (u 4) twp)))
+          (if (< tx (+ bx (u 4))) (set! tx (+ bx (u 4))) #f)
+          (draw_tb PL sdisp tx (vcen_l by KP_INPUT_H) TXT_R TXT_G TXT_B)
+        }
+        {
+          ;; 时间：整串 HH:MM 一次绘制，自动冒号；光标按同串前缀实测定位
+          (set! sdisp (String.concat (String.slice kp_text 0 2)
+                        (String.concat ":" (String.slice kp_text 2 4))))
+          (set! twp (Gfx.text_width_px_w PL 1 sdisp))
+          (set! tx0 (- (+ bx (/ bw 2.0)) (/ twp 2.0)))
+          ;; 光标对应的字符下标（跳过冒号）
+          (if (< kp_pos 2) (set! ci kp_pos) (set! ci (+ kp_pos 1)))
+          (set! pre (String.slice sdisp 0 ci))
+          (set! prew (Gfx.text_width_px_w PL 1 pre))
+          (set! ch (String.charAt sdisp ci))
+          (set! cw (Gfx.text_width_px_w PL 1 ch))
+          (set! dslot (+ tx0 prew))
+          (set! hi_h (+ INKL (u 4)))
+          (set! ty (+ by (Math.floor (/ (- KP_INPUT_H hi_h) 2.0))))
+          (rr (- dslot (u 1)) ty (+ cw (* 2 (u 1))) hi_h (u 4) 36 56 86 1)
+          (draw_tb PL sdisp tx0 (vcen_l by KP_INPUT_H) TXT_R TXT_G TXT_B)
+        })
     ;; 提示 / 错误行
     (if (String.equals kp_error "")
         (draw_t PM kp_hint (+ KP_X KP_PAD) (vcen KP_HINT_Y LHM) DIM_R DIM_G DIM_B)
@@ -1415,7 +1512,9 @@
             (set! lab (kp_key_label c r))
             (set! kx (+ (+ KP_X KP_PAD) (* c (+ KP_KEY_W KP_KEY_GAP))))
             (set! ky (+ KP_GRID_Y (* r (+ KP_KEY_H KP_KEY_GAP))))
-            (kp_draw_key lab kx ky (and (== kp_press idx) (Touch.is_pressed)))
+            (if (> (String.length lab) 0)
+                (kp_draw_key lab kx ky (and (== kp_press idx) (Touch.is_pressed)))
+                #f)
             (set! c (+ c 1))
           })
         (set! r (+ r 1))
@@ -1426,10 +1525,10 @@
     (open_keypad 1 "设置月薪(元)" "输入月薪金额，支持小数点" (fmt_money salary_cents))))
 
 (define edit_start (lambda ()
-    (open_keypad 2 "每日上班时间" "输入 HH:MM，如 09:00" (fmt_time_sec start_sec))))
+    (open_keypad 2 "每日上班时间" "点数字输入4位时间，冒号自动跳过" (time_digits start_sec))))
 
 (define edit_end (lambda ()
-    (open_keypad 3 "每日下班时间" "输入 HH:MM，如 18:00" (fmt_time_sec end_sec))))
+    (open_keypad 3 "每日下班时间" "点数字输入4位时间，冒号自动跳过" (time_digits end_sec))))
 
 ;; 切换 Flip 渲染模式：粒子模式 / 网格模式
 (define toggle_flip_view (lambda ()
