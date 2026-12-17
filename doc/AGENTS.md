@@ -29849,6 +29849,61 @@ wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/web
 - 同步：`infer/app/raindrop.scm` → `/home/bd4sur/linglong/app/raindrop.scm`，更新
   `infer/webgui/manifest.json` 对应 size（50701）。
 
+# 2026-12-17 灵机 App 三维物体（app/raster3d.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/raster3d.scm`（`;@id=raster3d` / `;@title=三维物体` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模**写死 HUD
+（顶 30 / 底 20）与形体缩放（58/80/62）、投影中心、扫描行厚 2px。现以 320×240
+为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在 layout_init 现算全部几何；
+按要求**顶栏、底栏高度都 = round(1.6 × 中号行高)**（下限容下墨高与右上角「退出」
+按钮），栏内文字按墨迹盒、按钮按矩形垂直居中。只改 `.scm` 运行时资源（无需重编
+wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），
+与 `infer/web/` 无关。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`，文字一律
+  `Gfx.draw_text_px PM` 显式字号、宽度 `Gfx.text_width_px` 实测；极端字号下逐 px
+  收小有效 PM（下限 8）直到顶栏单行与底栏提示都放得下。`(EX.on_resume relayout)`
+  在字号变化恢复时重排并整屏重绘。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`
+  （默认五档实测 26/37/37/48/72，恰为 `round(1.6×中号行高)`）；顶/底栏等高、
+  底栏贴底 `BOT_Y=SH-BAR_H`。顶栏黑底单行：左标题（三个形状名中最宽者定宽）、
+  右侧三列统计（三角形/帧/绘制，列宽按样本实测 + u(2) 留白并可在极端时按列宽裁剪），
+  文字墨迹顶 `HUD_TY=floor((BAR_H−IH)/2)`；右上角「退出」经 `(EX.set_bar_h BAR_H)`
+  在栏内垂直居中。底栏黑底单行：形状提示 `HINT_TY=BOT_Y+floor((BAR_H−IH)/2)`，
+  左右留 u(8) 并按可用宽裁剪。
+- **3D 几何按相对比例缩放**：绘图区 `[BAR_H, SH-BAR_H)`，投影中心 = 绘图区中心
+  `CX=W/2、CY=(TOP_H+BOT_Y)/2`；形体缩放按 `GS=min(SX, (绘图区高)/190)` 计算
+  `shape_scale = base_scale × GS`（基准 58/80/62，默认五档即 SX/SC 的 1/1.5/1.5/2/3 倍），
+  扫描行厚 `ROWSTEP=max(1, round(2×GS))`（2/3/3/4/6），`draw_tri` 改为逐行填充
+  `ROWSTEP` 行并按 `YMIN` 网格对齐避免相邻三角形留缝。物理、形状网格、颜色、
+  深度分桶（16 桶）与画家算法均未改。
+- **诊断行**（每次 layout 一条）：
+  `[raster3d] layout screen=WxH sx= sy= sc= ks= k= gs= pmw= pm= lh= ih=
+  bar= top= bot= boty= title=x,ty,tw stats=x1,x2,x3,w1,w2,w3 hint=x,ty,tw
+  ex=x,y,w,h geo=cx,cy,scale,rowstep`。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8977；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）
+  **165/165 PASS**：版面公式自洽（`bar=26/37/37/48/72=max(round(1.6×行高),
+  墨高+2u(2), EX.btn_h)`、顶/底栏等高贴底、标题/统计/提示墨迹中线与栏中线误差
+  ≤1.5px、退出按钮底板/标签居中、统计不重叠不压退出按钮、提示不超屏）、帧缓冲实测
+  两栏无 3D 漏入、形体居中在绘图区且不越栏；真触屏点右上「退出」→ 确认框 →
+  Enter 离开 App；无 pageerror。默认五档 `geo=160,120,57.39,2 / 240,180,87,3 /
+  240,240,87,3 / 320,240,116,4 / 480,360,174,6`。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号20、480×360+10、
+  480×480+24、640×480+40、960×720+12 各 33 项全 PASS（165/165）；极端字号按设计
+  逐 px 收小有效 `PM`（底栏提示仍按可用宽裁剪），960×720+中号12 时两栏被固定按
+  分辨率缩放的「退出」按钮撑到 48（与其他 App 同一已知现象），栏内文字/按钮仍按
+  该栏高中线居中。
+- `python3 infer/tools/check_scm_arity.py infer/app/raster3d.scm`：0 处问题。
+- 同步：`infer/app/raster3d.scm` → `/home/bd4sur/linglong/app/raster3d.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（32874）。
+
 # 2026-12-17 灵机 App 重力小球（app/touchgravity.scm）：任意分辨率 / 任意字号版面适配
 
 需求：`infer/app/touchgravity.scm`（`;@id=touchgravity` / `;@title=重力小球` /

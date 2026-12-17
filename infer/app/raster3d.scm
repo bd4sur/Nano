@@ -1,8 +1,25 @@
 ;@id=raster3d
 ;@title=三维物体
-;@version=2026-11-17
+;@version=2026-12-17
 ;; ============================================================================
 ;; 3D 软件光栅化 —— 灵机应用程序（旋转的环面 / 二十面体 / 莫比乌斯带）
+;;
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：原实现按 320×240 固定分辨率 +
+;; 固定 12px 字模写死 HUD（顶 30 / 底 20）与形体缩放（58/80/62）、扫描行厚 2px。
+;; 现以 320×240 为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在 layout_init
+;; 现算全部几何：
+;;   · 顶栏 / 底栏高度都 = round(1.6 × 中号行高)（下限容下墨高与右上角「退出」按钮）；
+;;     顶栏单行放标题 + 三列统计文字，底栏单行放形状说明，均按墨迹盒垂直居中；
+;;     右上角「退出」经 (EX.set_bar_h 栏高) 与顶栏中线对齐；
+;;   · 3D 绘图区 = 顶栏下沿到底栏上沿；投影中心 = 绘图区中心；形体缩放按绘图区
+;;     相对比例（320×240 基准 190px 高）缩放，扫描行厚 2px 同步缩放；
+;;   · 字号只取宿主语义中号 (Gfx.font_role_px 1)，文字一律 (Gfx.draw_text_px) 显式
+;;     字号、宽度用 (Gfx.text_width_px) 实测；极端字号下逐 px 收小有效 PM（下限 8）。
+;; 只涉及 Nano-WASM-GUI 目标（infer/build_wasm_gui.sh 产物），与 infer/web/ 无关。
+;; 诊断行（每次 layout_init 一条）：
+;;   [raster3d] layout screen=WxH sx= sy= sc= ks= k= gs= pmw= pm= lh= ih=
+;;              bar= top= bot= boty= title=x,ty,tw stats=x1,x2,x3,w1,w2,w3
+;;              hint=x,ty,tw ex=x,y,w,h geo=cx,cy,scale,rowstep
 ;;
 ;; 运行环境：灵机（Animac）解释器 + Nano Gfx 本地库 + Diag 本地库
 ;;
@@ -32,22 +49,57 @@
 (native Diag)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
 
-;; ---- 画布与节奏 ------------------------------------------------------------
-
-(define W (Gfx.width))
-(define H (Gfx.height))
+;; ---- 画布 / 设计基准 / 版面（320×240 + 中号 12px / 行高 15）------------------
+(define DW 320.0)
+(define DH 240.0)
 (define TICK_MS 50)
-(define HUD_TOP 30)               ; 顶部 HUD 带（绘图区避开）
-(define HUD_BOT 20)               ; 底部说明带
-(define YMIN HUD_TOP)
-(define YMAX (- (- H HUD_BOT) 1))
+
+(define SW 320)                    ; 画布宽（layout_init 现测）
+(define SH 240)                    ; 画布高
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：视觉比例
+(define KS 1.0)                    ; PM / 12（字号比例）
+(define K 1.0)                     ; min(max(SC, KS), SY)：边距/厚度比例
+(define GS 1.0)                    ; 绘图区相对比例（形体缩放 / 扫描行厚）
+(define PMW 12)                    ; 宿主语义中号字号（诊断）
+(define PM 12)                     ; 有效中号字号（极端字号下逐 px 收小）
+(define LH 15)                     ; 中号行高（现问宿主）
+(define IH 11)                     ; 中号墨高（「中」基线上高 + 下深）
+
+(define BAR_H 24)                  ; 顶栏 / 底栏高 = round(1.6 × LH)
+(define TOP_H 24)
+(define BOT_H 24)
+(define BOT_Y 216)                 ; 底栏上沿（贴屏底）
+(define YMIN 24)                   ; 绘图区上沿（含）
+(define YMAX 215)                  ; 绘图区下沿（含）
 (define XMIN 0)
-(define XMAX (- W 1))
-(define CX (/ W 2.0))
-(define CY (+ (/ HUD_TOP 2.0) (/ (- H HUD_BOT) 2.0)))   ; 绘图区中心
+(define XMAX 319)
+(define CX 160.0)                  ; 绘图区中心
+(define CY 120.0)
+
+(define HUD_TY 6)                  ; 顶栏文字墨迹顶
+(define HINT_TY 222)               ; 底栏文字墨迹顶
+(define TITLE_X 8)
+(define TITLE_MAXW 60)             ; 三个形状名中最宽者
+(define STAT_X1 76)                ; 三角形统计列
+(define STAT_X2 143)               ; 帧数列
+(define STAT_X3 198)               ; 绘制耗时列
+(define STAT_W1 61)
+(define STAT_W2 49)
+(define STAT_W3 60)
+(define HINT_X 8)
+(define HINT_MAXW 295)
+(define EXL 270)                   ; 右上角「退出」按钮左缘
+
+(define HINT_TORUS "环面 torus：12×6 四边形网格，画家算法 + 兰伯特着色")
+(define HINT_ICOSA "正二十面体 · 12 顶点 20 面 · 平面着色")
+(define HINT_MOBIUS "莫比乌斯带 · 单侧曲面 · 不剔除背面")
+
 (define D 3.0)                    ; 相机距离（透视强度）
-(define shape_scale 60.0)         ; 单位空间 → 像素（每个形体各自设置，见 build_*）
-(define ROWSTEP 2)                ; 每轮扫描行数（2 = 2px 一行）
+(define base_scale 58.0)           ; 每个形体自己的设计缩放（见 build_*）
+(define shape_scale 58.0)          ; 单位空间 → 像素（= base_scale × GS）
+(define ROWSTEP 2)                ; 每轮扫描行数（2px 基准，按 GS 缩放）
 (define NB 16)                    ; 深度分桶数
 (define Z_FAR -1.8)               ; 深度映射范围
 (define Z_SPAN 3.6)
@@ -57,6 +109,192 @@
 (define LIGHT_X -0.35)            ; 视空间光照方向（已归一化）
 (define LIGHT_Y 0.55)
 (define LIGHT_Z 0.76)
+
+;; ---- 版面小工具（本解释器没有 min/max/let；算术恒二元）----------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampg (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px → 屏幕 px（边距/厚度/留白；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+;; 文本像素宽（按当前有效 PM 实测）
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+;; 字模度量：行高 / 墨高（墨高 = CJK「中」的基线上高 + 基线下深）
+(define line_h_of
+  (lambda (px fb)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)))
+(define ink_h_of
+  (lambda (px fb)
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))
+    (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)))
+;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回）
+(define clip_px
+  (lambda (s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define acc "")
+    (define keep 1)
+    (if (<= (tw s) maxw)
+        s
+        {
+          (while (and (< i n) (== keep 1))
+            {
+              (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                  (set! acc (String.concat acc (String.charAt s i)))
+                  (set! keep 0))
+              (set! i (+ i 1))
+            })
+          acc
+        })))
+
+;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）--------
+(define layout_calc
+  (lambda ()
+    (define exl 0)
+    (define titlemax 0)
+    (define gap 0)
+    (define pad 0)
+    (define w1 0)
+    (define w2 0)
+    (define w3 0)
+    (define h1 0)
+    (define h2 0)
+    (define h3 0)
+    (define hintmax 0)
+    (define drawerh 0)
+    (define ok 1)
+    {
+      (set! KS (/ (+ PM 0.0) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+      (set! YMIN TOP_H)
+      (set! YMAX (- BOT_Y 1))
+      (set! XMIN 0)
+      (set! XMAX (- SW 1))
+      (set! CX (* SW 0.5))
+      (set! CY (/ (+ (+ TOP_H BOT_Y) 0.0) 2.0))
+
+      ;; 形体缩放 / 扫描行厚：以 320×240 时绘图区 190px 高为基准（默认五档同 SC）
+      (set! drawerh (max2 1 (- BOT_Y TOP_H)))
+      (set! GS (min2 (max2 SX 0.05)
+                     (max2 0.05 (/ (+ drawerh 0.0) 190.0))))
+      (set! shape_scale (* base_scale GS))
+      (set! ROWSTEP (max2 1 (rnd (* 2.0 GS))))
+
+      ;; 栏内文字的墨迹顶（按墨迹盒垂直居中）
+      (set! HUD_TY (vcen 0 TOP_H))
+      (set! HINT_TY (+ BOT_Y (vcen 0 BOT_H)))
+      (set! TITLE_X (u 8))
+      (set! HINT_X (u 8))
+      (set! exl (rnd (EX.bx)))
+      (set! EXL exl)
+
+      ;; 顶栏单行：左标题 + 三列统计（列宽按最宽样本实测 + 留白）
+      (set! titlemax (max2 (tw "环面")
+                           (max2 (tw "二十面体") (tw "莫比乌斯带"))))
+      (set! TITLE_MAXW titlemax)
+      (set! gap (u 8))
+      (set! pad (u 2))
+      (set! STAT_X1 (+ (+ TITLE_X titlemax) gap))
+      (set! w1 (tw "三角形 144"))
+      (set! STAT_W1 (+ w1 pad))
+      (set! STAT_X2 (+ (+ STAT_X1 STAT_W1) gap))
+      (set! w2 (tw "帧 8888"))
+      (set! STAT_W2 (+ w2 pad))
+      (set! STAT_X3 (+ (+ STAT_X2 STAT_W2) gap))
+      (set! w3 (tw "绘制 888"))
+      (set! STAT_W3 (max2 1 (- (- exl (u 6)) STAT_X3)))
+
+      ;; 底栏提示：三句中最宽者不得超屏（左右各留 u(8)）
+      (set! h1 (tw HINT_TORUS))
+      (set! h2 (tw HINT_ICOSA))
+      (set! h3 (tw HINT_MOBIUS))
+      (set! hintmax (max2 h1 (max2 h2 h3)))
+      (set! HINT_MAXW hintmax)
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+      (if (> (+ STAT_X3 w3) (- exl (u 6))) (set! ok 0) #f)
+      (if (> hintmax (- SW (* 2 HINT_X))) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      (if (> BAR_H SH) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda ()
+    {
+      (display "[raster3d] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " gs=") (display (Math.to_fixed GS 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " title=") (display TITLE_X) (display ",")
+      (display HUD_TY) (display ",") (display TITLE_MAXW)
+      (display " stats=") (display STAT_X1) (display ",")
+      (display STAT_X2) (display ",") (display STAT_X3) (display ",")
+      (display STAT_W1) (display ",") (display STAT_W2) (display ",")
+      (display STAT_W3)
+      (display " hint=") (display HINT_X) (display ",")
+      (display HINT_TY) (display ",") (display HINT_MAXW)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " geo=") (display (Math.to_fixed CX 3)) (display ",")
+      (display (Math.to_fixed CY 3)) (display ",")
+      (display (Math.to_fixed shape_scale 3)) (display ",")
+      (display ROWSTEP)
+      (newline)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    (define done 0)
+    {
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ SW 0.0) DW))
+      (set! SY (/ (+ SH 0.0) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampg (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (EX.set_bar_h 0)
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
 
 ;; ---- 旋转矩阵 --------------------------------------------------------------
 
@@ -134,7 +372,7 @@
 
 (define shape 0)
 (define shape_name "环面")
-(define shape_hint "环面 torus：12×6 四边形网格，画家算法 + 兰伯特着色")
+(define shape_hint HINT_TORUS)
 (define double_sided 0)          ; 1 = 不剔除背面（莫比乌斯带）
 (define base_r 230) (define base_g 150) (define base_b 90)
 
@@ -172,10 +410,11 @@
     (set! num_v (/ (length vbuf) 3))
     (set! num_t (/ (length tbuf) 3))
     (set! base_r 230) (set! base_g 150) (set! base_b 80)
-    (set! shape_scale 58.0)
+    (set! base_scale 58.0)
+    (set! shape_scale (* base_scale GS))
     (set! double_sided 0)
     (set! shape_name "环面")
-    (set! shape_hint "环面 12×6 网格 · 144 三角形 · 画家算法")))
+    (set! shape_hint HINT_TORUS)))
 
 (define build_icosa
   (lambda ()
@@ -222,10 +461,11 @@
     (set! num_v (/ (length vbuf) 3))
     (set! num_t (/ (length tbuf) 3))
     (set! base_r 120) (set! base_g 210) (set! base_b 235)
-    (set! shape_scale 80.0)
+    (set! base_scale 80.0)
+    (set! shape_scale (* base_scale GS))
     (set! double_sided 0)
     (set! shape_name "二十面体")
-    (set! shape_hint "正二十面体 · 12 顶点 20 面 · 平面着色")))
+    (set! shape_hint HINT_ICOSA)))
 
 (define build_mobius
   (lambda ()
@@ -262,10 +502,11 @@
     (set! num_v (/ (length vbuf) 3))
     (set! num_t (/ (length tbuf) 3))
     (set! base_r 225) (set! base_g 110) (set! base_b 200)
-    (set! shape_scale 62.0)
+    (set! base_scale 62.0)
+    (set! shape_scale (* base_scale GS))
     (set! double_sided 1)
     (set! shape_name "莫比乌斯带")
-    (set! shape_hint "莫比乌斯带 · 单侧曲面 · 不剔除背面")))
+    (set! shape_hint HINT_MOBIUS)))
 
 ;; ---- 深度排序：计数排序（画家算法）------------------------------------------
 ;; 不排序也不做 z-buffer：把三角形按深度装进 NB 个"桶"，由远及近绘制。
@@ -324,6 +565,7 @@
     (define x0 0.0) (define y0 0.0) (define x1 0.0) (define y1 0.0) (define x2 0.0) (define y2 0.0)
     (define ytop 0.0) (define ybot 0.0) (define ya 0) (define yb 0) (define y 0) (define yc 0.0)
     (define xl 0.0) (define xr 0.0) (define tmp 0.0) (define cnt 0)
+    (define dy 0)
     (set! i0 (get_item tbuf (+ (* t 3) 0)))
     (set! i1 (get_item tbuf (+ (* t 3) 1)))
     (set! i2 (get_item tbuf (+ (* t 3) 2)))
@@ -341,8 +583,9 @@
     (set! yb (Math.floor (+ ybot 0.5)))
     (if (< ya YMIN) { (set! ya YMIN) })
     (if (> yb YMAX) { (set! yb YMAX) })
-    ;; 起点对齐到偶数行：相邻三角形步长一致，避免奇偶错位留下 1px 空隙
-    (set! ya (- ya (mod ya ROWSTEP)))
+    ;; 起点对齐到 ROWSTEP 网格（以 YMIN 为原点）：相邻三角形步长一致，避免错位留缝
+    (set! ya (- ya YMIN))
+    (set! ya (+ YMIN (- ya (mod ya ROWSTEP))))
     (set! y ya)
     (while (<= y yb) {
       (set! yc (+ y 0.5))
@@ -369,9 +612,15 @@
       (if (< xl XMIN) { (set! xl XMIN) })
       (if (> xr XMAX) { (set! xr XMAX) })
       (if (and (>= cnt 2) (<= xl xr))
-          { (Gfx.draw_line xl y xr y r g b)
-            (if (< (+ y 1) (+ yb 1)) { (Gfx.draw_line xl (+ y 1) xr (+ y 1) r g b) }) })
-      (set! y (+ y (+ ROWSTEP 0))) })))
+          {
+            (set! dy 0)
+            (while (and (< dy ROWSTEP) (<= (+ y dy) yb))
+              {
+                (Gfx.draw_line xl (+ y dy) xr (+ y dy) r g b)
+                (set! dy (+ dy 1))
+              })
+          })
+      (set! y (+ y ROWSTEP)) })))
 
 ;; ---- 每帧：变换 → 分桶 → 由远及近光栅化 ------------------------------------
 
@@ -460,49 +709,78 @@
       (set! t (+ t 1)) })))
 
 ;; ---- HUD -------------------------------------------------------------------
+;; 顶栏/底栏黑底 + 单行文字：顶栏左标题 + 三列统计，底栏形状说明。
+;; 所有文字按墨迹盒在各自栏内垂直居中（draw_text_px 的 y = 墨迹顶）；
+;; 右上角「退出」按钮由 EX 按栏高中线居中（layout_init 里 EX.set_bar_h BAR_H）。
 
 (define ds "")
 
 (define draw_hud
   (lambda ()
-    (Gfx.fill_rect 0 0 W HUD_TOP 0 0 0)
-    (Gfx.fill_rect 0 (- H HUD_BOT) W HUD_BOT 0 0 0)
-    (Gfx.draw_text shape_name 8 4 225 235 245)
-    (set! ds (String.concat "三角形 " (String.atom_to_string tri_drawn)))
-    (Gfx.draw_text ds 8 18 130 165 195)
-    (set! ds (String.concat "帧 " (String.atom_to_string frame_no)))
-    (Gfx.draw_text ds 110 18 130 165 195)
-    (set! ds (String.concat "绘制 " (String.atom_to_string fps_ms)))
-    (Gfx.draw_text ds 180 18 130 165 195)
-    (Gfx.draw_text shape_hint 8 (- H 15) 110 140 170)))
+    (define maxw 0)
+    {
+      (Gfx.fill_rect 0 0 SW TOP_H 0 0 0)
+      (Gfx.fill_rect 0 BOT_Y SW BOT_H 0 0 0)
+      (Gfx.draw_text_px PM shape_name TITLE_X HUD_TY 225 235 245)
+      (set! ds (String.concat "三角形 " (String.atom_to_string tri_drawn)))
+      (Gfx.draw_text_px PM (clip_px ds STAT_W1) STAT_X1 HUD_TY 130 165 195)
+      (set! ds (String.concat "帧 " (String.atom_to_string frame_no)))
+      (Gfx.draw_text_px PM (clip_px ds STAT_W2) STAT_X2 HUD_TY 130 165 195)
+      (set! ds (String.concat "绘制 " (String.atom_to_string fps_ms)))
+      (Gfx.draw_text_px PM (clip_px ds STAT_W3) STAT_X3 HUD_TY 130 165 195)
+      (set! maxw (max2 1 (- SW (* 2 HINT_X))))
+      (Gfx.draw_text_px PM (clip_px shape_hint maxw) HINT_X HINT_TY 110 140 170)
+    }))
 
 ;; ---- 主流程 ----------------------------------------------------------------
 
 (define tick_fn
   (lambda ()
-    (EX.check)
     (define t 0)
-    (set! t (Diag.ms))
-    (Gfx.fill_rect 0 HUD_TOP W (- (- H HUD_BOT) HUD_TOP) 0 0 0)
-    (render3d)
-    (set! frame_no (+ frame_no 1))
-    (set! fps_ms (- (Diag.ms) t))
-    (draw_hud)
+    {
+      (EX.check)
+      (set! t (Diag.ms))
+      (Gfx.fill_rect 0 TOP_H SW (max2 1 (- BOT_Y TOP_H)) 0 0 0)
+      (render3d)
+      (set! frame_no (+ frame_no 1))
+      (set! fps_ms (- (Diag.ms) t))
+      (draw_hud)
       (EX.draw_button)
       (Gfx.refresh)
-    (if (>= frame_no (* SHAPE_TICKS (+ shape 1)))
-        { (set! shape (mod (+ shape 1) 3))
-          (if (== shape 0) { (build_torus) })
-          (if (== shape 1) { (build_icosa) })
-          (if (== shape 2) { (build_mobius) }) })))
+      (if (>= frame_no (* SHAPE_TICKS (+ shape 1)))
+          { (set! shape (mod (+ shape 1) 3))
+            (if (== shape 0) { (build_torus) })
+            (if (== shape 1) { (build_icosa) })
+            (if (== shape 2) { (build_mobius) }) })
+    }))
+
+;; 整屏重绘（退出确认框留下后擦残影；从后台/设置页恢复后补帧）
+(define redraw
+  (lambda ()
+    {
+      (Gfx.fill_rect 0 TOP_H SW (max2 1 (- BOT_Y TOP_H)) 0 0 0)
+      (render3d)
+      (draw_hud)
+      (EX.draw_button)
+      (Gfx.refresh)
+      #t
+    }))
+
+;; 从后台/设置页恢复：字号可能变过 → 重算版面再整屏重绘
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (redraw)
+      #t
+    }))
 
 ;; ---- 启动 ------------------------------------------------------------------
 
 (init_buffers)
 (init_sort_buffers)
+(EX.install_with redraw)
+(EX.on_resume relayout)
 (build_torus)
+(layout_init)
 (set! _timer (System.set_interval TICK_MS tick_fn))
-
-;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
-;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 render3d 擦掉对话框残影）
-(EX.install_with render3d)
