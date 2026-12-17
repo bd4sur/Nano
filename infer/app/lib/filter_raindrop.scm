@@ -1,6 +1,3 @@
-;@id=raindrop
-;@title=雨滴
-;@version=2026-12-17
 ;; ============================================================================
 ;; 雨滴（Raindrops）—— 灵机应用程序（纯 Scheme，无新增 C）
 ;;
@@ -1399,27 +1396,131 @@
     (set! SMIN lo) (set! SMAX hi) (set! SSTEP st) (set! SNAME nm) (set! SPREC pr) (set! PV vv)
   }))
 
-(EX.install)
-(EX.on_resume relayout)
-(layout_init)
 
-(if (null? (Gfx.image_size IMG))
+;; ============================================================================
+;; 库接口（filter.scm 共用外壳调用；雨滴物理/渲染算法与参数保持不变）
+;; ============================================================================
+
+(define set_metrics
+  (lambda (swv shv sxv syv scv kv pmv) {
+    (set! SW swv) (set! SH shv)
+    (set! SX sxv) (set! SY syv) (set! SC scv)
+    (set! PM pmv) (set! K kv)
+    (set! KS (/ (+ 0.0 PM) 12.0))
+    (set! WIPE_R (* 22.0 SC))
+    (set! CELL (mx 1 (rnd (* 4.0 SC))))
+    (set! GW (mx 1 (Math.floor (/ (+ 0.0 SW) CELL))))
+    (set! GH (mx 1 (Math.floor (/ (+ 0.0 SH) CELL))))
+    (set! NCELL (* GW GH))
+    (set! DRAG_T2 (* (u 6) (u 6)))
+  }))
+
+(define init
+  (lambda () {
+    (sliders_init)
+    (apply_params)
+    (init_state)
+    (seed_rain)
+    (rebuild_hf)
+    (set! TKPREV (Diag.ms))
+    (set! DMS0 (Diag.ms))
+  }))
+
+(define set_image (lambda (p) (set! IMG p)))
+
+(define param_n (lambda () SLIDER_N))
+(define param_name (lambda (i) (get_item SNAME i)))
+(define param_min (lambda (i) (get_item SMIN i)))
+(define param_max (lambda (i) (get_item SMAX i)))
+(define param_step (lambda (i) (get_item SSTEP i)))
+(define param_prec (lambda (i) (get_item SPREC i)))
+(define param_value (lambda (i) (get_item PV i)))
+(define param_set
+  (lambda (i v) {
+    (set_item! PV i v)
+    (apply_params)
+  }))
+
+(define reset_action (lambda () (seed_rain)))
+
+;; 触屏画布交互（擦玻璃 / 点按加水珠）；面板、滑块、按钮由外壳消费
+(define touch
+  (lambda (tx ty lvl pe re active)
     {
-      (draw_error)
-      (set! tick_now 200)
-      (set! _timer (System.set_interval 200 error_tick))
-    }
-    {
-      (sliders_init)
-      (apply_params)
-      (init_state)
-      (seed_rain)
-      (rebuild_hf)
-      (draw)
-      (EX.draw_button)
-      (Gfx.refresh)
-      (set! TKPREV (Diag.ms))
-      (set! DMS0 (Diag.ms))
-      (set! tick_now TICK_MS)
-      (set! _timer (System.set_interval TICK_MS on_tick))
-    })
+      (define press_edge (or (and pe #t) (and lvl (== TPREV 0))))
+      (define release_edge (or (and re #t) (and (not lvl) (== TPREV 1))))
+      (define dx 0.0)
+      (define dy 0.0)
+      (if (== active 1)
+          {
+            (if press_edge
+                {
+                  (set! GRAB 1)
+                  (set! WIPE 0)
+                  (set! STARTX tx)
+                  (set! STARTY ty)
+                  (set! TX tx)
+                  (set! TY ty)
+                }
+                #f)
+            (if lvl
+                (if (== GRAB 1)
+                    {
+                      (set! TX tx)
+                      (set! TY ty)
+                      (set! dx (- tx STARTX))
+                      (set! dy (- ty STARTY))
+                      (if (> (+ (* dx dx) (* dy dy)) DRAG_T2)
+                          (set! WIPE 1)
+                          #f)
+                      (if (== WIPE 1) (wipe_at tx ty) #f)
+                    }
+                    #f)
+                #f)
+            (if release_edge
+                {
+                  (if (and (== GRAB 1) (== WIPE 0))
+                      (spawn_drop tx ty
+                                  (* (mn MAXR (* (+ 6.0 (* 10.0 (Math.random))) SC)) RSCALE))
+                      #f)
+                  (set! GRAB 0)
+                  (set! WIPE 0)
+                  (set! TPREV 0)
+                }
+                (set! TPREV (if lvl 1 0)))
+          }
+          (set! TPREV 0))
+    }))
+
+(define step
+  (lambda () {
+    (define now (Diag.ms))
+    (define dt (mx 0.001 (mn 0.08 (* 0.001 (- now TKPREV)))))
+    (set! TKPREV now)
+    (step_drops dt)
+    (rebuild_hf)
+  }))
+
+(define render
+  (lambda () {
+    (if (Gfx.draw_image_refract IMG 0 0 SW SH GW GH HF STRENGTH)
+        #t
+        (Gfx.draw_image IMG 0 0 SW SH))
+    (draw_highlights)
+  }))
+
+(define want_redraw (lambda () 1))
+(define mark_drawn (lambda () #t))
+(define end_tick (lambda () #t))
+
+(define print_diag
+  (lambda () {
+    (display "[rain] n=") (display ND)
+    (display " p=") (display (Math.round (pv 0)))
+    (display "/") (display (fmt_num (pv 1) 2))
+    (display "/") (display (fmt_num (pv 2) 3))
+    (display "/") (display (fmt_num (pv 3) 2))
+    (display "/") (display (fmt_num (pv 4) 2))
+    (display "/") (display (fmt_num (pv 5) 2))
+    (newline)
+  }))

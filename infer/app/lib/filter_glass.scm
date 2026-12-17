@@ -1,6 +1,3 @@
-;@id=glass
-;@title=液态玻璃
-;@version=2026-12-17
 ;; ============================================================================
 ;; 液态玻璃（Liquid Glass）—— 灵机应用程序（唯一入口，双算法）
 ;;
@@ -1183,24 +1180,185 @@
     #t
   }))
 
-(EX.install_with force_redraw)
-(EX.on_resume relayout)
-(layout_init)
 
-(if (null? (Gfx.image_size IMG))
+;; ============================================================================
+;; 十二、滤镜 App 库接口（filter.scm 共用外壳调用；不改变上面的算法/物理/参数）
+;; ============================================================================
+
+(define set_metrics
+  (lambda (swv shv sxv syv scv pmv plv) {
+    (set! SW swv) (set! SH shv)
+    (set! SX sxv) (set! SY syv) (set! SC scv)
+    (set! PM pmv) (set! PL plv)
+    (set! LX (* 1.5 SC))
+    (set! K (mn (mx SC (/ (+ 0.0 PM) 12.0)) SY))
+    (if (== INIT_POS 0)
+        {
+          (set! INIT_POS 1)
+          (set! GX (* 120.0 SX))
+          (set! GY (* 128.0 SY))
+          (set! X0 GX) (set! Y0 GY)
+          (set! TGX GX) (set! TGY GY)
+        }
+        #f)
+    (set! FORCE 1)
+    (set! DGX -9999.0)
+  }))
+
+(define init
+  (lambda () {
+    (sliders_init)
+    (apply_params)
+    (set! FORCE 1)
+    (set! DGX -9999.0)
+  }))
+
+(define set_image
+  (lambda (p) {
+    (set! IMG p)
+    (build_mips)
+    (set! FORCE 1)
+    (set! DGX -9999.0)
+  }))
+
+(define param_n (lambda () SLIDER_N))
+(define param_name (lambda (i) (get_item SNAME i)))
+(define param_min (lambda (i) (get_item SMIN i)))
+(define param_max (lambda (i) (get_item SMAX i)))
+(define param_step (lambda (i) (get_item SSTEP i)))
+(define param_prec (lambda (i) (get_item SPREC i)))
+(define param_value (lambda (i) (get_item PV i)))
+(define param_set
+  (lambda (i v) {
+    (set_item! PV i v)
+    (apply_params)
+    (set! FORCE 1)
+  }))
+
+;; 只画底图 + 玻璃（参数面板/底图/提示条/退出按钮由 filter.scm 共用外壳统一绘制）
+(define render
+  (lambda () {
+    (Gfx.draw_image IMG 0 0 SW SH)
+    (if (== bgok 1)
+        (if (== ALGO 0)
+            (Glass.lens LVW LVH LVSC LVR LVG LVB
+                        GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH)
+            { (GR.scene LVW LVH LVSC LVR LVG LVB
+                        GX GY RAD DEPTH REACH ZOOM SPLIT SOFT SHINE LX LZ TINT SW SH)
+              (GR.draw_lens) })
+        #f)
+  }))
+
+;; 触屏画布交互（拖动玻璃 / 点空白滑过去）。面板、滑块、按钮由外壳消费，
+;; 只有 active=1（触点归属画布）时本函数才更新玻璃状态。
+(define begin_tick
+  (lambda () {
+    (set! X0 GX)
+    (set! Y0 GY)
+  }))
+
+(define touch
+  (lambda (tx ty lvl pe re active)
     {
-      (draw_error)
-      (set! tick_now 200)
-      (set! _timer (System.set_interval 200 error_tick))
-    }
-    {
-      (sliders_init)
-      (apply_params)
-      (build_mips)
-      (draw)
-      (EX.draw_button)
-      (Gfx.refresh)
-      (set! DGX GX) (set! DGY GY) (set! DRAD RAD)
-      (set! tick_now TICK_MS)
-      (set! _timer (System.set_interval TICK_MS on_tick))
-    })
+      (if (== active 1)
+          {
+            (define press_edge (or (and pe #t) (and lvl (== TPREV 0))))
+            (define release_edge (or (and re #t) (and (not lvl) (== TPREV 1))))
+            (if press_edge
+                (if (< (dist2 tx ty) (* (+ RAD (* 10.0 SC)) (+ RAD (* 10.0 SC))))
+                    {
+                      (set! GRAB 1)
+                      (set! OFFX (- GX tx))
+                      (set! OFFY (- GY ty))
+                      (set! GLD 0)
+                      (set! VX 0.0)
+                      (set! VY 0.0)
+                      (set! GX tx)
+                      (set! GY ty)
+                    }
+                    {
+                      (set! GRAB 0)
+                      (set! TGX tx)
+                      (set! TGY ty)
+                      (set! GLD 1)
+                    })
+                #f)
+            (if lvl
+                (if (== GRAB 1)
+                    { (set! GX (+ tx OFFX)) (set! GY (+ ty OFFY)) }
+                    #f)
+                #f)
+            (if release_edge
+                {
+                  (if (== GRAB 1) { (set! VX (* VX 0.7)) (set! VY (* VY 0.7)) } #f)
+                  (set! GRAB 0)
+                  (set! TPREV 0)
+                }
+                (set! TPREV (if lvl 1 0)))
+          }
+          (set! TPREV 0))
+    }))
+
+(define step
+  (lambda () {
+    (define now (Diag.ms))
+    (set! TK0 TKPREV)
+    (set! TKPREV now)
+    (physics)
+    (apply_params)
+  }))
+
+(define want_redraw
+  (lambda ()
+    (if (or (== FORCE 1)
+            (== TPREV 1)
+            (== PPRESS 1)
+            (> PRESS 0.004)
+            (== GLD 1)
+            (> (absf VX) 0.001)
+            (> (absf VY) 0.001)
+            (not (== GX DGX))
+            (not (== GY DGY))
+            (not (== RAD DRAD)))
+        1 0)))
+
+(define mark_drawn
+  (lambda () {
+    (set! DGX GX) (set! DGY GY) (set! DRAD RAD)
+    (set! FORCE 0)
+  }))
+
+(define end_tick
+  (lambda () (set! PPRESS (if (== TPREV 1) 1 0))))
+
+(define algo (lambda () ALGO))
+
+(define fit_above
+  (lambda (py) {
+    (if (> (+ GY RAD) (- py (* 4.0 SC)))
+        {
+          (set! TGX GX)
+          (set! TGY (- py (+ RAD (* 6.0 SC))))
+          (set! GLD 1)
+        }
+        #f)
+    (set! FORCE 1)
+  }))
+
+(define print_diag
+  (lambda () {
+    (display "[glass] x=") (display (Math.round GX))
+    (display " y=") (display (Math.round GY))
+    (display " r=") (display (Math.round RAD))
+    (display " pr=") (display (Math.round (* 100.0 PRESS)))
+    (display " k=") (display PANEL)
+    (display " p=") (display (Math.round (pv 0)))
+    (display "/") (display (fmt_num (pv 1) 2))
+    (display "/") (display (fmt_num (pv 2) 2))
+    (display "/") (display (fmt_num (pv 3) 2))
+    (display "/") (display (fmt_num (pv 4) 2))
+    (display "/") (display (fmt_num (pv 5) 1))
+    (display "/") (display (fmt_num (pv 6) 2))
+    (display " a=") (display ALGO)
+    (newline)
+  }))

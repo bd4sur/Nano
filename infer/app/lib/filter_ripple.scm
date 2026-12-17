@@ -1,6 +1,3 @@
-;@id=ripple
-;@title=水波
-;@version=2026-11-17
 ;; ============================================================================
 ;; 水波（Water Ripple）—— 灵机应用程序
 ;;
@@ -237,17 +234,54 @@
 
 (define _timer 0)
 
-(EX.install)
 
-(if (null? (Gfx.image_size IMG))
-    {
-      (draw_error)
-      (set! _timer (System.set_interval 200 error_tick))
-    }
-    {
-      (init_fields)
-      (render)
-      (EX.draw_button)
-      (Gfx.refresh)
-      (set! _timer (System.set_interval TICK_MS tick))
-    })
+;; ============================================================================
+;; 库接口（filter.scm 共用外壳调用；波场算法/参数保持不变）
+;; ============================================================================
+
+(define set_metrics
+  (lambda (swv shv scv) {
+    (set! SW swv)
+    (set! SH shv)
+    (set! CELL (Math.round (* 4.0 scv)))
+    (if (< CELL 1) (set! CELL 1) #f)
+    (set! GW (Math.floor (/ (+ 0.0 SW) CELL)))
+    (if (< GW 1) (set! GW 1) #f)
+    (set! GH (Math.floor (/ (+ 0.0 SH) CELL)))
+    (if (< GH 1) (set! GH 1) #f)
+    (set! P (+ GW PADW))
+    (set! PH (+ GH PADW))
+    (set! PAGE (* P PH))
+    (set! CELLS (* GW GH))
+    (set! BASE (+ P 1))
+  }))
+
+(define init (lambda () (init_fields)))
+(define set_image (lambda (p) (set! IMG p)))
+
+(define touch
+  (lambda (tx ty lvl pe re active)
+    (if (and (== active 1) lvl)
+        (disturb tx ty)
+        #f)))
+
+(define reset_action (lambda () (init_fields)))
+
+(define param_n (lambda () 0))
+(define param_name (lambda (i) ""))
+(define param_min (lambda (i) 0.0))
+(define param_max (lambda (i) 1.0))
+(define param_step (lambda (i) 1.0))
+(define param_prec (lambda (i) 0))
+(define param_value (lambda (i) 0.0))
+(define param_set (lambda (i v) #t))
+
+(define want_redraw (lambda () 1))
+(define mark_drawn (lambda () #t))
+(define end_tick (lambda () #t))
+
+(define print_diag
+  (lambda () {
+    (display "[ripple] cells=") (display CELLS)
+    (newline)
+  }))
