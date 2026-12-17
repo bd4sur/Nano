@@ -29848,3 +29848,60 @@ wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/web
 - `python3 infer/tools/check_scm_arity.py infer/app/raindrop.scm`：0 处问题。
 - 同步：`infer/app/raindrop.scm` → `/home/bd4sur/linglong/app/raindrop.scm`，更新
   `infer/webgui/manifest.json` 对应 size（50701）。
+
+# 2026-12-17 灵机 App 重力小球（app/touchgravity.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/touchgravity.scm`（`;@id=touchgravity` / `;@title=重力小球` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模**写死布局
+（顶栏 30px 两行读数 `y=2/16`、罗盘 `CX=W-36/CY=52/CR=18`、仰角条
+`PX=W-12/PBASE=52/PSPAN=18`、球半径 6、准星 ±9/半径 13、左右读数列 `x=4/W-120`）。
+现以 320×240 版面比例为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在
+`layout_init` 现算全部屏幕几何；按要求**顶栏、底栏高度都是 `round(1.6×中号行高)`**
+（下限容下墨高与右上角「退出」按钮），栏内文字按墨迹盒、按钮按矩形垂直居中。
+只涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` 无关；
+只改 `.scm` 运行时资源，无需重编 wasm。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号
+  `(Gfx.font_role_px 1)`（钳 8..48），行高/墨高问 `font_info_px` /
+  `glyph_metrics U+4E2D`；文字一律 `Gfx.draw_text_px PM` 显式字号、宽度
+  `Gfx.text_width_px` 实测并按可用宽裁剪（不再依赖 `Gfx.set_font` 单例）。
+  极端字号下逐 px 收小有效 `PM`（下限 8），保证顶/底栏单行读数放得下且
+  两栏总高 ≤ 65% 屏高。`(EX.on_resume relayout)` 在字号变化恢复时重排并重绘。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`
+  （默认五档实测 26/37/37/48/72，恰为 `round(1.6×中号行高)`；960×720+中号12
+  时被固定按分辨率缩放的退出按钮撑到 48，与其它 App 同一已知现象）；顶/底栏
+  等高、底栏贴底 `BOT_Y=SH-BAR_H`。原 HUD 两行拆分为：顶栏左 touch 坐标、
+  右重力分量（`x=0.625W` 列、右端避让「退出」按钮），底栏左 roll/pitch、右 yaw；
+  文字墨迹顶 `vcen`（顶栏 `floor((BAR_H−IH)/2)`、底栏 `BOT_Y+floor((BAR_H−IH)/2)`）；
+  右上角「退出」经 `(EX.set_bar_h BAR_H)` 在顶栏内垂直居中。
+- **图元/物理相对比例**：罗盘/仰角条按屏宽比例定位（`CX=round(W·284/320)`、
+  `PX=round(W·308/320)`、`CY=round(H·52/240)`，大字号顶栏变高时下推避免遮挡），
+  半径/跨度/点径/条宽/球半径/准星均按 `SC` 缩放（320×240 与原值逐值相同）；
+  重力缩放 `GFE=0.025×SC` 使小球跨屏耗时/轨迹比例不随分辨率漂移，阻尼/反弹/
+  抓取系数不变；物理边界沿用整屏基准（不改变 320×240 既有行为）。
+- **诊断行**（每次 layout 一条）：
+  `[touchgravity] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar=
+  top= bot= boty= ex=x,y,w,h col= padx= touch=x,ty grav=x,ty roll=x,ty yaw=x,ty
+  compass=x,y,r pitch=x,y,span ball= gfe=`。
+- 元数据：`;@version=2026-12-17`（id/title 未变）。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8813；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）
+  **145/145 PASS**：版面公式自洽（`bar = 26/37/37/48/72`、顶/底栏等高贴底、
+  四组读数墨迹顶与栏内垂直居中、退出按钮矩形/高度/贴右缘/栏内居中、罗盘与
+  仰角条按 `SC`/屏宽比例、小球半径按 `SC`）、帧缓冲实测顶/底栏底色带高 = bar、
+  栏内文字墨迹中线误差在容差内、顶栏文字不越过退出按钮；真触屏按住/抬起准星
+  与抓球命中；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号20（收小至 14）、
+  480×360+10、480×480+24（收小至 22）、640×480+40（收小至 29）、
+  960×720+12 各 **27/27 PASS**（合计 135/135）。
+- **既有宿主回归**：`python3 infer/tools/e2e/native/test_touch_imu.py`
+  **42/42 PASS**（320×240 基准下红球/绿准星/黄点/洋红点坐标与物理行为不变）。
+- 退出链路：点右上「退出」→ 确认框 → Enter 回主菜单（state=-2），无 pageerror。
+- `python3 infer/tools/check_scm_arity.py infer/app/touchgravity.scm`：0 处问题。
+- 同步：`infer/app/touchgravity.scm` → `/home/bd4sur/linglong/app/touchgravity.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（21206）。
