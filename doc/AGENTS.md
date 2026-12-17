@@ -29960,3 +29960,56 @@ wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/web
 - `python3 infer/tools/check_scm_arity.py infer/app/touchgravity.scm`：0 处问题。
 - 同步：`infer/app/touchgravity.scm` → `/home/bd4sur/linglong/app/touchgravity.scm`，
   更新 `infer/webgui/manifest.json` 对应 size（21206）。
+
+---
+
+# 2026-12-17 灵机 App 海龟绘图（app/turtle.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/turtle.scm`（`;@id=turtle` / `;@title=乌龟绘图` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px/16px 字模**写死布局
+（左右留白 8、顶/底 HUD 各 34 且各含两行文字、顶栏两行 `y=5/20`、底栏两行
+`y=H-30/H-15`、序号 `x=W-34`）。现以 320×240 版面比例为设计基准，由「现测画布尺寸 +
+宿主语义中号字号」在 `layout_init` 现算全部屏幕几何；按要求**顶栏、底栏高度都是
+`round(1.6×中号字体行高)`**（下限容下墨高与右上角「退出」按钮），且栏内文字与按钮
+一律垂直居中。只涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与
+`infer/web/` 无关；只改 `.scm` 运行时资源，无需重编 wasm。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=W/320`、`SY=H/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高由 `font_info_px` / `glyph_metrics U+4E2D` 现测；文字一律
+  `Gfx.draw_text_px PM` 显式字号、宽度 `Gfx.text_width_px` 实测，放不下用 `fit_px`
+  截断（以「…」收尾）。极端字号下逐 px 收小有效 `PM`（下限 8），保证顶栏单行最长
+  标题+最长进度放得下且两栏总高 ≤ 65% 屏高。`(EX.on_resume relayout)` 在字号变化
+  恢复时重排并重新生成当前预设。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`
+  （默认五档实测 26/37/37/48/72，恰为 `round(1.6×中号行高)`；960×720+中号 12 时被
+  固定按分辨率缩放的退出按钮撑到 48，与其他 App 同一已知现象）；顶/底栏等高、底栏
+  贴底 `BOT_Y=H-BAR_H`。原顶栏两行合并为单行：左预设名、中进度（% + 符号数）、右
+  序号（避让退出按钮 `EX.bx()`）；原底栏优先显示规则串（可用宽内裁剪，仅当整串与
+  提示行都放得下时才并排显示提示）。文字墨迹顶 `vcen`（顶栏 `floor((BAR_H−IH)/2)`、
+  底栏 `BOT_Y+floor((BAR_H−IH)/2)`）；右上角「退出」经 `(EX.set_bar_h BAR_H)` 在顶栏
+  内垂直居中。
+- **画布几何**：留白 `MARGIN=u(8)`；自动取景 `compute_bounds` 只在 `[TOP_H, H−BOT_H]`
+  与左右留白内缩放，中心取 `TOP_H + (H−TOP_H−BOT_H)/2`，任意分辨率/字号下分形自动
+  铺满画布且不侵入 HUD；画笔线宽 `PEN_W=max(1,round(K))`，宽 >1 时改用
+  `Gfx.draw_line_aa_mode`（模式 1），320×240 基准仍走原 `Gfx.draw_line` 逐像素不变。
+- **诊断行**：每次 layout 一条 `[turtle] layout screen=WxH sx= sy= sc= ks= k= pmw= pm=
+  lh= ih= bar= top= bot= boty= margin= pen= padx= ex=x,y,w,h idx=x,w toptext=x,y
+  rule=x,y,w`。
+- 元数据：`;@version=2026-12-17`（id/title 未变）。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8813；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）
+  **115/115 PASS**：版面公式自洽（`bar=26/37/37/48/72`、`lh=16/23/23/30/45`、
+  顶/底栏等高贴底、栏内文字墨迹顶与中线、退出按钮矩形/贴右缘/栏内居中、留白/线宽
+  按 K）；帧缓冲实测顶/底栏文字墨迹垂直居中（误差 ≤1px）、顶栏文字不越过退出按钮、
+  分形绘制已出现且不侵入顶/底栏/左右留白；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号16/24（收小至 12）、
+  480×360+24（收小至 19）、480×480+18、640×480+20、960×720+30/10 各
+  **24/24 PASS**（合计 168/168）。
+- `python3 infer/tools/check_scm_arity.py infer/app/turtle.scm`：0 处问题。
+- 同步：`infer/app/turtle.scm` → `/home/bd4sur/linglong/app/turtle.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（25585）。

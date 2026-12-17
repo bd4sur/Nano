@@ -1,6 +1,6 @@
 ;@id=turtle
 ;@title=乌龟绘图
-;@version=2026-11-17
+;@version=2026-12-17
 ;; ============================================================================
 ;; 海龟绘图 + L-system —— 灵机应用程序（"解释器里跑解释器"）
 ;;
@@ -40,16 +40,225 @@
 
 ;; ---- 画布与调度参数 --------------------------------------------------------
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define MARGIN 8)           ; 图形左右留白（像素）
-(define HUD_TOP 34)         ; 顶部 HUD 带高度（绘图区从这之下开始；两行 12px 字高 32）
-(define HUD_BOT 34)         ; 底部说明带高度（规则 + 一行提示）
+;; ---- 任意分辨率 / 任意字号（2026-12-17 改造）--------------------------------
+;; 原实现按 320x240 固定分辨率 + 固定 12px/16px 字模写死几何（顶/底 HUD 各 34、
+;; 左右留白 8、进度/规则坐标 6/20/30/15 等）。现在以 320x240 版面比例为设计基准，
+;; 由「现测画布尺寸 + 宿主语义中号字号」在 layout_init 现算全部屏幕几何：
+;;   · 顶栏、底栏高度都 = round(1.6 × 中号字体行高)（下限容下墨高与右上角退出按钮），
+;;     栏内文字一律按墨迹盒在栏内垂直居中；右上角「退出」按钮经 (EX.set_bar_h 栏高)
+;;     与顶栏共用同一条中线；
+;;   · 原顶栏两行（预设名 / 进度+序号）合并为同一行：左预设名、中进度、右序号
+;;     （避让退出按钮）；原底栏优先显示规则串（放得下时右侧再显示提示行）；
+;;   · 绘图区留白、画笔线宽随 K 缩放；自动取景只使用顶/底栏之间的可用区域，
+;;     因此任意分辨率下分形都能铺满画布且不侵入 HUD；
+;;   · 文字一律 (Gfx.draw_text_px PM) 显式字号 + (Gfx.text_width_px) 实测并裁剪，
+;;     不依赖 (Gfx.set_font) 的进程级单例；极端字号下 layout_init 逐 px 收小有效
+;;     PM（下限 8），保证顶/底栏单行内容放得下且两栏总高 ≤ 65% 屏高。
+;;   · (EX.on_resume relayout) 在从后台/设置页恢复（字号可能变化）时重排并重绘。
+;; 只涉及 Nano-WASM-GUI 目标（infer/build_wasm_gui.sh 产物），与 infer/web/ 无关。
+
+(define DW 320.0)
+(define DH 240.0)
+(define W 320)              ; 画布宽（layout_init 现测）
+(define H 240)              ; 画布高
+(define SX 1.0)             ; W / 320
+(define SY 1.0)             ; H / 240
+(define SC 1.0)             ; min(SX, SY)
+(define KS 1.0)             ; PM / 12
+(define K 1.0)              ; min(max(SC, KS), SY)：边距/线宽比例
+(define PMW 12)             ; 宿主语义中号字号（诊断用）
+(define PM 12)              ; 有效中号字号（极端字号下逐 px 收小）
+(define LH 15)              ; 中号行高（现问宿主）
+(define IH 11)              ; 中号墨高（「中」基线上高 + 下深）
+(define BAR_H 24)           ; 顶栏/底栏高 = max(round(1.6×LH), 墨高+..., EX.btn_h)
+(define HUD_TOP 24)         ; 顶栏高
+(define HUD_BOT 24)         ; 底栏高
+(define BOT_Y 216)          ; 底栏顶边（贴屏底）
+(define MARGIN 8)           ; 图形四周留白（随 K 缩放）
+(define PADX 6)             ; HUD 左右内边距
+(define HUD_GAP 8)          ; 顶栏标题与进度之间的间隔
+(define TOP_TY 6)           ; 顶栏文字墨迹顶（栏内垂直居中）
+(define BOT_TY 222)         ; 底栏文字墨迹顶
+(define EXL 270)            ; 右上角「退出」按钮左缘
+(define IDX_X 246)          ; 顶栏右侧预设序号 x
+(define IDX_W 18)           ; 预设序号预留宽
+(define RULE_MAXW 308)      ; 底栏规则串可用宽
+(define PEN_W 1)            ; 画笔线宽（随 K 缩放）
 (define TICK_MS 40)         ; 定时器周期（25 tick/s）
 (define SYM_PER_TICK 220)   ; 每个 tick 推进的符号数（生长速度）
 (define HOLD_TICKS 75)      ; 画完后停留的 tick 数（75×40ms = 3s）
 (define MAX_LEN 120000)     ; 基因组上限，防止某个预设爆炸
 (define DEG2RAD 0.017453292519943295)
+
+;; ---- 版面工具 / 现算 ------------------------------------------------------
+
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv
+  (lambda (v lo hi)
+    {
+      (define r 0)
+      (set! r (rnd v))
+      (if (< r lo) (set! r lo) #f)
+      (if (> r hi) (set! r hi) #f)
+      r
+    }))
+
+;; 设计 px → 屏幕 px（厚度/边距/线宽）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+;; 文字一律显式字号（_px 系列，避免 (Gfx.set_font) 进程级单例串扰）
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define dt (lambda (s x y r g b) (Gfx.draw_text_px PM s x y r g b)))
+;; 在高度 h 的带内按墨迹盒居中：返回 (Gfx.draw_text_px) 的 y（墨迹顶）
+(define vcen (lambda (y0 h) (+ y0 (Math.floor (/ (- h IH) 2.0)))))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi #null)
+      (set! fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 (rnd (get_item fi 2)) 1) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm #null)
+      (set! gm (Gfx.glyph_metrics (+ 512 px) 20013))
+      (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb)
+    }))
+;; 放得下原样返回；放不下逐字截断并以「…」收尾
+(define fit_px
+  (lambda (s maxw)
+    {
+      (define n 0) (define i 0) (define w 0) (define cw 0)
+      (define ell 0) (define stop 0) (define cut -1)
+      (set! n (String.length s))
+      (if (<= (tw s) maxw)
+          s
+          {
+            (set! ell (tw "…"))
+            (if (< maxw ell)
+                ""
+                {
+                  (while (and (< i n) (== stop 0))
+                    {
+                      (set! cw (tw (String.charAt s i)))
+                      (if (> (+ (+ w cw) ell) maxw)
+                          { (set! cut i) (set! stop 1) }
+                          { (set! w (+ w cw)) (set! i (+ i 1)) })
+                    })
+                  (if (< cut 0)
+                      s
+                      (if (== cut 0) "…" (String.concat (String.slice s 0 cut) "…")))
+                })
+          })
+    }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (define ok 0)
+      (define idxw 0)
+      (define idx 0)
+      (define tmax 0)
+      (define tp 0)
+      ;; ① 画布尺寸 / 比例 / 宿主语义字号
+      (set! W (max2 1 (rnd (Gfx.width))))
+      (set! H (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 W) DW))
+      (set! SY (/ (+ 0.0 H) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (Gfx.font_role_px 1) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 用当前宿主字号算好按钮几何（EX.btn_h 是栏高下限）
+      (EX.set_bar_h 0)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (set! KS (/ (+ 0.0 PM) 12.0))
+          (set! K (min2 (max2 SC KS) SY))
+          (if (< K 0.05) (set! K 0.05) #f)
+          (set! LH (line_h_of PM 15))
+          (set! IH (ink_h_of PM 11))
+          ;; ② 顶/底栏等高：round(1.6 × 中号行高)，下限容下墨高与退出按钮
+          (set! BAR_H (max2 (rnd (* 1.6 LH))
+                            (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+          (if (< BAR_H 1) (set! BAR_H 1) #f)
+          (set! HUD_TOP BAR_H)
+          (set! HUD_BOT BAR_H)
+          (set! PADX (u 6))
+          (set! HUD_GAP (u 8))
+          (set! EXL (rnd (EX.bx)))
+          (set! idxw (rnd (tw "6/6")))
+          (set! idx (- (- EXL (u 6)) idxw))
+          (set! tmax (- (- idx (u 8)) PADX))
+          ;; ③ 极端字号下顶栏单行放不下 → 逐 px 收小有效 PM（下限 8）
+          (set! tp (+ (+ (rnd (tw "谢尔宾斯基三角")) HUD_GAP)
+                      (rnd (tw "100%   120000 符号"))))
+          (set! ok 1)
+          (if (> tp tmax) (set! ok 0) #f)
+          (if (> (* 2 BAR_H) (* H 0.65)) (set! ok 0) #f)
+          (if (== ok 1)
+              (set! done 1)
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      ;; 让「退出」按钮在顶栏内垂直居中（与顶栏文字同一条中线）
+      (EX.set_bar_h BAR_H)
+      (set! EXL (rnd (EX.bx)))
+      (set! IDX_W (rnd (tw "6/6")))
+      (set! IDX_X (- (- EXL (u 6)) IDX_W))
+      (set! BOT_Y (- H HUD_BOT))
+      (set! TOP_TY (vcen 0 HUD_TOP))
+      (set! BOT_TY (vcen BOT_Y HUD_BOT))
+      (set! MARGIN (u 8))
+      (set! PEN_W (max2 1 (rnd K)))
+      (set! RULE_MAXW (max2 1 (- W (* 2 PADX))))
+      (layout_log)
+      #t
+    }))
+
+;; 版面诊断行（e2e 探针据此断言；不必自己重算公式）
+(define layout_log
+  (lambda ()
+    {
+      (display "[turtle] layout screen=")
+      (display W) (display "x") (display H)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW)
+      (display " pm=") (display PM)
+      (display " lh=") (display LH)
+      (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display HUD_TOP)
+      (display " bot=") (display HUD_BOT)
+      (display " boty=") (display BOT_Y)
+      (display " margin=") (display MARGIN)
+      (display " pen=") (display PEN_W)
+      (display " padx=") (display PADX)
+      (display " ex=") (display EXL) (display ",") (display (rnd EX.btn_y))
+                      (display ",") (display (rnd EX.btn_w))
+                      (display ",") (display (rnd EX.btn_h))
+      (display " idx=") (display IDX_X) (display ",") (display IDX_W)
+      (display " toptext=") (display PADX) (display ",") (display TOP_TY)
+      (display " rule=") (display PADX) (display ",") (display BOT_TY)
+                      (display ",") (display RULE_MAXW)
+      (newline)
+    }))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (load_preset pidx)
+      #t
+    }))
 
 ;; ---- 字符码（内层指令集）---------------------------------------------------
 
@@ -168,15 +377,19 @@
 (define forward
   (lambda (draw pen)
     (define nx 0.0) (define ny 0.0)
+    (define x1 0) (define y1 0) (define x2 0) (define y2 0)
     (set! nx (+ tx dx))
     (set! ny (+ ty dy))
     (if (== pen 1)
         (if (== draw 1)
             { (pen_color depth)
-              (Gfx.draw_line
-                (Math.round (+ ox (* scale tx))) (Math.round (+ oy (* scale ty)))
-                (Math.round (+ ox (* scale nx))) (Math.round (+ oy (* scale ny)))
-                col_r col_g col_b) }
+              (set! x1 (Math.round (+ ox (* scale tx))))
+              (set! y1 (Math.round (+ oy (* scale ty))))
+              (set! x2 (Math.round (+ ox (* scale nx))))
+              (set! y2 (Math.round (+ oy (* scale ny))))
+              (if (<= PEN_W 1)
+                  (Gfx.draw_line x1 y1 x2 y2 col_r col_g col_b)
+                  (Gfx.draw_line_aa_mode x1 y1 x2 y2 PEN_W col_r col_g col_b 1)) }
             { (if (< nx minx) { (set! minx nx) })
               (if (> nx maxx) { (set! maxx nx) })
               (if (< ny miny) { (set! miny ny) })
@@ -219,11 +432,11 @@
     (set! hh (- maxy miny))
     (if (< ww 0.001) { (set! ww 1.0) })
     (if (< hh 0.001) { (set! hh 1.0) })
-    (set! s1 (/ (- W (* MARGIN 2)) ww))
-    (set! s2 (/ (- (- (- H HUD_TOP) HUD_BOT) (* MARGIN 2)) hh))
+    (set! s1 (/ (max2 1 (- W (* MARGIN 2))) ww))
+    (set! s2 (/ (max2 1 (- (- (- H HUD_TOP) HUD_BOT) (* MARGIN 2))) hh))
     (set! scale (if (< s1 s2) s1 s2))
     (set! ox (- (/ W 2.0) (* scale (+ minx (/ ww 2.0)))))
-    (set! oy (- (+ (/ HUD_TOP 2.0) (/ (- H HUD_BOT) 2.0))
+    (set! oy (- (+ HUD_TOP (/ (- (- H HUD_TOP) HUD_BOT) 2.0))
                 (* scale (+ miny (/ hh 2.0)))))
     (reset_turtle)))
 
@@ -338,17 +551,49 @@
 
 (define draw_hud
   (lambda ()
+    (define pstr "")
+    (define istr "")
+    (define idxw 0)
+    (define idxx 0)
+    (define tmax 0)
+    (define ttl "")
+    (define ttw 0)
+    (define pstart 0)
+    (define pw 0)
+    (define hint "")
+    (define htw 0)
     ;; 两条 HUD 带每 tick 清黑再写，避免数字变化叠加成糊字；绘图区已排除这两块
     (Gfx.fill_rect 0 0 W HUD_TOP 0 0 0)
-    (Gfx.fill_rect 0 (- H HUD_BOT) W HUD_BOT 0 0 0)
-    (Gfx.draw_text pname 6 5 210 232 255)
-    (Gfx.draw_text (cat4 (String.atom_to_string (pct)) "%   "
-                         (String.atom_to_string lenA) " 符号")
-                   6 20 120 160 190)
-    (Gfx.draw_text (cat3 (String.atom_to_string (+ pidx 1)) "/" (String.atom_to_string preset_count))
-                   (- W 34) 20 120 160 190)
-    (Gfx.draw_text prule 6 (- H 30) 120 158 190)
-    (Gfx.draw_text "内层解释器：逐字符执行指令流，可跨帧续跑" 6 (- H 15) 78 104 130)))
+    (Gfx.fill_rect 0 BOT_Y W HUD_BOT 0 0 0)
+    ;; 顶栏单行：预设名（左）→ 进度（中）→ 序号（右，避让「退出」按钮）
+    (set! istr (cat3 (String.atom_to_string (+ pidx 1)) "/"
+                     (String.atom_to_string preset_count)))
+    (set! idxw (rnd (tw istr)))
+    (set! idxx (- (- EXL (u 6)) idxw))
+    (if (< idxx PADX) (set! idxx PADX) #f)
+    (set! tmax (- (- idxx (u 8)) PADX))
+    (if (< tmax 1) (set! tmax 1) #f)
+    (set! ttl (fit_px pname tmax))
+    (set! ttw (rnd (tw ttl)))
+    (dt ttl PADX TOP_TY 210 232 255)
+    (set! pstart (+ (+ PADX ttw) HUD_GAP))
+    (set! pstr (cat4 (String.atom_to_string (pct)) "%   "
+                     (String.atom_to_string lenA) " 符号"))
+    (set! pw (- (- idxx (u 8)) pstart))
+    (if (> pw 1)
+        {
+          (set! pstr (fit_px pstr pw))
+          (dt pstr pstart TOP_TY 120 160 190)
+        }
+        #f)
+    (dt istr idxx TOP_TY 120 160 190)
+    ;; 底栏单行：规则串优先（放不下裁剪）；若还容得下提示行则并排显示
+    (dt (fit_px prule RULE_MAXW) PADX BOT_TY 120 158 190)
+    (set! hint "内层解释器：逐字符执行指令流，可跨帧续跑")
+    (set! htw (rnd (tw hint)))
+    (if (<= (+ (+ (rnd (tw prule)) HUD_GAP) htw) RULE_MAXW)
+        (dt hint (- (- W PADX) htw) BOT_TY 78 104 130)
+        #f)))
 
 ;; ---- 主循环（定时器驱动） --------------------------------------------------
 
@@ -376,6 +621,7 @@
 ;; ---- 启动 ------------------------------------------------------------------
 
 (init_rule_tab)
+(layout_init)
 (set! st 0)
 (load_preset 0)
 (set! _timer (System.set_interval TICK_MS tick))
@@ -383,3 +629,4 @@
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行
 (EX.install)
+(EX.on_resume relayout)
