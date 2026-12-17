@@ -1,6 +1,6 @@
 ;@id=raindrop
 ;@title=雨滴
-;@version=2026-12-07
+;@version=2026-12-17
 ;; ============================================================================
 ;; 雨滴（Raindrops）—— 灵机应用程序（纯 Scheme，无新增 C）
 ;;
@@ -28,6 +28,18 @@
 ;;   ③ 高光/暗边是水珠级的图元：一颗珠子 1 个加色亮点 + 一圈很淡的暗边
 ;;      + 右下的一段重暗弧；几十颗的总开销约 1~2ms。
 ;;   ④ 水珠物理、合并、擦除、生灭都在 Scheme，每拍只动 30~60 个粒子。
+;;
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：原实现按 320x240 固定分辨率 +
+;;   固定 12px/16px 字模写死全部几何与物理尺度。现在以 320x240 为设计基准，由
+;;   「现测画布尺寸 + 宿主语义字号」在 layout_init 现算全部屏幕几何：
+;;   · 顶栏（标题 + 右上角「退出」）与底栏（底部按钮）布局高度都 = round(1.6 ×
+;;     中号行高)（下限容下墨高与退出按钮），栏内文字按墨迹盒、按钮按矩形垂直居中；
+;;     右上角「退出」经 (EX.set_bar_h 栏高) 与顶栏中线对齐；
+;;   · 参数面板页眉同高；6 行滑块行高 = 中号行高；轨道 x 按 320 基准屏宽比例；
+;;   · 水珠/擦除/生成/速度/高度场格子按 SC=min(W/320,H/240) 等比缩放，雨量仍按
+;;     颗数计（相对覆盖率不变），高度场格数仍约 80×60（960x720 仍 80×60）；
+;;   · 文字一律 (Gfx.draw_text_px PM/PL) 显式字号 + text_width_px 实测；极端字号下
+;;     layout_init 逐 px 收小有效 PM（下限 8）。
 ;;
 ;; 成本（WASM 目标，320×240）：清 4800 格高度场 + 盖 30~60 颗珠子约 5~9ms；
 ;;   (Gfx.draw_image_refract) 全屏约 2~4ms；高光/暗边 1~2ms。目标 30fps。
@@ -59,17 +71,75 @@
 ;; ---- 画布 / 底图 / 节拍 ------------------------------------------------------
 
 (define IMG "wallpaper/wp.png")
-(define SW (Gfx.width))
-(define SH (Gfx.height))
 (define TICK_MS 33)
 (define IMG_EXTS "png,jpg,jpeg,bmp,gif,tga")
 
+;; ---- 设计基准 / 版面与画布比例 ------------------------------------------------
+;; 设计基准 320×240（中号 12px / 行高 15 / 墨高 11）。layout_init 每次启动/恢复现算。
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)                  ; 画布宽（px）
+(define SH 240)                  ; 画布高（px）
+(define SX 1.0)                  ; SW / 320
+(define SY 1.0)                  ; SH / 240
+(define SC 1.0)                  ; min(SX, SY)：水珠/高度场等视觉比例
+(define KS 1.0)                  ; PM / 12（字号比例）
+(define K 1.0)                   ; min(max(SC, KS), SY)：控件厚度/边距比例
+(define PMW 12)                  ; 宿主语义中号字号
+(define PM 12)                   ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define PLW 16)                  ; 宿主语义大号字号（标题）
+(define PL 16)                   ; 有效大号字号（按顶栏高/可用宽收小）
+(define LHM 15)                  ; 中号行高（现问宿主）
+(define INKM 11)                 ; 中号墨高（「中」基线上高 + 下深）
+(define INKL 13)                 ; 大号墨高（标题居中用）
+
+;; 版面（初值 = 320×240 基准；layout_calc 按画布/字号现算）
+(define BAR_H 24)                ; 顶栏 / 底栏 / 面板页眉高 = round(1.6 × LHM)
+(define TOP_H 24)                ; 顶栏布局高
+(define BOT_H 24)                ; 底栏布局高
+(define BOT_Y 216)               ; 底栏布局上沿（贴屏底）
+(define TITLE_X 6)               ; 顶栏标题左缘
+(define TITLE_TY 6)              ; 顶栏标题墨迹顶（按墨迹盒居中）
+(define TITLE_TW 32)             ; 顶栏标题实测宽（诊断用）
+(define BTN_N 3)                 ; 底部按钮数（参数 / 底图 / 新雨）
+(define BTN_GAP 4)               ; 按钮间距
+(define BTN_MX 4)                ; 左边距
+(define BTN_PAD 11)              ; 按钮标签左右留白
+(define BTN_LBL_MAX 24)          ; 最长按钮标签实测宽
+(define BTN_W 46)                ; 按钮宽
+(define BTN_H 19)                ; 按钮高
+(define BTN_Y 217)               ; 按钮上沿（底栏内垂直居中）
+(define MSG_PADX 5)              ; 提示文字左留白
+(define MSG_EXTRA 8)             ; 提示条左右内边距合计
+(define MSG_PADY 3)              ; 提示条上下留白
+(define MSG_H 17)                ; 提示条高
+(define MSG_Y 188)               ; 提示条上沿（底栏上沿 − 26 设计 px）
+(define PANEL_Y 113)             ; 参数面板上沿
+(define PANEL_H 127)             ; 参数面板高
+(define PANEL_PAD_B 5)           ; 面板底部留白
+(define ROW_Y0 139)              ; 首个滑块行上沿
+(define ROW_H 16)                ; 滑块行高
+(define TX0 84)                  ; 滑轨左端
+(define TX1 236)                 ; 滑轨右端
+(define VALUE_X 244)             ; 数值文字左端
+(define LABEL_X 8)               ; 滑块标签左端
+(define TITLE_PANEL_X 8)         ; 面板标题左端
+(define KNOB_R 4.0)              ; 滑块旋钮半径
+(define TRACK_TH 1)              ; 滑轨线宽
+(define COL_X 268)               ; 「收起」按钮矩形
+(define COL_Y 118)
+(define COL_W 46)
+(define COL_H 16)
+(define COL_PAD 11)              ; 「收起」标签左右留白
+(define DRAG_T2 36.0)            ; 点按/擦拭位移阈值平方（u(6)^2）
+
 ;; ---- 高度场几何 --------------------------------------------------------------
-;; 80×60 格，每格 4×4 px。高度场只存"水珠有多鼓"，不是像素；折射由宿主完成。
+;; 高度场只存"水珠有多鼓"，不是像素；折射由宿主完成。CELL 随 SC 等比缩放，
+;; 标准五档下格数约 80×60（480×480 为 80×80）。
 (define CELL 4)
-(define GW (Math.floor (/ SW CELL)))
-(define GH (Math.floor (/ SH CELL)))
-(define NCELL (* GW GH))
+(define GW 80)
+(define GH 60)
+(define NCELL 4800)
 
 ;; ---- 水珠上限与状态 ----------------------------------------------------------
 ;; MAXD 要 >= 雨量滑块上限（60），留一点余量给"合并前的一瞬"。
@@ -162,19 +232,57 @@
                                                        1 (+ 1 prec)))))
         })))
 
-;; 文本宽度估算（12px 字模：半角 7px / 全角 12px；只用于提示条）
-(define txt_w
-  (lambda (s)
+;; ---- 版面工具：设计 px 缩放 / 字模度量 / 文本宽 / 墨迹垂直居中 / 裁剪 --------
+(define rnd (lambda (x) (Math.round x)))
+;; 设计 px → 屏幕 px：厚度/边距/圆角按 K 缩放（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (mx 1 (rnd (* n K))))))
+;; 文本像素宽度：交给宿主按当前有效字号实测（不再按 12px 等宽字模估算）
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (mx 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (mx 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LHM (line_h_of PM 15))
+      (set! INKM (ink_h_of PM 11))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (mx 0 (Math.floor (/ (- h INKM) 2.0))))))
+(define vcen_l
+  (lambda (y h)
+    (+ y (mx 0 (Math.floor (/ (- h INKL) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回，不分配）
+(define clip_px
+  (lambda (s maxw)
     {
       (define n (String.length s))
       (define i 0)
-      (define w 0)
-      (while (< i n) {
-        (define cp (String.charCodeAt i s))
-        (set! w (+ w (if (>= cp 11904) 12 7)))
-        (set! i (+ i 1))
-      })
-      w
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
     }))
 
 ;; 建一张长度 n 的浮点表：先 (cons 0 '()) 再 pop 掉哑元素，然后逐项 push。
@@ -203,7 +311,8 @@
     (set! GRAVK (pv 3))
     (set! SHINE (pv 4))
     (set! DAMP (pv 5))
-    (set! MAXR (mn 36.0 (* 26.0 RSCALE)))
+    (set! MAXR (* SC (mn 36.0 (* 26.0 RSCALE))))
+    (if (< MAXR 1.0) (set! MAXR 1.0) #f)
   }))
 
 ;; ---- 状态初始化 -------------------------------------------------------------
@@ -245,11 +354,14 @@
     (set! ND 0)
     (define n 0)
     (define nt (Math.round TARGET))
+    (define sm (* 12.0 SC))
+    (define spanx (- SW (* 2.0 sm)))
+    (define spany (- SH (* 2.0 sm)))
     (while (< n nt) {
-      (define x (+ 12.0 (* (- SW 24.0) (Math.random))))
-      (define y (+ 12.0 (* (- SH 24.0) (Math.random))))
+      (define x (+ sm (* spanx (Math.random))))
+      (define y (+ sm (* spany (Math.random))))
       ;; 二次分布：多数是小雨珠，少量大珠（rand² 让大珠稀有）
-      (define r (* (+ 6.0 (* 10.0 (* (Math.random) (Math.random)))) RSCALE))
+      (define r (* (* (+ 6.0 (* 10.0 (* (Math.random) (Math.random)))) SC) RSCALE))
       (if (> r MAXR) (set! r MAXR) #f)
       (spawn_drop x y r)
       (set! n (+ n 1))
@@ -343,6 +455,8 @@
     (define rx 0.0)
     (define ry 0.0)
     (define amp 0.0)
+    (define invs 1.0)
+    (set! invs (/ 1.0 SC))
     (clear_hf)
     (while (< i ND) {
       (set! r (get_item DR i))
@@ -353,13 +467,13 @@
             (set! vx (get_item DVX i))
             (set! vy (get_item DVY i))
             (set! sp (Math.sqrt (+ (* vx vx) (* vy vy))))
-            (set! st (mn 1.2 (* 0.35 sp)))
+            (set! st (mn 1.2 (* (* 0.35 invs) sp)))
             (set! dsh (get_item DSH i))
             (set! rx (* (* r dsh) (- 1.0 (* 0.25 st))))
             (set! ry (* (/ r dsh) (+ 1.0 (* 0.55 st))))
             (set! amp (* HSCALE (* 0.5 (+ rx ry))))
             (stamp_drop x y rx ry amp)
-            (if (> sp 0.35)
+            (if (> sp (* 0.35 SC))
                 (stamp_drop x (- y (* ry 0.75)) (* rx 0.45) (* ry 0.55) (* amp 0.18))
                 #f)
           }
@@ -477,6 +591,15 @@
     (define sf 0.0)
     (define ax 0.0)
     (define ay 0.0)
+    (define s SC)
+    (define r14 (* 14.0 s))
+    (define r8 (* 8.0 s))
+    (define r75 (* 7.5 s))
+    (define r12 (* 12.0 s))
+    (define outm (* 5.0 s))
+    (define m12 (* 12.0 s))
+    (define spanx (- SW (* 2.0 m12)))
+    (define spany (- SH (* 2.0 m12)))
     (while (< i ND) {
       (set! r (get_item DR i))
       (if (> r 0.0)
@@ -489,22 +612,22 @@
 
             ;; 吸收水汽慢慢长大；越接近上限越慢
             (if (< r MAXR)
-                (set! r (+ r (* 0.35 (* dt (- 1.0 (/ r MAXR))))))
+                (set! r (+ r (* (* 0.35 s) (* dt (- 1.0 (/ r MAXR))))))
                 #f)
 
-            ;; 小珠黏住，大珠才滑：半径 14px 左右达到满重力响应
-            (set! sf (cl01 (/ r 14.0)))
-            (set! ax (* (* gx 0.020) (* GRAVK (* sf dtf))))
-            (set! ay (* (* gy 0.020) (* GRAVK (* sf dtf))))
+            ;; 小珠黏住，大珠才滑：半径 14*SC 左右达到满重力响应
+            (set! sf (cl01 (/ r r14)))
+            (set! ax (* s (* (* gx 0.020) (* GRAVK (* sf dtf)))))
+            (set! ay (* s (* (* gy 0.020) (* GRAVK (* sf dtf)))))
             (set! vx (+ (* vx DAMP) ax))
             (set! vy (+ (* vy DAMP) ay))
 
             ;; 一点横向抖动，避免所有珠子笔直下落
-            (if (> r 8.0)
-                (set! vx (+ vx (* (* (- (Math.random) 0.5) 0.06) dtf)))
+            (if (> r r8)
+                (set! vx (+ vx (* (* (* (- (Math.random) 0.5) 0.06) dtf) s)))
                 #f)
 
-            (if (< r 7.5)
+            (if (< r r75)
                 {
                   (set! vx 0.0)
                   (set! vy 0.0)
@@ -536,7 +659,7 @@
 
             (if (or (<= life 0.0)
                     (> r MAXR)
-                    (> y (- SH (+ r 5.0))))
+                    (> y (- SH (+ r outm))))
                 (set! r -1.0)
                 #f)
 
@@ -548,7 +671,7 @@
             (set_item! DLIFE i life)
 
             ;; 用户把「雨量」调低后，多余的小珠慢慢蒸发
-            (if (and (> ND TARGET) (< r 12.0) (< (Math.random) 0.002))
+            (if (and (> ND TARGET) (< r r12) (< (Math.random) 0.002))
                 (set_item! DR i -1.0)
                 #f)
           }
@@ -560,9 +683,9 @@
     ;; 雨量不足时补水：缺口越大补得越快（调整滑块后 1~2 秒内见效）
     (if (and (< ND TARGET)
              (< (Math.random) (* dtf (+ 0.08 (* 0.02 (- TARGET ND))))))
-        (spawn_drop (+ 12.0 (* (- SW 24.0) (Math.random)))
-                    (+ 12.0 (* (- SH 24.0) (Math.random)))
-                    (* (+ 6.0 (* 10.0 (* (Math.random) (Math.random)))) RSCALE))
+        (spawn_drop (+ m12 (* spanx (Math.random)))
+                    (+ m12 (* spany (Math.random)))
+                    (* (* (+ 6.0 (* 10.0 (* (Math.random) (Math.random)))) s) RSCALE))
         #f)
   ))
 
@@ -630,9 +753,12 @@
     (define cb 0.0)
     (define a_ring 0)
     (define a_dk 0)
+    (define r4 (* 4.0 SC))
+    (define r8 (* 8.0 SC))
+    (define r10 (* 10.0 SC))
     (while (< i ND) {
       (set! r (get_item DR i))
-      (if (> r 4.0)
+      (if (> r r4)
           {
             (set! x (get_item DX i))
             (set! y (get_item DY i))
@@ -647,11 +773,11 @@
             ;; 先把暗边画在底下：整圈很淡（定义珠缘），右下再重一点（体积感）。
             ;; 暗边是雨珠在亮天空前“看得见”的关键；只画高光会像肥皂泡。
             (set! a_ring (clampg (Math.round (* 24.0 SHINE)) 0.0 80.0))
-            (if (and (> a_ring 0.0) (> r 10.0))
+            (if (and (> a_ring 0.0) (> r r10))
                 (draw_arc x y (* rx 0.92) (* ry 0.92) 0.0 6.283 8 8 12 18 a_ring)
                 #f)
             (set! a_dk (clampg (Math.round (* 40.0 SHINE)) 0.0 120.0))
-            (if (and (> a_dk 0.0) (> r 8.0))
+            (if (and (> a_dk 0.0) (> r r8))
                 (draw_arc x y (* rx 0.90) (* ry 0.90) 0.35 1.92 3 0 0 0 a_dk)
                 #f)
 
@@ -669,9 +795,7 @@
 
 (define draw_title
   (lambda () {
-    (Gfx.set_font 2)
-    (Gfx.draw_text "雨滴" 6 3 235 240 250)
-    (Gfx.set_font 1)
+    (Gfx.draw_text_px PL "雨滴" TITLE_X TITLE_TY 235 240 250)
   }))
 
 (define draw
@@ -687,23 +811,6 @@
   }))
 
 ;; ---- 底部按钮条（参数 / 底图 / 新雨）---------------------------------------
-
-(define BTN_N 3)
-(define BTN_GAP 4)
-(define BTN_MX 4)
-(define BTN_MY 5)
-(define BTN_FONT 1)
-(define FI (Gfx.font_info BTN_FONT))
-(define BTN_LH (if (null? FI) 15.0 (get_item FI 2)))
-(define BTN_FA (if (null? FI) 12.0 (get_item FI 1)))
-(define BTN_H (+ BTN_LH 4.0))
-(define BTN_Y (- SH (+ BTN_H BTN_MY)))
-(define BTN_W
-  (mn (+ (* 2.0 BTN_FA) 22.0)
-      (Math.floor (/ (- SW (+ (* 2.0 BTN_MX) (* BTN_GAP (- BTN_N 1)))) BTN_N))))
-(define BTN_CY (+ BTN_Y (* BTN_H 0.5)))
-(define BTN_TY -1.0)
-(define MSG_Y (- BTN_Y 26.0))
 
 (define btn_x (lambda (i) (+ BTN_MX (* i (+ BTN_W BTN_GAP)))))
 
@@ -728,23 +835,21 @@
 (define draw_buttons
   (lambda () {
     (define i 0)
+    (define lab "")
+    (define lw 0)
     (while (< i BTN_N) {
-      (Gfx.rounded_rect (btn_x i) BTN_Y BTN_W BTN_H 6 6 6 6 0 0 0 120)
-      (Gfx.draw_text_centered BTN_FONT (btn_label i)
-                              (Math.round (+ (btn_x i) (* BTN_W 0.5)))
-                              (Math.round (+ BTN_CY BTN_TY))
-                              235 240 248 1)
+      (set! lab (btn_label i))
+      (set! lw (tw lab))
+      (Gfx.rounded_rect (btn_x i) BTN_Y BTN_W BTN_H (u 6) (u 6) (u 6) (u 6) 0 0 0 120)
+      (Gfx.draw_text_px PM lab
+          (rnd (+ (btn_x i) (mx 0 (Math.floor (/ (- BTN_W lw) 2.0)))))
+          (vcen BTN_Y BTN_H)
+          235 240 248)
       (set! i (+ i 1))
     })
   }))
 
 ;; ---- 参数面板（6 个滑块）----------------------------------------------------
-
-(define PANEL_Y 112)
-(define ROW_Y0 130)
-(define ROW_H 15)
-(define TX0 84.0)
-(define TX1 236.0)
 
 (define draw_slider
   (lambda (i y)
@@ -754,20 +859,30 @@
       (define hi (get_item SMAX i))
       (define f (cl01 (/ (- v lo) (- hi lo))))
       (define kx (+ TX0 (* f (- TX1 TX0))))
-      (Gfx.draw_text (get_item SNAME i) 8 (+ y 1) 210 216 226)
-      (Gfx.draw_line TX0 (+ y 8) TX1 (+ y 8) 76 82 96)
-      (Gfx.draw_line TX0 (+ y 8) kx (+ y 8) 118 176 236)
-      (Gfx.fill_dot_aa_mode kx (+ y 8) 4.0 226 236 250 255)
-      (Gfx.draw_text (fmt_num v (get_item SPREC i)) 244 (+ y 1) 226 232 244)
+      (define ky (+ y (rnd (* ROW_H 0.5))))
+      (define kxi (rnd kx))
+      (define thi (Math.floor (/ TRACK_TH 2.0)))
+      (Gfx.draw_text_px PM (get_item SNAME i) LABEL_X (vcen y ROW_H) 210 216 226)
+      (Gfx.fill_rect TX0 (- ky thi) (mx 1 (- TX1 TX0)) TRACK_TH 76 82 96)
+      (if (> kxi TX0)
+          (Gfx.fill_rect TX0 (- ky thi) (mx 1 (- kxi TX0)) TRACK_TH 118 176 236)
+          #f)
+      (Gfx.fill_dot_aa_mode kx ky KNOB_R 226 236 250 255)
+      (Gfx.draw_text_px PM (fmt_num v (get_item SPREC i)) VALUE_X (vcen y ROW_H) 226 232 244)
     }))
 
 (define draw_panel
   (lambda () {
-    (Gfx.rounded_rect 0 PANEL_Y SW (- SH PANEL_Y) 8 8 0 0 12 14 18 226)
-    (Gfx.draw_text "雨滴 · 参数" 8 (+ PANEL_Y 2) 150 196 240)
-    (Gfx.rounded_rect 268 (+ PANEL_Y 1) 46 15 4 4 4 4 60 62 74 255)
-    (Gfx.draw_text "收起" 277 (+ PANEL_Y 2) 225 228 235)
+    (define cw (tw "收起"))
     (define i 0)
+    (define avail (mx 1 (- (- COL_X (u 6)) TITLE_PANEL_X)))
+    (Gfx.rounded_rect 0 PANEL_Y SW PANEL_H (u 8) (u 8) 0 0 12 14 18 226)
+    (Gfx.draw_text_px PM (clip_px "雨滴 · 参数" avail) TITLE_PANEL_X (vcen PANEL_Y BAR_H) 150 196 240)
+    (Gfx.rounded_rect COL_X COL_Y COL_W COL_H (u 4) (u 4) (u 4) (u 4) 60 62 74 255)
+    (Gfx.draw_text_px PM "收起"
+        (rnd (+ COL_X (mx 0 (Math.floor (/ (- COL_W cw) 2.0)))))
+        (vcen COL_Y COL_H)
+        225 228 235)
     (while (< i SLIDER_N) {
       (draw_slider i (+ ROW_Y0 (* i ROW_H)))
       (set! i (+ i 1))
@@ -797,7 +912,7 @@
 ;; 滑块行命中（面板内）
 (define row_of
   (lambda (y)
-    (if (< y (- ROW_Y0 2))
+    (if (< y (- ROW_Y0 (u 2)))
         -1
         {
           (define i (Math.floor (/ (- y ROW_Y0) ROW_H)))
@@ -810,13 +925,202 @@
   (lambda ()
     (if (and (> MSGT 0.0) (< (Diag.ms) MSGT))
         {
-          (define w (+ 8 (txt_w MSG)))
-          (define bw (if (> w SW) (- SW 4) w))
-          (define bx (/ (- SW bw) 2))
-          (Gfx.rounded_rect bx MSG_Y bw 17 5 5 5 5 0 0 0 200)
-          (Gfx.draw_text MSG (+ bx 5) (+ MSG_Y 3) 235 240 250)
+          (define w (+ (tw MSG) MSG_EXTRA))
+          (define bw (rnd (mn w (mx 1 (- SW (u 4))))))
+          (define bx (Math.floor (/ (- SW bw) 2.0)))
+          (define maxw (mx 1 (- bw MSG_EXTRA)))
+          (define show (clip_px MSG maxw))
+          (Gfx.rounded_rect bx MSG_Y bw MSG_H (u 5) (u 5) (u 5) (u 5) 0 0 0 200)
+          (Gfx.draw_text_px PM show (+ bx MSG_PADX) (vcen MSG_Y MSG_H) 235 240 250)
         }
         #f)))
+
+;; ---- 版面现算（启动 / 从后台或设置页恢复时；分辨率是编译期常量，字号可变）----
+;; 以 320×240 + 中号 12px / 行高 15 的版面比例为设计基准：
+;;   顶栏 / 底栏 / 面板页眉高 = round(1.6 × 中号行高)（下限容下墨高与「退出」按钮）；
+;;   顶栏标题按大号墨迹盒居中、右上角「退出」经 EX.set_bar_h 同栏居中；
+;;   底栏 3 枚按钮矩形在栏内垂直居中、标签在按钮内按墨迹盒居中；
+;;   参数面板 6 行滑块（行高 = 中号行高），轨道 x = 84/320..236/320，数值 x = 244/320；
+;;   提示条在底栏上沿 − 26 设计 px。极端字号下逐 px 收小有效 PM（下限 8）。
+(define layout_calc
+  (lambda ()
+    {
+      (define exl 0)
+      (define slot 0)
+      (define lmax 0)
+      (define vmax 0)
+      (define title_pw 0)
+      (define plw2 0)
+      (define dragv 0)
+      (define ok 1)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (mn (mx SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏 / 面板页眉：高 = round(1.6 × 中号行高)，下限容下墨高与退出按钮
+      (set! BAR_H (mx (rnd (* 1.6 LHM))
+                      (mx (+ INKM (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; 顶栏标题：语义大号（16px@320）；按栏高与「退出」按钮左侧可用宽收小
+      (set! TITLE_X (u 6))
+      (set! plw2 (mx 8 (mn PLW 48)))
+      (set! PL plw2)
+      (set! INKL (ink_h_of PL 13))
+      (set! exl (rnd (EX.bx)))
+      (set! TITLE_TW (mx 1 (rnd (Gfx.text_width_px PL "雨滴"))))
+      (while (and (> PL 8)
+                  (or (> INKL BAR_H)
+                      (> (+ (+ TITLE_X TITLE_TW) (u 4)) exl)))
+        {
+          (set! PL (- PL 1))
+          (set! INKL (ink_h_of PL 13))
+          (set! TITLE_TW (mx 1 (rnd (Gfx.text_width_px PL "雨滴"))))
+        })
+      (set! TITLE_TY (mx 0 (Math.floor (/ (- BAR_H INKL) 2.0))))
+
+      ;; 底栏按钮：矩形在底栏内垂直居中，标签墨迹再在按钮内居中
+      (set! BTN_GAP (u 4))
+      (set! BTN_MX (u 4))
+      (set! BTN_PAD (u 11))
+      (set! lmax (mx (tw "参数") (mx (tw "底图") (tw "新雨"))))
+      (set! BTN_LBL_MAX (rnd lmax))
+      (set! slot (Math.floor (/ (- (- SW (* 2 BTN_MX)) (* BTN_GAP (- BTN_N 1))) BTN_N)))
+      (if (< slot 1) (set! slot 1) #f)
+      (set! BTN_W (mx 1 (rnd (mn (+ BTN_LBL_MAX (* 2 BTN_PAD)) slot))))
+      (set! BTN_H (mx 1 (rnd (mn BAR_H (+ LHM (u 4))))))
+      (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BAR_H BTN_H) 2.0))))
+
+      ;; 提示条：底栏上沿 − 26 设计 px；高 = 墨高 + 上下各 3 设计 px
+      (set! MSG_PADX (u 5))
+      (set! MSG_EXTRA (u 8))
+      (set! MSG_PADY (u 3))
+      (set! MSG_H (mx 1 (+ INKM (* 2 MSG_PADY))))
+      (set! MSG_Y (mx TOP_H (- BOT_Y (u 26))))
+
+      ;; 参数面板：页眉（= 栏高）+ 6 行滑块（行高 = 中号行高）+ 底部留白
+      (set! ROW_H (mx 1 (mx LHM (+ INKM (* 2 (u 1))))))
+      (set! PANEL_PAD_B (u 5))
+      (set! PANEL_H (+ (+ BAR_H (* ROW_H SLIDER_N)) PANEL_PAD_B))
+      (set! PANEL_Y (- SH PANEL_H))
+      (set! ROW_Y0 (+ PANEL_Y BAR_H))
+
+      ;; 面板横向：轨道/数值按 320 基准的屏宽比例；标签/标题左边距按 K
+      (set! LABEL_X (u 8))
+      (set! TITLE_PANEL_X (u 8))
+      (set! TX0 (rnd (* (* 1.0 SW) (/ 84.0 320.0))))
+      (set! TX1 (rnd (* (* 1.0 SW) (/ 236.0 320.0))))
+      (set! VALUE_X (rnd (* (* 1.0 SW) (/ 244.0 320.0))))
+      (set! KNOB_R (mx 1.5 (* 4.0 K)))
+      (set! TRACK_TH (mx 1 (rnd K)))
+
+      ;; 面板页眉右上的「收起」按钮（矩形在页眉内垂直居中）
+      (set! COL_PAD (u 11))
+      (set! COL_W (mx 1 (rnd (+ (tw "收起") (* 2 COL_PAD)))))
+      (set! COL_H (mx 1 LHM))
+      (set! COL_X (- (- SW (u 6)) COL_W))
+      (set! COL_Y (+ PANEL_Y (Math.floor (/ (- BAR_H COL_H) 2.0))))
+
+      ;; 点按/擦拭手势阈值（u(6)）
+      (set! dragv (u 6))
+      (set! DRAG_T2 (* dragv dragv))
+
+      ;; ---- 放得下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）----
+      (set! title_pw (tw "雨滴 · 参数"))
+      (set! vmax (mx (tw "60") (mx (tw "1.80") (mx (tw "0.220")
+                    (mx (tw "2.50") (mx (tw "1.50") (tw "0.97")))))))
+      (if (> (+ (+ TITLE_X TITLE_TW) (u 4)) exl) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      (if (> (+ BTN_LBL_MAX (* 2 BTN_PAD)) slot) (set! ok 0) #f)
+      (if (> (+ (+ TITLE_PANEL_X title_pw) (u 6)) COL_X) (set! ok 0) #f)
+      (if (> (+ (+ LABEL_X lmax) (u 6)) TX0) (set! ok 0) #f)
+      (if (> (+ VALUE_X vmax) (- SW (u 4))) (set! ok 0) #f)
+      (if (< PANEL_Y (+ TOP_H (u 4))) (set! ok 0) #f)
+      (if (< COL_X 0) (set! ok 0) #f)
+      (if (< TX1 (+ TX0 1)) (set! ok 0) #f)
+      (if (> BAR_H SH) (set! ok 0) #f)
+      ok
+    }))
+
+;; 版面诊断行（供端到端脚本核对几何；原 [rain] 周期行保持不变）
+(define diag_layout
+  (lambda () {
+    (display "[rain] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " pl=") (display PL) (display " ihl=") (display INKL)
+    (display " lh=") (display LHM) (display " ih=") (display INKM)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " title=") (display TITLE_X) (display ",") (display TITLE_TY)
+    (display ",") (display TITLE_TW)
+    (display " btn=") (display BTN_Y) (display ",") (display BTN_H)
+    (display ",") (display BTN_W) (display ",") (display BTN_LBL_MAX)
+    (display " msg=") (display MSG_Y) (display ",") (display MSG_H)
+    (display " panel=") (display PANEL_Y) (display ",") (display PANEL_H)
+    (display " row=") (display ROW_Y0) (display ",") (display ROW_H)
+    (display " track=") (display TX0) (display ",") (display TX1)
+    (display " col=") (display COL_X) (display ",") (display COL_Y)
+    (display ",") (display COL_W) (display ",") (display COL_H)
+    (display " cell=") (display CELL) (display ",") (display GW) (display ",") (display GH)
+    (newline)
+    #t
+  }))
+
+;; 版面初始化（启动 / 从后台或设置页恢复时重算；分辨率是编译期常量，字号可变）
+(define layout_init
+  (lambda () {
+    (define done 0)
+    (set! SW (mx 1 (rnd (Gfx.width))))
+    (set! SH (mx 1 (rnd (Gfx.height))))
+    (set! SX (/ (+ 0.0 SW) DW))
+    (set! SY (/ (+ 0.0 SH) DH))
+    (set! SC (mx 0.01 (mn SX SY)))
+    (set! PMW (clampg (rnd (Gfx.font_role_px 1)) 8 48))
+    (set! PLW (clampg (rnd (Gfx.font_role_px 2)) 8 48))
+    (set! PM PMW)
+    (set! WIPE_R (* 22.0 SC))
+    ;; 高度场格子随 SC 等比缩放（标准五档约 80×60；480×480 为 80×80）
+    (set! CELL (mx 1 (rnd (* 4.0 SC))))
+    (set! GW (mx 1 (Math.floor (/ (+ 0.0 SW) CELL))))
+    (set! GH (mx 1 (Math.floor (/ (+ 0.0 SH) CELL))))
+    (set! NCELL (* GW GH))
+    ;; 先让 exit.scm 用当前字号算好按钮几何（btn_h 是栏高下限），再迭代收字号
+    (set! done 0)
+    (while (== done 0)
+      {
+        (EX.set_bar_h 0)
+        (set! done (layout_calc))
+        (if (== done 1)
+            #f
+            (if (> PM 8)
+                (set! PM (- PM 1))
+                (set! done 1)))
+      })
+    (EX.set_bar_h BAR_H)
+    (diag_layout)
+    #t
+  }))
+
+;; 从后台/设置页恢复：字号可能变过 → 重排版面（下一拍重绘）
+(define relayout
+  (lambda () {
+    (layout_init)
+    (apply_params)
+    #t
+  }))
 
 ;; ---- 底图选择（复用 app/lib/filepicker.scm）--------------------------------
 
@@ -911,7 +1215,8 @@
     (if press_edge
         (if (== PANEL 1)
             (if (>= ty PANEL_Y)
-                (if (and (>= tx 268) (< tx 314) (< ty (+ PANEL_Y 18)))
+                (if (and (>= tx COL_X) (< tx (+ COL_X COL_W))
+                         (< ty (+ (+ PANEL_Y BAR_H) (u 2))))
                     { (set! PANEL 0) (set! SEL -1) }
                     {
                       (set! SEL (row_of ty))
@@ -966,7 +1271,7 @@
                   (set! TY ty)
                   (set! dx (- tx STARTX))
                   (set! dy (- ty STARTY))
-                  (if (> (+ (* dx dx) (* dy dy)) 36.0)
+                  (if (> (+ (* dx dx) (* dy dy)) DRAG_T2)
                       (set! WIPE 1)
                       #f)
                   (if (== WIPE 1)
@@ -981,7 +1286,7 @@
         {
           (if (and (== GRAB 1) (== WIPE 0))
               (spawn_drop tx ty
-                          (* (mn MAXR (+ 6.0 (* 10.0 (Math.random)))) RSCALE))
+                          (* (mn MAXR (* (+ 6.0 (* 10.0 (Math.random))) SC)) RSCALE))
               #f)
           (set! GRAB 0)
           (set! WIPE 0)
@@ -1053,13 +1358,16 @@
 
 (define draw_error
   (lambda () {
+    (define x0 (u 6))
+    (define maxw (mx 1 (- SW (* 2 x0))))
+    (define y1 (rnd (* (* 1.0 SH) (/ 100.0 240.0))))
+    (define y2 (rnd (* (* 1.0 SH) (/ 120.0 240.0))))
+    (define err_s (String.concat "读取 " (String.concat IMG " 失败")))
     (Gfx.clear)
-    (Gfx.set_font 2)
-    (Gfx.draw_text "雨滴" 6 2 255 255 255)
-    (Gfx.set_font 1)
-    (Gfx.draw_text (String.concat "读取 " (String.concat IMG " 失败")) 6 100 255 80 80)
-    (Gfx.draw_text "请将图片放入资源根目录" 6 120 180 180 180)
-    (Gfx.draw_text "A返回" 6 220 180 180 180)
+    (Gfx.draw_text_px PL "雨滴" TITLE_X TITLE_TY 255 255 255)
+    (Gfx.draw_text_px PM (clip_px err_s maxw) x0 y1 255 80 80)
+    (Gfx.draw_text_px PM (clip_px "请将图片放入资源根目录" maxw) x0 y2 180 180 180)
+    (Gfx.draw_text_px PM "A返回" x0 (vcen BOT_Y BOT_H) 180 180 180)
     (EX.draw_button)
     (Gfx.refresh)
   }))
@@ -1092,6 +1400,8 @@
   }))
 
 (EX.install)
+(EX.on_resume relayout)
+(layout_init)
 
 (if (null? (Gfx.image_size IMG))
     {
