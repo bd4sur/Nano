@@ -30069,6 +30069,60 @@ x=6+i·34, y=217）、HUD 底板（2,2,158×16）与障碍物/烟粒/矢量场/�
 - 同步：`infer/app/vortex.scm` → `/home/bd4sur/linglong/app/vortex.scm`，更新
   `infer/webgui/manifest.json` 对应 size（62629）。
 
+# 2026-12-17 灵机 App 俄罗斯方块（app/tetris.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/tetris.scm`（`;@id=tetris` / `;@title=俄罗斯方块` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模**写死全部几何
+（顶栏速降键 `TOP_H=H/10`、底栏 `BOT_H=H/8`、侧栏 `PANEL_SPAN` 五行比例、
+场地格 `CELL=10/FIELD_X=110/FIELD_Y=0`、预览格 6px、右侧 AI 按钮
+`214,28,96,20`、底栏三等分/顶部四分之一虚拟键、游戏结束浮层）。现以 320×240
+的版面比例为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在 `layout_init`
+现算全部屏幕几何；只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI
+目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/`
+无关。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`，文字一律
+  `Gfx.draw_text_px PM` 显式字号、宽度用 `Gfx.text_width_px` 实测并按侧栏可用宽
+  `clip_px` 裁剪。极端字号/小屏下逐 px 收小有效 PM（下限 8），直到顶/底栏不压垮
+  场地、所有按钮标签与左侧栏/预览/游戏结束浮层都放得下。
+- **顶栏 / 底栏**：`TOP_H = max(round(24K), round(1.6×LH), IH+2u(2), EX.btn_h)`、
+  `BOT_H = max(round(30K), round(2×LH), IH+2u(4))`（默认五档实测
+  26/32、37/46、37/46、48/60、72/90）；底栏贴底 `BOT_Y=SH-BOT_H`。顶栏
+  「速降」宽 `floor(SW/4)`、底栏左/旋/右三等分宽 `floor(SW/3)`；标签按实测宽与
+  墨迹盒居中。右上角「退出」经 `(EX.set_bar_h TOP_H)` 在顶栏内垂直居中；
+  `(EX.on_resume relayout)` 在字号变化恢复时重排并重绘。
+- **场地与侧栏**：场地保持 10×20 方格；单侧设计留白 `96K`，格子
+  `CELL=max(1,min(floor((SH-BOT_H)/20),floor((SW-2×96K)/10)))`，横向居中、贴顶；
+  格子缝隙/暗条/场地框/结束浮层内缩与行距按 `K` 缩放。左侧五行 y 按基准比例
+  `{2,16,30,44,60}/100` 乘 `PANEL_SPAN`（整数比避免浮点取整误差）；「下一个」
+  预览起点/格径/缝隙按 `K` 与 `CELL` 现算。右侧 AI 按钮贴场地右缘 +`u(4)`、
+  顶栏下沿 +`u(4)`、右缘留 `u(10)`，宽高随屏宽与行高现算；命中与绘制共用同一套变量。
+- **诊断行**（每次 layout 一条）：
+  `[tetris] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= top= bot= boty=
+  panel=y0,y1,y2,y3,y4 cell= field=x,y,w,h pv=x,y,c vk=w vb=w ai=x,y,w,h
+  ex=x,y,w,h margin= avail=`。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地测试服务 8787；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**170/170 PASS**：
+  版面公式自洽（SX/SY/SC、KS、K、顶/底栏高、场地格与居中、侧栏五行比例、虚拟键宽、
+  AI 按钮几何、退出按钮栏内居中贴右缘、场地/控件不越界）、帧缓冲实测按键底色/
+  左侧文字墨迹/开局 4 格方块；真触屏左移/右移/速降、AI 按钮灰→绿与手动接管、
+  Esc→确认退出；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）共 **280/280 PASS**：
+  320×240+中号20（收小至16）、480×360+10、480×480+24（收小至22）、
+  640×480+40（收小至33）、960×720+12、320×240+48（收小至16）、
+  960×720+48、320×240+8 各 35/35；极端字号下版面不越界、控件仍可点、无 pageerror。
+- 既有宿主无头回归 `python3 infer/tools/e2e/native/test_tetris.py` **37/37 PASS**
+  （320×240 下场地 `110,0,100,200`、格 10、AI 按钮 `214,30,96,20` 等交互坐标不变）。
+- `python3 infer/tools/check_scm_arity.py infer/app/tetris.scm`：0 处问题。
+- 同步：`infer/app/tetris.scm` → `/home/bd4sur/linglong/app/tetris.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（30355）。
+
 # 2026-12-17 灵机 App 支持向量机（app/svm.scm）：任意分辨率 / 任意字号版面适配
 
 需求：`infer/app/svm.scm`（`;@id=svm` / `;@title=支持向量机` / `;@version=2026-12-17`）
