@@ -1,6 +1,6 @@
 ;@id=mandelbrot
 ;@title=曼德博集
-;@version=2026-12-04
+;@version=2026-12-17
 ;; ============================================================================
 ;; 曼德博集（Mandelbrot Set）—— 灵机应用程序（可缩放/可拖动/渐进细化）
 ;;
@@ -90,17 +90,115 @@
 (import EX "app/lib/exit.scm")     ; 硬 A/ESC → 全局退出确认框
 (import BTN "app/lib/button.scm")  ; 通用按钮控件（圆角底 + 居中标签 + 按下高亮）
 
-;; ---- 画布与布局 ------------------------------------------------------------
-;; 画布高度 CH 取 224：既给底栏留 16px，又能被 2*8=16 整除（上下对称的镜像行需要
-;; 半屏 112 行被各档块尺寸（8/4/2/1）整除）。
+;; ---- 画布与版面（任意分辨率 / 任意字号适配）--------------------------------
+;; 以 320x240 + 中号 12px / 行高 16 的原始版面为设计基准，由「现测画布尺寸 + 宿主
+;; 语义中号字号」在 layout_init 现算全部屏幕几何。主内容（曼德博画布）铺满整屏；
+;; 顶栏（右上角「退出」按钮）与底栏（5 枚按钮 + 状态文字 + 进度条）只是叠加的
+;; 虚拟布局区，不画整条空白底色，也不缩减画布高度（CH = H）。
+;; 顶栏、底栏布局高度都 = round(1.6 × 中号行高)（下限：容下墨高与「退出」按钮），
+;; 栏内文字按墨迹盒、按钮按矩形在栏内垂直居中。
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define HUD_H 16)
-(define CH (- H HUD_H))
-(define CH2 (/ CH 2))
-(define W2 (/ W 2))
-(define HUD_Y CH)
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)                ; 屏宽（layout_init 现测）
+(define SH 240)                ; 屏高
+(define W 320)                 ; 同 SW（热路径直接用）
+(define H 240)                 ; 同 SH
+(define SX 1.0)                ; SW / 320
+(define SY 1.0)                ; SH / 240
+(define SC 1.0)                ; min(SX, SY)：画布/图元比例
+(define KS 1.0)                ; PM / 12（字号比例）
+(define K 1.0)                 ; 控件厚度/边距比例（受屏高上限约束）
+(define PMW 12)                ; 宿主语义中号字号（诊断用）
+(define PM 12)                 ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)                 ; 中号行高（现问宿主）
+(define IH 11)                 ; 中号墨高（「中」基线上高 + 下深）
+
+(define BAR_H 26)              ; 顶栏 / 底栏布局高 = round(1.6 × LH)
+(define TOP_H 26)              ; 顶栏布局高
+(define BOT_H 26)              ; 底栏布局高
+(define BOT_Y 214)             ; 底栏布局上沿（贴屏底）
+
+(define W2 160.0)              ; 屏宽一半（复平面中心）
+(define CH 240)                ; 画布高 = 整屏高
+(define CH2 120.0)             ; 画布中心纵坐标
+(define MIRROR 0)              ; 1 = 本档启用上下对称镜像绘制
+(define SB 1.0)                ; 块尺寸比例（= SC）
+(define BLK8 8) (define BLK4 4) (define BLK2 2) (define BLK1 1)
+
+(define PH 2)                  ; 进度条厚度（设计 2px → u(2)）
+(define BTN_PAD 4)             ; 按钮标签左右留白（u(4)）
+(define BTN_RAD 3)             ; 按钮圆角（u(3)）
+(define BTN_GAP 2)             ; 按钮间距（u(2)）
+(define BTN_MX 2)              ; 左边距（u(2)）
+(define BH 13)                 ; 按钮高
+(define BTN_Y 220)             ; 按钮上沿（在底栏内垂直居中）
+(define BX0 2) (define BW0 24)
+(define BX1 28) (define BW1 24)
+(define BX2 54) (define BW2 40)
+(define BX3 96) (define BW3 40)
+(define BX4 138) (define BW4 40)
+(define HUD_X 184)             ; 状态文字左缘（最后一枚按钮 + u(6)）
+(define HUD_TY 221)            ; 状态文字墨迹顶（按墨迹盒在底栏内居中）
+(define HUD_TW 64)             ; 初始状态文字实测宽（诊断用）
+(define HUD_MAXW 134)          ; 状态文字可用宽（超出按像素裁剪）
+(define DRAG_T 6)              ; 拖动/点按阈值（设计 6px → u(6)）
+
+;; ---- 版面小工具 -----------------------------------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px → 屏幕 px（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+;; 文本像素宽度（按有效中号字号现测）
+(define tw (lambda (s) (rnd (Gfx.text_width_px PM s))))
+
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 16))
+      (set! IH (ink_h_of PM 11))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回，不分配）
+(define clip_px
+  (lambda (s maxw)
+    {
+      (define n (String.length s))
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= maxw 0)
+          ""
+          (if (<= (tw s) maxw)
+              s
+              {
+                (while (and (< i n) (== keep 1))
+                  {
+                    (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                        (set! acc (String.concat acc (String.charAt s i)))
+                        (set! keep 0))
+                    (set! i (+ i 1))
+                  })
+                acc
+              }))
+    }))
 
 ;; ---- 视野 ------------------------------------------------------------------
 ;; 每个像素对应的复平面步长在实/虚两轴相同（= span/W），于是画面是等比而非拉伸的。
@@ -132,11 +230,25 @@
 
 ;; ---- 质量档（块尺寸序列；块越大越快、越粗糙）-------------------------------
 
+;; 质量档的块尺寸序列在 layout_init 里按分辨率比例 SB=SC 现建（320x240 下仍是
+;; 8/4/2/1；480x360 → 12/6/3/2；640x480 → 16/8/4/2；960x720 → 24/12/6/3）。
 (define q_list (cons '(8 4) (cons '(8 4 2) (cons '(8 4 2 1) (cdr '(0))))))
 (define q_name (cons "草稿" (cons "标准" (cons "精细" (cdr '(0))))))
 (define qi 1)                  ; 默认「标准」：8→4→2
 (define passes '(8 4 2))
 (define npass 3)
+
+(define mk2 (lambda (a b) (cons a (cons b (cdr '(0))))))
+(define mk3 (lambda (a b c) (cons a (cons b (cons c (cdr '(0)))))))
+(define mk4 (lambda (a b c d) (cons a (cons b (cons c (cons d (cdr '(0))))))))
+(define build_quality
+  (lambda ()
+    {
+      (set! q_list (cons (mk2 BLK8 BLK4)
+                    (cons (mk3 BLK8 BLK4 BLK2)
+                      (cons (mk4 BLK8 BLK4 BLK2 BLK1) (cdr '(0))))))
+      #t
+    }))
 
 ;; ---- 渲染状态 --------------------------------------------------------------
 ;; pass/blk/by/bx 是**可跨拍续跑**的游标：每拍算 BUDGET 毫秒就交还控制权，
@@ -158,6 +270,7 @@
 (define BUDGET 7)              ; 每拍用于计算的时间预算（ms；宿主每帧时间片 ≈7ms）
 (define CHUNK 32)              ; 每段处理的块数（段间检查时间预算）
 (define hud_dirty 1)
+(define cap_dirty 1)           ; 画布重绘过底栏/状态文字变化 → 静态时需重画一次状态文字
 (define cap "")                ; 底栏右侧状态文字（只在变化时重建字符串）
 
 ;; ---- 调色板 ----------------------------------------------------------------
@@ -197,7 +310,17 @@
     (set! pdx s)
     (set! cx0 (+ cre (* (- (* blk 0.5) W2) s)))
     (set! cy0 (- cim (* (- (* blk 0.5) CH2) s)))
-    (set! row_max (if (== sym 1) CH2 CH))))
+    ;; 关于实轴对称（cim==0）且屏高为偶数时只算上半屏并镜像到下半屏；
+    ;; 任意分辨率的奇/非整除高度走整屏绘制，行末由 seg 按 row_max 裁剪。
+    (if (and (== sym 1) (== (mod CH 2) 0))
+        {
+          (set! MIRROR 1)
+          (set! row_max (Math.floor (/ CH 2.0)))
+        }
+        {
+          (set! MIRROR 0)
+          (set! row_max CH)
+        })))
 
 ;; ---- 一段渲染（至多 CHUNK 个块；返回 1 = 本行结束）------------------------
 ;; **热循环纪律**（实测结论，改这段前务必读）：
@@ -223,8 +346,10 @@
     (define lay cy0)
     (define lw W)
     (define lch CH)
-    (define lsym sym)
+    (define lm MIRROR)
+    (define lrowmax row_max)
     (define lblk blk)
+    (define lh 0)
     (define limax it_max)
     (define lir IN_R)
     (define lig IN_G)
@@ -251,6 +376,10 @@
     (define y2 0.0)
     (define i 0)
     (define n 0)
+    (if (< (- lrowmax lby) lblk)
+        (set! lh (- lrowmax lby))
+        (set! lh lblk))
+    (if (< lh 1) (set! lh 1) #f)
     (set! y0 (- lay (* lby lstep)))
     ;; y0 在同一行内不变：y0² 与心形判定的右端项提前算好（每块省两次乘法）
     (set! yy (* y0 y0))
@@ -298,9 +427,9 @@
                           (set! fg (get_item lpg lrunn))
                           (set! fb (get_item lpb lrunn))
                         })
-                    (Gfx.fill_rect lrunx lby (- lbx lrunx) lblk fr fg fb)
-                    (if (== lsym 1)
-                        (Gfx.fill_rect lrunx (- lch (+ lby lblk)) (- lbx lrunx) lblk fr fg fb)
+                    (Gfx.fill_rect lrunx lby (- lbx lrunx) lh fr fg fb)
+                    (if (== lm 1)
+                        (Gfx.fill_rect lrunx (- lch (+ lby lh)) (- lbx lrunx) lh fr fg fb)
                         #f)
                   }
                   #f)
@@ -322,9 +451,9 @@
                 (set! fg (get_item lpg lrunn))
                 (set! fb (get_item lpb lrunn))
               })
-          (Gfx.fill_rect lrunx lby (- lbx lrunx) lblk fr fg fb)
-          (if (== lsym 1)
-              (Gfx.fill_rect lrunx (- lch (+ lby lblk)) (- lbx lrunx) lblk fr fg fb)
+          (Gfx.fill_rect lrunx lby (- lbx lrunx) lh fr fg fb)
+          (if (== lm 1)
+              (Gfx.fill_rect lrunx (- lch (+ lby lh)) (- lbx lrunx) lh fr fg fb)
               #f)
           (set! lrunx -1)
           (set! lrunn -1)
@@ -343,6 +472,8 @@
   (lambda ()
     (define t0 (System.timestamp))
     (define stop 0)
+    ;; 本拍会向满屏画布写块（含底栏虚拟区），状态文字需在静态后干净重画一次
+    (set! cap_dirty 1)
     (while (and (== rendering 1) (== stop 0))
       {
         (if (== (seg) 1)
@@ -430,7 +561,6 @@
         #f
         {
           (set! it_max v)
-          (BTN.set_label b_it (String.atom_to_string v))
           (build_pal)
           (cap_build -1)
           (set! hud_dirty 1)
@@ -483,28 +613,170 @@
     (set! qi (mod i 3))
     (set! passes (get_item q_list qi))
     (set! npass (length passes))
-    (BTN.set_label b_q (get_item q_name qi))
     (restart)))
 
-;; ---- 底栏 ----------------------------------------------------------------
+;; ---- 底栏（虚拟布局区：按钮/状态文字叠加在满屏画布上，不画整条底色）-------
 
-(define BH 13)
-(define BY (+ HUD_Y 1))
+;; 按钮控件只借用 BTN.track 的按下/松开边沿与命中逻辑；绘制在本文件按显式 PM
+;; 字号与当前按钮矩形完成（支持任意字号，且标签墨迹在按钮内垂直居中）。
+(define b_out (BTN.make "－" 2 220 24 13))
+(define b_in (BTN.make "＋" 28 220 24 13))
+(define b_rst (BTN.make "复位" 54 220 40 13))
+(define b_it (BTN.make "40" 96 220 40 13))
+(define b_q (BTN.make "标准" 138 220 40 13))
 
-(define b_out (BTN.make "－" 2 BY 24 BH))
-(define b_in (BTN.make "＋" 28 BY 24 BH))
-(define b_rst (BTN.make "复位" 54 BY 40 BH))
-(define b_it (BTN.make "40" 96 BY 40 BH))
-(define b_q (BTN.make "标准" 138 BY 40 BH))
-
-(define style_btn
-  (lambda (b)
+;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）------
+(define layout_calc
+  (lambda ()
     {
-      (BTN.set_font b 1)
-      (BTN.set_text_color b 225 228 235)
-      (BTN.set_bg b 24 26 34)
-      (BTN.set_active_bg b 96 156 226)
-      (BTN.set_radius b 3)
+      (define ok 1)
+      (define wout 0)
+      (define win 0)
+      (define wrest 0)
+      (define wit 0)
+      (define wq 0)
+      (define endx 0)
+      (define bhraw 0)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏等高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; 画布铺满整屏（虚拟栏区不缩减/遮挡主内容）
+      (set! W2 (/ (+ 0.0 SW) 2.0))
+      (set! CH SH)
+      (set! CH2 (/ (+ 0.0 CH) 2.0))
+
+      (set! PH (max2 1 (u 2)))
+      (set! BTN_PAD (u 4))
+      (set! BTN_RAD (max2 1 (rnd (* 3.0 K))))
+      (set! BTN_GAP (u 2))
+      (set! BTN_MX (u 2))
+      (set! DRAG_T (max2 1 (rnd (* 6.0 K))))
+
+      ;; 按钮宽 = max(320x240 基准比例宽, 标签实测宽 + 两侧留白)；高 = max(基准高, 墨高+上下 1px)
+      (set! wout (max2 (u 24) (+ (tw "－") (* 2 BTN_PAD))))
+      (set! win (max2 (u 24) (+ (tw "＋") (* 2 BTN_PAD))))
+      (set! wrest (max2 (u 40) (+ (tw "复位") (* 2 BTN_PAD))))
+      (set! wit (max2 (u 40) (+ (tw "40") (* 2 BTN_PAD))))
+      (set! wq (max2 (u 40) (+ (tw "标准") (* 2 BTN_PAD))))
+      (set! bhraw (max2 (u 13) (+ IH (* 2 (max2 1 (u 1))))))
+      (set! BH (min2 bhraw (max2 1 (- BAR_H (* 2 (max2 1 (u 1)))))))
+      (if (< BH 1) (set! BH 1) #f)
+
+      (set! BX0 BTN_MX)
+      (set! BW0 wout)
+      (set! BX1 (+ (+ BX0 BW0) BTN_GAP))
+      (set! BW1 win)
+      (set! BX2 (+ (+ BX1 BW1) BTN_GAP))
+      (set! BW2 wrest)
+      (set! BX3 (+ (+ BX2 BW2) BTN_GAP))
+      (set! BW3 wit)
+      (set! BX4 (+ (+ BX3 BW3) BTN_GAP))
+      (set! BW4 wq)
+      (set! endx (+ BX4 BW4))
+      (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BAR_H BH) 2.0))))
+
+      (set! HUD_X (+ endx (u 6)))
+      (set! HUD_MAXW (- (- SW HUD_X) (u 2)))
+      (if (< HUD_MAXW 0) (set! HUD_MAXW 0) #f)
+      (set! HUD_TY (vcen BOT_Y BOT_H))
+      (set! HUD_TW (max2 1 (tw "×1 40it")))
+
+      ;; 同步控件命中矩形（BTN.track 用）
+      (BTN.set_pos b_out BX0 BTN_Y) (BTN.set_size b_out BW0 BH)
+      (BTN.set_pos b_in BX1 BTN_Y) (BTN.set_size b_in BW1 BH)
+      (BTN.set_pos b_rst BX2 BTN_Y) (BTN.set_size b_rst BW2 BH)
+      (BTN.set_pos b_it BX3 BTN_Y) (BTN.set_size b_it BW3 BH)
+      (BTN.set_pos b_q BX4 BTN_Y) (BTN.set_size b_q BW4 BH)
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+      (if (> endx (- SW (u 2))) (set! ok 0) #f)
+      (if (< HUD_MAXW HUD_TW) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      (if (> BAR_H SH) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda () {
+    (display "[mb] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+    (display ",") (display HUD_TW) (display ",") (display HUD_MAXW)
+    (display " btn=") (display BTN_Y) (display ",") (display BH)
+    (display ",") (display BTN_RAD)
+    (display " btns=")
+    (display BX0) (display ",") (display BTN_Y) (display ",") (display BW0) (display ",") (display BH) (display ";")
+    (display BX1) (display ",") (display BTN_Y) (display ",") (display BW1) (display ",") (display BH) (display ";")
+    (display BX2) (display ",") (display BTN_Y) (display ",") (display BW2) (display ",") (display BH) (display ";")
+    (display BX3) (display ",") (display BTN_Y) (display ",") (display BW3) (display ",") (display BH) (display ";")
+    (display BX4) (display ",") (display BTN_Y) (display ",") (display BW4) (display ",") (display BH)
+    (display " prog=") (display PH)
+    (display " blocks=")
+    (display BLK8) (display ",") (display BLK4) (display ",")
+    (display BLK2) (display ",") (display BLK1)
+    (display " drag=") (display DRAG_T)
+    (newline)
+    #t
+  }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! W SW)
+      (set! H SH)
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 质量档块尺寸随画布等比缩放（保持相对视觉粒度与块数量级）
+      (set! SB (max2 0.05 SC))
+      (set! BLK8 (max2 1 (rnd (* 8.0 SB))))
+      (set! BLK4 (max2 1 (rnd (* 4.0 SB))))
+      (set! BLK2 (max2 1 (rnd (* 2.0 SB))))
+      (set! BLK1 (max2 1 (rnd (* 1.0 SB))))
+      (build_quality)
+      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
+      (EX.set_bar_h 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (set! passes (get_item q_list qi))
+      (set! npass (length passes))
+      (diag_layout)
+      #t
     }))
 
 (define cap_build
@@ -530,29 +802,61 @@
       (newline)
     }))
 
-;; 底栏整绘（只在"需要变"时调用：按住的按钮高亮、缩放/迭代/质量变了、整轮画完）
+;; 自绘按钮：圆角底板 + 显式 PM 字号标签（墨迹在按钮内垂直/水平居中）
+(define draw_btn
+  (lambda (b label x y w h)
+    (define maxw (- w (* 2 BTN_PAD)))
+    (define shown "")
+    (define tww 0)
+    (if (BTN.armed b)
+        (Gfx.rounded_rect x y w h BTN_RAD BTN_RAD BTN_RAD BTN_RAD 96 156 226 1)
+        (Gfx.rounded_rect x y w h BTN_RAD BTN_RAD BTN_RAD BTN_RAD 24 26 34 1))
+    (if (< maxw 1)
+        (set! shown "")
+        (set! shown (clip_px label maxw)))
+    (if (> (String.length shown) 0)
+        {
+          (set! tww (tw shown))
+          (Gfx.draw_text_px PM shown
+              (+ x (max2 0 (Math.floor (/ (- w tww) 2.0))))
+              (vcen y h)
+              225 228 235)
+        }
+        #f)
+    #t))
+
+;; 底栏整绘（虚拟布局区，不画整条底色；只画按钮与状态文字）
 (define draw_hud
   (lambda ()
-    (Gfx.fill_rect 0 HUD_Y W HUD_H 12 14 20)
-    (BTN.draw_state b_out (BTN.armed b_out))
-    (BTN.draw_state b_in (BTN.armed b_in))
-    (BTN.draw_state b_rst (BTN.armed b_rst))
-    (BTN.draw_state b_it (BTN.armed b_it))
-    (BTN.draw_state b_q (BTN.armed b_q))
-    (Gfx.draw_text cap 184 (+ HUD_Y 2) 150 168 200)))
+    (draw_btn b_out "－" BX0 BTN_Y BW0 BH)
+    (draw_btn b_in "＋" BX1 BTN_Y BW1 BH)
+    (draw_btn b_rst "复位" BX2 BTN_Y BW2 BH)
+    (draw_btn b_it (String.atom_to_string it_max) BX3 BTN_Y BW3 BH)
+    (draw_btn b_q (get_item q_name qi) BX4 BTN_Y BW4 BH)
+    ;; 状态文字直接叠加在满屏画布上，没有底栏底色可擦除：绝不在同一背景上反复叠画，
+    ;; 只在画布绘制结束（rendering=0）后、且画布/文字刚被改写（cap_dirty=1）时画一次。
+    (if (and (== rendering 0) (== cap_dirty 1))
+        {
+          (if (> HUD_MAXW 0)
+              (if (> (String.length cap) 0)
+                  (Gfx.draw_text_px PM (clip_px cap HUD_MAXW) HUD_X HUD_TY 150 168 200)
+                  #f)
+              #f)
+          (set! cap_dirty 0)
+        }
+        #f)))
 
-;; 进度条（底边 2px）：绘制中每拍只更新它，不再重画整条底栏（省 ~120 次 native 调用/拍）
+;; 进度条（屏幕底边，厚度随 K 缩放）：绘制中每拍更新；不覆盖底栏按钮
 (define draw_progress
   (lambda ()
     (set! progress (/ (+ pass (/ by row_max)) npass))
-    (Gfx.fill_rect 0 (- H 2) (* W progress) 2 96 156 226)))
+    (Gfx.fill_rect 0 (- H PH) (* W progress) PH 96 156 226)))
 
 ;; ---- 输入：底栏按钮 + 画布手势 --------------------------------------------
 
 (define drag 0)                ; 1 = 画布手势进行中
 (define moved 0)               ; 手指累计移动量（像素）
 (define lx 0) (define ly 0)    ; 上一拍的触点
-(define DRAG_T 6)              ; 超过这个位移算拖动，否则松手算点按
 
 (define handle_touch
   (lambda ()
@@ -607,6 +911,7 @@
     (define k 0)
     (define stop 0)
     (define s 16.0)
+    (set! s (* 16.0 SC))
     (while (== stop 0)
       {
         (set! k (Key.take_press))
@@ -645,6 +950,14 @@
       (set! hud_dirty 0)
     }))
 
+;; 从后台/设置页恢复（字号可能已变）：重算版面并整屏重绘
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (redraw)
+    }))
+
 (define prev_tp #f)
 
 (define tick
@@ -660,9 +973,11 @@
         #f
         { (set! prev_tp tp) (set! hud_dirty 1) })
     (if (== rendering 1) (render_tick) #f)
-    ;; 底栏整绘只在需要时做；绘制期间每拍只更新进度条。
-    ;; 「退出」按钮压在画布右上角，绘制过程中会被色块盖掉，所以每拍都要补画。
-    (if (== hud_dirty 1) { (draw_hud) (set! hud_dirty 0) (set! drew 1) } #f)
+    ;; 画布铺满整屏，底栏控件/文字与右上角「退出」按钮都叠加在画布上，细化绘制期间
+    ;; 会被新画的色块盖住 → 绘制中每拍都补画底栏（整轮画完/交互变化时也会补一次）。
+    (if (or (== hud_dirty 1) (== rendering 1))
+        { (draw_hud) (set! hud_dirty 0) (set! drew 1) }
+        #f)
     (if (== rendering 1) { (draw_progress) (set! drew 1) } #f)
     (if (== drew 1)
         {
@@ -676,13 +991,13 @@
 
 (define _timer 0)
 
-(Gfx.set_font 1)
+;; 先安装退出按钮（记录屏幕尺寸/字号并定文案），再算版面（拿 EX.btn_h 作栏高下限）
+;; 退出语义：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）；确认 → 销毁本 App，
+;; 留下 → 调 redraw 擦掉对话框残影。
+(EX.install_with redraw)
+(EX.on_resume relayout)
+(layout_init)
 (Gfx.clear)
-(style_btn b_out)
-(style_btn b_in)
-(style_btn b_rst)
-(style_btn b_it)
-(style_btn b_q)
 (update_iter)                  ; 按初始视野定迭代数（并建表）
 (build_pal)
 (cap_build -1)
@@ -694,7 +1009,3 @@
 (Gfx.refresh)
 (set! hud_dirty 0)
 (set! _timer (System.set_interval 16 (lambda () (tick))))
-
-;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
-;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 redraw 擦掉对话框残影）
-(EX.install_with redraw)
