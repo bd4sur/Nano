@@ -50,7 +50,7 @@
 (define RED_R 255) (define RED_G 134) (define RED_B 142)
 (define SAND_R 228) (define SAND_G 164) (define SAND_B 68)
 (define SANDHI_R 255) (define SANDHI_G 228) (define SANDHI_B 162)
-(define RIM_R 106) (define RIM_G 136) (define RIM_B 178)
+(define RIM_R 44) (define RIM_G 56) (define RIM_B 74)
 (define RIMGLOW_R 34) (define RIMGLOW_G 48) (define RIMGLOW_B 70)
 
 ;; ---- 版面（由 layout_init 现算；下面初值是 320×240 基准）---------------------
@@ -76,6 +76,7 @@
 (define BTN1_X 4) (define BTN1_Y 196) (define BTN1_W 312)
 (define BTN2_X 4) (define BTN2_Y 218) (define BTN2_W 154)
 (define BTN3_X 162) (define BTN3_Y 218) (define BTN3_W 154)
+(define BTN4_X 258) (define BTN4_Y 196) (define BTN4_W 58) (define BTN4_H 18)
 (define LCX 4) (define LCY 30) (define LCW 141) (define LCH 158)
 (define RCX 149) (define RCY 30) (define RCW 167) (define RCH 158)
 (define CARD_RAD 8)
@@ -84,11 +85,22 @@
 (define HG_CX 74.5) (define HG_Y0 40) (define HG_Y1 178) (define HG_NY 109)
 (define HG_TH 69) (define HG_BH 69)
 (define HG_THALF 50.0) (define HG_NHALF 5.0)
+(define fl_fit_a 100) (define fl_fit_b 130)
+(define fl_fit_w 1.0) (define fl_fit_h 1.0)
+(define fl_scale_w 1.0) (define fl_scale_h 1.0)
+(define fl_scale 140.0) (define fl_scale_eff 140.0)
 (define TICK_MS 33)
 (define FLIP_RES 28)
 (define FLIP_SEED 20261217)
 ;; Flip 流体视口（由 layout_init 现算）及控制状态
 (define HG_VX 24) (define HG_VY 40) (define HG_VW 100) (define HG_VH 134)
+;; Flip 物理网格范围（由固定 pool_w/分辨率推导；用于把粒子范围标定到绘制的沙漏壁）
+(define FL_POOL_W 0.7659574468)  ;; = 0.72/0.94，与绘制玻璃外框宽高比一致
+(define FL_NX 22) (define FL_NY 28)
+(define FL_H 0.0357143) (define FL_R 0.0107143)
+(define FL_MINX 0.0464286) (define FL_MAXX 0.7392857)
+(define FL_MINY 0.0464286) (define FL_MAXY 0.9535714)
+(define FL_WX 0.7857143) (define FL_HY 1.0)
 (define flip_total 0)
 (define flip_upper 0)
 (define flip_lower 0)
@@ -171,6 +183,10 @@
 (define b_sal (BTN.new))
 (define b_start (BTN.new))
 (define b_end (BTN.new))
+(define b_mode (BTN.new))
+(define flip_grid 0)          ;; 0=粒子模式 1=网格模式
+(define txt_mode "模式 粒子")
+(define raw_grid -1)
 
 ;; 星期名（周一=0 .. 周日=6）
 (define WEEK_CN '("一" "二" "三" "四" "五" "六" "日"))
@@ -478,6 +494,16 @@
           (set! txt_status s)
         }
         #f)
+    ;; 模式按钮标签
+    (if (not (== flip_grid raw_grid))
+        {
+          (set! raw_grid flip_grid)
+          (if (== flip_grid 1)
+              (set! txt_mode "模式 网格")
+              (set! txt_mode "模式 粒子"))
+          (BTN.set_label b_mode txt_mode)
+        }
+        #f)
     #undefined))
 
 ;; ---- 版面初始化 ------------------------------------------------------------
@@ -523,7 +549,11 @@
     (set! SET_Y (- SH SET_H))
     (set! BTN1_X (u 4))
     (set! BTN1_Y (+ SET_Y SET_PAD))
-    (set! BTN1_W (- SW (* 2 (u 4))))
+    (set! BTN4_W (mx (u 64) (+ (tw PM "模式 网格") (u 12))))
+    (set! BTN1_W (- (- (- SW (* 2 (u 4))) BTN_GAP) BTN4_W))
+    (set! BTN4_X (+ (+ BTN1_X BTN1_W) BTN_GAP))
+    (set! BTN4_Y BTN1_Y)
+    (set! BTN4_H BTN_H)
     (set! BTN2_Y (+ (+ SET_Y SET_PAD) (+ BTN_H BTN_GAP)))
     (set! BTN2_W (Math.floor (/ (- (- SW (* 2 (u 4))) BTN_GAP) 2.0)))
     (set! BTN2_X (u 4))
@@ -546,13 +576,37 @@
     ;; 信息栏行高
     (set! INFO_PAD (u 8))
     (set! INFO_ROW_H (mx 1 (Math.floor (/ (* 1.0 (- LCH (* 2 INFO_PAD))) 6.0))))
-    ;; 沙漏玻璃几何：在左卡片内居中，高大于宽
+    ;; ---- Flip 物理范围 + 玻璃几何：固定物理比例，适配任意屏幕宽高比 ----
+    ;; flip.c 的网格尺寸（FLIP_RES=28、FL_POOL_W=0.72/0.94 时实际为 nx=22、ny=28）：
+    ;;   nx = floor(pool_w*res)+1, ny=28, h=max(pool_w/nx, 1/ny), r=0.3/res
+    ;; 粒子中心可达范围 = [h+r,(nx-1)h-r] × [h+r,(ny-1)h-r]。
+    ;; 先确定物理粒子范围，再让绘制的玻璃外框保持相同宽高比（并留 3px 粒子包络），
+    ;; 把整个玻璃等比适配进左卡片；这样任意分辨率/1:1 屏下，物理沙漏与壁都重合。
     (set! innerw (- LCW (* 2 (u 8))))
     (set! innerh (- LCH (* 2 (u 8))))
     (if (< innerw 8) (set! innerw 8) #f)
     (if (< innerh 8) (set! innerh 8) #f)
-    (set! gw (mn (* 1.0 innerw) (* (* 1.0 innerh) 0.72)))
-    (set! gh (* (* 1.0 innerh) 0.94))
+    (set! FL_NX (+ (Math.floor (* FL_POOL_W FLIP_RES)) 1))
+    (set! FL_NY FLIP_RES)
+    (set! FL_H (mx (/ FL_POOL_W FL_NX) (/ 1.0 FL_NY)))
+    (set! FL_R (/ 0.3 FLIP_RES))
+    (set! FL_MINX (+ FL_H FL_R))
+    (set! FL_MAXX (- (* (- FL_NX 1) FL_H) FL_R))
+    (set! FL_MINY (+ FL_H FL_R))
+    (set! FL_MAXY (- (* (- FL_NY 1) FL_H) FL_R))
+    (set! FL_WX (* FL_NX FL_H))
+    (set! FL_HY (* FL_NY FL_H))
+    (set! fl_fit_w (mx 0.001 (- FL_MAXX FL_MINX)))
+    (set! fl_fit_h (mx 0.001 (- FL_MAXY FL_MINY)))
+    ;; 整数像素/世界单位比例：同时满足宽、高放得下（减 3px 给 3x3 粒子包络）
+    (set! fl_scale_w (/ (mx 1.0 (- innerw 3.0)) fl_fit_w))
+    (set! fl_scale_h (/ (mx 1.0 (- innerh 3.0)) fl_fit_h))
+    (set! fl_scale (mn fl_scale_w fl_scale_h))
+    (set! HG_VH (mx 1 (Math.floor fl_scale)))   ;; pool_h=1 -> 渲染比例 = vh
+    (set! fl_scale_eff (* 1.0 HG_VH))
+    ;; 绘制玻璃外框 = 物理粒子范围×比例 + 3px 包络
+    (set! gw (+ (* fl_fit_w fl_scale_eff) 3.0))
+    (set! gh (+ (* fl_fit_h fl_scale_eff) 3.0))
     (if (< gw 8.0) (set! gw 8.0) #f)
     (if (< gh 8.0) (set! gh 8.0) #f)
     (set! HG_CX (+ (+ LCX (/ (* 1.0 LCW) 2.0)) 0.0))
@@ -563,14 +617,15 @@
     (set! HG_BH (- HG_Y1 HG_NY))
     (set! HG_THALF (* gw 0.5))
     (set! HG_NHALF (mx (* HG_THALF 0.085) (+ (* 2.0 K) 1.0)))
-    (set! HG_VX (rnd (- HG_CX HG_THALF)))
-    (set! HG_VY (rnd HG_Y0))
-    (set! HG_VW (mx 1 (rnd (* 2.0 HG_THALF))))
-    (set! HG_VH (mx 1 (rnd (- HG_Y1 HG_Y0))))
+    ;; 物理网格中心 → 玻璃中心；粒子 3x3 包络贴住玻璃外框
+    (set! HG_VW (mx 1 (rnd (* fl_scale_eff FL_WX))))
+    (set! HG_VX (rnd (- HG_CX (* (* 0.5 FL_WX) fl_scale_eff))))
+    (set! HG_VY (rnd (- (+ HG_NY (* (* 0.5 FL_HY) fl_scale_eff)) HG_VH)))
     ;; 设置按钮几何
     (BTN.set_rect b_sal BTN1_X BTN1_Y BTN1_W BTN_H)
     (BTN.set_rect b_start BTN2_X BTN2_Y BTN2_W BTN_H)
     (BTN.set_rect b_end BTN3_X BTN3_Y BTN3_W BTN_H)
+    (BTN.set_rect b_mode BTN4_X BTN4_Y BTN4_W BTN4_H)
     ;; 自绘键盘模态框几何（居中面板，4×4 键）
     (set! KP_W (mn (rnd (* 0.86 SW)) (u 280)))
     (if (< KP_W 160) (set! KP_W 160) #f)
@@ -691,18 +746,126 @@
 
 ;; ---- Flip 流体沙漏：背景 / 物理步进 / 前景玻璃 ------------------------------
 (define draw_hg_back (lambda ()
+    (define cx HG_CX)
+    (define y0 HG_Y0)
+    (define y1 HG_Y1)
+    (define ny HG_NY)
+    (define thf HG_THALF)
+    (define nh HG_NHALF)
+    (define nhh 0.0)
+    (set! nhh (mx 1.0 (* 2.0 K)))
     (rr LCX LCY LCW LCH CARD_RAD CARD_R CARD_G CARD_B 1)
     (rr (- LCX 1) (- LCY 1) (+ LCW 2) (+ LCH 2) (+ CARD_RAD 1) EDGE_R EDGE_G EDGE_B 1)
     (rr LCX LCY LCW LCH CARD_RAD CARD_R CARD_G CARD_B 1)
-    ;; 玻璃内腔深色底（上下两个三角区）
-    (tri (- HG_CX HG_THALF) HG_Y0 (+ HG_CX HG_THALF) HG_Y0 (+ HG_CX HG_NHALF) HG_NY
-         SLOT_R SLOT_G SLOT_B 1)
-    (tri (- HG_CX HG_THALF) HG_Y0 (+ HG_CX HG_NHALF) HG_NY (- HG_CX HG_NHALF) HG_NY
-         SLOT_R SLOT_G SLOT_B 1)
-    (tri (- HG_CX HG_NHALF) HG_NY (+ HG_CX HG_NHALF) HG_NY (+ HG_CX HG_THALF) HG_Y1
-         SLOT_R SLOT_G SLOT_B 1)
-    (tri (- HG_CX HG_NHALF) HG_NY (+ HG_CX HG_THALF) HG_Y1 (- HG_CX HG_THALF) HG_Y1
-         SLOT_R SLOT_G SLOT_B 1)
+    ;; 玻璃内腔深色底：上腔四边形 + 颈口通道 + 下腔四边形
+    (tri (- cx thf) y0 (+ cx thf) y0 (+ cx nh) (- ny nhh) SLOT_R SLOT_G SLOT_B 1)
+    (tri (- cx thf) y0 (+ cx nh) (- ny nhh) (- cx nh) (- ny nhh) SLOT_R SLOT_G SLOT_B 1)
+    (frect (- cx nh) (- ny nhh) (* nh 2.0) (* nhh 2.0) SLOT_R SLOT_G SLOT_B)
+    (tri (- cx nh) (+ ny nhh) (+ cx thf) y1 (- cx thf) y1 SLOT_R SLOT_G SLOT_B 1)
+    (tri (- cx nh) (+ ny nhh) (+ cx nh) (+ ny nhh) (+ cx thf) y1 SLOT_R SLOT_G SLOT_B 1)
+    #undefined))
+
+;; 用卡片底色遮住物理沙漏落在绘制杯壁之外的部分（视觉上被杯壁挡住）
+(define draw_hg_mask (lambda ()
+    (define cx HG_CX)
+    (define y0 HG_Y0)
+    (define y1 HG_Y1)
+    (define ny HG_NY)
+    (define thf HG_THALF)
+    (define nh HG_NHALF)
+    (define nhh 0.0)
+    (define yt 0.0)
+    (define yb 0.0)
+    (define bw 0.0)
+    (define bx0 0)
+    (define by0 0)
+    (define bx1 0)
+    (define by1 0)
+    (define xl 0.0)
+    (define xr 0.0)
+    (set! nhh (mx 1.0 (* 2.0 K)))
+    (set! yt (- ny nhh))
+    (set! yb (+ ny nhh))
+    (set! bw (- thf nh))
+    (set! xl (- cx thf))
+    (set! xr (+ cx thf))
+    (set! bx0 (+ LCX 1))
+    (set! by0 (+ LCY 1))
+    (set! bx1 (- (+ LCX LCW) 1))
+    (set! by1 (- (+ LCY LCH) 1))
+    ;; 卡片内、玻璃外框以外的区域（遮住网格模式下画到框外的物理网格/粒子）
+    (frect bx0 by0 (- bx1 bx0) (- y0 by0) CARD_R CARD_G CARD_B)
+    (frect bx0 y1 (- bx1 bx0) (- by1 y1) CARD_R CARD_G CARD_B)
+    (frect bx0 y0 (- xl bx0) (- y1 y0) CARD_R CARD_G CARD_B)
+    (frect xr y0 (- bx1 xr) (- y1 y0) CARD_R CARD_G CARD_B)
+    ;; 上腔左右外侧三角
+    (tri (- cx thf) y0 (- cx thf) yt (- cx nh) yt CARD_R CARD_G CARD_B 1)
+    (tri (+ cx thf) y0 (+ cx thf) yt (+ cx nh) yt CARD_R CARD_G CARD_B 1)
+    ;; 颈部左右外侧矩形
+    (frect (- cx thf) yt bw (- yb yt) CARD_R CARD_G CARD_B)
+    (frect (+ cx nh) yt bw (- yb yt) CARD_R CARD_G CARD_B)
+    ;; 下腔左右外侧三角
+    (tri (- cx thf) y1 (- cx thf) yb (- cx nh) yb CARD_R CARD_G CARD_B 1)
+    (tri (+ cx thf) y1 (+ cx thf) yb (+ cx nh) yb CARD_R CARD_G CARD_B 1)
+    #undefined))
+
+;; 杯壁绘制：先整条路径画暗色外沿、再整条路径画柔和芯线，最后在折点补抗锯齿圆关节，
+;; 保证折线连续无断点且边缘抗锯齿；颜色柔和但足够清晰。
+(define draw_walls (lambda ()
+    (define cx HG_CX)
+    (define y0 HG_Y0)
+    (define y1 HG_Y1)
+    (define ny HG_NY)
+    (define thf HG_THALF)
+    (define nh HG_NHALF)
+    (define nhh 0.0)
+    (define yt 0.0)
+    (define yb 0.0)
+    (define xl 0.0)
+    (define xr 0.0)
+    (define w 0.0)
+    (define wo 0.0)
+    (set! nhh (mx 1.0 (* 2.0 K)))
+    (set! yt (- ny nhh))
+    (set! yb (+ ny nhh))
+    (set! xl (- cx thf))
+    (set! xr (+ cx thf))
+    (set! w (mx 6.4 (* 5.2 K)))
+    (set! wo (+ w (mx 4.0 (* 3.2 K))))
+    ;; ---- 第 1 遍：暗色外沿（所有线段 + 折点圆关节）----
+    (line_aa xl y0 (- cx nh) yt wo 12 17 27 1)
+    (line_aa (- cx nh) yt (- cx nh) yb wo 12 17 27 1)
+    (line_aa (- cx nh) yb xl y1 wo 12 17 27 1)
+    (line_aa xr y0 (+ cx nh) yt wo 12 17 27 1)
+    (line_aa (+ cx nh) yt (+ cx nh) yb wo 12 17 27 1)
+    (line_aa (+ cx nh) yb xr y1 wo 12 17 27 1)
+    (line_aa xl y0 xr y0 wo 12 17 27 1)
+    (line_aa xl y1 xr y1 wo 12 17 27 1)
+    (Gfx.fill_dot_aa_mode xl y0 (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode xr y0 (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode xl y1 (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode xr y1 (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode (- cx nh) yt (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode (+ cx nh) yt (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode (- cx nh) yb (* wo 0.5) 12 17 27 1)
+    (Gfx.fill_dot_aa_mode (+ cx nh) yb (* wo 0.5) 12 17 27 1)
+    ;; ---- 第 2 遍：柔和亮色芯线（所有线段 + 折点圆关节）----
+    (line_aa xl y0 (- cx nh) yt w RIM_R RIM_G RIM_B 1)
+    (line_aa (- cx nh) yt (- cx nh) yb w RIM_R RIM_G RIM_B 1)
+    (line_aa (- cx nh) yb xl y1 w RIM_R RIM_G RIM_B 1)
+    (line_aa xr y0 (+ cx nh) yt w RIM_R RIM_G RIM_B 1)
+    (line_aa (+ cx nh) yt (+ cx nh) yb w RIM_R RIM_G RIM_B 1)
+    (line_aa (+ cx nh) yb xr y1 w RIM_R RIM_G RIM_B 1)
+    (line_aa xl y0 xr y0 w RIM_R RIM_G RIM_B 1)
+    (line_aa xl y1 xr y1 w RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode xl y0 (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode xr y0 (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode xl y1 (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode xr y1 (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode (- cx nh) yt (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode (+ cx nh) yt (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode (- cx nh) yb (* w 0.5) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_dot_aa_mode (+ cx nh) yb (* w 0.5) RIM_R RIM_G RIM_B 1)
     #undefined))
 
 ;; 小数节流值 → 本帧整数 throttle（帧间抖动，平均节流值保持连续）
@@ -732,9 +895,9 @@
     (define i 0)
     (define err 0.0)
     (define poolw 0.0)
-    (set! poolw (/ (* 1.0 HG_VW) (mx 1.0 HG_VH)))
+    (set! poolw FL_POOL_W)
     (Flip.init poolw 1.0 FLIP_RES FLIP_SEED 1)
-    (Flip.color 0)
+    (Flip.color 4)
     ;; 先走一步（最大节流、重力向下）取得总粒子数
     (Flip.step 0.0 -9.8 0.01 0.8 20 2 1.0 1 1 0 0 100
                HG_VX HG_VY HG_VW HG_VH)
@@ -806,6 +969,8 @@
     (define err 0.0)
     (define rate 0.0)
     (define kp 0.01)
+    (define sp 1)
+    (define sg 0)
     (if (== flip_ready 1)
         {
           (set! p (clampg progress 0.0 1.0))
@@ -822,8 +987,11 @@
                   (set! flip_thr (clampg (- flip_thr (* kp err)) 0.0 100.0))
                   (set! flip_thr 100.0)))
           (flip_throttle_int)
-          ;; 持续稳定的向下重力：每帧始终 -9.8
-          (Flip.step 0.0 -9.8 0.01 0.8 20 2 1.0 1 1 1 0 flip_ti
+          ;; 持续稳定的向下重力：每帧始终 -9.8；按模式显示粒子或网格
+          (if (== flip_grid 1)
+              { (set! sp 0) (set! sg 1) }
+              { (set! sp 1) (set! sg 0) })
+          (Flip.step 0.0 -9.8 0.01 0.8 20 2 1.0 1 1 sp sg flip_ti
                      HG_VX HG_VY HG_VW HG_VH)
           (set! flip_upper (Flip.upper))
           (set! flip_lower (Flip.lower))
@@ -831,7 +999,7 @@
         #f)
     #undefined))
 
-;; 左卡片：Flip 粒子在背景与前景玻璃之间渲染
+;; 左卡片：Flip 粒子在背景与前景玻璃之间渲染（壁外部分被遮挡）
 (define draw_hourglass (lambda ()
     (define cx HG_CX)
     (define y0 HG_Y0)
@@ -842,16 +1010,12 @@
     (define neck_hh 0.0)
     (draw_hg_back)
     (flip_step_control)
+    ;; 把落在杯壁外的物理粒子遮住
+    (draw_hg_mask)
     ;; 瓶颈暖光
-    (Gfx.fill_glow_aa cx ny (mx 8.0 (* 12.0 SC)) ACC_R ACC_G ACC_B 0.10)
-    ;; 玻璃轮廓（左右折线 + 颈口短竖边）
-    (set! neck_hh (mx 1.0 (* 2.0 K)))
-    (line_aa (- cx thf) y0 (- cx nh) (- ny neck_hh) (mx 1.6 (* 2.0 K)) RIM_R RIM_G RIM_B 1)
-    (line_aa (- cx nh) (- ny neck_hh) (- cx nh) (+ ny neck_hh) (mx 1.4 (* 1.8 K)) RIM_R RIM_G RIM_B 1)
-    (line_aa (- cx nh) (+ ny neck_hh) (- cx thf) y1 (mx 1.6 (* 2.0 K)) RIM_R RIM_G RIM_B 1)
-    (line_aa (+ cx thf) y0 (+ cx nh) (- ny neck_hh) (mx 1.6 (* 2.0 K)) RIM_R RIM_G RIM_B 1)
-    (line_aa (+ cx nh) (- ny neck_hh) (+ cx nh) (+ ny neck_hh) (mx 1.4 (* 1.8 K)) RIM_R RIM_G RIM_B 1)
-    (line_aa (+ cx nh) (+ ny neck_hh) (+ cx thf) y1 (mx 1.6 (* 2.0 K)) RIM_R RIM_G RIM_B 1)
+    (Gfx.fill_glow_aa cx ny (mx 10.0 (* 14.0 SC)) ACC_R ACC_G ACC_B 0.12)
+    ;; 玻璃轮廓（侧壁 + 颈口 + 上下壁，完整连续抗锯齿折线）
+    (draw_walls)
     ;; 玻璃反光（半透明高光，mode=alpha）
     (line_aa (- (- cx thf) (* 3.0 K)) (+ y0 (* 5.0 K))
              (- cx nh) (- ny (* 6.0 K)) (mx 1.0 (* 1.4 K)) 170 206 242 38)
@@ -859,9 +1023,6 @@
              (+ (- cx nh) (* 1.0 K)) (- ny (* 8.0 K)) (mx 1.0 (* 1.0 K)) 150 188 230 28)
     (line_aa (- cx nh) (+ ny (* 8.0 K)) (- (- cx thf) (* 4.0 K)) (- y1 (* 5.0 K))
              (mx 1.0 (* 1.2 K)) 170 206 242 24)
-    ;; 上下压板
-    (frect (- cx thf) (- y0 (* 2.0 K)) (* thf 2.0) (mx 2.0 (* 2.0 K)) 70 88 116)
-    (frect (- cx thf) y1 (* thf 2.0) (mx 2.0 (* 2.0 K)) 36 46 64)
     #undefined))
 
 ;; 右卡片：数值信息面板
@@ -912,6 +1073,7 @@
     (BTN.draw_state b_sal (BTN.armed b_sal))
     (BTN.draw_state b_start (BTN.armed b_start))
     (BTN.draw_state b_end (BTN.armed b_end))
+    (BTN.draw_state b_mode (BTN.armed b_mode))
     #undefined))
 
 ;; 整帧绘制
@@ -941,6 +1103,7 @@
     (style_btn b_sal txt_sal BTN1_X BTN1_Y BTN1_W BTN_H)
     (style_btn b_start txt_st BTN2_X BTN2_Y BTN2_W BTN_H)
     (style_btn b_end txt_en BTN3_X BTN3_Y BTN3_W BTN_H)
+    (style_btn b_mode txt_mode BTN4_X BTN4_Y BTN4_W BTN4_H)
     #undefined))
 
 ;; ---- 自绘数字键盘（替代通用文本框）----------------------------------------
@@ -950,6 +1113,7 @@
     (BTN.reset b_sal)
     (BTN.reset b_start)
     (BTN.reset b_end)
+    (BTN.reset b_mode)
     #undefined))
 
 ;; 字符串中是否含有某 ASCII 字符（码点 ch）
@@ -1227,11 +1391,19 @@
 (define edit_end (lambda ()
     (open_keypad 3 "每日下班时间" "输入 HH:MM，如 18:00" (fmt_time_sec end_sec))))
 
-;; 每拍轮询三枚按钮；任一被点按则打开自绘数字键盘
+;; 切换 Flip 渲染模式：粒子模式 / 网格模式
+(define toggle_flip_view (lambda ()
+    (set! flip_grid (if (== flip_grid 1) 0 1))
+    (set! raw_grid -1)
+    (refresh_texts)
+    #undefined))
+
+;; 每拍轮询按钮：三枚设置按钮 + 模式切换按钮
 (define poll_buttons (lambda ()
     (if (BTN.track b_sal) (edit_salary) #f)
     (if (BTN.track b_start) (edit_start) #f)
     (if (BTN.track b_end) (edit_end) #f)
+    (if (BTN.track b_mode) (toggle_flip_view) #f)
     #undefined))
 
 ;; ---- 退出/恢复/收尾 --------------------------------------------------------
@@ -1292,6 +1464,7 @@
     (display " ftgt=") (display flip_target)
     (display " thr=") (display (Math.to_fixed flip_thr 1))
     (display " ti=") (display flip_ti)
+    (display " grid=") (display flip_grid)
     (newline)
     #undefined))
 
