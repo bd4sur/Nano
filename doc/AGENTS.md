@@ -29589,3 +29589,47 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` �
   1.6×行高=26，但退出按钮高 48 ⇒ 栏高 48），栏内标题/按钮仍按该栏高中线居中。
 - **流场线宽固定 1.0**：`draw_line_aa` 线宽 >1 是性能悬崖（见 2026-11 条目），
   因此伴线仍用 0.6·SC 偏移的 1px 细线而非粗线。
+
+# 2026-12-17（性能优化·纯 Scheme）灵机 App 光绘流场（app/aurora.scm）：消除 GC 卡顿、帧率拉到 60fps
+
+用户反馈 Android 上帧率很低且周期性小卡顿（怀疑 GC）；后续明确**不允许新增原生库**，
+因此最终只改 `infer/app/aurora.scm`（纯 Scheme，无任何 C/构建改动，画面布局、760 颗粒子、
+寿命/重投规则、配色与主/伴光丝均不变）。9002 端口服务全程未启停。
+
+## 根因（实测确认 GC 是小卡顿主因）
+
+- 旧版 `draw_flow` 每颗粒子调用 `hsv` 一次 + `seg` 两次（3 个用户 lambda）——
+  灵机每次调用用户 lambda 都会 `make_closure_and_inherit` **分配一个闭包对象**，
+  760×3 = **2280 个对象/拍**；外加每颗 5 次 `Math.sin/cos`（`op_callnative` 每次
+  `am_malloc` + 宽串拷贝 + 扫本地库表）与 2 次 `Gfx.draw_line_aa` 原生调用。
+- 宿主回归台对比（320×240、150 帧、每 30 tick 诊断）：旧版 tick30 时
+  `gcs=8 heap=2133`（继续跑 heap 峰值 ~8550）；优化后 tick30 `gcs=1 heap≈1.6k`
+  （稳态 heap ≈3k 不涨）。GC 频繁扫描大量刚死掉的闭包正是 Android 周期卡顿的来源。
+
+## 改法（全部在 Scheme 热路径）
+
+1. **内联 `hsv` 与 2×`seg`**：不再逐颗调用用户 lambda（热路径零闭包分配）；颜色算到
+   `draw_flow` 的函数内局部槽，两条 `Gfx.draw_line_aa` 直接调用。
+2. **热路径量全部局部槽**：`PX/PY/PD`、`FLOW_*`、`SW/PLAY_*` 等句柄/标量每帧一次读入
+   `draw_flow` 的 `define`；全局 `set!`/读在灵机里比局部槽慢数倍。
+3. **寿命改存绝对重投 tick**：`PD[i] = TICKS + life - 1`，正常帧只读一次、到期才回写，
+   省掉每颗一次 `set_item!` 与减法；越界/到期用 `(or …)` 短路判定（去掉 wrap 变量）。
+4. **相位递推 + 共享三角函数表**：`sin(i·0.19+t·0.15)` 用 `(sin,cos)` 复数旋转逐颗递推
+   （免 760 次 `Math.sin`）；其余正/余弦查启动时建好的 2048+1 格共享表（`SN/CS`），
+   色相角直接查预计算 RGB 表（`TR/TG/TB`），热路径只做 VM 内建 opcode（算术/mod/
+   get_item），不再逐颗走 `op_callnative`。最近格采样误差 <0.02px / <0.6 色阶，肉眼无差。
+5. **节拍 `TICK_MS 33 → 16`**：最高 60fps（动画按 dt 推进，速度不变）。
+
+## 验证（纯 Scheme 最终版）
+
+- **真 WASM 五档**（320×240 / 480×360 / 480×480 / 640×480 / 960×720，headless Chromium
+  shell 1248，自起 8760；9002 未动）：版面/标题/退出按钮/流场铺满整屏 **70/70 PASS**，
+  无 pageerror；`[fx] avg_ms` 从 **8.1~10.4ms** 降到 **2.9 / 3.3 / 3.4 / 3.1 / 3.1ms**
+  （约 2.8~3× 加速），页面实测 **60fps**（节拍 16ms 满帧）。
+- **宿主回归台**（320×240 / 960×720）：`err=none`，`avg_ms ≈ 1.53 / 2.3ms`
+  （旧版 320×240 约 5.6ms，约 3.7×）；GC 次数与堆占用见上。
+- **Android**：`./gradlew :app:assembleDebug` 构建成功（arm64-v8a / x86_64；未加任何
+  原生库）。
+- `python3 infer/tools/check_scm_arity.py infer/app/aurora.scm` 0 问题。
+- 五档 wasm 产物已用 `bash build_wasm_gui.sh` 全量重建；`infer/app/aurora.scm` 同步到
+  `/home/bd4sur/linglong/app/aurora.scm` 并更新 `infer/webgui/manifest.json` size。

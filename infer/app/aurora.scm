@@ -2,7 +2,7 @@
 ;@title=光绘流场
 ;@version=2026-12-17
 ;; ============================================================================
-;; 光绘流场（aurora）—— 灵机 App：760 颗粒子沿平滑流场漂移，拖出短光丝（30fps）
+;; 光绘流场（aurora）—— 灵机 App：760 颗粒子沿平滑流场漂移，拖出短光丝（最高 60fps）
 ;;
 ;; 技法：**加色抗锯齿线**（Gfx.draw_line_aa 的 mode=3）＝"自发光"——黑底上叠线越多越亮，
 ;; 天然得到光丝的观感，不需要任何后期处理。
@@ -25,7 +25,7 @@
 ;; 三元加法都会静默污染操作数栈 → 指令执行异常）；无 list/let/map/append；
 ;; 局部量在 lambda 体首部一次声明、循环里 set!（lambda 体内的 define 每次调用都会
 ;; 新建闭包环境）；只有 #f 是假；Math.PI 是函数；cond 子句只容一个表达式（多句用 {}）；
-;; (cons 0 '()) 的哑元素要 pop；运行期不造字符串（颜色走全局寄存器，数字不上屏）。
+;; (cons 0 '()) 的哑元素要 pop；运行期不造字符串（颜色走函数内局部槽，数字不上屏）。
 ;;
 ;; **任意分辨率 / 任意字号**（2026-12-17 改造）：以 320x240 + 中号 12px / 行高 15 的
 ;; 原始版面为设计基准，由「现测画布尺寸 + 宿主语义字号」在 layout_init 现算全部屏幕
@@ -39,11 +39,15 @@
 ;;   · 字号只取宿主语义**中号**（(Gfx.font_role_px 1)），文字用 (Gfx.draw_text_px)
 ;;     显式字号，宽度用 (Gfx.text_width_px) 实测；极端字号下逐 px 收小有效 PM
 ;;     （下限 8），保证标题与流场都放得下。
-;; 只涉及 Nano-WASM-GUI 目标（infer/build_wasm_gui.sh 产物），与 infer/web/ 无关。
+;; 纯 Scheme 优化（2026-12-17）：内联 hsv/seg（去掉每拍 2280 次用户 lambda 调用与
+;; 闭包分配，消除周期性 GC）、热路径量全部局部槽、i 相位复数旋转递推、其余正/余弦
+;; 查启动时建好的共享表；帧率上限节拍 16ms（最高 60fps）。
 ;;
 ;; 诊断行（每次 layout_init 一条，供端到端脚本核对几何）：
 ;;   [aurora] layout screen=WxH sc= k= pmw= pm= lh= ih= bar= top= bot= boty=
 ;;            play=y0,y1,h ex=x,y,w,h hud=x,ty,tw,ih flow=step,bias,coff,fx,fy np=
+;; 性能（2026-12-17 优化，纯 Scheme）：逐粒子热路径内联 + 局部槽 + 共享三角函数表，
+;; 不再有逐颗用户 lambda/闭包分配（GC 压力骤降）；节拍 16ms（最高 60fps）。
 ;; 性能诊断（每 30 拍一条，供测速）：
 ;;   [fx] fx=flow avg_ms=<每拍实际干活时长> ticks=<拍数>
 ;; ============================================================================
@@ -58,8 +62,8 @@
 ;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 15）-----------------------
 (define DW 320.0)
 (define DH 240.0)
-(define TICK_MS 33)                ; 30fps 节拍（宿主时间片会自动分帧，长帧不卡死）
-(define NP 760)                    ; 粒子数（与基准一致；大屏不再乘面积，保 30fps 预算）
+(define TICK_MS 16)                ; 60fps 节拍（热路径已精简，有余量跑满刷新率）
+(define NP 760)                    ; 粒子数（与基准一致；大屏不再乘面积）
 
 (define SW 320)                    ; 屏宽（layout_init 现测）
 (define SH 240)                    ; 屏高
@@ -134,61 +138,101 @@
 (define LASTMS 0)
 (define TICKS 0)                   ; 总拍数（诊断用）
 
-;; ---- 颜色寄存器（避免每次分配三元列表）-----------------------------------
-(define HR 0.0)
-(define HG 0.0)
-(define HB 0.0)
+;; ---- 热路径常量 / 共享正余弦表 ---------------------------------------------
+;; 原实现每颗粒子调用 hsv + 2×seg 三个用户 lambda：灵机每次用户调用都会
+;; make_closure_and_inherit 分配一个闭包对象（760×3=2280 个/拍），堆持续增长，
+;; 周期性触发 GC 卡顿。现在三者全部内联进 draw_flow（热路径零分配）；i 相位用
+;; 复数旋转递推；其余 sin/cos 查启动时建好的 N+1 格共享表，热路径只做 VM 内建
+;; opcode（算术 / mod / get_item），不再逐颗走 op_callnative 的 malloc + 扫表。
+(define S19 0.0)                   ; sin(0.19)
+(define C19 1.0)                   ; cos(0.19)
+(define P255 0.0)                  ; (1-s)*255（s=0.78,v=1）
+(define TAB_N 2048.0)
+(define TAB_K 0.0)                 ; TAB_N / (2π)
+(define SN '())                    ; sin(k·2π/N), k=0..N
+(define CS '())                    ; cos(k·2π/N), k=0..N
+(define TR '())                    ; 色相角 → R（h=0.50+0.30·sinφ, s=0.78, v=1）
+(define TG '())
+(define TB '())
 
-;; (hsv h s v)：h 为色相环（任意实数，自动取模），写 HR/HG/HB（0..255 浮点）。
-;; **不在体内写 define**：热路径函数每帧被调上千次，define 会每次新建闭包环境。
-(define _h6 0.0)
-(define _hi 0.0)
-(define _hf 0.0)
-(define _p 0.0)
-(define _q 0.0)
-(define _w 0.0)
-
-(define hsv
-  (lambda (h s v)
-    (set! _h6 (* (mod (+ h 64.0) 1.0) 6.0))
-    (set! _hi (Math.floor _h6))
-    (set! _hf (- _h6 _hi))
-    (set! _p (* v (- 1.0 s)))
-    (set! _q (* v (- 1.0 (* s _hf))))
-    (set! _w (* v (- 1.0 (* s (- 1.0 _hf)))))
-    (cond ((< _hi 1.0) { (set! HR (* v 255.0)) (set! HG (* _w 255.0)) (set! HB (* _p 255.0)) })
-          ((< _hi 2.0) { (set! HR (* _q 255.0)) (set! HG (* v 255.0)) (set! HB (* _p 255.0)) })
-          ((< _hi 3.0) { (set! HR (* _p 255.0)) (set! HG (* v 255.0)) (set! HB (* _w 255.0)) })
-          ((< _hi 4.0) { (set! HR (* _p 255.0)) (set! HG (* _q 255.0)) (set! HB (* v 255.0)) })
-          ((< _hi 5.0) { (set! HR (* _w 255.0)) (set! HG (* _p 255.0)) (set! HB (* v 255.0)) })
-          (else       { (set! HR (* v 255.0)) (set! HG (* _p 255.0)) (set! HB (* _q 255.0)) }))))
-
-;; ---- 加色抗锯齿线：k 直接缩放颜色 = 光的强度（加法混合，重叠处自然饱和）---
-(define seg
-  (lambda (x1 y1 x2 y2 w k)
-    ;; 颜色直接给浮点：Gfx 的整型参数在 C 侧按 (int) 截断（正值即 floor），
-    ;; 而 k ≤ 1 保证颜色 ≤ 255，不会回绕 —— 于是每条线省掉 3 次 Math.floor 调用。
-    (Gfx.draw_line_aa x1 y1 x2 y2 w (* HR k) (* HG k) (* HB k))))
+(define build_sintab
+  (lambda ()
+    (define i 0)
+    (define n (Math.round TAB_N))
+    (define step (/ (* 2.0 (Math.PI)) TAB_N))
+    (define ang 0.0)
+    (define sv 0.0)
+    (define cv 0.0)
+    (define h6 0.0)
+    (define hf 0.0)
+    (define p255 0.0)
+    (define qv 0.0)
+    (define wv 0.0)
+    (define rv 0.0)
+    (define gv 0.0)
+    (define bv 0.0)
+    (set! TAB_K (/ TAB_N (* 2.0 (Math.PI))))
+    (set! p255 (* 255.0 (- 1.0 0.78)))
+    (set! SN (cons 0.0 '())) (pop SN)
+    (set! CS (cons 1.0 '())) (pop CS)
+    (set! TR (cons 0.0 '())) (pop TR)
+    (set! TG (cons 0.0 '())) (pop TG)
+    (set! TB (cons 0.0 '())) (pop TB)
+    (while (<= i n) {
+      (set! ang (* i step))
+      (set! sv (Math.sin ang))
+      (set! cv (Math.cos ang))
+      (push SN sv)
+      (push CS cv)
+      ;; 预计算该角度的色相 0.50+0.30·sin → hsv(...,0.78,1) 的 0..255 RGB
+      (set! h6 (* 6.0 (mod (+ (+ 0.50 (* 0.30 sv)) 64.0) 1.0)))
+      (cond
+        ((< h6 2.0)
+         { (set! hf (- h6 1.0))
+           (set! qv (* (- 1.0 (* 0.78 hf)) 255.0))
+           (set! rv qv) (set! gv 255.0) (set! bv p255) })
+        ((< h6 3.0)
+         { (set! hf (- h6 2.0))
+           (set! wv (* (- 1.0 (* 0.78 (- 1.0 hf))) 255.0))
+           (set! rv p255) (set! gv 255.0) (set! bv wv) })
+        ((< h6 4.0)
+         { (set! hf (- h6 3.0))
+           (set! qv (* (- 1.0 (* 0.78 hf)) 255.0))
+           (set! rv p255) (set! gv qv) (set! bv 255.0) })
+        (else
+         { (set! hf (- h6 4.0))
+           (set! wv (* (- 1.0 (* 0.78 (- 1.0 hf))) 255.0))
+           (set! rv wv) (set! gv p255) (set! bv 255.0) }))
+      (push TR rv)
+      (push TG gv)
+      (push TB bv)
+      (set! i (+ i 1))
+    })))
 
 ;; ---- 粒子状态 ------------------------------------------------------------
+;; PD 存绝对重投 tick（到期即重投），正常帧不再回写寿命字段，省一次 set_item!/颗。
 (define PX '())
 (define PY '())
-(define PL '())   ; 寿命（拍）
-
+(define PD '())
 (define build_parts
   (lambda ()
     (define lx (cons 0 '()))
     (define ly (cons 0 '()))
-    (define ll (cons 0 '()))
-    (pop lx) (pop ly) (pop ll)
+    (define ld (cons 0 '()))
+    (pop lx) (pop ly) (pop ld)
     (define i 0)
+    (define lf 0)
+    (set! S19 (Math.sin 0.19))
+    (set! C19 (Math.cos 0.19))
+    (set! P255 (* 255.0 (- 1.0 0.78)))
     (while (< i NP) {
       (push lx (* (Math.random) SW))
       (push ly (+ PLAY_Y0 (* (Math.random) PLAY_H)))
-      (push ll (Math.floor (+ 120.0 (* (Math.random) 320.0))))
+      (set! lf (Math.floor (+ 120.0 (* (Math.random) 320.0))))
+      (push ld (+ TICKS (- lf 1.0)))
       (set! i (+ i 1))
     })
-    (set! PX lx) (set! PY ly) (set! PL ll)))
+    (set! PX lx) (set! PY ly) (set! PD ld)))
 
 ;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）------
 (define layout_calc
@@ -299,38 +343,93 @@
     (define a 0.0)
     (define nx 0.0)
     (define ny 0.0)
-    (define life 0)
-    (define wrap 0)
+    (define due 0)
+    (define tk TICKS)
+    (define pxh PX)
+    (define pyh PY)
+    (define pdh PD)
+    (define snt SN)
+    (define cst CS)
+    (define trt TR)
+    (define tgt TG)
+    (define tbt TB)
+    (define fxx FLOW_FX)
+    (define fyy FLOW_FY)
+    (define stp FLOW_STEP)
+    (define bia FLOW_BIAS)
+    (define cof FLOW_COFF)
+    (define sw SW)
+    (define y0 PLAY_Y0)
+    (define y1 (+ PLAY_Y0 PLAY_H))
+    (define tabn TAB_N)
+    (define tabk TAB_K)
+    (define txu (mod (* (* t 0.55) tabk) tabn))
+    (define t2u (mod (* (- 0.0 (* t 0.37)) tabk) tabn))
+    (define t3u (mod (* (* t 0.25) tabk) tabn))
+    (define ix 0.0)
+    (define iy 0.0)
+    (define ia 0.0)
+    (define ic 0.0)
+    (define sxa 0.0)
+    (define cya 0.0)
+    (define si1 0.0)
+    (define co1 0.0)
+    (define si (Math.sin (* t 0.15)))
+    (define ci (Math.cos (* t 0.15)))
+    (define nsi 0.0)
+    (define nci 0.0)
+    (define s19 S19)
+    (define c19 C19)
+    (define hr 0.0)
+    (define hg 0.0)
+    (define hb 0.0)
+    (define r1 0.0)
+    (define g1 0.0)
+    (define b1 0.0)
+    (if (< t2u 0.0) (set! t2u (+ t2u tabn)) #f)
     (Gfx.clear)
     (set! i 0)
     (while (< i NP) {
-      (set! x (get_item PX i))
-      (set! y (get_item PY i))
-      (set! life (- (get_item PL i) 1))
-      ;; 流场角：两个低频正弦叠加（近似 curl noise 的走向），外加随 i 的相位错开
-      (set! a (+ (+ (Math.sin (+ (* x FLOW_FX) (* t 0.55)))
-                    (Math.cos (+ (* y FLOW_FY) (- 0.0 (* t 0.37)))))
-                 (* 0.35 (Math.sin (+ (* i 0.19) (* t 0.15))))))
-      (set! nx (+ x (* FLOW_STEP (Math.cos (* a 1.5)))))
-      (set! ny (+ y (+ (* FLOW_STEP (Math.sin (* a 1.5))) FLOW_BIAS)))
-      (set! wrap 0)
-      (if (< nx 0.0) (set! wrap 1) (if (> nx SW) (set! wrap 1) #f))
-      (if (< ny PLAY_Y0) (set! wrap 1) (if (> ny PLAY_Y1) (set! wrap 1) #f))
-      (if (or (== wrap 1) (< life 1))
+      (set! x (get_item pxh i))
+      (set! y (get_item pyh i))
+      (set! due (get_item pdh i))
+      ;; 流场角：两个低频正余弦查表 + 随 i 的相位递推项
+      (set! ix (mod (+ (* (* x fxx) tabk) txu) tabn))
+      (set! sxa (get_item snt ix))
+      (set! iy (mod (+ (* (* y fyy) tabk) t2u) tabn))
+      (set! cya (get_item cst iy))
+      (set! a (+ (+ sxa cya) (* 0.35 si)))
+      (set! ia (mod (+ (* (* a 1.5) tabk) tabn) tabn))
+      (set! co1 (get_item cst ia))
+      (set! si1 (get_item snt ia))
+      (set! nx (+ x (* stp co1)))
+      (set! ny (+ y (+ (* stp si1) bia)))
+      (if (or (< nx 0.0) (> nx sw) (< ny y0) (> ny y1) (>= tk due))
           { ;; 重投：换个位置重新开始（不让粒子挤进流场的吸引子）
-            (set! nx (* (Math.random) SW))
-            (set! ny (+ PLAY_Y0 (* (Math.random) PLAY_H)))
-            (set! life (Math.floor (+ 120.0 (* (Math.random) 320.0))))
+            (set! nx (* (Math.random) sw))
+            (set! ny (+ y0 (* (Math.random) PLAY_H)))
+            (set! due (+ tk (- (Math.floor (+ 120.0 (* (Math.random) 320.0))) 1.0)))
+            (set_item! pdh i due)
           }
-          { ;; 正常推进：画一条加色线段（短曝光下的光丝）
-            (hsv (+ 0.50 (* 0.30 (Math.sin (+ (* a 0.85) (* t 0.25))))) 0.78 1.0)
-            (seg x y nx ny 1.0 0.80)
-            (seg (+ x FLOW_COFF) (+ y FLOW_COFF)
-                 (+ nx FLOW_COFF) (+ ny FLOW_COFF) 1.0 0.30)
+          { ;; 正常推进：按色相角查预计算 RGB 表 + 两条加色光丝
+            (set! ic (mod (+ (+ (* (* a 0.85) tabk) t3u) tabn) tabn))
+            (set! hr (get_item trt ic))
+            (set! hg (get_item tgt ic))
+            (set! hb (get_item tbt ic))
+            (set! r1 (* hr 0.80)) (set! g1 (* hg 0.80)) (set! b1 (* hb 0.80))
+            (Gfx.draw_line_aa x y nx ny 1.0 r1 g1 b1)
+            (set! r1 (* hr 0.30)) (set! g1 (* hg 0.30)) (set! b1 (* hb 0.30))
+            (Gfx.draw_line_aa (+ x cof) (+ y cof)
+                              (+ nx cof) (+ ny cof)
+                              1.0 r1 g1 b1)
           })
-      (set_item! PX i nx)
-      (set_item! PY i ny)
-      (set_item! PL i life)
+      (set_item! pxh i nx)
+      (set_item! pyh i ny)
+      ;; 相位旋转到下一颗（i+1 递增 0.19 rad）
+      (set! nsi (+ (* si c19) (* ci s19)))
+      (set! nci (- (* ci c19) (* si s19)))
+      (set! si nsi)
+      (set! ci nci)
       (set! i (+ i 1))
     })))
 
@@ -375,6 +474,7 @@
 (EX.install)
 (EX.on_resume relayout)
 (layout_init)
+(build_sintab)
 (build_parts)
 (set! LASTMS (Diag.ms))
 (draw_flow T)
