@@ -1,6 +1,6 @@
 ;@id=vortex
 ;@title=卡门涡街
-;@version=2026-11-26
+;@version=2026-12-17
 ;; ============================================================================
 ;; 卡门涡街（vortex）—— 灵机 App：圆柱绕流的**真格子玻尔兹曼（LBM D2Q9）模拟**
 ;; + 风洞烟线（streakline）可视化。涡街不是画出来的，是流场自己失稳长出来的。
@@ -28,9 +28,14 @@
 ;;     0.53/0.54→0.28；0.55→0.30；0.575→0.34（0.36 炸）。取偏保守的线性 + 0.30 封顶
 ;;     （再快 Re 会掉到 50 附近、涡街反而变弱）。
 ;;
-;; 网格与布局（**铺满整屏**）：32×24 格 × 10px = 320×240，一格像素对应一个格点；
-;;   底部 26px 是**浮在流场之上**的半透明控件栏（流场仍在它后面继续算），
-;;   左上角一条 HUD 显示当前 U0 / Re / 形状 / 半径。
+;; 网格与布局（**铺满整屏**，任意分辨率 / 任意字号）：以 320×240 + 中号 12px /
+;;   行高 15 为设计基准，格宽按 SC=min(W/320,H/240) 取 10·SC px（五档标准分辨率下
+;;   恰为 32×24 或 480×480 的 32×32，格子保持正方形）；顶栏 / 底栏布局高度都 =
+;;   round(1.6 × 中号行高)（下限容下墨高与退出按钮），栏内文字按墨迹盒、按钮按矩形
+;;   垂直居中。底部控件栏**浮在流场之上**（流场仍在它后面继续算），左上角 HUD
+;;   显示当前 U0 / Re / 形状 / 半径；字号只取宿主语义中号 (Gfx.font_role_px 1)，
+;;   文字一律用 (Gfx.draw_text_px PM) 显式字号、宽度用 (Gfx.text_width_px) 实测。
+;;   极端字号下 layout_init 逐 px 收小有效 PM（下限 8），保证顶栏与 9 枚按钮放得下。
 ;;
 ;; 可视化（两种显示模式，底部「烟丝/矢量」按钮切换）：
 ;;   · **自由烟丝**（默认）：400 颗烟粒在速度场里双线性插值输运（每帧推进 NSUB 步），
@@ -90,22 +95,61 @@
 (import EX "app/lib/exit.scm")
 (import BTN "app/lib/button.scm")
 
-;; ---- 网格与布局：32×24 格 × 10px = **整屏 320×240** -----------------------
+;; ---- 设计基准 / 分辨率与字号（layout_init 现测）-------------------------
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)                    ; 画布宽（px）
+(define SH 240)                    ; 画布高（px）
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：物理格/图元视觉比例
+(define KS 1.0)                    ; PM / 12（字号比例）
+(define K 1.0)                     ; min(max(SC, KS), SY)：控件厚度/边距比例
+(define PMW 12)                    ; 宿主语义中号字号（诊断用）
+(define PM 12)                     ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 15)                     ; 中号行高（现问宿主）
+(define IH 11)                     ; 中号墨高（「中」基线上高 + 下深）
+(define HUD_SAMPLE "U0.30 Re576 椭圆 r3.2")
+
+;; ---- 网格（铺满整屏；layout_init 现算）-----------------------------------
 (define NX 32)                     ; 内部列
 (define NY 24)                     ; 内部行
-(define CELL 10)                   ; 每格像素（32*10=320, 24*10=240）
+(define CELL 10)                   ; 每格约像素（诊断用；= round(10·SC)）
+(define CX 10.0)                   ; 每格实际像素宽 = SW / NX
+(define CY 10.0)                   ; 每格实际像素高 = SH / NY
 (define W (+ NX 2))                ; 加一圈边界格（免越界判定）
 (define H (+ NY 2))
 (define NC (* W H))
 (define NSUB 1)                    ; 每帧跑几个 LBM 步（见文件头"成本"）
 (define TAILF 6.0)                 ; 烟线彗尾 = 沿速度反推几帧（与改版前观感一致）
 
-;; 底部控件栏（浮在流场之上）
-(define BAR_Y 214)
-(define BAR_H 26)
-(define BTN_Y 217)
-(define BTN_W 32)
-(define BTN_H 20)
+;; ---- 顶栏 / 底栏 / 控件（初值 = 320×240 基准；layout_init 现算）-----------
+;; 两栏高 = round(1.6 × 中号行高)（下限：容下墨高与「退出」按钮）。
+(define BAR_H 26)                  ; 顶栏 / 底栏高
+(define TOP_H 26)                  ; 顶栏布局高
+(define BOT_H 26)                  ; 底栏布局高
+(define BOT_Y 214)                 ; 底栏上沿（贴屏底）
+(define BAR_Y 214)                 ; 兼容旧名 = BOT_Y
+(define BTN_Y 217)                 ; 按钮上沿（底栏内垂直居中）
+(define BTN_W 32)                  ; 按钮宽
+(define BTN_H 20)                  ; 按钮高
+(define BTN_GAP 2)                 ; 按钮间距
+(define BTN_X0 6)                  ; 左边距
+(define BTN_PAD 4)                 ; 按钮标签左右留白
+(define BTN_LBL_MAX 24)            ; 最长按钮标签实测宽（诊断用）
+(define HUD_X 7)                   ; HUD 文字左缘
+(define HUD_TY 7)                  ; HUD 文字墨迹顶（顶栏内垂直居中）
+(define HUD_TW 120)                ; HUD 当前样本宽度（诊断用）
+(define HUD_W 158)                 ; HUD 底板宽
+(define HUD_H 26)                  ; HUD 底板高 = TOP_H
+(define HUD_PX 2)                  ; HUD 底板左缘
+(define HUD_PY 0)                  ; HUD 底板顶边
+(define HUD_PADX 5)                ; HUD 文字左内边距
+(define LW 1.0)                    ; 烟线/矢量线宽（随 K 缩放，下限 1）
+(define QSCALE 58.0)               ; 速度 → 像素长度（按格宽缩放）
+(define QMAX 15.0)                 ; 箭头最大长度（px）
+(define QHL 3.8)                   ; 箭头头部长上限（px）
+(define QHW 2.6)                   ; 箭头头部半宽上限（px）
 
 ;; ---- 物理参数（底部按钮可调）--------------------------------------------
 ;; 参数范围（底部按钮在范围内步进；速度上限随粘性联动，见 u0lim）
@@ -121,11 +165,11 @@
 (define SHAPE 0)                   ; 0=圆 1=椭圆 2=方 3=板
 (define CXC 9.0)                   ; 障碍物中心（格子坐标，可为小数）
 (define CYC 12.0)
-(define PXC 81.0)                  ; 中心像素坐标（upd_shape 缓存）
-(define PYC 111.0)
+(define PXC 85.0)                  ; 中心像素坐标（upd_shape 缓存）
+(define PYC 115.0)
 (define ORX 2.0)                   ; 障碍物半宽/半高（格，upd_shape 缓存）
 (define ORY 2.0)
-(define IRX 0.05)                  ; 1/(ORX*CELL)——烟粒碰撞判定用
+(define IRX 0.05)                  ; 1/(ORX*CX)——烟粒碰撞判定用
 (define IRY 0.05)
 (define VS 0.135)                  ; 涡量归一化尺度（= 0.65*U0，upd_phys 重算）
 
@@ -184,6 +228,183 @@
 ;; ---- 控件栏的 9 枚按钮 ---------------------------------------------------
 (define BTNS '())
 
+;; ---- 版面小工具（任意分辨率 / 任意字号）----------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px（厚度/边距/圆角按 K 缩放；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+
+;; 版面现算：以 320×240 + 中号 12px / 行高 15 的布局比例为设计基准
+(define layout_calc
+  (lambda () {
+    (define ok 1)
+    (define exl 0)
+    (define lmax 0)
+    (define sample_w 0)
+    (define row_w 0)
+    (set! KS (/ (+ 0.0 PM) 12.0))
+    (set! K (min2 (max2 SC KS) SY))
+    (if (< K 0.05) (set! K 0.05) #f)
+    (metrics)
+    ;; 物理/可视化图元的像素比例（格宽为基准，320×240 时与原值逐值相同）
+    (set! QSCALE (* 5.8 CX))
+    (set! QMAX (* 1.5 CX))
+    (set! QHL (* 0.38 CX))
+    (set! QHW (* 0.26 CX))
+    (set! LW (max2 1.0 K))
+
+    ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+    (set! BAR_H (max2 (rnd (* 1.6 LH))
+                      (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+    (if (< BAR_H 1) (set! BAR_H 1) #f)
+    (set! TOP_H BAR_H)
+    (set! BOT_H BAR_H)
+    (set! BOT_Y (- SH BOT_H))
+    (set! BAR_Y BOT_Y)
+    (set! exl (rnd (EX.bx)))
+
+    ;; 顶栏 HUD：底板高度 = 顶栏高；文字按墨迹盒在顶栏内垂直居中
+    (set! HUD_PX (u 2))
+    (set! HUD_PY 0)
+    (set! HUD_H (max2 1 TOP_H))
+    (set! HUD_PADX (u 5))
+    (set! HUD_X (+ HUD_PX HUD_PADX))
+    (set! HUD_TY (vcen 0 TOP_H))
+    (set! sample_w (Gfx.text_width_px PM HUD_SAMPLE))
+    (set! HUD_TW (max2 1 (rnd sample_w)))
+    (set! HUD_W (max2 (u 158) (+ (rnd sample_w) (* 2 HUD_PADX))))
+
+    ;; 底栏 9 枚按钮：宽度跟标签实测宽与设计比例，高度随行高/栏高，矩形在栏内居中
+    (set! BTN_GAP (u 2))
+    (set! BTN_X0 (u 6))
+    (set! BTN_PAD (u 4))
+    (set! lmax (max2 (tw "椭圆") (max2 (tw "涡量") (tw "矢量"))))
+    (set! lmax (max2 lmax (tw "速+")))
+    (set! BTN_LBL_MAX (max2 1 (rnd lmax)))
+    (set! BTN_W (max2 1 (max2 (u 32) (+ BTN_LBL_MAX (* 2 BTN_PAD)))))
+    (set! BTN_H (max2 1 (min2 BAR_H (max2 (u 20) (+ LH (u 4))))))
+    (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BAR_H BTN_H) 2.0))))
+
+    ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+    (set! row_w (+ (+ (* 2 BTN_X0) (* BTN_W 9)) (* BTN_GAP 8)))
+    (if (> row_w SW) (set! ok 0) #f)
+    (if (> (+ HUD_PX HUD_W) (- exl (u 4))) (set! ok 0) #f)
+    (if (> HUD_H TOP_H) (set! ok 0) #f)
+    (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+    (if (>= BAR_H SH) (set! ok 0) #f)
+    ok
+  }))
+
+;; 版面诊断行（每次 layout_init 一条，便于端到端脚本核对几何）
+(define diag_layout
+  (lambda () {
+    (display "[vx] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+    (display ",") (display HUD_TW) (display ",") (display HUD_W)
+    (display ",") (display HUD_H)
+    (display " btn=") (display BTN_Y) (display ",") (display BTN_H)
+    (display ",") (display BTN_W) (display ",") (display BTN_GAP)
+    (display ",") (display BTN_X0) (display ",") (display BTN_LBL_MAX)
+    (display " grid=") (display CELL) (display ",") (display NX)
+    (display ",") (display NY) (display ",")
+    (display (Math.to_fixed CX 3)) (display ",")
+    (display (Math.to_fixed CY 3))
+    (display " q=") (display (Math.to_fixed QSCALE 3)) (display ",")
+    (display (Math.to_fixed QMAX 3)) (display ",")
+    (display (Math.to_fixed QHL 3)) (display ",")
+    (display (Math.to_fixed QHW 3))
+    (display " lw=") (display (Math.to_fixed LW 3))
+    (newline)
+    #t
+  }))
+
+;; 版面初始化（启动 / 从后台或设置页恢复时重算；分辨率固定、字号可变）
+(define layout_init
+  (lambda () {
+    (define done 0)
+    (set! SW (max2 1 (rnd (Gfx.width))))
+    (set! SH (max2 1 (rnd (Gfx.height))))
+    (set! SX (/ (+ 0.0 SW) DW))
+    (set! SY (/ (+ 0.0 SH) DH))
+    (set! SC (max2 0.01 (min2 SX SY)))
+    (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+    (set! PM PMW)
+    ;; 网格：格子像素 = round(10·SC)，保持正方形格子并铺满整屏
+    ;; 标准五档：320x240/480x360/640x480/960x720 → 32×24；480×480 → 32×32
+    (set! CELL (max2 1 (rnd (* 10.0 SC))))
+    (set! NX (max2 4 (rnd (/ (+ 0.0 SW) CELL))))
+    (set! NY (max2 4 (rnd (/ (+ 0.0 SH) CELL))))
+    (set! CX (/ (+ 0.0 SW) NX))
+    (set! CY (/ (+ 0.0 SH) NY))
+    (set! W (+ NX 2))
+    (set! H (+ NY 2))
+    (set! NC (* W H))
+    ;; 先让 exit.scm 用当前字号算好按钮几何（btn_h 是栏高下限），再迭代收字号
+    (set! done 0)
+    (while (== done 0)
+      {
+        (EX.set_bar_h 0)
+        (set! done (layout_calc))
+        (if (== done 1)
+            #f
+            (if (> PM 8)
+                (set! PM (- PM 1))
+                (set! done 1)))
+      })
+    (EX.set_bar_h BAR_H)
+    (if (> (length BTNS) 0) (update_buttons) #f)
+    (upd_shape)
+    (diag_layout)
+    #t
+  }))
+
+(define relayout
+  (lambda () {
+    (layout_init)
+    (upd_hud)
+    #t
+  }))
+
 ;; ---- 启动：建网格 --------------------------------------------------------
 (define build_grid
   (lambda ()
@@ -233,10 +454,10 @@
     (if (== SHAPE 1) { (set! ORX (* RAD 0.62)) (set! ORY (* RAD 1.5)) } #f)
     (if (== SHAPE 2) { (set! ORX (* RAD 0.88)) (set! ORY (* RAD 0.88)) } #f)
     (if (== SHAPE 3) { (set! ORX 0.62) (set! ORY (* RAD 1.5)) } #f)
-    (set! IRX (/ 1.0 (* ORX CELL)))
-    (set! IRY (/ 1.0 (* ORY CELL)))
-    (set! PXC (* (- CXC 0.5) CELL))
-    (set! PYC (* (- CYC 0.5) CELL))
+    (set! IRX (/ 1.0 (* ORX CX)))
+    (set! IRY (/ 1.0 (* ORY CY)))
+    (set! PXC (* (- CXC 0.5) CX))
+    (set! PYC (* (- CYC 0.5) CY))
     (set! HUDD 1)))
 
 ;; 格点 (dx,dy)（相对中心，单位：格）是否落在障碍物内
@@ -336,8 +557,8 @@
     (define i 0)
     (set! i 0)
     (while (< i NPD) {
-      (push PX (+ 2.0 (* (Math.random) 6.0)))
-      (push PY (+ 6.0 (* (Math.random) 228.0)))
+      (push PX (+ (* 2.0 SX) (* (Math.random) (* 6.0 SX))))
+      (push PY (+ (* 6.0 SY) (* (Math.random) (* 228.0 SY))))
       (set! i (+ i 1))
     })))
 
@@ -633,12 +854,16 @@
     (define w 0.0)
     (define t 0.0)
     (define kk 0.0)
-    (define py 0)
+    (define py0 0)
+    (define py1 0)
+    (define px0 0)
+    (define px1 0)
     (set! gy 1)
     (while (< gy (+ NY 1)) {
       (set! gx 1)
       (set! c (+ (* gy W) 1))
-      (set! py (* (- gy 1) CELL))
+      (set! py0 (rnd (* (- gy 1) CY)))
+      (set! py1 (rnd (* gy CY)))
       (while (< gx (+ NX 1)) {
         (set! w (* 0.5 (- (- (get_item UY (+ c 1)) (get_item UY (- c 1)))
                           (- (get_item UX (+ c W)) (get_item UX (- c W))))))
@@ -660,7 +885,9 @@
             })
         ;; (t+1)*32 ∈ [0,64]；(get_item) 的浮点索引自动四舍五入 ⇒ 省一次 Math.floor
         (set! kk (* (+ t 1.0) 32.0))
-        (Gfx.fill_rect (* (- gx 1) CELL) py CELL CELL
+        (set! px0 (rnd (* (- gx 1) CX)))
+        (set! px1 (rnd (* gx CX)))
+        (Gfx.fill_rect px0 py0 (- px1 px0) (- py1 py0)
                        (get_item VR kk) (get_item VG kk) (get_item VB kk))
         (set! gx (+ gx 1))
         (set! c (+ c 1))
@@ -694,20 +921,24 @@
     (define dv 0.0)
     (define hit 0)
     (define step_px 0.0)
+    (define step_py 0.0)
     (define tail_px 0.0)
+    (define tail_py 0.0)
     (define w00 0.0)
     (define w10 0.0)
     (define w01 0.0)
     (define w11 0.0)
-    (set! step_px (* CELL NSUB))
+    (set! step_px (* CX NSUB))
+    (set! step_py (* CY NSUB))
     (set! tail_px (* step_px TAILF))
+    (set! tail_py (* step_py TAILF))
     (set! i 0)
     (while (< i NPD) {
       (set! x (get_item PX i))
       (set! y (get_item PY i))
       ;; 屏幕 → 格子连续坐标（格 i 的中心在 (i-0.5)*CELL）
-      (set! gx (+ (/ x CELL) 0.5))
-      (set! gy (+ (/ y CELL) 0.5))
+      (set! gx (+ (/ x CX) 0.5))
+      (set! gy (+ (/ y CY) 0.5))
       ;; 取整用 mod（VM 内建）而不是 Math.floor（native 调用）—— 与改版前的写法一致。
       ;; 注：本 App 上两者实测差异在噪声内（见文件头的"计时"说明），这里只是少一次调用。
       (set! i0 (- gx (mod gx 1.0)))
@@ -732,10 +963,12 @@
       (set! vy (+ vy (* w11 (get_item UY (+ (+ c W) 1)))))
       ;; 推进（格子单位 → 像素）：一帧走 NSUB 步
       (set! x (+ x (* vx step_px)))
-      (set! y (+ y (* vy step_px)))
+      (set! y (+ y (* vy step_py)))
       ;; 出界 / 撞障碍物 → 回入口重新播种
       (set! hit 0)
-      (if (or (< x 1.0) (> x 316.0) (< y 2.0) (> y 238.0)) (set! hit 1) #f)
+      (if (or (< x (* 1.0 SX)) (> x (- SW (* 4.0 SX)))
+              (< y (* 2.0 SY)) (> y (- SH (* 2.0 SY))))
+          (set! hit 1) #f)
       (set! du (* (- x PXC) IRX))
       (set! dv (* (- y PYC) IRY))
       (if (>= SHAPE 2)
@@ -745,8 +978,8 @@
           (if (< (+ (* du du) (* dv dv)) 1.1) (set! hit 1) #f))
       (if (== hit 1)
           {
-            (set! x (+ 2.0 (* (Math.random) 6.0)))
-            (set! y (+ 6.0 (* (Math.random) 228.0)))
+            (set! x (+ (* 2.0 SX) (* (Math.random) (* 6.0 SX))))
+            (set! y (+ (* 6.0 SY) (* (Math.random) (* 228.0 SY))))
           }
           #f)
       (set_item! PX i x)
@@ -758,16 +991,16 @@
       (set! br (+ 0.55 (* 14.0 sp)))
       (if (> br 1.0) (set! br 1.0) #f)
       (if (== SHOWVORT 1)
-          (Gfx.draw_line_aa_mode (- x (* vx tail_px)) (- y (* vy tail_px))
-                                 x y 1.0 30 34 46 150)
-          (Gfx.draw_line_aa_mode (- x (* vx tail_px)) (- y (* vy tail_px))
-                                 x y 1.0 150 200 240 (* 255.0 br)))
+          (Gfx.draw_line_aa_mode (- x (* vx tail_px)) (- y (* vy tail_py))
+                                 x y LW 30 34 46 150)
+          (Gfx.draw_line_aa_mode (- x (* vx tail_px)) (- y (* vy tail_py))
+                                 x y LW 150 200 240 (* 255.0 br)))
       (set! i (+ i 1))
     })))
 
 ;; ---- 障碍物 --------------------------------------------------------------
 ;; 圆：两层抗锯齿圆盘（浅色外辉光 + 深色本体 + 高光）；
-;; 椭圆/方/板：逐行扫描线填充（两次：外圈浅色 + 本体深色），行数 2·ORY·CELL 条。
+;; 椭圆/方/板：逐行扫描线填充（两次：外圈浅色 + 本体深色），行数 2·ORY·CY 条。
 (define fill_shape_rows
   (lambda (rx ry r g b)
     (define yy 0)
@@ -776,16 +1009,16 @@
     (define dy 0.0)
     (define hw 0.0)
     (define hwp 0.0)
-    (set! y0 (Math.floor (- PYC (* ry CELL))))
-    (set! y1 (Math.floor (+ PYC (* ry CELL))))
+    (set! y0 (Math.floor (- PYC (* ry CY))))
+    (set! y1 (Math.floor (+ PYC (* ry CY))))
     (set! yy y0)
     (while (<= yy y1) {
-      (set! dy (/ (- yy PYC) (* ry CELL)))
+      (set! dy (/ (- yy PYC) (* ry CY)))
       (if (> dy 1.0) (set! dy 1.0) #f)
       (if (< dy -1.0) (set! dy -1.0) #f)
       (if (>= SHAPE 2)
-          (set! hwp (* rx CELL))
-          (set! hwp (* (* rx CELL) (Math.sqrt (- 1.0 (* dy dy))))))
+          (set! hwp (* rx CX))
+          (set! hwp (* (* rx CX) (Math.sqrt (- 1.0 (* dy dy))))))
       (set! hw (+ hwp hwp))
       (if (> hw 1.0)
           (Gfx.fill_rect (Math.floor (- PXC hwp)) yy (+ hw 1.0) 1 r g b)
@@ -797,23 +1030,27 @@
   (lambda ()
     (define rx 0.0)
     (define ry 0.0)
+    (define rxpx 0.0)
+    (define rypx 0.0)
     (set! rx ORX)
     (set! ry ORY)
+    (set! rxpx (* rx CX))
+    (set! rypx (* ry CY))
     (if (== SHAPE 0)
         {
-          (Gfx.fill_circle_aa PXC PYC (+ (* rx CELL) 5.0) 176 198 226 120)
-          (Gfx.fill_circle_aa PXC PYC (+ (* rx CELL) 1.5) 92 108 132 190)
-          (Gfx.fill_circle_aa PXC PYC (* rx CELL) 26 30 40 255)
-          (Gfx.fill_circle_aa (+ PXC (* 0.22 (* rx CELL))) (+ PYC (* 0.16 (* ry CELL)))
-                              (* 0.5 (* rx CELL)) 46 52 66 255)
-          (Gfx.fill_circle_aa (- PXC (* 0.36 (* rx CELL))) (- PYC (* 0.4 (* ry CELL)))
-                              (* 0.26 (* rx CELL)) 206 220 238 150)
+          (Gfx.fill_circle_aa PXC PYC (+ rxpx (* 0.5 CX)) 176 198 226 120)
+          (Gfx.fill_circle_aa PXC PYC (+ rxpx (* 0.15 CX)) 92 108 132 190)
+          (Gfx.fill_circle_aa PXC PYC rxpx 26 30 40 255)
+          (Gfx.fill_circle_aa (+ PXC (* 0.22 rxpx)) (+ PYC (* 0.16 rypx))
+                              (* 0.5 rxpx) 46 52 66 255)
+          (Gfx.fill_circle_aa (- PXC (* 0.36 rxpx)) (- PYC (* 0.4 rypx))
+                              (* 0.26 rxpx) 206 220 238 150)
         }
         {
           (fill_shape_rows (+ rx 0.16) (+ ry 0.16) 176 198 226)
           (fill_shape_rows rx ry 26 30 40)
-          (Gfx.fill_circle_aa (- PXC (* 0.3 (* rx CELL))) (- PYC (* 0.42 (* ry CELL)))
-                              (* 0.26 (* rx CELL)) 206 220 238 140)
+          (Gfx.fill_circle_aa (- PXC (* 0.3 rxpx)) (- PYC (* 0.42 rypx))
+                              (* 0.26 rxpx) 206 220 238 140)
         })))
 
 ;; ---- 固定格点速度矢量场（quiver）：显示模式的第二种 -----------------------
@@ -822,8 +1059,6 @@
 ;; 每 QSTEP 格一枚（16×12=192 枚）：杆 + 两笔箭头头部，方向/长度 = 当地速度
 ;; （长度 = |u|·QSCALE，钳到 QMAX 以内，免得大速度箭头互相压住）。
 (define QSTEP 2)                   ; 采样间隔（格）
-(define QSCALE 58.0)               ; 速度 → 像素长度
-(define QMAX 15.0)                 ; 箭头最大长度（px）
 
 (define draw_quiver
   (lambda ()
@@ -848,8 +1083,8 @@
     (define cr 0)
     (define cg 0)
     (define cb 0)
-    (define hw 2.6)
-    (define hl 3.8)
+    (define hw QHW)
+    (define hl QHL)
     (define k 0.0)
     ;; 配色：涡量底图开（浅底）→ 墨色不透明；关（暗底）→ 青白加色
     (if (== SHOWVORT 1)
@@ -871,11 +1106,11 @@
                     (if (> scl QMAX) (set! scl QMAX) #f)
                     ;; 箭头头部随杆长收小：短箭（低速区）不会被头部"盖过头"变成反向小叉
                     (set! k (* scl 0.45))
-                    (set! hl (if (> k 3.8) 3.8 k))
+                    (set! hl (if (> k QHL) QHL k))
                     (set! k (* scl 0.32))
-                    (set! hw (if (> k 2.6) 2.6 k))
-                    (set! px (+ (* (- gx 1) CELL) (* 0.5 CELL)))
-                    (set! py (+ (* (- gy 1) CELL) (* 0.5 CELL)))
+                    (set! hw (if (> k QHW) QHW k))
+                    (set! px (* (- gx 0.5) CX))
+                    (set! py (* (- gy 0.5) CY))
                     (set! nx (/ ux len))
                     (set! ny (/ uy len))
                     (set! tx (+ px (* nx scl)))
@@ -883,13 +1118,13 @@
                     ;; 头部基点在 tip 后退 hl，左右各偏 hw（法向 = (-ny, nx)）
                     (set! bx (- tx (* nx hl)))
                     (set! by (- ty (* ny hl)))
-                    (Gfx.draw_line_aa_mode px py tx ty 1.0 cr cg cb md)
+                    (Gfx.draw_line_aa_mode px py tx ty LW cr cg cb md)
                     (set! hx (+ bx (* (- 0.0 ny) hw)))
                     (set! hy (+ by (* nx hw)))
-                    (Gfx.draw_line_aa_mode tx ty hx hy 1.0 cr cg cb md)
+                    (Gfx.draw_line_aa_mode tx ty hx hy LW cr cg cb md)
                     (set! hx (- bx (* (- 0.0 ny) hw)))
                     (set! hy (- by (* nx hw)))
-                    (Gfx.draw_line_aa_mode tx ty hx hy 1.0 cr cg cb md)
+                    (Gfx.draw_line_aa_mode tx ty hx hy LW cr cg cb md)
                   }
                   #f)
             }
@@ -906,8 +1141,8 @@
     (define i 0)
     (define n 0)
     (define b #f)
-    (Gfx.rounded_rect 0 BAR_Y 320 BAR_H 10 10 0 0 18 20 27 198)
-    (Gfx.fill_rect 0 BAR_Y 320 1 66 74 92)
+    (Gfx.rounded_rect 0 BOT_Y SW BAR_H (u 10) (u 10) 0 0 18 20 27 198)
+    (Gfx.fill_rect 0 BOT_Y SW (max2 1 (u 1)) 66 74 92)
     (set! i 0)
     (set! n (length BTNS))
     (while (< i n) {
@@ -921,11 +1156,18 @@
 
 (define draw_hud
   (lambda ()
+    (define ins 0)
     (if (== HUDD 1) (upd_hud) #f)
     ;; 底板**不透明**：半透明的话上一拍的旧数字会透过来，参数一改就变成一团重影
-    (Gfx.rounded_rect 2 2 158 16 5 5 5 5 74 82 100 1)
-    (Gfx.rounded_rect 3 3 156 14 4 4 4 4 18 21 30 1)
-    (Gfx.draw_text HUD_STR 7 3 232 238 246)))
+    (Gfx.rounded_rect HUD_PX HUD_PY HUD_W HUD_H
+                      (u 5) (u 5) (u 5) (u 5) 74 82 100 1)
+    (set! ins (u 1))
+    (if (and (> HUD_W (* 2 ins)) (> HUD_H (* 2 ins)))
+        (Gfx.rounded_rect (+ HUD_PX ins) (+ HUD_PY ins)
+                          (- HUD_W (* 2 ins)) (- HUD_H (* 2 ins))
+                          (u 4) (u 4) (u 4) (u 4) 18 21 30 1)
+        #f)
+    (Gfx.draw_text_px PM HUD_STR HUD_X HUD_TY 232 238 246)))
 
 ;; ---- 参数与 HUD 文本 -----------------------------------------------------
 ;; 小数格式化：**整数化**再拼字符串。32 位 VM 的值只有约 19 位尾数（≈6 位有效数字），
@@ -1024,12 +1266,14 @@
     (set! BTNS (cons 0 '())) (pop BTNS)
     (set! i 0)
     (while (< i 9) {
-      (set! b (BTN.make (get_item lb i) (+ 6 (* i 34)) BTN_Y BTN_W BTN_H))
-      (BTN.set_font b 1)
+      (set! b (BTN.make (get_item lb i)
+                        (+ BTN_X0 (* i (+ BTN_W BTN_GAP)))
+                        BTN_Y BTN_W BTN_H))
+      (BTN.set_font b (+ 512 PM))
       (BTN.set_text_color b 228 235 245)
       (BTN.set_bg b 38 50 66)
       (BTN.set_active_bg b 116 172 226)
-      (BTN.set_radius b 5)
+      (BTN.set_radius b (u 5))
       (BTN.set_border b 92 104 124)
       (push BTNS b)
       (set! i (+ i 1))
@@ -1037,6 +1281,22 @@
     ;; 两枚"显示"按钮给一套偏青的底色，与物理参数按钮区分开
     (BTN.set_bg (get_item BTNS 7) 30 62 84)
     (BTN.set_bg (get_item BTNS 8) 30 62 84)))
+
+;; 字号/版面变化后同步已有按钮的矩形、字体与圆角（不重建，保留标签状态）
+(define update_buttons
+  (lambda ()
+    (define i 0)
+    (define n 0)
+    (define b #f)
+    (set! n (length BTNS))
+    (while (< i n) {
+      (set! b (get_item BTNS i))
+      (BTN.set_rect b (+ BTN_X0 (* i (+ BTN_W BTN_GAP))) BTN_Y BTN_W BTN_H)
+      (BTN.set_font b (+ 512 PM))
+      (BTN.set_radius b (u 5))
+      (set! i (+ i 1))
+    })
+    #t))
 
 ;; 每拍：9 枚按钮各做一次电平→边沿判定；完成点按时执行动作
 (define track_btns
@@ -1078,21 +1338,21 @@
         {
           (set! px (Touch.x))
           (set! py (Touch.y))
-          (if (and (== PREV_DN 0) (== DRAG 0) (== (any_armed) 0) (< py BAR_Y))
+          (if (and (== PREV_DN 0) (== DRAG 0) (== (any_armed) 0) (< py BOT_Y))
               (if (< (+ (* (* (- px PXC) IRX) (* (- px PXC) IRX))
                         (* (* (- py PYC) IRY) (* (- py PYC) IRY)))
                      2.4)
                   {
                     (set! DRAG 1)
-                    (set! GRAB_DX (- CXC (+ (/ px CELL) 0.5)))
-                    (set! GRAB_DY (- CYC (+ (/ py CELL) 0.5)))
+                    (set! GRAB_DX (- CXC (+ (/ px CX) 0.5)))
+                    (set! GRAB_DY (- CYC (+ (/ py CY) 0.5)))
                   }
                   #f)
               #f)
           (if (== DRAG 1)
               {
-                (set! nx (+ (+ (/ px CELL) 0.5) GRAB_DX))
-                (set! ny (+ (+ (/ py CELL) 0.5) GRAB_DY))
+                (set! nx (+ (+ (/ px CX) 0.5) GRAB_DX))
+                (set! ny (+ (+ (/ py CY) 0.5) GRAB_DY))
                 (set! hx (+ ORX 0.6))
                 (set! hy (+ ORY 0.6))
                 (if (< nx (+ 1.0 hx)) (set! nx (+ 1.0 hx)) #f)
@@ -1103,8 +1363,8 @@
                     {
                       (set! CXC nx)
                       (set! CYC ny)
-                      (set! PXC (* (- CXC 0.5) CELL))
-                      (set! PYC (* (- CYC 0.5) CELL))
+                      (set! PXC (* (- CXC 0.5) CX))
+                      (set! PYC (* (- CYC 0.5) CY))
                       (rebuild_obs)
                     }
                     #f)
@@ -1177,11 +1437,15 @@
 (define _timer 0)
 
 (EX.install)
-(Gfx.set_font 1)
+(EX.on_resume relayout)
+(layout_init)
+;; 初始障碍物按基准相对位置摆放（320×240 时仍为 (9,12)）
+(set! CXC (* NX (/ 9.0 32.0)))
+(set! CYC (* NY 0.5))
+(upd_shape)
 (build_palette)
 (build_grid)
 (upd_phys)
-(upd_shape)
 (rebuild_obs)
 (spawn_dye)
 (build_buttons)

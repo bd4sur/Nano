@@ -30013,3 +30013,58 @@ wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/web
 - `python3 infer/tools/check_scm_arity.py infer/app/turtle.scm`：0 处问题。
 - 同步：`infer/app/turtle.scm` → `/home/bd4sur/linglong/app/turtle.scm`，更新
   `infer/webgui/manifest.json` 对应 size（25585）。
+
+# 2026-12-17 灵机 App 卡门涡街（app/vortex.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/vortex.scm`（`;@id=vortex` / `;@title=卡门涡街` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px/16px 字体**写死
+网格（32×24 × CELL=10）、底部控件栏（BAR_Y=214 / BAR_H=26 / 9 枚按钮 32×20 @
+x=6+i·34, y=217）、HUD 底板（2,2,158×16）与障碍物/烟粒/矢量场/涡量底图的固定像素
+尺度。现以 320×240 + 中号 12px 为设计基准，由「画布尺寸 + 宿主语义中号字号」在
+`layout_init` 现算全部几何；按要求**顶栏、底栏布局高度都 = round(1.6 × 中号行高)**
+（下限容下墨高与右上角「退出」按钮），栏内 HUD 文字按墨迹盒、9 枚按钮按矩形垂直
+居中，右上角「退出」经 `(EX.set_bar_h BAR_H)` 在顶栏中线居中。只改 `.scm` 运行时
+资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），
+与 `infer/web/` 无关。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号
+  `(Gfx.font_role_px 1)`（钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics
+  U+4E2D`；文字一律 `Gfx.draw_text_px PM` 显式字号、宽度用 `text_width_px` 实测
+  （不再依赖进程级 `Gfx.set_font`）。极端字号下逐 px 收小有效 PM（下限 8），保证
+  HUD 与 9 枚按钮单行放得下；`(EX.on_resume relayout)` 在字号变化恢复时重排。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`（默认五档
+  实测 26 / 37 / 37 / 48 / 72）；顶/底栏等高、底栏贴底 `BOT_Y=SH-BOT_H`。顶部 HUD
+  底板高 = `TOP_H`、宽 = max(u(158), 最长样本实测宽+2·u(5))，HUD 文字墨迹顶
+  `HUD_TY=floor((TOP_H−IH)/2)`；底部 9 枚按钮宽 = max(u(32), 最长标签宽+2·u(4))、
+  高 = min(BAR_H, max(u(20), LH+u(4)))，间距 u(2)、左边距 u(6)，矩形在栏内居中；
+  320×240 下仍是 x=6+i·34、y=217、32×20。按钮字体用显式 `(+ 512 PM)`，标签由
+  通用控件按墨迹居中。
+- **网格与物理图元随 SC 等比缩放**：格子 `CELL=round(10·SC)`、`NX/NY` 取使格子
+  铺满整屏（标准五档 320x240/480x360/640x480/960x720 仍 32×24，480×480 为 32×32；
+  格子保持正方形，LBM 计算量不随像素面积暴涨）；每格实宽 `CX=SW/NX`、实高
+  `CY=SH/NY`。障碍物中心像素 `PXC/PYC`、碰撞倒数 `IRX/IRY`、障碍物/扫描线/涡量
+  底图/矢量场/烟粒步进与拖尾全部用 `CX/CY`；初始障碍物按基准相对位置摆放
+  （CXC=9·NX/32、CYC=NY/2，320×240 仍为 (9,12)）；烟粒回注区域与出界边界按
+  SW/SH 比例；矢量场 `QSCALE=5.8·CX`、`QMAX=1.5·CX`、箭头头长/半宽与烟线宽度随
+  `CX·K` 缩放；涡量绘制用每格圆整边界铺满无缝隙。
+- **诊断行**：新增一次性 `[vx] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh=
+  ih= bar= top= bot= boty= ex=x,y,w,h hud=x,ty,tw,w,h btn=y,h,w,gap,x0,lbl
+  grid=cell,nx,ny,cx,cy q=scale,max,hl,hw lw=`；原 `[vx] ms_lbm=...` 周期行不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8899；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）全部正常：
+  版面公式自洽（`bar=26/37/37/48/72` 均 = round(1.6×中号行高)、顶/底栏等高贴底、
+  HUD 文字与「退出」按钮墨迹/矩形在顶栏内居中、底栏按钮在栏内居中）、无空白 HUD
+  越界、帧缓冲有正常烟线/底图/矢量渲染。真触屏拖拽障碍物在五档都生效（平台坐标
+  按比例映射，480×480 初始中心落 (9,16)）；9 枚按钮（速−/速+/粘−/粘+/径−/径+/
+  形/涡量/烟丝·矢量）在五档均能正确触发；无 pageerror。
+- **任意字号**（`font_scale.txt`）：320×240+中号24（收小至 12）、480×360+10、
+  480×480+24（收小至 18）、640×480+40（收小至 24）、960×720+12 全部版面自洽、
+  按钮可点、无 pageerror。
+- `python3 infer/tools/check_scm_arity.py infer/app/vortex.scm`：0 处问题。
+- 同步：`infer/app/vortex.scm` → `/home/bd4sur/linglong/app/vortex.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（62629）。
