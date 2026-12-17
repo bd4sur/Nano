@@ -108,8 +108,13 @@
 (define flip_thr 70.0)      ;; 当前节流百分比（0=全开，100=堵住）
 (define flip_dither 0.0)    ;; 小数节流值的帧间抖动累加器
 (define flip_ti 100)        ;; 本帧传给 Flip.step 的整数节流值
+(define flip_dt 0.01)       ;; 运行时物理步长（throttle 固定为 1，用 dt 平滑控速）
+(define now_sod_f 0.0)      ;; 连续秒（含亚秒），避免目标进度每秒跳变
 (define flip_dirty 1)
 (define flip_ready 0)
+;; 目标流量（粒子/步）→ 初始步长（秒）的粗略前馈表（throttle=1, dt=0.01 基准）
+(define FF_RATES '(0.0005 0.0012 0.004 0.008 0.014 0.025 0.040 0.054 0.084 0.142))
+(define FF_DTS   '(0.0015 0.0020 0.0030 0.0040 0.0060 0.0080 0.0100 0.0120 0.0140 0.0160))
 ;; 自带数字键盘（模态）几何
 (define KP_X 24) (define KP_Y 10) (define KP_W 272) (define KP_H 220)
 (define KP_RAD 10) (define KP_PAD 8)
@@ -379,23 +384,23 @@
         }
         #f)
     (if today_workday
-        (if (< now_sod start_sec)
+        (if (< now_sod_f start_sec)
             { (set! working_now 0) (set! elapsed_sec 0) (set! progress 0.0) }
-            (if (>= now_sod end_sec)
+            (if (>= now_sod_f end_sec)
                 { (set! working_now 0) (set! elapsed_sec work_sec) (set! progress 1.0) }
                 {
                   (set! working_now 1)
-                  (set! elapsed_sec (- now_sod start_sec))
-                  (set! progress (/ (* 1.0 elapsed_sec) work_sec))
+                  (set! elapsed_sec (- now_sod_f start_sec))
+                  (set! progress (/ elapsed_sec work_sec))
                 }))
         { (set! working_now 0) (set! elapsed_sec 0) (set! progress 0.0) })
     (set! cur_rate (if (== working_now 1) base_rate 0.0))
     (set! earned_cents (* (* 1.0 daily_cents) progress))
     (if (not today_workday)
         (set! status_code 0)
-        (if (< now_sod start_sec)
+        (if (< now_sod_f start_sec)
             (set! status_code 1)
-            (if (>= now_sod end_sec)
+            (if (>= now_sod_f end_sec)
                 (set! status_code 3)
                 (set! status_code 2))))
     #undefined))
@@ -868,6 +873,33 @@
     (Gfx.fill_dot_aa_mode (+ cx nh) yb (* w 0.5) RIM_R RIM_G RIM_B 1)
     #undefined))
 
+;; 目标流量（粒子/帧）→ 初始 dt 前馈插值
+(define flip_ff_dt (lambda (r)
+    (define n 10)
+    (define i 0)
+    (define done 0)
+    (define out 0.02)
+    (define r0 0.0) (define r1 0.0) (define d0 0.0) (define d1 0.0)
+    (if (<= r (get_item FF_RATES 0))
+        (set! out (get_item FF_DTS 0))
+        {
+          (while (and (< i (- n 1)) (== done 0))
+            {
+              (set! r0 (get_item FF_RATES i))
+              (set! r1 (get_item FF_RATES (+ i 1)))
+              (if (<= r r1)
+                  {
+                    (set! d0 (get_item FF_DTS i))
+                    (set! d1 (get_item FF_DTS (+ i 1)))
+                    (set! out (+ d0 (* (- d1 d0) (/ (- r r0) (- r1 r0)))))
+                    (set! done 1)
+                  }
+                  #f)
+              (set! i (+ i 1))
+            })
+        })
+    out))
+
 ;; 小数节流值 → 本帧整数 throttle（帧间抖动，平均节流值保持连续）
 (define flip_throttle_int (lambda ()
     (define base 0)
@@ -947,6 +979,8 @@
       })
     (set! flip_thr 70.0)
     (set! flip_dither 0.0)
+    (set! flip_dt (clampg (flip_ff_dt (/ (* 1.0 flip_total) (* (mx 1 work_sec) 30.0)))
+                          0.0005 0.026))
     #undefined))
 
 (define flip_ensure (lambda ()
@@ -965,34 +999,40 @@
 ;;   · 全程只用 Flip.step / Flip.upper / Flip.lower，不写粒子坐标。
 (define flip_step_control (lambda ()
     (define p 0.0)
-    (define target 0)
+    (define targetf 0.0)
     (define err 0.0)
-    (define rate 0.0)
-    (define kp 0.01)
+    (define delta 0.0)
+    (define lim 0.0)
     (define sp 1)
     (define sg 0)
     (if (== flip_ready 1)
         {
           (set! p (clampg progress 0.0 1.0))
-          (set! target (Math.floor (+ (* p flip_total) 0.5)))
-          (set! flip_target target)
-          (set! err (- target flip_lower))
-          (set! rate (/ (* 1.0 flip_total) (* (mx 1 work_sec) 30.0)))
-          (set! kp 0.01)
-          (if (> rate 0.002) (set! kp 0.02) #f)
-          (if (> rate 0.02) (set! kp 0.05) #f)
+          (set! targetf (* p flip_total))
+          (set! flip_target (Math.floor (+ targetf 0.5)))
           (if (== working_now 1)
-              (set! flip_thr (clampg (- flip_thr (* kp err)) 0.0 100.0))
-              (if (> err 1)
-                  (set! flip_thr (clampg (- flip_thr (* kp err)) 0.0 100.0))
-                  (set! flip_thr 100.0)))
-          (flip_throttle_int)
-          ;; 持续稳定的向下重力：每帧始终 -9.8；按模式显示粒子或网格
+              {
+                ;; 连续目标的亚粒子误差做缓慢反馈：dt 平滑伸缩，避免一段一段地开阀放沙
+                (set! err (- targetf flip_lower))
+                (set! delta 0.0)
+                (if (> err 1.5) (set! delta (* (* 0.001 err) flip_dt)) #f)
+                (if (< err -1.5) (set! delta (* (* 0.001 err) flip_dt)) #f)
+                (set! lim (* 0.001 flip_dt))
+                (if (> delta lim) (set! delta lim) #f)
+                (if (< delta (- 0 lim)) (set! delta (- 0 lim)) #f)
+                (set! flip_dt (clampg (+ flip_dt delta) 0.0005 0.026))
+              }
+              ;; 非工作时段：极小步长几乎静止（重力仍持续向下，节流值保持 1）
+              (set! flip_dt 0.0005))
+          ;; 按模式显示粒子或网格
           (if (== flip_grid 1)
               { (set! sp 0) (set! sg 1) }
               { (set! sp 1) (set! sg 0) })
-          (Flip.step 0.0 -9.8 0.01 0.8 20 2 1.0 1 1 sp sg flip_ti
+          ;; 恒定向下重力 -9.8；瓶颈严格用 Flip 既有 throttle=1（最小节流）机制，
+          ;; 下落快慢由平滑连续的 dt（时间尺度）控制
+          (Flip.step 0.0 -9.8 flip_dt 0.8 20 2 1.0 1 1 sp sg 1
                      HG_VX HG_VY HG_VW HG_VH)
+          (set! flip_ti 1)
           (set! flip_upper (Flip.upper))
           (set! flip_lower (Flip.lower))
         }
@@ -1462,8 +1502,8 @@
     (display " status=") (display status_code)
     (display " flip=") (display flip_lower) (display "/") (display flip_total)
     (display " ftgt=") (display flip_target)
-    (display " thr=") (display (Math.to_fixed flip_thr 1))
-    (display " ti=") (display flip_ti)
+    (display " dt=") (display (Math.to_fixed flip_dt 4))
+    (display " thr=") (display flip_ti)
     (display " grid=") (display flip_grid)
     (newline)
     #undefined))
@@ -1479,6 +1519,11 @@
     (set! last_ms nowms)
     (set! anim_t (+ anim_t (/ (* 1.0 dtms) 1000.0)))
     (update_now)
+    (set! now_sod_f (+ now_sod_f (/ (* 1.0 dtms) 1000.0)))
+    (if (>= now_sod_f 86400.0) (set! now_sod_f (- now_sod_f 86400.0)) #f)
+    ;; 模态框阻塞期间定时器暂停，恢复后若与宿主秒数偏差过大则重新对齐
+    (if (> (- now_sod_f now_sod) 1.0) (set! now_sod_f (* 1.0 now_sod)) #f)
+    (if (< (- now_sod_f now_sod) -1.0) (set! now_sod_f (* 1.0 now_sod)) #f)
     (update_derived)
     (refresh_texts)
     (flip_ensure)
@@ -1503,6 +1548,7 @@
 
 ;; ---- 启动 ----------------------------------------------------------------
 (update_now)
+(set! now_sod_f (* 1.0 now_sod))
 (layout_init)
 (update_derived)
 (refresh_texts)
