@@ -1,8 +1,8 @@
 ;@id=lorenz
 ;@title=混沌蝴蝶
-;@version=2026-12-04
+;@version=2026-12-17
 ;; ============================================================================
-;; 混沌蝴蝶（lorenz）—— 灵机 App：360 个示踪点在洛伦兹吸引子上积分，拖出光的轨迹
+;; 混沌蝴蝶（lorenz）—— 灵机 App：420 个示踪点在洛伦兹吸引子上积分，拖出光的轨迹
 ;;
 ;; 物理就是那组经典方程（E. Lorenz, 1963，确定性混沌的招牌）：
 ;;     ẋ = σ(y − x),  ẏ = x(ρ − z) − y,  ż = xy − βz     (σ=10, ρ=28, β=8/3)
@@ -25,7 +25,23 @@
 ;; 局部量在 lambda 体首部一次声明；cond 子句只容一个表达式；只有 #f 是假；
 ;; 一元取负写 (- 0.0 x)；热路径不写 define；运行期不造字符串。
 ;;
-;; 诊断行（每 30 拍）：[fx] lorenz xmax=<窗口内 max|x|> zmean=<平均 z>
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：以 320x240 + 中号 12px / 行高 15 的
+;; 原始版面为设计基准，由「现测画布尺寸 + 宿主语义字号」在 layout_init 现算全部屏幕几何：
+;;   · 顶栏（右上角「退出」按钮）与底栏（左下角「混沌蝴蝶」标题）布局高度都 =
+;;     round(1.6 × 中号行高)（下限：容下墨高与「退出」按钮），但**不画空白栏底**：
+;;     相图铺满整屏，文字按墨迹盒、按钮按矩形叠加在画面上下对应的布局区域内并垂直居中
+;;     （右上角按钮经 (EX.set_bar_h 栏高) 与顶栏中线对齐）；
+;;   · 相图映射以 320x240 基准的相对比例现算：CX=W/2、SCX=7·W/320、SCZ=3.9·H/240、
+;;     SY0=0.95·H；线宽/副线偏移按厚度比例 K 缩放（320x240 时与旧值逐值相同）；
+;;   · 字号只取宿主语义**中号**（(Gfx.font_role_px 1)），文字用 (Gfx.draw_text_px)
+;;     显式字号，宽度用 (Gfx.text_width_px) 实测；极端字号下逐 px 收小有效 PM
+;;     （下限 8），保证标题放得下。
+;; 只涉及 Nano-WASM-GUI 目标（infer/build_wasm_gui.sh 产物），与 infer/web/ 无关。
+;;
+;; 诊断行（每次 layout_init 一条，供端到端脚本核对几何）：
+;;   [lorenz] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
+;;            boty= hud=x,ty,tw ex=x,y,w,h geo=cx,scx,scz,sy0,lw1,lw2,off np=
+;; 物理诊断（每 30 拍）：[fx] lorenz xmax=<窗口内 max|x|> zmean=<平均 z>
 ;;                        flips=<0 号相点换翼次数> lam=<Lyapunov 估计> ms=<每拍 ms>
 ;; ============================================================================
 
@@ -36,19 +52,182 @@
 
 (import EX "app/lib/exit.scm")
 
-(define SW (Gfx.width))            ; 320
-(define SH (Gfx.height))           ; 240
-(define CX (* SW 0.5))
+;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 15）-----------------------
+(define DW 320.0)
+(define DH 240.0)
 (define TICK_MS 33)
-(define NP 420)                    ; 相点数
+(define NP 420)                    ; 相点数（与基准一致；线段长度/宽度随分辨率放大）
 (define SIG 10.0)
 (define RHO 28.0)
 (define BETA 2.6666667)
 (define HL 0.007)                  ; 每个 Euler 子步的步长（模型时间）
 (define NSUB 3)                    ; 每拍子步数 ⇒ 每拍相时 0.0105
-(define SCX 7.0)                   ; x → 屏幕（±20 → ±140 px）
-(define SCZ 3.9)                   ; z → 屏幕（0..50 → 228..33 px）
-(define SY0 228.0)
+
+(define SW 320)                    ; 屏宽（layout_init 现测）
+(define SH 240)                    ; 屏高
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：画布视觉比例
+(define KS 1.0)                    ; PM / 12（字号比例）
+(define K 1.0)                     ; max(SC, KS) 上限 SY：线宽/偏移/边距比例
+(define PMW 12)                    ; 宿主语义中号字号（诊断用）
+(define PM 12)                     ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 15)                     ; 中号行高（现问宿主）
+(define IH 11)                     ; 中号墨高（「中」基线上高 + 下深）
+
+;; ---- 两栏 / 版面（初值 = 320x240 基准；layout_init 现算）--------------------
+;; 栏高只作为叠加内容的纵向布局锚点（不绘制空白底色条）；相图铺满整屏。
+(define BAR_H 24)                  ; 顶栏 / 底栏布局高 = round(1.6 × LH)
+(define TOP_H 24)                  ; 顶栏布局高
+(define BOT_H 24)                  ; 底栏布局高
+(define BOT_Y 216)                 ; 底栏布局上沿（贴屏底）
+(define HUD_X 6)                   ; 底栏标题左缘
+(define HUD_TY 222)                ; 底栏标题墨迹顶（按墨迹盒垂直居中）
+(define HUD_TW 48)                 ; 标题实测像素宽（诊断用）
+
+;; ---- 相图几何（初值 = 320x240 基准；layout_init 按屏幕比例现算）-------------
+(define CX 160.0)                  ; 水平中心 = W/2
+(define SCX 7.0)                   ; x → 屏幕（±20 → ±140 px @320）
+(define SCZ 3.9)                   ; z → 屏幕（0..50 → 228..33 px @240）
+(define SY0 228.0)                 ; z=0 的屏幕 y（= 0.95H）
+(define LW1 1.5)                   ; 主光绘线宽
+(define LW2 1.0)                   ; 副线线宽
+(define OFF 0.7)                   ; 副线偏移（px）
+
+;; ---- 版面小工具 -----------------------------------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px → 屏幕 px（线宽/偏移/边距用；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+
+;; 字模度量（layout_init 现测，不写死 15/11）
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+
+;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+
+;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）------
+(define layout_calc
+  (lambda ()
+    {
+      (define ok 1)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                         (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; 底部标题（原 HUD 左下角）：水平左缘按 K，垂直按墨迹盒在底部布局区内居中
+      (set! HUD_X (u 6))
+      (set! HUD_TY (+ BOT_Y (vcen 0 BOT_H)))
+      (set! HUD_TW (max2 1 (rnd (Gfx.text_width_px PM "混沌蝴蝶"))))
+
+      ;; 相图铺满整屏（虚拟栏区不遮挡主内容）：按 320x240 基准的相对比例缩放
+      (set! CX (* SW 0.5))
+      (set! SCX (* 7.0 SX))
+      (set! SCZ (* 3.9 SY))
+      (set! SY0 (* 0.95 SH))
+      (set! LW1 (max2 1.0 (* 1.5 K)))
+      (set! LW2 (max2 1.0 (* 1.0 K)))
+      (set! OFF (* 0.7 K))
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
+      (if (> (+ HUD_X HUD_TW) (- SW HUD_X)) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda () {
+    (display "[lorenz] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+    (display ",") (display HUD_TW)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " geo=") (display (Math.to_fixed CX 3)) (display ",")
+    (display (Math.to_fixed SCX 3)) (display ",")
+    (display (Math.to_fixed SCZ 3)) (display ",")
+    (display (Math.to_fixed SY0 3)) (display ",")
+    (display (Math.to_fixed LW1 3)) (display ",")
+    (display (Math.to_fixed LW2 3)) (display ",")
+    (display (Math.to_fixed OFF 3))
+    (display " np=") (display NP)
+    (newline)
+    #t
+  }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
+      (EX.set_bar_h 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      #t
+    }))
 
 ;; ---- 状态 ----------------------------------------------------------------
 (define T 0.0)
@@ -167,8 +346,8 @@
         (set! z (+ z (* dz HL)))
         (set! sx (+ CX (* x SCX)))
         (set! sy (- SY0 (* z SCZ)))
-        (seg px py sx sy 1.5 1.0)
-        (seg (+ px 0.7) (+ py 0.7) (+ sx 0.7) (+ sy 0.7) 1.0 0.32)
+        (seg px py sx sy LW1 1.0)
+        (seg (+ px OFF) (+ py OFF) (+ sx OFF) (+ sy OFF) LW2 0.32)
         (set! px sx)
         (set! py sy)
         (set! n (+ n 1))
@@ -216,7 +395,7 @@
 
 (define hud
   (lambda ()
-    (Gfx.draw_text "混沌蝴蝶" 6 222 150 255 215)))
+    (Gfx.draw_text_px PM "混沌蝴蝶" HUD_X HUD_TY 150 255 215)))
 
 ;; ---- 每拍 ----------------------------------------------------------------
 (define tick
@@ -260,6 +439,8 @@
 (define _timer 0)
 
 (EX.install)
+(EX.on_resume relayout)
+(layout_init)
 (build)
 (set! LASTMS (Diag.ms))
 (draw 0.0 0.0)

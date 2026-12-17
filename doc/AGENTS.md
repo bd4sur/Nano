@@ -29633,3 +29633,50 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` �
 - `python3 infer/tools/check_scm_arity.py infer/app/aurora.scm` 0 问题。
 - 五档 wasm 产物已用 `bash build_wasm_gui.sh` 全量重建；`infer/app/aurora.scm` 同步到
   `/home/bd4sur/linglong/app/aurora.scm` 并更新 `infer/webgui/manifest.json` size。
+
+# 2026-12-17 灵机 App 混沌蝴蝶（app/lorenz.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/lorenz.scm`（`;@id=lorenz` / `;@title=混沌蝴蝶` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模** 写死几何
+（中心 `CX=W/2`、相图映射 `SCX=7.0/SCZ=3.9`、`SY0=228`、主/副线宽 `1.5/1.0`、
+副线偏移 `0.7`、HUD 标题 `(6,222)`、右上角退出按钮固定 `y=2`）。改为以 320×240 +
+中号 12px / 行高 16 为设计基准，由「现测画布尺寸 + 宿主语义字号」在 `layout_init`
+现算全部屏幕几何；按要求**顶栏、底栏布局高度都 = 1.6 × 中号字体行高**，栏内文字按
+墨迹盒、按钮按矩形垂直居中。**两栏仅作为叠加布局的纵向锚点，不绘制空白底色条**——
+相图铺满整屏，底部标题与右上角退出按钮叠加在画面上。只改 `.scm` 运行时资源（无需重编
+wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），
+与 `infer/web/` 无关。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳到 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`，标题用
+  `Gfx.draw_text_px PM` 显式字号、宽度 `Gfx.text_width_px` 实测；极端字号下逐 px
+  收小有效 `PM`（下限 8）保证标题放得下。`(EX.on_resume relayout)` 在恢复时重排。
+- **两条布局栏**：`BAR_H = max(round(1.6×LH), 墨高+2u(2), round(EX.btn_h))`
+  （默认五档为 26/37/37/48/72，与 aurora 同口径）；顶/底栏等高、底栏贴底
+  `BOT_Y=SH-BAR_H`；标题 `HUD_TY=BOT_Y+⌊(BAR_H−IH)/2⌋`；右上角退出按钮经
+  `(EX.set_bar_h BAR_H)` 在顶栏内居中。`u(n)=max(1,round(n·K))` 用于标题左边距。
+- **相图铺满整屏**：按基准相对比例现算 `CX=W/2`、`SCX=7·W/320`、`SCZ=3.9·H/240`、
+  `SY0=0.95·H`（320×240 下与原值逐值相同；480×480 等异形屏按两轴比例各自铺满）；
+  主/副线宽 `max(1,1.5K)/max(1,1.0K)`、副线偏移 `0.7K`。物理方程、步长、`NP=420`、
+  配色与 `[fx] lorenz …` 物理诊断行均未改。
+- **诊断行**（每次 layout 一条）：
+  `[lorenz] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
+  boty= hud=x,ty,tw ex=x,y,w,h geo=cx,scx,scz,sy0,lw1,lw2,off np=420`。
+
+## 验证（真 WASM + headless chromium shell 1248，本地静态服务 8765；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）共
+  **125/125 PASS**：版面公式自洽（两栏高 = max(round(1.6×LH), 墨高+2u(2), EX.btn_h)、
+  等高贴底、标题/退出按钮按栏中线居中、退出按钮贴右缘）、相图几何按 `SX/SY` 比例缩放、
+  线宽/偏移按 `K` 缩放；帧缓冲实测标题墨迹与退出按钮包围盒中心在栏中线 ±1.5px、
+  两虚拟栏区无空白底色条、蝴蝶轨迹铺开且水平居中、物理诊断行正常、无 pageerror。
+  五档布局高 26/37/37/48/72；960×720 每拍约 14ms。
+- **任意字号**（宿主 `font_scale.txt` 覆盖）：320×240+中号24、960×720+中号12、
+  480×480+中号24、640×480+中号40 各 **26/26 PASS**；320×240+中号48 极端档
+  版面公式自洽（栏高 94、标题/按钮仍按栏中线居中，相图在虚拟栏下继续满屏）。
+- `python3 infer/tools/check_scm_arity.py infer/app/lorenz.scm`：0 处问题。
+- 同步：`infer/app/lorenz.scm` → `/home/bd4sur/linglong/app/lorenz.scm`，更新
+  `infer/webgui/manifest.json` 对应 size。
