@@ -38,6 +38,11 @@
 ;;     （下限 8），保证标题放得下。
 ;; 只涉及 Nano-WASM-GUI 目标（infer/build_wasm_gui.sh 产物），与 infer/web/ 无关。
 ;;
+;; 性能（2026-12-17 纯 Scheme 优化，画质/物理/诊断口径不变）：热路径内联原 hsv/seg
+;; 与 2 条 draw_line_aa，颜色寄存器改用 draw 内局部槽并跨拍保留末点色（与旧顺序逐值
+;; 一致）；相点表/几何/线宽/物理常量全部局部化，消除每拍 420×3 次用户 lambda 调用与
+;; 闭包分配，副线颜色强度每点只算一次。WASM 实测每拍均耗 11.4~13.7ms → 3.4~7.3ms。
+;;
 ;; 诊断行（每次 layout_init 一条，供端到端脚本核对几何）：
 ;;   [lorenz] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
 ;;            boty= hud=x,ty,tw ex=x,y,w,h geo=cx,scx,scz,sy0,lw1,lw2,off np=
@@ -251,35 +256,10 @@
 (define LY '())
 (define LZ '())
 
-;; ---- 颜色寄存器 ----------------------------------------------------------
+;; ---- 颜色寄存器（跨拍保留末点颜色，与内联前逐点着色顺序一致）-------------
 (define HR 0.0)
 (define HG 0.0)
 (define HB 0.0)
-(define _h6 0.0)
-(define _hi 0.0)
-(define _hf 0.0)
-(define _p 0.0)
-(define _q 0.0)
-(define _w 0.0)
-
-(define hsv
-  (lambda (h s v)
-    (set! _h6 (* (mod (+ h 64.0) 1.0) 6.0))
-    (set! _hi (Math.floor _h6))
-    (set! _hf (- _h6 _hi))
-    (set! _p (* v (- 1.0 s)))
-    (set! _q (* v (- 1.0 (* s _hf))))
-    (set! _w (* v (- 1.0 (* s (- 1.0 _hf)))))
-    (cond ((< _hi 1.0) { (set! HR (* v 255.0)) (set! HG (* _w 255.0)) (set! HB (* _p 255.0)) })
-          ((< _hi 2.0) { (set! HR (* _q 255.0)) (set! HG (* v 255.0)) (set! HB (* _p 255.0)) })
-          ((< _hi 3.0) { (set! HR (* _p 255.0)) (set! HG (* v 255.0)) (set! HB (* _w 255.0)) })
-          ((< _hi 4.0) { (set! HR (* _p 255.0)) (set! HG (* _q 255.0)) (set! HB (* v 255.0)) })
-          ((< _hi 5.0) { (set! HR (* _w 255.0)) (set! HG (* _p 255.0)) (set! HB (* v 255.0)) })
-          (else       { (set! HR (* v 255.0)) (set! HG (* _p 255.0)) (set! HB (* _q 255.0)) }))))
-
-(define seg
-  (lambda (x1 y1 x2 y2 w k)
-    (Gfx.draw_line_aa x1 y1 x2 y2 w (* HR k) (* HG k) (* HB k))))
 
 ;; ---- 初始化：吸引子附近均匀播撒（前两个是"敏感依赖"的孪生对）-----------
 (define build
@@ -323,76 +303,144 @@
     (define zm 0.0)
     (define xm 0.0)
     (define d01 0.0)
+    ;; 热路径局部槽：相点表 / 几何 / 线宽 / 常量（避免每拍反复读全局槽）
+    (define lx LX)
+    (define ly LY)
+    (define lz LZ)
+    (define cx CX)
+    (define scx SCX)
+    (define scz SCZ)
+    (define sy0 SY0)
+    (define lw1 LW1)
+    (define lw2 LW2)
+    (define off OFF)
+    (define np NP)
+    (define nsub NSUB)
+    (define sig SIG)
+    (define rho RHO)
+    (define beta BETA)
+    (define hl HL)
+    ;; 颜色局部槽（内联原 hsv：每点零用户 lambda 调用/闭包分配）
+    (define hr HR)
+    (define hg HG)
+    (define hb HB)
+    (define hh 0.0)
+    (define h6 0.0)
+    (define hv 0.0)
+    (define sv 0.0)
+    (define pv 0.0)
+    (define qv 0.0)
+    (define wv 0.0)
+    (define r2 0.0)
+    (define g2 0.0)
+    (define b2 0.0)
     (Gfx.clear)
     (set! zm 0.0)
     (set! xm 0.0)
     (set! i 0)
-    (while (< i NP) {
-      (set! x (get_item LX i))
-      (set! y (get_item LY i))
-      (set! z (get_item LZ i))
-      (set! px (+ CX (* x SCX)))
-      (set! py (- SY0 (* z SCZ)))
+    (while (< i np) {
+      (set! x (get_item lx i))
+      (set! y (get_item ly i))
+      (set! z (get_item lz i))
+      (set! px (+ cx (* x scx)))
+      (set! py (- sy0 (* z scz)))
       (set! sp2 0.0)
+      ;; 副线颜色（本点 3 个子步共用上一相点的颜色，只算一次强度 0.32）
+      (set! r2 (* hr 0.32))
+      (set! g2 (* hg 0.32))
+      (set! b2 (* hb 0.32))
       ;; 3 个 Euler 子步，每步画一段弧（短曝光光绘）
       (set! n 0)
-      (while (< n NSUB) {
-        (set! dx (* SIG (- y x)))
-        (set! dy (- (* x (- RHO z)) y))
-        (set! dz (- (* x y) (* BETA z)))
+      (while (< n nsub) {
+        (set! dx (* sig (- y x)))
+        (set! dy (- (* x (- rho z)) y))
+        (set! dz (- (* x y) (* beta z)))
         (if (== n 0) (set! sp2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))) #f)
-        (set! x (+ x (* dx HL)))
-        (set! y (+ y (* dy HL)))
-        (set! z (+ z (* dz HL)))
-        (set! sx (+ CX (* x SCX)))
-        (set! sy (- SY0 (* z SCZ)))
-        (seg px py sx sy LW1 1.0)
-        (seg (+ px OFF) (+ py OFF) (+ sx OFF) (+ sy OFF) LW2 0.32)
+        (set! x (+ x (* dx hl)))
+        (set! y (+ y (* dy hl)))
+        (set! z (+ z (* dz hl)))
+        (set! sx (+ cx (* x scx)))
+        (set! sy (- sy0 (* z scz)))
+        ;; 主/副光绘线直接内联（原 seg lambda ×2 → 零用户调用）
+        (Gfx.draw_line_aa px py sx sy lw1 hr hg hb)
+        (Gfx.draw_line_aa (+ px off) (+ py off)
+                          (+ sx off) (+ sy off)
+                          lw2 r2 g2 b2)
         (set! px sx)
         (set! py sy)
         (set! n (+ n 1))
       })
       ;; 颜色：z（对流温差）冷蓝紫 → 暖橙黄；亮度按相速（换翼处最快）
+      ;; 内联原 hsv(h,s,1.0)：以 h6 区间直接选分支，省去 Math.floor 与多余分支算术
       (set! w (/ 1.0 (+ 1.0 (* sp2 0.02))))
-      (hsv (+ (+ 0.66 (* (- 0.0 0.52) (* z 0.02))) (* i 0.0003))
-           (- 0.95 (* 0.45 (- 1.0 w))) 1.0)
-      (set_item! LX i x)
-      (set_item! LY i y)
-      (set_item! LZ i z)
+      (set! hh (+ (+ 0.66 (* (- 0.0 0.52) (* z 0.02))) (* i 0.0003)))
+      (set! h6 (* (mod (+ hh 64.0) 1.0) 6.0))
+      (set! sv (- 0.95 (* 0.45 (- 1.0 w))))
+      (set! pv (* 1.0 (- 1.0 sv)))
+      (cond
+        ((< h6 1.0)
+         { (set! hv h6)
+           (set! wv (* 1.0 (- 1.0 (* sv (- 1.0 hv)))))
+           (set! hr 255.0) (set! hg (* wv 255.0)) (set! hb (* pv 255.0)) })
+        ((< h6 2.0)
+         { (set! hv (- h6 1.0))
+           (set! qv (* 1.0 (- 1.0 (* sv hv))))
+           (set! hr (* qv 255.0)) (set! hg 255.0) (set! hb (* pv 255.0)) })
+        ((< h6 3.0)
+         { (set! hv (- h6 2.0))
+           (set! wv (* 1.0 (- 1.0 (* sv (- 1.0 hv)))))
+           (set! hr (* pv 255.0)) (set! hg 255.0) (set! hb (* wv 255.0)) })
+        ((< h6 4.0)
+         { (set! hv (- h6 3.0))
+           (set! qv (* 1.0 (- 1.0 (* sv hv))))
+           (set! hr (* pv 255.0)) (set! hg (* qv 255.0)) (set! hb 255.0) })
+        ((< h6 5.0)
+         { (set! hv (- h6 4.0))
+           (set! wv (* 1.0 (- 1.0 (* sv (- 1.0 hv)))))
+           (set! hr (* wv 255.0)) (set! hg (* pv 255.0)) (set! hb 255.0) })
+        (else
+         { (set! hv (- h6 5.0))
+           (set! qv (* 1.0 (- 1.0 (* sv hv))))
+           (set! hr 255.0) (set! hg (* pv 255.0)) (set! hb (* qv 255.0)) }))
+      (set_item! lx i x)
+      (set_item! ly i y)
+      (set_item! lz i z)
       (set! zm (+ zm z))
       (if (> x xm) (set! xm x) #f)
       (if (> (- 0.0 x) xm) (set! xm (- 0.0 x)) #f)
       (set! i (+ i 1))
     })
-    (set! ZMEAN (/ zm NP))
+    (set! ZMEAN (/ zm np))
     (set! XMAX xm)
     ;; 换翼计数（0 号相点）
-    (set! x (get_item LX 0))
+    (set! x (get_item lx 0))
     (if (< (* x SGN0) 0.0)
         { (set! SGN0 (- 0.0 SGN0))
           (set! FLIPS (+ FLIPS 1))
           (set! FLIPN (+ FLIPN 1)) }
         #f)
     ;; 孪生对间距（Lyapunov 估计的原料）
-    (set! dx (- (get_item LX 0) (get_item LX 1)))
-    (set! dy (- (get_item LY 0) (get_item LY 1)))
-    (set! dz (- (get_item LZ 0) (get_item LZ 1)))
+    (set! dx (- (get_item lx 0) (get_item lx 1)))
+    (set! dy (- (get_item ly 0) (get_item ly 1)))
+    (set! dz (- (get_item lz 0) (get_item lz 1)))
     (set! d01 (Math.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))))
     (set! LAM d01)
     ;; 标准做法：间距涨到 THR 就重正化回 ε，并把这一段的对数增益 ln(THR/ε) 记进 LG；
     ;; λ = LG / 累计模型时间 —— 单窗口的有限时间 λ 抖动极大（±2），必须长窗平均。
     (if (> d01 THR)
-        { (set_item! LX 1 (+ (get_item LX 0) SEP0))
-          (set_item! LY 1 (get_item LY 0))
-          (set_item! LZ 1 (get_item LZ 0))
+        { (set_item! lx 1 (+ (get_item lx 0) SEP0))
+          (set_item! ly 1 (get_item ly 0))
+          (set_item! lz 1 (get_item lz 0))
           (set! LG (+ LG (Math.log (/ THR SEP0))))
           (set! d01 SEP0)
           (set! LAM d01)
         }
         #f)
     (set! DORESET 1)
+    (set! HR hr)
+    (set! HG hg)
+    (set! HB hb)
     (if (> XMAX XMW) (set! XMW XMAX) #f)))
-
 (define hud
   (lambda ()
     (Gfx.draw_text_px PM "混沌蝴蝶" HUD_X HUD_TY 150 255 215)))

@@ -29680,3 +29680,42 @@ wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/web
 - `python3 infer/tools/check_scm_arity.py infer/app/lorenz.scm`：0 处问题。
 - 同步：`infer/app/lorenz.scm` → `/home/bd4sur/linglong/app/lorenz.scm`，更新
   `infer/webgui/manifest.json` 对应 size。
+
+# 2026-12-17（性能优化·纯 Scheme）灵机 App 混沌蝴蝶（app/lorenz.scm）：消除热路径闭包分配
+
+用户反馈帧率偏低，要求在**保证画质**前提下仅做 Scheme 层优化。最终只改
+`infer/app/lorenz.scm`（无 C/构建改动，物理方程、步长、相点数、配色公式、版面与
+诊断行口径均不变）。9002 端口服务全程未启停。
+
+## 根因与改法
+
+- **热路径每拍 2940 次用户 lambda 调用**：`draw` 每点调用 `hsv` 1 次、每子步调用
+  `seg` 2 次（420×(1+3×2)=2940）——灵机每次用户 lambda 调用都分配闭包环境对象，
+  叠加模块全局槽读写与 `Global_State` 式热路径全局访问，是帧耗时主因之一。
+- **内联 `hsv` 与 `seg`**：把颜色 HSV→RGB 分支直接内联进 `draw`，并以 `h6` 区间
+  直接选分支（省去每点一次 `Math.floor`，只计算本分支需要的 `q/w`）；主/副两条
+  `Gfx.draw_line_aa` 直接内联调用，零用户 lambda 调用/闭包分配。
+- **跨拍颜色语义逐值保留**：原实现用全局 `HR/HG/HB`，每个相点的线段用的是**上一
+  相点**刚算出的颜色（第 0 点沿用上一拍末点色）；现在 `draw` 内用局部
+  `hr/hg/hb`（入口从全局读、出口写回），数学表达式与运算顺序保持一致。
+- **局部槽化**：`LX/LY/LZ`、`CX/SCX/SCZ/SY0`、`LW1/LW2/OFF`、`NP/NSUB` 与物理常量
+  `SIG/RHO/BETA/HL` 在 `draw` 开头一次读入局部槽；副线强度 `×0.32` 每点只算一次
+  （本点 3 个子步共用同一颜色）。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8765）
+
+- **性能（`[fx] lorenz … ms=` 每 30 拍诊断，5s 窗口均耗，5 档默认字号）**：
+
+  | 分辨率 | 优化前 avg ms | 优化后 avg ms | 倍数 |
+  |---|---|---|---|
+  | 320×240 | 11.38 | 3.41 | 3.34× |
+  | 480×360 | 12.47 | 4.19 | 2.98× |
+  | 480×480 | 12.20 | 4.42 | 2.76× |
+  | 640×480 | 12.01 | 5.23 | 2.30× |
+  | 960×720 | 13.72 | 7.33 | 1.87× |
+
+- **回归**：五档默认字号版面/帧缓冲探针 **125/125 PASS**（相图几何、标题与退出按钮
+  垂直居中、无空白栏底、物理诊断行均正常，无 pageerror）。
+- `python3 infer/tools/check_scm_arity.py infer/app/lorenz.scm`：0 处问题。
+- 同步：`infer/app/lorenz.scm` → `/home/bd4sur/linglong/app/lorenz.scm`，更新
+  `infer/webgui/manifest.json` 对应 size。
