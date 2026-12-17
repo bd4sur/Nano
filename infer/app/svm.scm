@@ -1,8 +1,24 @@
 ;@id=svm
 ;@title=支持向量机
-;@version=2026-11-17
+;@version=2026-12-17
 ;; ============================================================================
 ;; svm.scm —— 交互式支持向量机（SVM）演示（Nano「灵机应用程序」）
+;;
+;; **任意分辨率 / 任意字号**（2026-12-17 改造）：原实现按 320×240 固定分辨率 +
+;; 固定 12px 字模写死 HUD/按钮/点径采样步长。现在以 320×240 版面比例为设计基准，
+;; 由「现测画布尺寸 + 宿主语义中号字号」在 layout_init 现算全部几何：
+;;   · 顶栏（核函数摘要 + 右上角「退出」按钮）与底栏（三枚按钮 + 样本/SV 状态）
+;;     布局高度都 = round(1.6 × 中号字体行高)，内部文字按墨迹盒、按钮按矩形居中；
+;;     两栏只是叠加在整屏分类图上的虚拟布局区，不画空白底色、不缩减绘图区；
+;;   · 参数读数（wx/wy/b 或 b/SV/n）与提示行紧随顶栏下方，行距/左边距按字号与
+;;     分辨率比例现算；点径/支持向量圈注半径/RBF 采样步长/σ 按 SC 等比缩放；
+;;   · 文字一律 (Gfx.draw_text_px PM) 显式字号 + (Gfx.text_width_px) 实测并裁剪，
+;;     不再用固定 7/12 估算宽；极端字号下逐 px 收小有效 PM（下限 8）；
+;;   · (EX.on_resume relayout) 在从后台/设置页恢复（字号可能变化）时重排重绘。
+;; 诊断行（每次 layout_init 一条）：
+;;   [svm] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
+;;         boty= ex=x,y,w,h kern=x,ty,tw,maxw hud=x,ty,step,maxw hint=y
+;;         status=x,ty,tw,maxw btns=x1,x2,x3,y,w,h geo=tcx,tcy,tsc,sigma,pr,pir,sr
 ;;
 ;; 参考实现：https://bd4sur.github.io/html/svm.html
 ;;   （Karpathy svmjs：简化 SMO 算法 + canvas 分类区域/边界/支持向量绘制）
@@ -26,12 +42,13 @@
 ;;   归一化后 ρ = ½‖w‖²/Σα 回到 O(0.1~0.5)，50~100 轮即收敛且结果可复现（详见
 ;;   doc/AGENTS.md「线性核弱不可分情形的病态与归一化」）。
 ;;   RBF 核的核值只依赖归一化距离与 σ 的比值（σ' = σ/160），与本变换等价，故 RBF
-;;   路径保持像素尺度计算（数值完全不变，也省掉每格一次换算）。
+;;   路径保持像素尺度计算（有效 σ = 20×SC 随分辨率缩放，保持相对核宽度不变）。
 ;;
 ;; 布局约定（平台相关）：
 ;;   · 触屏右上角 80x60 曾是宿主的 esc 格；全屏宫格软键退场后该格已无任何系统语义，
-;;     此处仍不放常驻控件只是沿用旧布局；
-;;   · 左下角按钮区（y 212..233）内的点按只作按钮用，不添加样本。
+;;     顶栏右侧只放统一的「退出」按钮；
+;;   · 底栏三枚按钮区（320×240 基准为 y 212..233）内的点按只作按钮用，不添加样本；
+;;     该区域随分辨率/字号在 layout_init 现算。
 ;;
 ;; 解释器约束（详见 Animac manual.md 与 doc/AGENTS.md，逐条遵守）：
 ;;   · 算术/比较固定二参数，多元必须嵌套（多传的参数会污染操作数栈）；
@@ -49,17 +66,64 @@
 (native Touch)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认
 
-;; ---- 画布 -----------------------------------------------------------------
+;; ---- 画布与版面（任意分辨率 / 任意字号适配） ------------------------------
+;; 以 320×240 + 中号 12px / 行高 16 的原始版面为设计基准；layout_init 现测画布
+;; 尺寸与宿主语义中号字号，现算全部屏幕几何。
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)              ; 画布宽（layout_init 现测）
+(define SH 240)              ; 画布高
+(define SX 1.0)              ; SW / 320
+(define SY 1.0)              ; SH / 240
+(define SC 1.0)              ; min(SX, SY)：图元/采样/σ 比例
+(define KS 1.0)              ; PM / 12（字号比例）
+(define K 1.0)               ; min(max(SC, KS), SY)：边距/控件厚度比例
+(define PMW 12)              ; 宿主语义中号字号（诊断）
+(define PM 12)               ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)               ; 中号行高（现问宿主）
+(define IH 12)               ; 中号墨高（「中」基线上高 + 下深）
 
-(define SW (Gfx.width))
-(define SH (Gfx.height))
+;; 两条虚拟布局栏（初值 = 320×240 基准；layout_init 现算）
+(define BAR_H 26)            ; 顶栏/底栏高 = round(1.6 × LH)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define PADX 4)              ; 栏内左右边距
+(define EXL 270)             ; 右上角「退出」按钮左缘
+(define KERN_Y 7)            ; 顶栏文字墨迹顶
+(define KERN_MAXW 262)       ; 顶栏可用文字宽
+(define HUD_X 4)             ; 参数面板左边距
+(define HUD_Y0 28)           ; 参数面板首行墨迹顶（顶栏下方）
+(define HUD_STEP 14)         ; 参数面板行距
+(define HUD_MAXW 312)        ; 参数面板可用宽
+(define STATUS_X 226)        ; 底栏状态文字左缘
+(define STATUS_Y 221)        ; 底栏状态文字墨迹顶
+(define STATUS_MAXW 104)     ; 状态文字可用宽
+(define BTN_Y 216)           ; 底栏按钮上沿（栏内垂直居中）
+(define BTN_H 22)
+(define BTN_W 64)
+(define BTN1_X 6)
+(define BTN2_X 74)
+(define BTN3_X 142)
+(define PR 3)                ; 样本点外圈半径
+(define PIR 1)               ; 样本点内芯半径
+(define SR 6)                ; 支持向量圈注半径
+(define SIGMA0 20.0)         ; RBF 核宽度设计参数（320 基准像素）
+(define SIGMA 20.0)          ; 当前有效 σ = SIGMA0 × SC
+(define SIGMA2 800.0)        ; 2σ²
+(define RBF_CUT 7200.0)      ; RBF 采样核值截断 d²（= 9 × 2σ²）
+(define DL_SPAN 600.0)       ; 线性边界线向两端延展的长度尺度
+(define BUSY_X 272)          ; 「计算中」提示框
+(define BUSY_Y 219)
+(define BUSY_W 44)
+(define BUSY_H 16)
 
 ;; ---- 训练特征空间（归一化） ----------------------------------------------
 ;; 中心取屏幕中心，尺度取屏幕半宽：绘图区 ≈ [-1,1] × [-0.75,0.75]
-(define TCX (* 0.5 SW))      ; 特征中心 x（像素）
-(define TCY (* 0.5 SH))      ; 特征中心 y（像素）
-(define TSC (* 0.5 SW))      ; 特征尺度（像素）
-(define TISC (/ 1.0 TSC))    ; 1/尺度：像素 → 归一化
+(define TCX 160.0)           ; 特征中心 x（像素）
+(define TCY 120.0)           ; 特征中心 y（像素）
+(define TSC 160.0)           ; 特征尺度（像素）
+(define TISC 0.00625)        ; 1/尺度：像素 → 归一化
 
 ;; ---- 超参数（对齐参考页面） ----------------------------------------------
 
@@ -86,12 +150,9 @@
                           ; 等价于像素单位下的 C_px = C_LIN/尺度² ≈ 3.9e-5
                           ; （参考页面的像素单位 C=1 相当于此处 C ≈ 25600，
                           ;   属"几何几乎不起作用"的病态配置，见头注释）
-(define C_RBF 20.0)       ; RBF 核的惩罚系数 C（核值与归一化前逐位相同，故不变）
-(define SIGMA 20.0)       ; RBF 核宽度 σ
-(define SIGMA2 800.0)     ; 2σ²（= 800，σ=20）
-(define DENS_RBF 4)       ; RBF 核分类区域的采样步长（单点成本高，取 4px；
-                          ; 320、240 均为其整数倍，无半格溢出）。支持向量多时
-                          ; 自动放粗（见 raster_rbf 开头），把重绘耗时钳在 10 帧量级。
+(define C_RBF 20.0)       ; RBF 核的惩罚系数 C（σ 随 SC 缩放 ⇒ 相对核值不变）
+(define DENS_RBF 4)       ; RBF 核分类区域采样步长（320 基准 4px，按 SC 缩放；
+                          ; 支持向量多时自动放粗，见 raster_rbf 开头）。
 (define TICK_MS 20)       ; 输入采样周期（≈50Hz；计算按需触发，空闲拍成本极低）
 
 ;; ---- 配色（对齐参考页面） -------------------------------------------------
@@ -155,23 +216,6 @@
 (define maxf (lambda (a c) (if (> a c) a c)))
 (define minf (lambda (a c) (if (< a c) a c)))
 
-;; 文本宽度（像素）：ASCII 等字符步进 7，CJK（U+2E80 起）步进 12
-;; （字模实测：glyph_12 的 xAdvance，ASCII=7、汉字=12）
-(define tw_s 0)
-(define tw_i 0)
-(define tw_cp 0)
-(define tw
-  (lambda (s) {
-    (set! tw_s 0)
-    (set! tw_i 0)
-    (while (< tw_i (String.length s)) {
-      (set! tw_cp (String.charCodeAt tw_i s))
-      (set! tw_s (+ tw_s (if (< tw_cp 11904) 7 12)))
-      (set! tw_i (+ tw_i 1))
-    })
-    tw_s
-  }))
-
 ;; 定点格式化（3 位小数）：VM 浮点载荷位宽有限（wasm32 下 am_float_t 为 float 且
 ;; 尾数又被截 5 位），(Math.to_fixed 3) + %g 会打出 0.123 之类不齐整的串；
 ;; 这里按"×1000 取整 → 整数段 + 补零小数段"自己拼。
@@ -201,6 +245,253 @@
     (set! f_r (String.concat (i2s f_ip) (String.concat "." (pad3 f_fp))))
     (if (== f_neg 1) (String.concat "-" f_r) f_r)
   }))
+
+;; ---- 版面小工具（与其它灵机 App 同口径） -----------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px → 屏幕 px（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+;; 文本像素宽度（按当前有效 PM 实测）
+(define tw (lambda (s) (rnd (Gfx.text_width_px PM s))))
+(define line_h_of
+  (lambda (px fb)
+    (define fi (Gfx.font_info_px px))
+    (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)))
+(define ink_h_of
+  (lambda (px fb)
+    (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+    (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 16))
+      (set! IH (ink_h_of PM 12))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回）
+(define clip_px
+  (lambda (s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define acc "")
+    (define keep 1)
+    (if (<= maxw 0)
+        ""
+        (if (<= (tw s) maxw)
+            s
+            {
+              (while (and (< i n) (== keep 1))
+                {
+                  (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                      (set! acc (String.concat acc (String.charAt s i)))
+                      (set! keep 0))
+                  (set! i (+ i 1))
+                })
+              acc
+            }))))
+
+;; ---- 版面现算（启动 / 恢复时调用） -----------------------------------------
+(define layout_calc
+  (lambda ()
+    (define ok 1)
+    (define exl 0)
+    (define exw 0)
+    (define exh 0)
+    (define ktxt1 0)
+    (define ktxt2 0)
+    (define ktxtw 0)
+    (define hintw 0)
+    (define statw 0)
+    (define lblw 0)
+    (define lbl1 0)
+    (define lbl2 0)
+    (define lbl3 0)
+    (define btnh 0)
+    (define btncap 0)
+    (define btnw 0)
+    (define lastx 0)
+    (define busyw 0)
+    (define busyh 0)
+    (define hudbottom 0)
+    {
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 特征归一化（屏幕中心 + 半宽尺度；高分辨率自动随之缩放）
+      (set! TCX (* 0.5 SW))
+      (set! TCY (* 0.5 SH))
+      (set! TSC (* 0.5 SW))
+      (if (< TSC 1.0) (set! TSC 1.0) #f)
+      (set! TISC (/ 1.0 TSC))
+
+      ;; RBF 核宽度随屏幕比例缩放，保持相对核宽度不变
+      (set! SIGMA (* SIGMA0 SC))
+      (set! SIGMA2 (* 2.0 (* SIGMA SIGMA)))
+      (set! RBF_CUT (* 9.0 SIGMA2))
+
+      ;; 图元半径 / 边界线延展尺度
+      (set! PR (max2 1 (rnd (* 3.0 SC))))
+      (set! PIR (max2 1 (rnd (* 1.0 SC))))
+      (set! SR (max2 1 (rnd (* 6.0 SC))))
+      (set! DL_SPAN (* 600.0 (max2 SX SY)))
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; 右上角「退出」按钮几何（EX 按分辨率/宿主字号自算）
+      (set! exl (rnd (EX.bx)))
+      (set! exw (rnd EX.btn_w))
+      (set! exh (rnd EX.btn_h))
+      (set! EXL exl)
+      (set! PADX (u 4))
+      (set! KERN_Y (vcen 0 TOP_H))
+      (set! KERN_MAXW (max2 1 (- (- exl (u 4)) PADX)))
+
+      ;; 顶栏下方的参数读数面板（3 行参数 + 1 行提示）
+      (set! HUD_X PADX)
+      (set! HUD_Y0 (+ TOP_H (u 2)))
+      (set! HUD_STEP (max2 (+ IH (u 2)) (rnd (* 0.875 LH))))
+      (if (< HUD_STEP 1) (set! HUD_STEP 1) #f)
+      (set! HUD_MAXW (max2 1 (- SW (* 2 PADX))))
+
+      ;; 底栏按钮：宽取 320 基准比例宽与标签实测宽的较大者；高不超过底栏
+      (set! lbl1 (max2 (tw "正样本") (tw "负样本")))
+      (set! lbl2 (max2 (tw "线性核") (tw "RBF核")))
+      (set! lbl3 (tw "重置"))
+      (set! lblw (max2 lbl1 (max2 lbl2 lbl3)))
+      (set! btnw (max2 (u 64) (+ lblw (* 2 (u 4)))))
+      (set! btncap (max2 1 (- BOT_H (* 2 (u 1)))))
+      (set! btnh (max2 (u 22) (+ IH (* 2 (u 4)))))
+      (set! BTN_H (min2 btnh btncap))
+      (set! BTN_W btnw)
+      (set! BTN1_X (u 6))
+      (set! BTN2_X (+ (+ BTN1_X BTN_W) (u 4)))
+      (set! BTN3_X (+ (+ BTN2_X BTN_W) (u 4)))
+      (set! lastx (+ BTN3_X BTN_W))
+      (set! BTN_Y (+ BOT_Y (max2 0 (Math.floor (/ (- BOT_H BTN_H) 2.0)))))
+
+      ;; 底栏右侧状态文字
+      (set! STATUS_MAXW (max2 1 (- (- SW PADX) (+ lastx (u 6)))))
+      (set! statw (tw "n=48/48  SV=48"))
+      (set! STATUS_X (- (- SW PADX) statw))
+      (set! STATUS_Y (+ BOT_Y (vcen 0 BOT_H)))
+
+      ;; 「计算中」提示框（底栏右侧，按栏高与墨迹盒居中）
+      (set! busyw (+ (tw "计算中") (* 2 (u 4))))
+      (if (< busyw (u 40)) (set! busyw (u 40)) #f)
+      (set! busyh (max2 (+ IH (* 2 (u 2))) (u 15)))
+      (if (> busyh btncap) (set! busyh btncap) #f)
+      (if (< busyh 1) (set! busyh 1) #f)
+      (set! BUSY_W busyw)
+      (set! BUSY_H busyh)
+      (set! BUSY_X (- (- SW PADX) BUSY_W))
+      (set! BUSY_Y (+ BOT_Y (max2 0 (Math.floor (/ (- BOT_H BUSY_H) 2.0)))))
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+      (set! ktxt1 (tw (String.concat "线性核  C=" (i2s C_LIN))))
+      (set! ktxt2 (tw (String.concat "RBF核  σ=" (String.concat (i2s SIGMA0)
+                            (String.concat "  C=" (i2s C_RBF))))))
+      (set! ktxtw (max2 ktxt1 ktxt2))
+      (set! hintw (max2 (tw "点击添加正样本") (tw "点击添加负样本")))
+      (set! hudbottom (+ (+ HUD_Y0 (* 3 HUD_STEP)) IH))
+      (if (> ktxtw KERN_MAXW) (set! ok 0) #f)
+      (if (> hintw HUD_MAXW) (set! ok 0) #f)
+      (if (> hudbottom (- BOT_Y (u 2))) (set! ok 0) #f)
+      (if (> statw STATUS_MAXW) (set! ok 0) #f)
+      (if (> (+ IH (* 2 (u 1))) BTN_H) (set! ok 0) #f)
+      (if (> (+ lblw (* 2 (u 4))) BTN_W) (set! ok 0) #f)
+      (if (> lastx (- SW PADX)) (set! ok 0) #f)
+      (if (> (* 2 BAR_H) SH) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda ()
+    (define hud_s "")
+    {
+      (set! hud_s (String.concat "n=" (String.concat (i2s n)
+                     (String.concat "/" (String.concat (i2s MAXN)
+                     (String.concat "  SV=" (i2s nsv)))))))
+      (display "[svm] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW)
+      (display " pm=") (display PM)
+      (display " lh=") (display LH)
+      (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H)
+      (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " kern=") (display HUD_X) (display ",") (display KERN_Y)
+      (display ",") (display (tw (if (== kv 0)
+                                     (String.concat "线性核  C=" (i2s C_LIN))
+                                     (String.concat "RBF核  σ="
+                                       (String.concat (i2s SIGMA0)
+                                         (String.concat "  C=" (i2s C_RBF)))))))
+      (display ",") (display KERN_MAXW)
+      (display " hud=") (display HUD_X) (display ",") (display HUD_Y0)
+      (display ",") (display HUD_STEP) (display ",") (display HUD_MAXW)
+      (display " hint=") (display (+ HUD_Y0 (* 3 HUD_STEP)))
+      (display " status=") (display (- (- SW PADX) (tw hud_s)))
+      (display ",") (display STATUS_Y) (display ",") (display (tw hud_s))
+      (display ",") (display STATUS_MAXW)
+      (display " btns=") (display BTN1_X) (display ",") (display BTN2_X)
+      (display ",") (display BTN3_X) (display ",") (display BTN_Y)
+      (display ",") (display BTN_W) (display ",") (display BTN_H)
+      (display " geo=") (display (rnd TCX)) (display ",") (display (rnd TCY))
+      (display ",") (display (rnd TSC)) (display ",")
+      (display (Math.to_fixed SIGMA 2))
+      (display ",") (display PR) (display ",") (display PIR)
+      (display ",") (display SR)
+      (newline)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    (define done 0)
+    {
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ SW 0.0) DW))
+      (set! SY (/ (+ SH 0.0) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (EX.set_bar_h 0)
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
 
 ;; ---- 线段裁剪（Liang–Barsky） --------------------------------------------
 ;; Gfx.draw_line 的坐标类型是 uint32，传负值会被解释成 4e9 量级的天文坐标，
@@ -578,7 +869,11 @@
   (lambda () {
     ;; 采样步长按支持向量数自适应：每格成本 ∝ 支持向量数，格数 ∝ 1/步长²，
     ;; 放粗一档即可把总成本压回来（点很多时区域略粗、但重绘仍是十几帧内完成）。
-    (set! rr_d (if (<= nsv 10) DENS_RBF (if (<= nsv 24) 6 8)))
+    (set! rr_d (if (<= nsv 10)
+                   (max2 1 (rnd (* DENS_RBF SC)))
+                   (if (<= nsv 24)
+                       (max2 1 (rnd (* 6.0 SC)))
+                       (max2 1 (rnd (* 8.0 SC))))))
     (set! rr_y 0)
     (while (< rr_y SH) {
       (set! rr_x 0)
@@ -593,9 +888,9 @@
           (set! rr_dx (- rr_x (get_item svsx rr_k)))
           (set! rr_dy (- rr_y (get_item svsy rr_k)))
           (set! rr_d2 (+ (* rr_dx rr_dx) (* rr_dy rr_dy)))
-          ;; d² > 7200 时该支持向量的核值 < 1.2e-4，几十个叠起来也不影响判决
-          ;; —— 省掉指数调用（native 调用是这里最贵的一步）
-          (if (< rr_d2 7200.0)
+          ;; d² > 9×2σ² 时该支持向量的核值 < 1.2e-4，几十个叠起来也不影响判决
+          ;; —— 省掉指数调用（native 调用是这里最贵的一步）；阈值随 σ² 缩放
+          (if (< rr_d2 RBF_CUT)
               (set! rr_s (+ rr_s (* (get_item svcf rr_k)
                                     (Math.exp (- 0.0 (/ rr_d2 SIGMA2)))))))
           (set! rr_k (+ rr_k 1))
@@ -667,7 +962,7 @@
   (lambda () {
     (set! sc_i 0)
     (while (< sc_i nsv) {
-      (Gfx.draw_circle (get_item svsx sc_i) (get_item svsy sc_i) 6 40 40 50)
+      (Gfx.draw_circle (get_item svsx sc_i) (get_item svsy sc_i) SR 40 40 50)
       (set! sc_i (+ sc_i 1))
     })
   }))
@@ -698,8 +993,8 @@
   (lambda () {
     (set! dl_w2 (+ (* w0 w0) (* w1 w1)))
     (if (> dl_w2 0.000000001) {
-      ;; |w| 归一化后的方向步长：600 ≥ 屏幕对角线（400），足以横穿全屏
-      (set! dl_step (/ 600.0 (Math.sqrt dl_w2)))
+      ;; |w| 归一化后的方向步长：320 基准 600 ≥ 屏幕对角线（400），按分辨率放大
+      (set! dl_step (/ DL_SPAN (Math.sqrt dl_w2)))
       (draw_line_k 1.0 95 95 105)      ; w·x+b=+1 间隔线
       (draw_line_k -1.0 95 95 105)     ; w·x+b=-1 间隔线
       (draw_line_k 0.0 225 40 40)      ; 分类边界 w·x+b=0
@@ -720,66 +1015,95 @@
       (set! dp_y (get_item py dp_i))
       (if (> (get_item plab dp_i) 0)
           {
-            (Gfx.draw_circle dp_x dp_y 3 255 153 51)
-            (Gfx.fill_circle dp_x dp_y 1 220 120 40)
+            (Gfx.draw_circle dp_x dp_y PR 255 153 51)
+            (Gfx.fill_circle dp_x dp_y PIR 220 120 40)
           }
           {
-            (Gfx.draw_circle dp_x dp_y 3 0 134 187)
-            (Gfx.fill_circle dp_x dp_y 1 0 90 130)
+            (Gfx.draw_circle dp_x dp_y PR 0 134 187)
+            (Gfx.fill_circle dp_x dp_y PIR 0 90 130)
           })
       (set! dp_i (+ dp_i 1))
     })
   }))
 
-;; ---- 左上角参数面板 ------------------------------------------------------
+;; ---- 顶栏 / 参数面板 / 底栏 -------------------------------------------------
+;; 两栏是叠加在整屏分类图上的虚拟布局区（不画空白底色）：顶栏左为核函数摘要、
+;; 右上角为「退出」按钮；底栏左为三枚按钮、右为样本/SV 状态。所有文字按墨迹盒
+;; 在各自栏内垂直居中，按钮按矩形居中、标签再在按钮内按墨迹盒居中。
+;; 参数读数面板（3 行参数 + 1 行提示）紧随顶栏下方，行距/字号随分辨率与字体现算。
 
 (define hud_s "")
 (define draw_hud
   (lambda () {
+    ;; 顶栏：核函数摘要（与右上角「退出」按钮共中线）
+    (if (== kv 0)
+        (Gfx.draw_text_px PM
+          (clip_px (String.concat "线性核  C=" (i2s C_LIN)) KERN_MAXW)
+          HUD_X KERN_Y 25 30 55)
+        (Gfx.draw_text_px PM
+          (clip_px (String.concat "RBF核  σ="
+                     (String.concat (i2s SIGMA0)
+                       (String.concat "  C=" (i2s C_RBF)))) KERN_MAXW)
+          HUD_X KERN_Y 25 30 55))
+
+    ;; 顶栏下方参数面板（比顶栏略淡的同样深色字）
     (if (== kv 0)
         {
-          (Gfx.draw_text (String.concat "线性核  C=" (i2s C_LIN)) 4 1 25 30 55)
-          (Gfx.draw_text (String.concat "wx = " (fmt3 w0)) 4 15 25 30 55)
-          (Gfx.draw_text (String.concat "wy = " (fmt3 w1)) 4 29 25 30 55)
-          (Gfx.draw_text (String.concat "b  = " (fmt3 b)) 4 43 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "wx = " (fmt3 w0)) HUD_MAXW)
+            HUD_X HUD_Y0 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "wy = " (fmt3 w1)) HUD_MAXW)
+            HUD_X (+ HUD_Y0 HUD_STEP) 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "b  = " (fmt3 b)) HUD_MAXW)
+            HUD_X (+ HUD_Y0 (* 2 HUD_STEP)) 25 30 55)
         }
         {
-          (Gfx.draw_text (String.concat "RBF核  σ=" (String.concat (i2s SIGMA)
-                            (String.concat "  C=" (i2s C_RBF)))) 4 1 25 30 55)
-          (Gfx.draw_text (String.concat "b  = " (fmt3 b)) 4 15 25 30 55)
-          (Gfx.draw_text (String.concat "SV = " (i2s nsv)) 4 29 25 30 55)
-          (Gfx.draw_text (String.concat "n  = " (i2s n)) 4 43 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "b  = " (fmt3 b)) HUD_MAXW)
+            HUD_X HUD_Y0 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "SV = " (i2s nsv)) HUD_MAXW)
+            HUD_X (+ HUD_Y0 HUD_STEP) 25 30 55)
+          (Gfx.draw_text_px PM
+            (clip_px (String.concat "n  = " (i2s n)) HUD_MAXW)
+            HUD_X (+ HUD_Y0 (* 2 HUD_STEP)) 25 30 55)
         })
     ;; 提示行：与"正样本/负样本"按钮同色，一眼看出当前点击会加哪一类
     (if (> cat 0)
-        (Gfx.draw_text "点击添加正样本" 4 57 235 140 30)
-        (Gfx.draw_text "点击添加负样本" 4 57 0 120 175))
-    ;; 右下角状态：样本数/容量 + 支持向量数
+        (Gfx.draw_text_px PM
+          (clip_px "点击添加正样本" HUD_MAXW)
+          HUD_X (+ HUD_Y0 (* 3 HUD_STEP)) 235 140 30)
+        (Gfx.draw_text_px PM
+          (clip_px "点击添加负样本" HUD_MAXW)
+          HUD_X (+ HUD_Y0 (* 3 HUD_STEP)) 0 120 175))
+    ;; 底栏右下角状态：样本数/容量 + 支持向量数（墨迹盒在底栏内居中、右对齐）
     (set! hud_s (String.concat "n=" (String.concat (i2s n)
                    (String.concat "/" (String.concat (i2s MAXN)
                    (String.concat "  SV=" (i2s nsv)))))))
-    (Gfx.draw_text hud_s (- SW (+ 4 (tw hud_s))) (- SH 15) 70 75 95)
+    (Gfx.draw_text_px PM
+      (clip_px hud_s STATUS_MAXW)
+      (- (- SW PADX) (tw (clip_px hud_s STATUS_MAXW))) STATUS_Y 70 75 95)
   }))
 
 ;; ---- 左下角三个按钮 ------------------------------------------------------
 
-(define BTN_Y 212)
-(define BTN_H 22)
-(define BTN_W 64)
-(define BTN1_X 6)
-(define BTN2_X 74)
-(define BTN3_X 142)
-
 (define bd_x 0)
 (define bd_y 0)
+(define bd_lbl "")
 (define btn_draw
-  (lambda (x label r g bl tr tg tb) {
-    (Gfx.fill_rect x BTN_Y BTN_W BTN_H r g bl)
-    (Gfx.draw_rect x BTN_Y BTN_W BTN_H 25 25 35)
-    (set! bd_x (+ x (Math.round (/ (- BTN_W (tw label)) 2))))
-    (set! bd_y (+ BTN_Y 4))
-    (Gfx.draw_text label bd_x bd_y tr tg tb)
-  }))
+  (lambda (x label r g bl tr tg tb)
+    (define maxw 0)
+    {
+      (set! maxw (max2 1 (- BTN_W (* 2 (u 2)))))
+      (set! bd_lbl (clip_px label maxw))
+      (Gfx.fill_rect x BTN_Y BTN_W BTN_H r g bl)
+      (Gfx.draw_rect x BTN_Y BTN_W BTN_H 25 25 35)
+      (set! bd_x (+ x (max2 0 (Math.floor (/ (- BTN_W (tw bd_lbl)) 2.0)))))
+      (set! bd_y (+ BTN_Y (max2 0 (Math.floor (/ (- BTN_H IH) 2.0)))))
+      (Gfx.draw_text_px PM bd_lbl bd_x bd_y tr tg tb)
+    }))
 
 (define draw_buttons
   (lambda () {
@@ -843,24 +1167,31 @@
 
 ;; 重算：训练可能跨多帧（解释器按时间片推进），先给一个"计算中"提示并上屏
 (define recompute
-  (lambda () {
-    (Gfx.fill_rect (- SW 46) (- SH 17) 40 15 255 255 255)
-    (Gfx.draw_text "计算中" (- SW 44) (- SH 15) 60 60 70)
+  (lambda ()
+    (define bu_tw 0)
+    {
+      ;; 训练可能跨多帧：先在底栏右侧按墨迹盒居中显示「计算中」并上屏
+      (set! bu_tw (tw "计算中"))
+      (Gfx.fill_rect BUSY_X BUSY_Y BUSY_W BUSY_H 255 255 255)
+      (Gfx.draw_text_px PM "计算中"
+        (+ BUSY_X (max2 0 (Math.floor (/ (- BUSY_W bu_tw) 2.0))))
+        (+ BUSY_Y (max2 0 (Math.floor (/ (- BUSY_H IH) 2.0))))
+        60 60 70)
       (EX.draw_button)
       (Gfx.refresh)
-    (if (> n 0) (kern_build))
-    (if (>= n 2)
-        (train)
-        {
-          (set! w0 0.0)
-          (set! w1 0.0)
-          (set! b 0.0)
-          (set! bn 0.0)
-          (set! nsv 0)
-          (set! use_w 0)
-        })
-    (render)
-  }))
+      (if (> n 0) (kern_build))
+      (if (>= n 2)
+          (train)
+          {
+            (set! w0 0.0)
+            (set! w1 0.0)
+            (set! b 0.0)
+            (set! bn 0.0)
+            (set! nsv 0)
+            (set! use_w 0)
+          })
+      (render)
+    }))
 
 (define do_button
   (lambda (k) {
@@ -922,9 +1253,28 @@
 
 ;; ---- 启动 ----------------------------------------------------------------
 
+;; 整屏重绘（退出确认框/后台恢复后擦残影）
+(define redraw
+  (lambda ()
+    {
+      (render)
+      #t
+    }))
+
+;; 从后台/设置页恢复：字号可能变过 → 重算版面再整屏重绘
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (render)
+      #t
+    }))
+
+(EX.install_with render)
+(EX.on_resume relayout)
+(layout_init)
 (render)
 (set! _timer (System.set_interval TICK_MS tick))
 
 ;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 render 擦掉对话框残影）
-(EX.install_with render)

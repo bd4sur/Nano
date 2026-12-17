@@ -30068,3 +30068,56 @@ x=6+i·34, y=217）、HUD 底板（2,2,158×16）与障碍物/烟粒/矢量场/�
 - `python3 infer/tools/check_scm_arity.py infer/app/vortex.scm`：0 处问题。
 - 同步：`infer/app/vortex.scm` → `/home/bd4sur/linglong/app/vortex.scm`，更新
   `infer/webgui/manifest.json` 对应 size（62629）。
+
+# 2026-12-17 灵机 App 支持向量机（app/svm.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/svm.scm`（`;@id=svm` / `;@title=支持向量机` / `;@version=2026-12-17`）
+原按 **320×240 固定分辨率 + 固定 12px 字模**写死 HUD（左上角 4 行参数 + 提示行、
+右下角状态）、底栏三按钮（6/74/142 × 212、64×22）、点径/圈注半径与 RBF 采样步长。
+现以 320×240 版面比例为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在
+`layout_init` 现算全部几何；按要求**顶栏、底栏布局高度都 = round(1.6 × 中号行高)**
+（下限容下墨高与右上角「退出」按钮），栏内文字按墨迹盒、按钮按矩形垂直居中。
+两栏是叠加在整屏分类图上的**虚拟布局区**（不画空白底色、不缩减绘图区：320×240
+基准交互坐标/整屏绘图保持兼容）。只改 `.scm` 运行时资源，涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` 无关；**9002 端口服务全程未启停**。
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PMW` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`；文字一律
+  `Gfx.draw_text_px PM` 显式字号、宽度 `Gfx.text_width_px` 实测并按可用宽裁剪
+  （不再用 7/12 估算宽）；极端字号下 `layout_init` 逐 px 收小有效 `PM`（下限 8）。
+  `(EX.on_resume relayout)` 在字号变化恢复时重排重绘。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`
+  （默认五档为 26/37/37/48/72）；顶/底栏等高、底栏贴底 `BOT_Y=SH-BAR_H`。
+  顶栏左为核函数摘要（线性核 C / RBF 核 σ=20 C），墨迹按栏高居中；右上角「退出」经
+  `(EX.set_bar_h BAR_H)` 在栏内居中。底栏三按钮宽 = max(320 基准比例宽 `u(64)`,
+  最长标签实测宽 + 2u(4))、高 = min(max(u(22), IH+2u(4)), 栏高余量)，矩形在栏内居中、
+  标签在按钮内按墨迹盒居中；右下角 `n=.../48 SV=...` 右对齐并按墨迹盒在栏内居中。
+- **参数面板**：紧随顶栏下方（`HUD_Y0=TOP_H+u(2)`），3 行参数（wx/wy/b 或 b/SV/n）
+  + 1 行彩色提示；行距 = max(IH+u(2), round(0.875×LH))，行宽按实测裁剪。
+  「计算中」提示框改在底栏右侧现算尺寸/位置并按墨迹盒居中。
+- **图元与核比例**：样本点外圈/内芯半径 `round(3SC)/round(1SC)`、支持向量圈注
+  `round(6SC)`；RBF 有效 σ = 20×SC（`SIGMA2=2σ²`、核值截断阈值 9×2σ² 同步缩放），
+  采样步长 (4/6/8)×SC；线性边界线延展尺度 `600×max(SX,SY)`；特征归一化中心/尺度
+  随画布尺寸现算。SMO/训练算法与颜色不变。
+- **诊断行**（每次 layout 一条）：
+  `[svm] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot= boty=
+  ex=x,y,w,h kern=x,ty,tw,maxw hud=x,ty,step,maxw hint=y status=x,ty,tw,maxw
+  btns=x1,x2,x3,y,w,h geo=tcx,tcy,tsc,sigma,pr,pir,sr`。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8931；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**155/155 PASS**：
+  版面公式自洽（SX/SY/SC、K、顶/底栏高 26/37/37/48/72、顶/底栏等高贴底、
+  顶栏摘要/退出按钮/底栏状态文字/三按钮矩形与标签墨迹垂直居中、参数面板不越入底栏、
+  按钮不重叠越界）；帧缓冲实测初始白底、线性加点后黄/蓝分类区+红边界+深色 SV 圈注、
+  切 RBF 重画且无红线、重置回白屏；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号20（收小至12）、
+  480×360+10、480×480+24（收小至18）、640×480+40（收小至25）、960×720+12
+  各 **32/32 PASS**（合计 160/160）；另测 320×240+中号48 极端档 **27/27 PASS**
+  （收小至12、版面/交互不越界）。
+- `python3 infer/tools/check_scm_arity.py infer/app/svm.scm`：0 处问题。
+- 同步：`infer/app/svm.scm` → `/home/bd4sur/linglong/app/svm.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（51663）。
