@@ -29527,3 +29527,65 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` 产物），与 `infer/web/` �
 - `python3 infer/tools/check_scm_arity.py infer/app/goedel.scm`：0 处问题。
 - 同步：`infer/app/goedel.scm` → `/home/bd4sur/linglong/app/goedel.scm`，更新
   `infer/webgui/manifest.json` 对应 size。
+
+# 2026-12-17 灵机 App 光绘流场（app/aurora.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/aurora.scm`（`;@id=aurora` / `;@title=光绘流场` /
+`;@version=2026-12-17`）原按 **320×240 固定分辨率 + 固定 12px 字模** 写死全部几何
+（流场步长 5.0 / 偏置 0.6 / 伴线偏移 0.6 / 空间频率 0.013、0.011，粒子区整屏
+0..SW×0..SH，HUD 文字固定 `(6,222)`，右上角退出按钮固定 y=2）。改为以 320×240 +
+中号 12px / 行高 15 为设计基准，由「画布尺寸 + 宿主语义字号」在 `layout_init` 现算
+全部屏幕几何；按要求**顶栏、底栏布局高度都 = 1.6 × 中号字体行高**，栏内文字按墨迹盒、
+按钮按矩形垂直居中。**两栏仅作为叠加布局的纵向锚点，不绘制空白底色条**——有效画面
+（流场）铺满整屏，底部文字与右上角退出按钮叠加在画面上。只涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关；
+**只改 `.scm` 运行时资源**，无需重编 wasm。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`（流场视觉比例）、
+  `KS=PM/12`、`K=min(max(SC,KS),SY)`（边距/厚度比例，`u(n)=max(1,round(n·K))`）。
+  顶部（仅右上角统一「退出」按钮）与底部（左下角原标题「光绘流场」）布局区等高：
+  `BAR_H = max(round(1.6×LH), 墨高+2u(2), round(EX.btn_h))`；默认五档恰为
+  `round(1.6×LH)`（26/37/37/48/72）；右上角按钮经 `(EX.set_bar_h BAR_H)` 在顶部布局区
+  内垂直居中，底部标题 `HUD_TY = BOT_Y + vcen(0, BOT_H)`，两者与布局区中线误差 ≤1px。
+  **不画栏底色**（无空白顶栏/底栏区域）：流场直接铺满整屏，文字/按钮叠加在画面上。
+- **流场绘制区 = 整屏**（`PLAY_Y0=0`、`PLAY_Y1=SH`、`PLAY_H=SH`）；粒子生成、越界重投
+  都覆盖 0..W × 0..H，顶部/底部布局区同样有流场内容经过。
+- **流场几何按 SC 缩放**：`FLOW_STEP=5·SC`、`FLOW_BIAS=0.6·SC`、`FLOW_COFF=0.6·SC`、
+  `FLOW_FX=0.013/SC`、`FLOW_FY=0.011/SC`（320×240 下与原值逐值相同；寿命与时间项
+  不变）。粒子数保持 `NP=760` 不随面积膨胀（整拍预算实测仍 8~11 ms，30fps 稳定；
+  大屏上粒子视觉密度略稀，见限制）。
+- **字号与退化**：只取宿主语义中号 `(Gfx.font_role_px 1)`，行高/墨高问
+  `font_info_px` / `glyph_metrics U+4E2D`；文字一律 `Gfx.draw_text_px PM`、宽度用
+  `Gfx.text_width_px` 实测；极端字号下逐 px 收小有效 `PM`（下限 8），保证标题放得下。`(EX.on_resume relayout)` 在字号变化恢复时重排。
+- **诊断行**（每次 layout 一条）：
+  `[aurora] layout screen=WxH sc= k= pmw= pm= lh= ih= bar= top= bot= boty=
+  play=0,H,H ex=x,y,w,h hud=x,ty,tw,ih flow=step,bias,coff,fx,fy np=760`；
+  原 `[fx] fx=flow avg_ms=… ticks=…` 保留不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8752；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）共
+  **70/70 PASS**：版面公式自洽（两栏布局区等高 = round(1.6×LH)、底栏贴底、流场内容区
+  `play=0,H,H` 铺满整屏、标题/退出按钮按布局区中线居中、退出按钮贴右缘、流场参数按
+  SC 缩放）；帧缓冲实测（顶栏/底栏布局区无空白底色条且都有流场光丝进入、全屏有光丝、
+  标题墨迹与退出按钮包围盒中心在布局区中线 ±1.5px）；性能 `avg_ms=7.7~10.4`；
+  无 pageerror。实测布局区高 26/37/37/48/72，标题墨迹/按钮中心偏差 ≤1px。
+- **任意字号**（宿主回归台 `HAL_FONT_PX`：320×240+中号24、960×720+中号12、
+  480×480+中号24、640×480+中号40）：全部 `frames=20/20 err=none`，极端字号下
+  栏高/标题/退出按钮均按现算结果正常居中，无越界；320×240+中号24 收小后仍保持
+  流场区 144px。
+- `python3 infer/tools/check_scm_arity.py infer/app/aurora.scm`：0 处问题。
+- 同步：`infer/app/aurora.scm` → `/home/bd4sur/linglong/app/aurora.scm`，更新
+  `infer/webgui/manifest.json` 对应 size。
+
+## 已知限制
+
+- **大屏粒子密度**：`NP` 固定 760 以保 30fps（步长已按 SC 放大到 3 倍，总光丝长度
+  随分辨率线性增长而面积平方增长），960×720 上相对 320×240 略稀；如需恒定面密度
+  需按面积增加粒子数，会超出单拍预算。
+- **大屏小字时两栏被「退出」按钮撑高**：与其它 App 同一现象（如 960×720+中号12：
+  1.6×行高=26，但退出按钮高 48 ⇒ 栏高 48），栏内标题/按钮仍按该栏高中线居中。
+- **流场线宽固定 1.0**：`draw_line_aa` 线宽 >1 是性能悬崖（见 2026-11 条目），
+  因此伴线仍用 0.6·SC 偏移的 1px 细线而非粗线。
