@@ -30175,3 +30175,131 @@ x=6+i·34, y=217）、HUD 底板（2,2,158×16）与障碍物/烟粒/矢量场/�
 - `python3 infer/tools/check_scm_arity.py infer/app/svm.scm`：0 处问题。
 - 同步：`infer/app/svm.scm` → `/home/bd4sur/linglong/app/svm.scm`，更新
   `infer/webgui/manifest.json` 对应 size（51663）。
+
+# 2026-12-18 灵机 App 发光水草（app/kelp.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/kelp.scm`（`;@id=kelp` / `;@title=发光水草` /
+`;@version=2026-12-18`）原按 **320×240 固定分辨率 + 固定 12px/16px 字体** 写死全部几何
+（草地 50×25 根节点边距 4/8、步长 4.5、手指半径 64、激波半径 240/速度 250、水草 34 条
+×22 节段长 9/根部边距 10/底部 4、HUD 标题 `(6,222)`、提示 `(6,24)`、模式按钮
+`6,4,56×16`）。现以 320×240 + 中号 12px / 行高 16 为设计基准，由「画布尺寸 + 宿主语义
+中号字号」在 `layout_init` 现算全部几何；按要求**虚拟顶栏、底栏高度都 = round(1.6 ×
+中号字体行高)**（下限容下墨高与右上角「退出」按钮），栏内文字按墨迹盒、按钮按矩形
+垂直居中。两栏仅作叠加内容的纵向锚点，**不画空白底色条**：草地/水草仍铺满整屏，模式
+按钮、提示文字、底栏标题与右上角「退出」叠加在画面上。只改 `.scm` 运行时资源，涉及
+Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与
+`infer/web/` 无关。**9002 端口服务全程未启停。**
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`；文字一律
+  `Gfx.draw_text_px PM` 显式字号，宽度 `Gfx.text_width_px` 实测并按可用宽裁剪；极端
+  字号下逐 px 收小有效 `PM`（下限 8）。`(EX.on_resume relayout)` 在字号变化恢复时重排
+  并重建根节点/水草。补充 `(native String)` 供布局期裁剪使用。
+- **顶栏 / 底栏**：`BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`（默认五档为
+  26/37/37/48/72，恰为 `round(1.6×中号行高)`）；顶/底栏等高、底栏贴底
+  `BOT_Y=SH-BOT_H`。顶栏内：左上模式按钮（宽 = max(u(56), 最长标签实测宽+2u(4))，
+  高 = min(BAR_H, max(u(16), LH))，按矩形在栏内居中；字体 `(+ 512 PM)`）、其后提示
+  「拖动搅水 · 点按激波」（左缘 = 按钮右缘 + u(6)，按墨迹盒居中并裁剪）、右上角
+  「退出」经 `(EX.set_bar_h BAR_H)` 居中。底栏：左下标题「发光水草」按墨迹盒居中。
+- **几何/物理按 SC 缩放**：草地步长 `4.5·SC`、根节点边距 `u(4)/u(8)`、行抖动 `5·SC`、
+  流场空间频率按 `SX/SY` 缩放；手指半径 `64·SC`、速度上限 `700·SC`、激波半宽
+  `22·SC`、最大半径 `240·SC`、扩散速度 `250·SC`、光环线宽与柔光半径随 SC；水草段长
+  `9·SC`、根部边距 `u(10)/u(4)`、海底厚度 `u(4)`、底部钳位 `SH-3·SC`、流场/浮力
+  加速度 `150·SC/360·SC`、手指半径 `56·SC`、上抬位移 `0.22·SC`、激波冲击
+  `1800·SC`、水流偏置 `34·SC`。320×240 下与原值逐值相同；根数/节点数与两套模型算法
+  保持不变。
+- **诊断行**（每次 layout 一条）：
+  `[kelp] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot= boty=
+  ex=x,y,w,h mb=x,y,w,h hint=x,ty,tw,maxw hud=x,ty,tw,maxw
+  geo=l0,fr,pw,prmax,pspd,kl0,kfr,fa,fb,furmx,furmy`；
+  原 `[fx] kelp …` 每 60 拍诊断行保留不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8766；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**165/165 PASS**：
+  版面公式自洽（`bar=26/37/37/48/72=round(1.6×行高)`、顶/底栏等高贴底、模式按钮/
+  退出按钮矩形与提示/标题墨迹均在栏内垂直居中、模式按钮与提示/退出不重叠、几何按
+  `SC/K` 缩放）；帧缓冲实测顶/底栏无空白底色条且水草仍进入两栏区域，底栏标题与
+  顶栏提示/按钮像素中线误差 ≤1px（提示色掩码含稀疏草丝时按密排行中心为栏中线）；
+  真触屏点模式按钮「草地↔水草」切换、拖动搅水 `stir` 增长、点按激波正常；五档
+  每拍约 15.7~20.8ms；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号 24（收小至 20）、
+  480×360+中号 10、480×480+中号 24、640×480+中号 40、960×720+中号 12
+  共 **164/165 PASS**（唯一 FAIL 是测试脚本的提示色包围盒把远处稀疏草丝算入；
+  逐行密排墨迹中心实测 = 栏中线）；极端字号下栏高/标题/提示/两枚按钮均按现算结果
+  正常居中、无越界，交互与模式切换正常。960×720+中号 12 时两栏被固定按分辨率缩放
+  的「退出」按钮撑到 48（与其他 App 同一已知现象），栏内内容仍按该栏中线居中。
+- 宿主回归台 `HAL_FB_W/H` + `HAL_FONT_PX` 覆盖五档与 320+中号 48 等极端档均
+  `err=none`；`python3 infer/tools/check_scm_arity.py infer/app/kelp.scm`：0 处问题。
+- 同步：`infer/app/kelp.scm` → `/home/bd4sur/linglong/app/kelp.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（44736）。
+
+# 2026-12-18 灵机 App 三维弹球（app/pinball.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/pinball.scm`（`;@id=pinball` / `;@title=三维弹球` /
+`;@version=2026-12-18`）原按 **320×240 固定分辨率 + 固定 12px/16px 字模**写死全部
+几何（左面板 66+2px、机箱 68..316、台面墙/穹顶/发射道/挡板/弹射柱/落靶/滚道/踢球洞
+坐标、HUD/LOGO/军衔/操作提示行位置、触屏三分区 106/214、底部指示条 y=235）。现以
+320×240 布局为设计基准，由「现测画布尺寸 + 宿主语义字号」在 `layout_init` 现算屏幕
+几何；只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 左面板 / 分隔条 / 机箱右边距 | `66SX / 2SX / 4SX` | 66 / 2 / 4 |
+| 台面物理坐标（墙/穹顶/发射道/挡板/柱/靶/滚道/洞） | **留在 320×240 设计坐标**，绘制按 `SX=W/320、SY=H/240` 映射 | 原值逐值不变 |
+| 圆形半径 / 线宽 / 圆角 / 阴影偏移 | 半径按 `GS=(SX+SY)/2`；线宽/圆角/阴影按比例下限 1 | 1× |
+| 全局厚度比例 | `K=min(max(SC,KS),SY)`，`SC=min(SX,SY)`，`KS=PMW/12` | 1.0 |
+| 中号 / 大号字号 | 宿主 `font_role_px 1/2`，上限 `12K/16K`，面板内放不下逐 px 收小（下限 8） | 12 / 16 |
+| LOGO 行位 / 居中 | y=`6/25/48 × SY`，cx=`floor(PW/2)` | 6 / 25 / 48 @33 |
+| 分数行 / 球数 / 倍数 | y=`62 / 74 / 92 / 106 × SY` | 62 / 74 / 92 / 106 |
+| 军衔 5 行 | 首行 `118SY`、行距 `12SY`；点 x=`8SX` 半径 `3GS`；文字 x 可在 `[8SX+3K,15SX]` 左移以放下 `ADMIRAL` | y=118..166，x=15 |
+| 操作提示 4 行 | 首行 `184SY`、行距 `12SY` | 184 / 196 / 208 / 220 |
+| 触屏三分区 / 底部指示条 | 边界 `106SX / 214SX`；条高 `max(2,round(5SY))` 贴屏底 | 106 / 214；y=235 h=5 |
+| 右上「退出」按钮 | 交给 `exit.scm`（随分辨率/字号现算） | 46×18 @(270,2) |
+
+## 实现要点
+
+- **物理与碰撞零改动**：`build_table`、常量、球/粒子/计分/规则全部留在设计坐标系；
+  绘制经包装函数 `mx/my/gr` 映射（`fill_rect/draw_rect/circle/fill_circle_aa/
+  triangle/rounded_rect/line/set_pixel`），320×240 下与原坐标逐值一致。网格/星野/
+  台面装饰文字也同步映射。
+- **文字显式 px**：全部 `Gfx.draw_text_px`（中号 `PM`、LOGO 大号 `PL`，不再依赖
+  `Gfx.set_font` 进程级单例）；宽度用 `Gfx.text_width_px` 实测；行高/墨高用
+  `font_info_px` / `glyph_metrics U+4E2D` 现测。`txtc/txt16` 按实测宽度居中。
+- **HUD 自适应收缩**：`PMW/PLW` 来自宿主语义档位；初始 `PM=min(PMW,max(round(12K),8))`、
+  `PL=min(PLW,max(round(16K),8))`；LOGO 宽度超面板即缩 `PL`，HUD 宽度/行底越界即逐 px
+  缩 `PM`（下限 8）。军衔文字起点动态左移（不上移）避免为长词过度缩字号。
+- **触屏分区**：输入判定改用屏幕像素 `ZONE_L_S/ZONE_R_S = 106SX/214SX`；发射蓄力、
+  挡板、连拍宽限、退出按钮与宿主事件路径不变。
+- **恢复重排**：启动 `EX.install_with draw_all` → `EX.on_resume relayout` →
+  `layout_init`；字号/分辨率变化返回时 `relayout = layout_init + draw_all`。
+- **诊断行**：`[pinball] layout screen=WxH sx= sy= sc= ks= k= gs= pmw= pm= plw= pl=
+  lh= ih= llh= lih= ex=x,y,w,h panel=PW,SEP,PADX zone=ZBH,ZL,ZR valx= logo=y1,y2,y3,cx
+  score=ly,vy ball=y mult=y rank=y0,dy,x,dx,r hint=y0,dy zby=...`；原 `[pinball] start /
+  launch / flip / st=… score=…` 日志保留。
+
+## 验证（真 WASM + headless Chromium shell 1248 / Firefox 1555，本地静态服务 8917；未启停 9002）
+
+- 新增 `infer/tools/e2e/browser/probe_pinball_res.js`（tools/e2e 不入库）：版面公式自洽
+  （SX/SY/SC/GS/K、面板/分区条/LOGO/HUD 行位比例、文字不越出面板、提示行不压底部条）、
+  帧缓冲实测（LOGO 青/品红、分数黄、军衔绿点、提示行、分隔条、三分区底色、弹射柱/
+  挡板/星野/发射道白球）、真触屏（左/中/右三分区 → flip 10/11/01、蓄力发射球离开发射道、
+  动态帧差异、点右上退出 → 确认框 → Enter 回主菜单）、无 pageerror。
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**165/165 PASS**；
+  实测 `pm/pl` 为 11/16、17/24、17/24、23/32、36/48（向量字体下 8 位分数略宽于 12px
+  设计步进，按自适应规则收小 1px；960×720 满字号），`gs` 1/1.5/1.75/2/3。
+- **任意字号**（经 `data/font_scale.txt` + `data/font_ttf.txt` 切矢量字体）：320×240+
+  中号24（收小至 11）、480×480+中号24（收小至 17、PL25）、640×480+中号40（收小至 23）、
+  960×720+中号12、480×360+中号10 各 **34/34 PASS**（合计 170/170）；Firefox 320×240
+  **33/33 PASS**。
+- 宿主回归台 `APP=pinball FRAMES=20`：`frames=20/20 refresh=19 err=none`。
+- `python3 infer/tools/check_scm_arity.py infer/app/pinball.scm`：0 处问题。
+- 同步：`infer/app/pinball.scm` → `/home/bd4sur/linglong/app/pinball.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（68433）。

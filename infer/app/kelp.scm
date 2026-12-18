@@ -1,6 +1,6 @@
 ;@id=kelp
 ;@title=发光水草
-;@version=2026-12-04
+;@version=2026-12-18
 ;; ============================================================================
 ;; 发光水草（kelp）—— 灵机 App：640 根「草叶/发丝」铺满整屏，随风摆动、可用手指搅动
 ;;
@@ -78,6 +78,7 @@
 
 (native Gfx)
 (native Math)
+(native String)
 (native Diag)
 (native App)
 (native System)
@@ -86,17 +87,111 @@
 (import EX "app/lib/exit.scm")
 (import BTN "app/lib/button.scm")
 
-(define SW (Gfx.width))            ; 320
-(define SH (Gfx.height))           ; 240
+(define DW 320.0)                  ; 设计基准宽
+(define DH 240.0)                  ; 设计基准高
+(define SW 320)                    ; 画布宽（layout_init 现测）
+(define SH 240)                    ; 画布高
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：图元/物理视觉比例
+(define KS 1.0)                    ; PM / 12（字号比例）
+(define K 1.0)                     ; min(max(SC, KS), SY)：边距/厚度比例
+(define PMW 12)                    ; 宿主语义中号字号（诊断用）
+(define PM 12)                     ; 有效中号字号（极端字号下逐 px 收小）
+(define LH 16)                     ; 中号行高（现问宿主）
+(define IH 11)                     ; 中号墨高（「中」基线上高 + 下深）
 (define TICK_MS 16)                ; 60fps 节拍（dt 实测，物理与帧率无关）
 
-;; ---- 布局 ----------------------------------------------------------------
-(define NCOL 50)                   ; 列数
+;; ---- 虚拟顶栏 / 底栏与控件（初值 = 320x240 基准；layout_init 现算）--------
+;; 两栏只作叠加内容的纵向锚点（不画空白底色条），高度 = round(1.6 × 中号行高)
+(define BAR_H 26)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define EXL 270)
+(define MB_X 6)                    ; 左上角模式切换按钮
+(define MB_Y 5)
+(define MB_W 56)
+(define MB_H 16)
+(define HINT_X 68)                 ; 顶栏提示文字（模式按钮右侧）
+(define HINT_TY 7)
+(define HINT_TW 96)
+(define HINT_MAXW 198)
+(define HINT_S "拖动搅水 · 点按激波")
+(define HUD_X 6)                   ; 底栏标题
+(define HUD_TY 221)
+(define HUD_TW 48)
+(define HUD_MAXW 308)
+(define HUD_S "发光水草")
+
+;; ---- 版面小工具（任意分辨率 / 任意字号）----------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px（边距/厚度用；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按像素宽裁剪（放得下原样返回，只在 layout 时调用）
+(define clip_px
+  (lambda (s maxw)
+    {
+      (define n (String.length s))
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
+    }))
+
+;; ---- 布局 / 几何参数（初值 = 320x240 基准；layout_init 现算）---------------
+(define NCOL 50)                   ; 列数（根数固定，保性能预算）
 (define NROW 25)                   ; 行数（根节点铺满整屏）
-(define NS (* NCOL NROW))          ; 总根数（390）
-(define L0 4.5)                    ; 每节步长（px）
+(define NS (* NCOL NROW))
+(define L0 4.5)                    ; 每节步长（px，按 SC）
 (define NMIN 4)                    ; 每根最少节数
-(define NMAX 5)                   ; 每根最多节数
+(define NMAX 5)                    ; 每根最多节数
+(define FUR_MX 4)                  ; 草地根节点左右边距
+(define FUR_MY 8)                  ; 草地根节点上下边距
+(define FUR_JY 5.0)                ; 草地行抖动幅度
+(define FFX 0.017)                 ; 草地流场 x 空间频率
+(define FFY 0.011)                 ; 草地流场 y 空间频率（低频）
+(define FFY2 0.023)                ; 草地流场 y 空间频率（高频）
+(define RING_W 2.0)                ; 激波光环线宽
+(define GLOW_R 26.0)               ; 手指柔光半径
 
 ;; ---- 弯曲动力学 ----------------------------------------------------------
 (define K1 24.0)                   ; 弹簧（1/s²）⇒ 固有角频 ~4.9 rad/s（周期 ~1.3s）
@@ -105,14 +200,15 @@
 (define DROOP 0.16)                ; 静态下垂（弧度，整根的总转角）
 
 ;; ---- 交互 ----------------------------------------------------------------
-(define FR 64.0)                   ; 手指影响半径（px）
+(define FR 64.0)                   ; 手指影响半径（px，按 SC）
 (define FR2I (/ 1.0 (* FR FR)))
+(define FVMAX 700.0)               ; 手指速度上限（按 SC）
 (define FKICK 1.9)                 ; 平衡弯角被手指推开的幅度
 (define FLIFT 0.55)                ; 同时把下垂"抬"起来
-(define PW 22.0)                   ; 激波环半宽
+(define PW 22.0)                   ; 激波环半宽（按 SC）
 (define PWI (/ 1.0 PW))
-(define PRMAX 240.0)
-(define PSPD 250.0)
+(define PRMAX 240.0)               ; 激波最大半径（按 SC）
+(define PSPD 250.0)                ; 激波扩散速度（按 SC）
 (define PKICK 1.6)
 
 ;; ---- 状态 ----------------------------------------------------------------
@@ -218,12 +314,14 @@
     (define sy 0.0)
     (define ph 0.0)
     (while (< row NROW) {
-      (set! sy (+ (+ 8.0 (* row (/ (- SH 16.0) (- NROW 1))))
-                  (* 5.0 (- (Math.random) 0.5))))
+      (set! sy (+ (+ (+ 0.0 FUR_MY)
+                     (* row (/ (- SH (* 2 FUR_MY)) (- NROW 1))))
+                  (* FUR_JY (- (Math.random) 0.5))))
       (set! col 0)
       (while (< col NCOL) {
-        (set! sx (+ (+ 4.0 (* col (/ (- SW 8.0) (- NCOL 1))))
-                    (* (/ (- SW 8.0) (- NCOL 1)) (- (Math.random) 0.5))))
+        (set! sx (+ (+ (+ 0.0 FUR_MX)
+                       (* col (/ (- SW (* 2 FUR_MX)) (- NCOL 1))))
+                    (* (/ (- SW (* 2 FUR_MX)) (- NCOL 1)) (- (Math.random) 0.5))))
         (set! ph (* 6.2831853 (Math.random)))
         (push lrx sx)
         (push lry sy)
@@ -262,7 +360,11 @@
 
 (define NN 22)
 
-(define KL0 9.0)
+(define KL0 9.0)                    ; 段长（按 SC）
+(define KELP_MX 10)                ; 水草根部左右边距
+(define KELP_MY 4)                 ; 水草根部距底边
+(define FLOOR_H 4)                 ; 海底底边厚度
+(define FLOOR_CLAMP 237.0)         ; 节点不穿过海底的 y 上限
 
 (define DR 5.0)
 
@@ -270,11 +372,11 @@
 
 (define INVN (/ 1.0 (- NN 1)))
 
-(define FA 150.0)
+(define FA 150.0)                  ; 流场/浮力加速度尺度（按 SC）
 
-(define FB 360.0)
+(define FB 360.0)                  ; 浮力（按 SC）
 
-(define KFR 56.0)
+(define KFR 56.0)                  ; 水草手指影响半径（按 SC）
 
 (define KFR2I (/ 1.0 (* KFR KFR)))
 
@@ -286,11 +388,18 @@
 
 (define DSW 0.010)
 
-(define DUP 0.22)
+(define DUP 0.22)                  ; 手指上抬位移（按 SC）
 
 (define KR 9.0)
 
-(define KPACC 1800.0)
+(define KPACC 1800.0)              ; 激波冲击加速度（按 SC）
+
+(define KBIAS 34.0)                ; 逐链水流偏置（按 SC）
+
+(define KF_YS 0.021)               ; 水草流场空间频率（x/y 各自按屏比例）
+(define KF_XS 0.013)
+(define KF_YH 0.058)
+(define KF_XB 0.017)
 
 (define PX '())
 
@@ -315,11 +424,13 @@
     (define ry 0.0)
     (while (< b NB) {
       ;; 根部沿一条浅浅起伏的海床铺开（带抖动，避免机械感）
-      (set! rx (+ (+ 10.0 (* b (/ 300.0 (- NB 1)))) (* 5.0 (- (Math.random) 0.5))))
-      (set! ry (+ (- SH 4.0) (* 3.0 (Math.sin (* b 0.7)))))
+      (set! rx (+ (+ (+ 0.0 KELP_MX)
+                     (* b (/ (- SW (* 2 KELP_MX)) (- NB 1))))
+                  (* (* 5.0 SC) (- (Math.random) 0.5))))
+      (set! ry (+ (- SH KELP_MY) (* (* 3.0 SC) (Math.sin (* b 0.7)))))
       (set! n 0)
       (while (< n NN) {
-        (set! sx (+ rx (* 2.0 (- (Math.random) 0.5))))
+        (set! sx (+ rx (* (* 2.0 SC) (- (Math.random) 0.5))))
         (set! sy (- ry (* n KL0)))
         (push lx sx)
         (push ly sy)
@@ -407,7 +518,7 @@
             (set! HG (+ 140.0 (* (- 0.0 45.0) hf)))
             (set! HB (+ 255.0 (* (- 0.0 40.0) hf))) })
       (set! gb (* FA (+ 0.35 (* 0.85 (Math.abs (Math.sin (+ (* b 0.9) (* t 0.45))))))))
-      (set! bb (* 34.0 (Math.sin (+ (* b 1.7) (* t 0.23)))))   ; 逐链的水流偏置
+      (set! bb (* KBIAS (Math.sin (+ (* b 1.7) (* t 0.23)))))   ; 逐链的水流偏置
       (set! xp (get_item PX i))            ; 根节点：链的起点
       (set! yp (get_item PY i))
       (set! xr xp)                         ; 根节点的 x：抗弯弹簧的基准线
@@ -420,12 +531,12 @@
         (set! oy (get_item OY i))
         ;; 流场拖拽（两条低频谱正弦）+ 向上浮力 + 逐链相位差
         ;; 低频（大弯）+ 高频（草身多处小弯）两层流场
-        (set! ax (+ (* (+ (Math.sin (+ (* y 0.021) (* t 1.10)))
-                          (+ (Math.cos (+ (* x 0.013) (- (* t 0.80) (* b 0.42))))
-                             (* 0.85 (Math.sin (+ (* y 0.058) (- (* b 0.29) (* t 1.70)))))))
+        (set! ax (+ (* (+ (Math.sin (+ (* y KF_YS) (* t 1.10)))
+                          (+ (Math.cos (+ (* x KF_XS) (- (* t 0.80) (* b 0.42))))
+                             (* 0.85 (Math.sin (+ (* y KF_YH) (- (* b 0.29) (* t 1.70)))))))
                         gb)
                      bb))
-        (set! ay (- (* (Math.cos (+ (* x 0.017) (+ (* t 0.95) (* b 0.31)))) (* FA 0.6)) FB))
+        (set! ay (- (* (Math.cos (+ (* x KF_XB) (+ (* t 0.95) (* b 0.31)))) (* FA 0.6)) FB))
         ;; ---- 交互：手指搅水 / 激波环 ------------------------------------
         (if (== KIACT 1)
             {
@@ -478,7 +589,7 @@
         ;; 直接钳住（不加这条，被手指扫一下整条链会翻折到海底以下，画面就空了）。
         (if (> ny (+ yp (* 0.05 KL0))) (set! ny (+ yp (* 0.05 KL0))) #f)
         ;; 地板：节点不许穿过海底
-        (if (> ny (- SH 3.0)) (set! ny (- SH 3.0)) #f)
+        (if (> ny FLOOR_CLAMP) (set! ny FLOOR_CLAMP) #f)
         ;; 约束 (n−1, n)：把段长拉回 KL0，只移动上端点（单向解）
         ;; 修正量同时写进 x_prev，否则下一拍 Verlet 会把它当成速度。
         (set! dx (- nx xp))
@@ -522,7 +633,7 @@
     })
     ;; 海底：一条极暗的底边（"水草扎根"这件事有着落）
     ;; 光环与手指光斑留给 kelp.scm 统一画（两种模式共用）
-    (Gfx.fill_rect 0.0 (- SH 4.0) SW 4.0 14.0 30.0 38.0)))
+    (Gfx.fill_rect 0.0 (- SH FLOOR_H) SW FLOOR_H 14.0 30.0 38.0)))
 
 ;; ---- 背景：纯黑（不带水面折线；发光草本身就是全部画面）-------------------
 (define bg
@@ -589,8 +700,8 @@
       (set! b (get_item RB i))
       (set! bv (get_item RV i))
       ;; ---- 平衡弯角：流场（低频正弦）+ 逐根相位（折进相位里，不再额外一次 trig）----
-      (set! bt (* BMAX (Math.sin (+ (* rx 0.017) (+ (* ry 0.011) (+ (* t 0.9) ph))))))
-      (set! bt (+ bt (* (* 0.45 BMAX) (Math.cos (+ (* ry 0.023) (+ (- 0.0 (* t 1.35)) (* ph 2.0)))))))
+      (set! bt (* BMAX (Math.sin (+ (* rx FFX) (+ (* ry FFY) (+ (* t 0.9) ph))))))
+      (set! bt (+ bt (* (* 0.45 BMAX) (Math.cos (+ (* ry FFY2) (+ (- 0.0 (* t 1.35)) (* ph 2.0)))))))
       (if FT
           {
             (set! ddx (- rx FX))
@@ -693,7 +804,7 @@
         }
         #f)
     (if FT
-        (Gfx.fill_glow_aa_add FX FY 26.0 110.0 210.0 255.0 0.22)
+        (Gfx.fill_glow_aa_add FX FY GLOW_R 110.0 210.0 255.0 0.22)
         #f)))
 
 ;; 每拍：背景 → 当前模式的草/发 → 共享反馈 → 模式按钮
@@ -726,14 +837,187 @@
       (set! a (* k 0.26179939))
       (set! a2 (+ a 0.26179939))
       (seg (+ cx (* r (Math.cos a))) (+ cy (* r (Math.sin a)))
-           (+ cx (* r (Math.cos a2))) (+ cy (* r (Math.sin a2))) 2.0 kk)
+           (+ cx (* r (Math.cos a2))) (+ cy (* r (Math.sin a2))) RING_W kk)
       (set! k (+ k 1))
     })))
 
+;; ---- 版面现算（以 320x240 + 中号 12px 为设计基准；启动/恢复时重排）------
+(define layout_calc
+  (lambda ()
+    {
+      (define ok 1)
+      (define lmax 0.0)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+
+      ;; 几何/物理尺度按 SC 缩放（320x240 下与原值逐值相同）
+      (set! L0 (* 4.5 SC))
+      (set! FR (* 64.0 SC))
+      (if (< FR 1.0) (set! FR 1.0) #f)
+      (set! FR2I (/ 1.0 (* FR FR)))
+      (set! PW (* 22.0 SC))
+      (if (< PW 1.0) (set! PW 1.0) #f)
+      (set! PWI (/ 1.0 PW))
+      (set! PRMAX (* 240.0 SC))
+      (set! PSPD (* 250.0 SC))
+      (set! FVMAX (* 700.0 SC))
+      (set! RING_W (max2 1.0 (* 2.0 SC)))
+      (set! GLOW_R (* 26.0 SC))
+      (set! FUR_MX (u 4))
+      (set! FUR_MY (u 8))
+      (set! FUR_JY (* 5.0 SC))
+      ;; 空间频率随画布比例缩放，保持屏幕上的相对纹样
+      (set! FFX (/ 0.017 (max2 0.01 SX)))
+      (set! FFY (/ 0.011 (max2 0.01 SY)))
+      (set! FFY2 (/ 0.023 (max2 0.01 SY)))
+
+      ;; 水草模式几何
+      (set! KL0 (* 9.0 SC))
+      (set! KELP_MX (u 10))
+      (set! KELP_MY (u 4))
+      (set! FLOOR_H (u 4))
+      (set! FLOOR_CLAMP (- (+ 0.0 SH) (* 3.0 SC)))
+      (set! FA (* 150.0 SC))
+      (set! FB (* 360.0 SC))
+      (set! KFR (* 56.0 SC))
+      (if (< KFR 1.0) (set! KFR 1.0) #f)
+      (set! KFR2I (/ 1.0 (* KFR KFR)))
+      (set! DUP (* 0.22 SC))
+      (set! KPACC (* 1800.0 SC))
+      (set! KBIAS (* 34.0 SC))
+      (set! KF_YS (/ 0.021 (max2 0.01 SY)))
+      (set! KF_XS (/ 0.013 (max2 0.01 SX)))
+      (set! KF_YH (/ 0.058 (max2 0.01 SY)))
+      (set! KF_XB (/ 0.017 (max2 0.01 SX)))
+
+      ;; 顶栏：左上角模式按钮 + 右侧提示文字（都在顶栏内垂直居中）
+      (set! MB_X (u 6))
+      (set! MB_H (max2 1 (min2 BAR_H (max2 (u 16) LH))))
+      (set! lmax (max2 (tw "水草") (tw "草地")))
+      (set! MB_W (max2 1 (max2 (u 56) (+ (rnd lmax) (* 2 (u 4))))))
+      (set! MB_Y (+ 0 (Math.floor (/ (- BAR_H MB_H) 2.0))))
+      (set! EXL (rnd (EX.bx)))
+      (set! HINT_X (+ (+ MB_X MB_W) (u 6)))
+      (set! HINT_MAXW (max2 1 (- (- EXL (u 4)) HINT_X)))
+      (set! HINT_S (clip_px "拖动搅水 · 点按激波" HINT_MAXW))
+      (set! HINT_TW (rnd (tw HINT_S)))
+      (set! HINT_TY (vcen 0 TOP_H))
+
+      ;; 底栏：左下角标题（按墨迹盒在底栏内垂直居中）
+      (set! HUD_X (u 6))
+      (set! HUD_MAXW (max2 1 (- SW (* 2 HUD_X))))
+      (set! HUD_S (clip_px "发光水草" HUD_MAXW))
+      (set! HUD_TW (rnd (tw HUD_S)))
+      (set! HUD_TY (vcen BOT_Y BOT_H))
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
+      (if (> (* 2 BAR_H) (* SH 0.70)) (set! ok 0) #f)
+      (if (> (+ MB_X MB_W) SW) (set! ok 0) #f)
+      (if (> HINT_X (- EXL (u 4))) (set! ok 0) #f)
+      (if (> (+ HINT_X (tw "拖动搅水 · 点按激波")) (- EXL (u 4))) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      (if (> BAR_H SH) (set! ok 0) #f)
+      ok
+    }))
+
+(define upd_mb
+  (lambda ()
+    {
+      (BTN.set_font MB (+ 512 PM))
+      (BTN.set_radius MB (u 6))
+      (BTN.set_rect MB MB_X MB_Y MB_W MB_H)
+      (BTN.reset MB)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号重算按钮几何（btn_h 是栏高下限）
+      (EX.set_bar_h 0)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (if (not (null? MB)) (upd_mb) #f)
+      (layout_log)
+      #t
+    }))
+
+(define layout_log
+  (lambda () {
+    (display "[kelp] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " mb=") (display MB_X) (display ",") (display MB_Y)
+    (display ",") (display MB_W) (display ",") (display MB_H)
+    (display " hint=") (display HINT_X) (display ",") (display HINT_TY)
+    (display ",") (display HINT_TW) (display ",") (display HINT_MAXW)
+    (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+    (display ",") (display HUD_TW) (display ",") (display HUD_MAXW)
+    (display " geo=") (display (Math.to_fixed L0 3)) (display ",")
+    (display (Math.to_fixed FR 3)) (display ",")
+    (display (Math.to_fixed PW 3)) (display ",")
+    (display (Math.to_fixed PRMAX 3)) (display ",")
+    (display (Math.to_fixed PSPD 3)) (display ",")
+    (display (Math.to_fixed KL0 3)) (display ",")
+    (display (Math.to_fixed KFR 3)) (display ",")
+    (display (Math.to_fixed FA 3)) (display ",")
+    (display (Math.to_fixed FB 3)) (display ",")
+    (display FUR_MX) (display ",") (display FUR_MY)
+    (newline)
+    #t
+  }))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (build_fur)
+      (build_kelp)
+      #t
+    }))
+
 (define hud
   (lambda ()
-    (Gfx.draw_text "发光水草" 6 222 150 255 215)
-    (Gfx.draw_text "拖动搅水 · 点按激波" 6 24 84 150 170)))
+    (Gfx.draw_text_px PM HINT_S HINT_X HINT_TY 84 150 170)
+    (Gfx.draw_text_px PM HUD_S HUD_X HUD_TY 150 255 215)))
 
 ;; ---- 手指 / 激波状态推进 -------------------------------------------------
 (define interact
@@ -752,10 +1036,10 @@
                 (set! idt (/ 1.0 (+ dt 0.0001)))
                 (set! FVX (* (- FX PFX) idt))
                 (set! FVY (* (- FY PFY) idt))
-                (if (> FVX 700.0) (set! FVX 700.0) #f)
-                (if (< FVX (- 0.0 700.0)) (set! FVX (- 0.0 700.0)) #f)
-                (if (> FVY 700.0) (set! FVY 700.0) #f)
-                (if (< FVY (- 0.0 700.0)) (set! FVY (- 0.0 700.0)) #f)
+                (if (> FVX FVMAX) (set! FVX FVMAX) #f)
+                (if (< FVX (- 0.0 FVMAX)) (set! FVX (- 0.0 FVMAX)) #f)
+                (if (> FVY FVMAX) (set! FVY FVMAX) #f)
+                (if (< FVY (- 0.0 FVMAX)) (set! FVY (- 0.0 FVMAX)) #f)
               }
               { (set! FVX 0.0) (set! FVY 0.0) })
           (set! PFX FX)
@@ -827,11 +1111,13 @@
 ;; 所以这里把本 App 的预算提到 470000（约 1.5 倍），给足余量后仍留 ~20% 空间。
 (App.set_timeslice 900000)
 (EX.install)
+;; 左上角的模式按钮：标签写"能切过去的那一种"（草地 ↔ 水草）
+(set! MB (BTN.make "水草" 6 5 56 16))
+(BTN.set_font MB 1)
+(layout_init)
 (build_fur)
 (build_kelp)
-;; 左上角的模式按钮：标签写"能切过去的那一种"（草地 ↔ 水草）
-(set! MB (BTN.make "水草" 6 4 56 16))
-(BTN.set_font MB 1)
+(EX.on_resume relayout)
 (set! LASTMS (Diag.ms))
 (set! T 0.0)
 (interact T 0.0167)
