@@ -1,6 +1,6 @@
 ;@id=verlet
 ;@title=多体系统
-;@version=2026-11-18
+;@version=2026-12-18
 ;; ============================================================================
 ;; Verlet 物理玩具 —— 灵机应用程序（布 / 绳 / 双摆）
 ;;
@@ -72,13 +72,46 @@
 (native System)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认框
 
-;; ---- 画布与节奏 ------------------------------------------------------------
+;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 16）---------------------
+;; 任意分辨率 / 任意字号改造：所有屏幕几何由 layout_init 按实际画布尺寸与
+;; 宿主语义中号字号现算；顶栏（退出按钮）与底栏（HUD）等高 = round(1.6 × 中号
+;; 行高)（下限容下墨高与退出按钮），栏内文字按墨迹盒、按钮按矩形垂直居中。
 
-(define W (Gfx.width))
-(define H (Gfx.height))
-(define HUD_H 16)
-(define VH (- H HUD_H))
-(define VHF (+ VH 0.0))
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)                    ; 屏宽（layout_init 现测）
+(define SH 240)                    ; 屏高
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：场景几何视觉比例
+(define KS 1.0)                    ; PM / 12（字号比例）
+(define K 1.0)                     ; min(max(SC, KS), SY)：边距/厚度比例
+(define GSC 1.0)                   ; 场景几何比例（极端栏高下按可用高度收缩）
+(define PMW 12)                    ; 宿主语义中号字号（诊断用）
+(define PM 12)                     ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)                     ; 中号行高（现问宿主）
+(define IH 12)                     ; 中号墨高（「中」基线上高 + 下深）
+
+;; ---- 虚拟顶栏 / 底栏（初值 = 320x240 基准；layout_init 现算）---------------
+(define BAR_H 26)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define VH 214)                    ; 场景可绘制高度 = 底栏上沿
+(define VHF 214.0)
+(define HUD_X 4)
+(define HUD_TY 219)
+(define HUD_TW 48)
+(define HUD_MAXW 188)
+(define HUD_ST_X 196)
+(define HUD_STW 96)
+(define HUD_ST_MAXW 120)
+(define HUD_TITLE "双摆 · 混沌轨迹")
+(define HUD_STAT_SAMPLE "999ms  质点 999")
+(define CLX0 2.0)
+(define CLX1 318.0)
+(define CLY0 2.0)
+(define CLY1 212.0)
 
 (define TICK_MS 16)              ; 节拍：尽量每帧一拍（60Hz 宿主 → ~60 拍/秒）
 (define STEP_MS 20)              ; 物理步长（毫秒，真实时间）
@@ -157,10 +190,10 @@
             (set! vy (* (- y (get_item qy i)) DAMP))
             ;; 风：沿 x 方向，按质点序号与时间做正弦扰动，配合少量竖直分量
             (set! ph (+ (* 0.11 i) ph1))
-            (set! fx (* wind (Math.sin ph)))
+            (set! fx (* (* wind SC) (Math.sin ph)))
             (set! ph (+ (* 0.07 i) ph2))
             (set! oy (* 0.35 (Math.sin ph)))
-            (set! fy (+ GRAV (* wind oy)))
+            (set! fy (+ (* GRAV SC) (* (* wind SC) oy)))
             (set_item! qx i x)
             (set_item! qy i y)
             (set_item! px i (+ x (+ vx fx)))
@@ -178,10 +211,10 @@
           {
             (set! x (get_item px i))
             (set! y (get_item py i))
-            (if (< x 2.0) { (set! x 2.0) })
-            (if (> x 318.0) { (set! x 318.0) })
-            (if (< y 2.0) { (set! y 2.0) })
-            (if (> y (+ VH -2.0)) { (set! y (+ VH -2.0)) })
+            (if (< x CLX0) { (set! x CLX0) })
+            (if (> x CLX1) { (set! x CLX1) })
+            (if (< y CLY0) { (set! y CLY0) })
+            (if (> y CLY1) { (set! y CLY1) })
             (set_item! px i x)
             (set_item! py i y) }
           {})
@@ -197,7 +230,7 @@
     (while (< i n) {
       (if (< (get_item fg i) 0.5)
           {
-            (set! sx (+ (get_item anx i) (* amp (Math.sin (+ (* spd i) phase)))))
+            (set! sx (+ (get_item anx i) (* (* amp SX) (Math.sin (+ (* spd i) phase)))))
             (set! sy (get_item any i))
             (set_item! px i sx)
             (set_item! py i sy) }
@@ -287,7 +320,7 @@
     (while (< i n) {
       (if (< (get_item fg i) 0.5)
           { (Gfx.fill_circle (Math.floor (get_item px i))
-                             (Math.floor (get_item py i)) 3 r g b) }
+                             (Math.floor (get_item py i)) R_PIN r g b) }
           {})
       (set! i (+ i 1)) })))
 
@@ -305,7 +338,7 @@
       (set! r (Math.floor (+ 8.0 (* 22.0 f))))
       (set! g (Math.floor (+ 12.0 (* 34.0 f))))
       (set! b (Math.floor (+ 28.0 (* 54.0 f))))
-      (Gfx.fill_rect 0 y0 W (- y1 y0) r g b)
+      (Gfx.fill_rect 0 y0 SW (- y1 y0) r g b)
       (set! i (+ i 1)) })))
 
 ;; ---- 场景 0：双摆 ----------------------------------------------------------
@@ -315,6 +348,8 @@
 (define L1 66.0) (define L2 54.0)
 (define PIVX 160.0) (define PIVY 120.0)
 (define PG 9.81)
+(define LOFF 1.0)                 ; 双线杆的副线偏移（按 K）
+(define R_PIV 3.0) (define R_MID 5.0) (define R_END 6.0) (define R_PIN 3.0)
 (define TN 420)                  ; 轨迹点上限（每 2 步一点 = 40ms 模拟时间，总跨度 16.8 s）
 (define TNF 419.0)
 (define trail (cons 0 (quote ())))
@@ -423,39 +458,45 @@
     (set! x1j (+ PIVX (* L1 (Math.sin th1))))
     (set! y1j (+ PIVY (* L1 (Math.cos th1))))
     (Gfx.draw_line (Math.floor PIVX) (Math.floor PIVY) (Math.floor x1j) (Math.floor y1j) 210 220 240)
-    (Gfx.draw_line (Math.floor (+ PIVX 1.0)) (Math.floor PIVY) (Math.floor (+ x1j 1.0)) (Math.floor y1j) 210 220 240)
+    (Gfx.draw_line (Math.floor (+ PIVX LOFF)) (Math.floor PIVY) (Math.floor (+ x1j LOFF)) (Math.floor y1j) 210 220 240)
     (Gfx.draw_line (Math.floor x1j) (Math.floor y1j) (Math.floor bobx) (Math.floor boby) 210 220 240)
-    (Gfx.draw_line (Math.floor (+ x1j 1.0)) (Math.floor y1j) (Math.floor (+ bobx 1.0)) (Math.floor boby) 210 220 240)
-    (Gfx.fill_circle (Math.floor PIVX) (Math.floor PIVY) 3 240 240 250)
-    (Gfx.fill_circle (Math.floor x1j) (Math.floor y1j) 5 255 214 120)
-    (Gfx.fill_circle (Math.floor bobx) (Math.floor boby) 6 255 128 96)))
+    (Gfx.draw_line (Math.floor (+ x1j LOFF)) (Math.floor y1j) (Math.floor (+ bobx LOFF)) (Math.floor boby) 210 220 240)
+    (Gfx.fill_circle (Math.floor PIVX) (Math.floor PIVY) R_PIV 240 240 250)
+    (Gfx.fill_circle (Math.floor x1j) (Math.floor y1j) R_MID 255 214 120)
+    (Gfx.fill_circle (Math.floor bobx) (Math.floor boby) R_END 255 128 96)))
 
 ;; ---- 场景 1：绳 ------------------------------------------------------------
 
 (define rope_n 28)
+(define ROPE_X1 92.0) (define ROPE_X2 232.0)
+(define ROPE_Y1 20.0) (define ROPE_Y2 26.0)
+(define ROPE_SEG 7.0) (define ROPE_AMP 17.0)
 
 (define scene1_init
   (lambda ()
     (define i 0) (define seg 7.0) (define x0 0.0) (define y0 0.0)
+    (define amp 17.0)
     (clear_world)
     ;; 两条绳，锚点分别在左、右上方，长度不同
-    (set! x0 92.0)
-    (set! y0 20.0)
+    (set! seg ROPE_SEG)
+    (set! amp ROPE_AMP)
+    (set! x0 ROPE_X1)
+    (set! y0 ROPE_Y1)
     (set! i 0)
     (while (< i rope_n) {
       (if (== i 0)
           { (add_p x0 y0 1) }
-          { (add_p (+ x0 (* 17.0 (Math.sin (* 0.31 (+ i 0.0)))))
+          { (add_p (+ x0 (* amp (Math.sin (* 0.31 (+ i 0.0)))))
                    (+ y0 (* seg (+ i 0.0))) 0) })
       (if (> i 0) { (add_c (- i 1) i seg) })
       (set! i (+ i 1)) })
-    (set! x0 232.0)
-    (set! y0 26.0)
+    (set! x0 ROPE_X2)
+    (set! y0 ROPE_Y2)
     (set! i 0)
     (while (< i rope_n) {
       (if (== i 0)
           { (add_p x0 y0 1) }
-          { (add_p (+ x0 (* -17.0 (Math.sin (* 0.29 (+ i 0.0)))))
+          { (add_p (+ x0 (* (- 0.0 amp) (Math.sin (* 0.29 (+ i 0.0)))))
                    (+ y0 (* seg (+ i 0.0))) 0) })
       (if (> i 0) { (add_c (+ rope_n (- i 1)) (+ rope_n i) seg) })
       (set! i (+ i 1)) })))
@@ -543,6 +584,207 @@
     (if (== scene 1) { (scene1_draw) })
     (if (== scene 2) { (scene2_draw) })))
 
+;; ---- 版面现算（320x240 基准；任意分辨率 / 任意字号）----------------------
+
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px（边距/厚度用；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+
+;; 按像素宽裁剪（正常字号不触发；极端字号下作兜底）
+(define clip_px
+  (lambda (s maxw)
+    {
+      (define n (String.length s))
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
+    }))
+
+(define layout_calc
+  (lambda ()
+    {
+      (define ok 1)
+      (define mh 0.0)
+      (define mw 0.0)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                         (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+      (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+      (set! VH BOT_Y)
+      (set! VHF (+ VH 0.0))
+
+      ;; 底栏文字：左标题 + 右侧统计（基准 x = 196/320 × 屏宽），墨迹框垂直居中
+      (set! HUD_X (u 4))
+      (set! HUD_TY (+ BOT_Y (vcen 0 BOT_H)))
+      (set! HUD_ST_X (rnd (* (+ 0.0 SW) (/ 196.0 320.0))))
+      (set! HUD_MAXW (- (- HUD_ST_X HUD_X) (u 4)))
+      (set! HUD_ST_MAXW (- (- SW HUD_ST_X) (u 4)))
+      (if (< HUD_MAXW 1) (set! HUD_MAXW 1) #f)
+      (if (< HUD_ST_MAXW 1) (set! HUD_ST_MAXW 1) #f)
+      (set! HUD_TW (max2 1 (rnd (tw HUD_TITLE))))
+      (set! HUD_STW (max2 1 (rnd (tw HUD_STAT_SAMPLE))))
+
+      ;; 场景边界与几何（按屏幕比例；320x240 基准下与原值一致）
+      (set! CLX0 (u 2))
+      (set! CLX1 (- SW (u 2)))
+      (set! CLY0 (u 2))
+      (set! CLY1 (- VH (u 2)))
+      (set! GSC (min2 SC (/ (+ 0.0 VH) 214.0)))
+      (if (< GSC 0.05) (set! GSC 0.05) #f)
+      (set! L1 (* 66.0 GSC))
+      (set! L2 (* 54.0 GSC))
+      (set! PG (* 9.81 GSC))
+      (set! PIVX (* 0.5 (+ 0.0 SW)))
+      (set! PIVY (* 0.5 (+ 0.0 SH)))
+      (set! LOFF (max2 1.0 (rnd (* 1.0 K))))
+      (set! R_PIV (max2 1.0 (rnd (* 3.0 GSC))))
+      (set! R_MID (max2 1.0 (rnd (* 5.0 GSC))))
+      (set! R_END (max2 1.0 (rnd (* 6.0 GSC))))
+      (set! R_PIN (max2 1.0 (rnd (* 3.0 GSC))))
+
+      (set! ROPE_X1 (* (+ 0.0 SW) (/ 92.0 320.0)))
+      (set! ROPE_X2 (* (+ 0.0 SW) (/ 232.0 320.0)))
+      (set! ROPE_Y1 (* 20.0 SY))
+      (set! ROPE_Y2 (* 26.0 SY))
+      (set! ROPE_SEG (/ (+ 0.0 VH) 32.0))
+      (if (< ROPE_SEG 0.5) (set! ROPE_SEG 0.5) #f)
+      (set! ROPE_AMP (* 17.0 (/ ROPE_SEG 7.0)))
+
+      (set! SPX (* 14.0 SC))
+      (set! Y0 (* 34.0 SY))
+      (set! mh (/ (- (- (+ 0.0 VH) Y0) (u 4)) 12.0))
+      (if (> SPX mh) (set! SPX (max2 1.0 mh)) #f)
+      (set! mw (/ (- (+ 0.0 SW) (* 2.0 (u 8))) 19.0))
+      (if (> SPX mw) (set! SPX (max2 1.0 mw)) #f)
+      (set! X0 (* 0.5 (- (+ 0.0 SW) (* SPX (- CW2 1)))))
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
+      (if (> HUD_TW HUD_MAXW) (set! ok 0) #f)
+      (if (> HUD_STW HUD_ST_MAXW) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda () {
+    (display "[verlet] layout screen=") (display SW) (display "x") (display SH)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " gsc=") (display (Math.to_fixed GSC 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display (rnd (EX.bx))) (display ",")
+    (display (rnd EX.btn_y)) (display ",")
+    (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+    (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+    (display ",") (display HUD_TW) (display ",") (display HUD_MAXW)
+    (display ",") (display HUD_ST_X) (display ",") (display HUD_STW)
+    (display ",") (display HUD_ST_MAXW)
+    (display " geo=") (display (Math.to_fixed L1 2)) (display ",")
+    (display (Math.to_fixed L2 2)) (display ",")
+    (display (Math.to_fixed PIVX 2)) (display ",")
+    (display (Math.to_fixed PIVY 2)) (display ",")
+    (display (Math.to_fixed LOFF 2)) (display ",")
+    (display R_PIV) (display ",") (display R_MID) (display ",")
+    (display R_END) (display ",") (display R_PIN)
+    (display " rope=") (display (Math.to_fixed ROPE_X1 2)) (display ",")
+    (display (Math.to_fixed ROPE_X2 2)) (display ",")
+    (display (Math.to_fixed ROPE_Y1 2)) (display ",")
+    (display (Math.to_fixed ROPE_Y2 2)) (display ",")
+    (display (Math.to_fixed ROPE_SEG 3)) (display ",")
+    (display (Math.to_fixed ROPE_AMP 3))
+    (display " cloth=") (display (Math.to_fixed SPX 3)) (display ",")
+    (display (Math.to_fixed X0 2)) (display ",") (display (Math.to_fixed Y0 2))
+    (display ",") (display (Math.to_fixed CLX0 2)) (display ",")
+    (display (Math.to_fixed CLX1 2)) (display ",") (display (Math.to_fixed CLY0 2))
+    (display ",") (display (Math.to_fixed CLY1 2))
+    (newline)
+    #t
+  }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
+      (EX.set_bar_h 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
+
 ;; ---- HUD -------------------------------------------------------------------
 
 (define ds "")
@@ -550,17 +792,36 @@
 
 (define draw_hud
   (lambda ()
-    (Gfx.fill_rect 0 VH W HUD_H 10 12 20)
-    (Gfx.draw_text sname 4 (+ VH 2) 200 214 236)
+    (define title "")
+    (define stat "")
+    (Gfx.fill_rect 0 VH SW BOT_H 10 12 20)
+    (set! title (if (> (tw sname) HUD_MAXW) (clip_px sname HUD_MAXW) sname))
+    (Gfx.draw_text_px PM title HUD_X HUD_TY 200 214 236)
     (set! ds (cat3 (String.atom_to_string frame_ms) "ms  质点 "
                    (String.atom_to_string (length px))))
-    (Gfx.draw_text ds 196 (+ VH 2) 110 130 160)))
+    (set! stat (if (> (tw ds) HUD_ST_MAXW) (clip_px ds HUD_ST_MAXW) ds))
+    (Gfx.draw_text_px PM stat HUD_ST_X HUD_TY 110 130 160)))
 
 ;; ---- 主流程 ----------------------------------------------------------------
 
 ;; 墙钟累加器：把"流逝了多少毫秒"换成"该跑几个物理步"，与宿主帧率解耦
 (define acc_ms 0)
 (define last_ms 0)
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (load_scene scene)
+      (set! last_ms (System.timestamp))
+      (set! acc_ms 0)
+      (draw_bg)
+      (draw_scene)
+      (draw_hud)
+      (EX.draw_button)
+      (Gfx.refresh)
+      #t
+    }))
 
 (define tick_fn
   (lambda ()
@@ -590,13 +851,12 @@
 (pop px) (pop py) (pop qx) (pop qy) (pop fg)
 (pop ca) (pop cb) (pop cl) (pop anx) (pop any)
 (pop trail)
+(EX.install_with draw_scene)
+(EX.on_resume relayout)
+(layout_init)
 (load_scene 0)
 (set! last_ms (System.timestamp))
 (set! acc_ms 0)
 ;; 定时器回调包一层 lambda 注册：wasm32 上"自由变量很多的模块级闭包"直接注册会
 ;; 一次都不触发（见 app/doom.scm 文件头的同一记录）。
 (set! _timer (System.set_interval TICK_MS (lambda () (tick_fn))))
-
-;; ---- 退出：硬 A/ESC → 宿主全局退出确认框（见 app/lib/exit.scm）----
-;;  确认 → 宿主本帧末销毁本 App；留下 → 继续运行（并调 draw_scene 擦掉对话框残影）
-(EX.install_with draw_scene)

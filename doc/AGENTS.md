@@ -30303,3 +30303,61 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`
 - `python3 infer/tools/check_scm_arity.py infer/app/pinball.scm`：0 处问题。
 - 同步：`infer/app/pinball.scm` → `/home/bd4sur/linglong/app/pinball.scm`，更新
   `infer/webgui/manifest.json` 对应 size（68433）。
+
+# 2026-12-18 灵机 App 多体系统（app/verlet.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/verlet.scm`（`;@id=verlet` / `;@title=多体系统` /
+`;@version=2026-12-18`）原按 **320×240 固定分辨率 + 固定 12px 字模** 写死底栏
+`HUD_H=16`、双摆 `L1/L2=66/54 @(160,120)`、绳锚点/段长 `92/232 @20/26, seg=7`、
+布 `20×13 @ SPX=14 / X0=27 / Y0=34`、粒子半径 `3/5/6` 与速度边界 `2..318/2..VH-2`。
+现以 320×240 布局为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在 `layout_init`
+现算全部屏幕几何；按要求**虚拟顶栏、底栏高度都 = round(1.6 × 中号字体行高)**（下限
+容下墨高与右上角「退出」按钮），栏内文字按墨迹盒、按钮按矩形垂直居中。只改 `.scm`
+运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` →
+`infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 画布比例 / 视觉比例 / 厚度比例 | `SX=SW/320、SY=SH/240、SC=min(SX,SY)、KS=PM/12、K=min(max(SC,KS),SY)` | 1 / 1 / 1 |
+| 虚拟顶栏 / 底栏高 | `BAR_H=max(round(1.6×LH), IH+2u(2), round(EX.btn_h))` | 26（默认五档 26/37/37/48/72） |
+| 底栏左标题 / 右侧统计 | x=`u(4)` / `round(0.6125×SW)`；墨迹顶 = `BOT_Y+floor((BAR_H-IH)/2)` | 4 / 196；基线 y=221 |
+| 右上「退出」按钮 | 交给 `exit.scm`，`(EX.set_bar_h BAR_H)` 栏内垂直居中 | 46×18，栏内中线 |
+| 背景渐变 / 底栏底色 | 8 带覆盖 `[0,VH)`（`VH=SH-BAR_H`）；底栏 `[VH,SH)` 色 10/12/20 | VH=214 |
+| 双摆枢轴 / 杆长 / 重力 | `(0.5SW, 0.5SH)`；`L1=66GSC、L2=54GSC、PG=9.81GSC`，`GSC=min(SC,VH/214)` | (160,120) / 66,54 / 9.81 |
+| 双摆球半径 / 双线偏移 | `3/5/6 × GSC`；`1 × K` | 3/5/6；1 |
+| 绳锚点 / 段长 / 横向波幅 | x=`0.2875SW / 0.725SW`，y=`20SY / 26SY`；`seg=VH/32`；`amp=17×(seg/7)` | 92/232、20/26；≈6.69；≈16.2 |
+| 绳/布摆动幅 / 物理位移缩放 | `sway amp × SX`；重力/风位移 `× SC` | 22 / 7；1× |
+| 布网格 / 间距 / 起点 | 20×13 固定；`SPX=min(14SC, 可用宽高拟合)`；`X0=(SW-19SPX)/2`；`Y0=34SY` | 14；27；34 |
+| 边界钳制 | 左右/上下各留 `u(2)` | 2 / 318、2 / 212 |
+
+## 实现要点
+
+- **任意字号**：`PMW=(Gfx.font_role_px 1)`（8..48），`PM` 初始 `PMW`，极端情况下按 HUD
+  标题/统计样本实测宽逐 px 收小（下限 8）；文字一律 `Gfx.draw_text_px PM`、宽度用
+  `Gfx.text_width_px` 实测，正常字号不裁剪、极端字号用 `clip_px` 兜底；行高/墨高问
+  `Gfx.font_info_px` / `Gfx.glyph_metrics U+4E2D`。`(EX.on_resume relayout)` 恢复时
+  重排并重建当前场景。
+- **场景几何随分辨率/字号缩放**：双摆/绳/布三场景的节点数、约束数、物理算法、颜色
+  与 1400 步轮播不变；双摆长度/重力按 `GSC`、绳长按可用高度 `VH`、布方格按 `SC`
+  并受可用宽高约束，确保不越入底栏。`draw_scene` 仍先于 HUD 绘制，底栏不透明覆盖。
+- **诊断行**（每次 layout 一条）：
+  `[verlet] layout screen=WxH sx= sy= sc= ks= k= gsc= pmw= pm= lh= ih= bar= top= bot=
+  boty= ex=x,y,w,h hud=x,ty,tw,maxw,stx,stw,stmaxw geo=l1,l2,pivx,pivy,off,r=...
+  rope=x1,x2,y1,y2,seg,amp cloth=spx,x0,y0,clx0,clx1,cly0,cly1`。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8917）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）均通过：实测
+  `bar=26/37/37/48/72` 且顶=底=栏高、底栏文字墨迹框中线与栏中线误差 ≤1px、退出按钮
+  矩形在顶栏内垂直居中；帧缓冲底栏底色正确覆盖 `[BOT_Y,SH)`，三场景均正常渲染。
+- **任意字号**（`data/font_scale.txt` + 矢量字体）：320×240+中号 8/20/24/48、480×360+10、
+  480×480+24、640×480+40、960×720+12 全部版面自洽（极端字号按设计收小有效 PM，
+  栏高与退出按钮仍居中），无 pageerror。
+- **全场景与交互**：320×240 / 480×360 / 480×480 / 640×480 / 960×720 五档并行跑过
+  32s（绳）与 61s（布），三场景均有正常图元像素且无 pageerror；点右上「退出」→
+  确认框 → Enter 均返回主菜单（state=-2）。
+- `python3 infer/tools/check_scm_arity.py infer/app/verlet.scm`：0 处问题。
+- 同步：`infer/app/verlet.scm` → `/home/bd4sur/linglong/app/verlet.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（34272）。
