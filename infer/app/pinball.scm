@@ -1,6 +1,6 @@
 ;@id=pinball
 ;@title=三维弹球
-;@version=2026-11-17
+;@version=2026-12-18
 ;; ============================================================================
 ;; 三维弹球 / SPACE CADET —— Nano「灵机应用程序」Scheme App（单文件）
 ;;
@@ -43,6 +43,22 @@
 ;; cond 子句只接受单个表达式；`define` 只允许出现在 lambda 体顶层（块内禁止）；
 ;; / 与 mod 恒返回浮点（下标/取整用 Math.floor）；wasm32 上 System.timestamp 是
 ;; 27 位回绕值，因此时间差要做 +2^27 校正并钳位。
+;;
+;; ---- 任意分辨率 / 任意字号版面适配（2026-12-18）--------------------------
+;; 原版全部几何按 320×240 固定分辨率 + 固定 12px/16px 字模写死（左面板 66+2px、
+;; 机箱 68..316、所有台面/挡板/弹射柱坐标、HUD/军衔/操作提示的行距）。现在：
+;;   · 物理与台面碰撞**完全留在 320×240 设计坐标系**（build_table 与全部常量不变，
+;;     跨分辨率手感/物理一致）；绘制时按 SX=W/320、SY=H/240 映射到屏幕，圆半径按
+;;     GS=(SX+SY)/2 缩放、线宽/圆角按比例缩放；
+;;   · 左面板与 HUD 按「屏幕比例 × 宿主语义字号」现算：顶栏无独立底色，面板宽
+;;     66SX、分隔条 2SX；HUD 全部文字改用显式 px（Gfx.draw_text_px / text_width_px），
+;;     中号取 font_role_px 1、LOGO 大号取 font_role_px 2；极端字号下逐 px 收小到
+;;     面板内放得下（下限 8px）；各文字行按设计比例 × SY 定位（320×240 逐像素不变）；
+;;   · 触屏三分区边界随屏宽缩放（106SX / 214SX），底部指示条贴屏底；
+;;   · (EX.install_with draw_all) → (EX.on_resume relayout) 在改字号/恢复时重排。
+;; 诊断行：[pinball] layout screen=WxH sx= sy= sc= ks= k= gs= pmw= pm= plw= pl=
+;; lh= ih= llh= lih= ex=x,y,w,h panel=PW,SEP,PADX zone=ZBH,ZL,ZR valx= logo=y1,y2,y3,cx
+;; score=ly,vy ball=y mult=y rank=y0,dy,x,dx,r hint=y0,dy zby=...
 ;; ============================================================================
 
 (native Gfx)
@@ -125,6 +141,30 @@
 (define SC_HOLE 15000)
 (define RANK_PTS '(40000 100000 200000 350000 600000))
 (define RANK_NAME '("CADET" "ENSIGN" "LT" "CAPTAIN" "ADMIRAL"))
+
+;; ============================================================================
+;; 版面（320×240 设计基准 → 当前屏幕 px；layout_init 现算）
+;; ============================================================================
+
+(define SW 320) (define SH 240)
+(define SX 1.0) (define SY 1.0) (define SC 1.0) (define GS 1.0)
+(define KS 1.0) (define K 1.0)
+(define PMW 12) (define PM 12)      ;; 宿主语义中号 / 有效中号 px
+(define PLW 16) (define PL 16)      ;; 宿主语义大号 / 有效大号 px（LOGO）
+(define LH 15) (define IH 11)       ;; 中号行高 / 墨高
+(define LLH 18) (define LIH 15)     ;; 大号行高 / 墨高
+(define PW 66) (define SEP 2) (define PANEL_TOT 68)
+(define PADX 4) (define RIGHTM 4) (define PADT 6)
+(define ZBH 5) (define ZBY 235)
+(define ZONE_L_S 106) (define ZONE_R_S 214)
+(define LOGO_Y1 6) (define LOGO_Y2 25) (define LOGO_Y3 48) (define LOGO_CX 33)
+(define SHOFF 1)
+(define SCORE_LY 62) (define SCORE_VY 74)
+(define BALL_Y 92) (define MULT_Y 106)
+(define RANK_Y0 118) (define RANK_DY 12)
+(define RANK_X 15) (define RANK_DX 8) (define RANK_R 3)
+(define HINT_Y0 184) (define HINT_DY 12)
+(define VAL_X 40)
 
 ;; ============================================================================
 ;; 状态
@@ -298,6 +338,41 @@
         (set! out (String.concat out (String.charAt s i)))
         (set! i (+ i 1)) })
     out))
+
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+
+;; 设计 px → 屏幕 px（厚度/间距/半径；0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 (rnd (* (* 1.0 n) K)) 1))))
+
+;; 设计坐标系 → 屏幕坐标（物理仍在 320×240 设计坐标里跑）
+(define mx (lambda (v) (* (* 1.0 v) SX)))
+(define my (lambda (v) (* (* 1.0 v) SY)))
+(define gr (lambda (r) (* (* 1.0 r) GS)))
+
+;; 文字宽度 / 字模度量（全部问宿主实测，不按 7/12px 估算）
+(define twp (lambda (px s) (Gfx.text_width_px px s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 (rnd (get_item fi 2)) 1) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 (rnd (+ (get_item gm 1) (get_item gm 2))) 1) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+      (set! LLH (line_h_of PL 18))
+      (set! LIH (ink_h_of PL 15))
+    }))
 
 ;; ============================================================================
 ;; 台面构建
@@ -950,9 +1025,9 @@
     ;; 触屏三分区：左 1/3 = 左挡板，中间 1/3 = 两枚同时，右 1/3 = 右挡板。
     ;; 本平台只有单触点（不能两指同按），中间的"双拍区"是一根手指也能同时抬两枚的入口。
     (if touched
-        (if (< tx ZONE_L)
+        (if (< tx ZONE_L_S)
             (set! t_l #t)
-            (if (> tx ZONE_R)
+            (if (> tx ZONE_R_S)
                 (set! t_r #t)
                 { (set! t_l #t) (set! t_r #t) })))
     (if kl (set! t_l #t))
@@ -1011,36 +1086,101 @@
 ;; 绘制：调色板与小组件
 ;; ============================================================================
 
+;; 文本一律显式 px（不依赖 Gfx.set_font 的进程级单例）；x/y 为屏幕 px
 (define txt
   (lambda (s x y r g b)
-    (Gfx.set_font 1)
-    (Gfx.draw_text s x y r g b)
+    (Gfx.draw_text_px PM s x y r g b)
     0))
 
-;; 12px 抗锯齿字模（Gfx.set_font 1，步进 7px）。原先的 12px 二值点阵（font 0，
-;; 步进 6px）在深色霓虹底上笔画发硬，故全台面统一用平滑字模；步进 6→7px 后
-;; 面板 8 位数刚好 56px（x=4..60），提示语一律 ≤8 字符。
 (define txtb
   (lambda (s x y r g b)
-    (Gfx.set_font 1)
-    (Gfx.draw_text s x y r g b)
+    (Gfx.draw_text_px PM s x y r g b)
     0))
 
 (define txtc
   (lambda (s cx y r g b)
-    (define w (* (String.length s) 7))
-    (txt s (- cx (Math.floor (/ w 2))) y r g b)))
+    (Gfx.draw_text_px PM s (- cx (Math.floor (* 0.5 (twp PM s)))) y r g b)
+    0))
 
 (define txt16
   (lambda (s cx y r g b)
-    (define w (* (String.length s) 9))
-    (Gfx.set_font 2)
-    (Gfx.draw_text s (- cx (Math.floor (/ w 2))) y r g b)
+    (Gfx.draw_text_px PL s (- cx (Math.floor (* 0.5 (twp PL s)))) y r g b)
     0))
+
+;; 设计坐标图元包装：先映射到屏幕，再交给 Gfx（320×240 下与旧值逐像素一致）
+(define dpix
+  (lambda (x y r g b)
+    (Gfx.set_pixel (rnd (mx x)) (rnd (my y)) r g b)
+    0))
+
+(define frect
+  (lambda (x y w h r g b)
+    {
+      (define x0 (rnd (mx x)))
+      (define y0 (rnd (my y)))
+      (define x1 (rnd (mx (+ x w))))
+      (define y1 (rnd (my (+ y h))))
+      (if (and (> w 0) (> h 0))
+          (Gfx.fill_rect x0 y0 (max2 1 (- x1 x0)) (max2 1 (- y1 y0)) r g b)
+          #f)
+      0 }))
+
+(define drect
+  (lambda (x y w h r g b)
+    {
+      (define x0 (rnd (mx x)))
+      (define y0 (rnd (my y)))
+      (define x1 (rnd (mx (+ x w))))
+      (define y1 (rnd (my (+ y h))))
+      (if (and (> w 0) (> h 0))
+          (Gfx.draw_rect x0 y0 (max2 1 (- x1 x0)) (max2 1 (- y1 y0)) r g b)
+          #f)
+      0 }))
+
+(define dcirc
+  (lambda (cx cy rad r g b)
+    (if (> rad 0)
+        (Gfx.draw_circle (rnd (mx cx)) (rnd (my cy)) (max2 1 (rnd (gr rad))) r g b)
+        #f)
+    0))
+
+(define fcirc
+  (lambda (cx cy rad r g b)
+    (if (> rad 0)
+        (Gfx.fill_circle (rnd (mx cx)) (rnd (my cy)) (max2 1 (rnd (gr rad))) r g b)
+        #f)
+    0))
+
+(define fcircaa
+  (lambda (cx cy rad r g b mode)
+    (if (> rad 0)
+        (Gfx.fill_circle_aa (rnd (mx cx)) (rnd (my cy)) (max2 1 (rnd (gr rad))) r g b mode)
+        #f)
+    0))
+
+(define tri
+  (lambda (x1 y1 x2 y2 x3 y3 aa r g b mode)
+    (Gfx.draw_triangle (rnd (mx x1)) (rnd (my y1))
+                       (rnd (mx x2)) (rnd (my y2))
+                       (rnd (mx x3)) (rnd (my y3))
+                       aa r g b mode)
+    0))
+
+(define rrect
+  (lambda (x y w h rad r g b mode)
+    {
+      (define x0 (rnd (mx x)))
+      (define y0 (rnd (my y)))
+      (define ww (max2 1 (rnd (* (* 1.0 w) SX))))
+      (define hh (max2 1 (rnd (* (* 1.0 h) SY))))
+      (define rr (max2 0 (rnd (gr rad))))
+      (Gfx.rounded_rect x0 y0 ww hh rr rr rr rr r g b mode)
+      0 }))
 
 (define line
   (lambda (x1 y1 x2 y2 w r g b)
-    (Gfx.draw_line_aa x1 y1 x2 y2 w r g b)
+    (Gfx.draw_line_aa (mx x1) (my y1) (mx x2) (my y2)
+                       (max2 0.5 (* (* 1.0 w) GS)) r g b)
     0))
 
 ;; ============================================================================
@@ -1052,32 +1192,36 @@
     (define i 0)
     (define t 0.0)
     (define r 0) (define g 0) (define b 0)
-    ;; 面板底：自上而下由深紫到近黑
+    (define y0 0) (define y1 0)
+    ;; 面板底：自上而下由深紫到近黑（覆盖 PW+分隔条）
     (set! i 0)
     (while (< i 24)
       { (set! t (/ i 23.0))
         (set! r (Math.floor (+ 22.0 (* -12.0 t))))
         (set! g (Math.floor (+ 12.0 (* -8.0 t))))
         (set! b (Math.floor (+ 52.0 (* -34.0 t))))
-        (Gfx.fill_rect 0 (* i 10) 68 10 r g b)
+        (set! y0 (Math.floor (/ (* 1.0 (* i SH)) 24.0)))
+        (set! y1 (Math.floor (/ (* 1.0 (* (+ i 1) SH)) 24.0)))
+        (if (> (- y1 y0) 0)
+            (Gfx.fill_rect 0 y0 PANEL_TOT (- y1 y0) r g b)
+            #f)
         (set! i (+ i 1)) })
     ;; 分隔线
-    (Gfx.fill_rect 66 0 2 240 40 70 130)
-    (Gfx.fill_rect 0 0 66 1 40 70 130)
+    (Gfx.fill_rect PW 0 SEP SH 40 70 130)
+    (Gfx.fill_rect 0 0 PW (max2 1 (rnd (* 1.0 SY))) 40 70 130)
     ;; 装饰：三颗小星
-    (Gfx.set_pixel 12 6 255 255 255)
-    (Gfx.set_pixel 54 10 200 220 255)
-    (Gfx.set_pixel 30 4 180 200 255)
+    (dpix 12 6 255 255 255)
+    (dpix 54 10 200 220 255)
+    (dpix 30 4 180 200 255)
     0))
 
 (define draw_logo
   (lambda ()
-    (define yy 6)
-    (txt16 "SPACE" 34 (+ yy 1) 120 40 160)
-    (txt16 "SPACE" 33 yy 150 240 255)
-    (txt16 "CADET" 34 (+ yy 20) 120 40 160)
-    (txt16 "CADET" 33 (+ yy 19) 255 120 210)
-    (txt "PINBALL" 4 (+ yy 42) 110 160 210)
+    (txt16 "SPACE" (+ LOGO_CX SHOFF) (+ LOGO_Y1 SHOFF) 120 40 160)
+    (txt16 "SPACE" LOGO_CX LOGO_Y1 150 240 255)
+    (txt16 "CADET" (+ LOGO_CX SHOFF) (+ LOGO_Y2 SHOFF) 120 40 160)
+    (txt16 "CADET" LOGO_CX LOGO_Y2 255 120 210)
+    (txt "PINBALL" PADX LOGO_Y3 110 160 210)
     0))
 
 (define draw_field
@@ -1091,9 +1235,10 @@
     (define t 0.0)
     (define r 0) (define g 0) (define b 0)
     (define i 0)
+    (define x0 0) (define x1 0) (define yy0 0) (define yy1 0)
     ;; 机箱底
-    (Gfx.fill_rect 68 0 248 240 8 6 20)
-    ;; 台面：按 8px 横条填充，上缘按穹顶圆裁形，同时做垂直渐变
+    (frect 68 0 248 240 8 6 20)
+    ;; 台面：按设计 4px 横条填充，上缘按穹顶圆裁形，同时做垂直渐变
     (set! y 4)
     (while (< y 240)
       { (set! yc (+ y 2))
@@ -1109,42 +1254,44 @@
               (set! r (Math.floor (+ 27.0 (* -15.0 t))))
               (set! g (Math.floor (+ 19.0 (* -11.0 t))))
               (set! b (Math.floor (+ 66.0 (* -34.0 t))))
-              (Gfx.fill_rect (Math.floor xl) y (Math.floor (- xr xl)) 4 r g b) })
+              (set! x0 (rnd (mx xl)))
+              (set! x1 (rnd (mx xr)))
+              (set! yy0 (rnd (my y)))
+              (set! yy1 (rnd (my (+ y 4))))
+              (Gfx.fill_rect x0 yy0 (max2 1 (- x1 x0)) (max2 1 (- yy1 yy0)) r g b) })
         (set! y (+ y 4)) })
     ;; 发射道
-    (Gfx.fill_rect LANE_L LANE_TOP (- LANE_R LANE_L) (- 240 LANE_TOP) 12 9 30)
+    (frect LANE_L LANE_TOP (- LANE_R LANE_L) (- 240 LANE_TOP) 12 9 30)
     ;; 星野
     (set! i 0)
     (while (< i NSTAR)
-      { (Gfx.set_pixel (Math.floor (get_item star_x i)) (Math.floor (get_item star_y i))
-                       (Math.floor (get_item star_b i))
-                       (Math.floor (get_item star_b i))
-                       (Math.floor (+ 30.0 (* 0.9 (get_item star_b i)))))
+      { (dpix (Math.floor (get_item star_x i)) (Math.floor (get_item star_y i))
+              (Math.floor (get_item star_b i))
+              (Math.floor (get_item star_b i))
+              (Math.floor (+ 30.0 (* 0.9 (get_item star_b i)))))
         (set! i (+ i 1)) })
     ;; 台面装饰：大圆环（"轨道"）与底部星球
-    (Gfx.draw_circle 181 196 58 34 52 118)
-    (Gfx.draw_circle 181 196 50 24 38 86)
-    (Gfx.fill_circle 181 210 32 16 12 44)
-    (Gfx.fill_circle 181 210 28 22 16 58)
-    (Gfx.fill_circle 181 208 20 28 20 72)
-    (Gfx.draw_circle 181 210 32 72 116 210)
-    (Gfx.draw_circle 181 210 26 40 70 140)
-    (Gfx.draw_circle 181 210 18 30 52 104)
-    ;; 穹顶内的"雷达"同心弧（跟随穹顶曲率，给上半场一点纵深）
-    (Gfx.draw_circle 181 130 92 26 36 78)
-    (Gfx.draw_circle 181 130 78 24 33 72)
-    (Gfx.draw_circle 181 130 64 22 30 66)
-    ;; 中央霓虹环（弹射柱群外圈）
-    (Gfx.draw_circle 181 106 46 30 44 92)
+    (dcirc 181 196 58 34 52 118)
+    (dcirc 181 196 50 24 38 86)
+    (fcirc 181 210 32 16 12 44)
+    (fcirc 181 210 28 22 16 58)
+    (fcirc 181 208 20 28 20 72)
+    (dcirc 181 210 32 72 116 210)
+    (dcirc 181 210 26 40 70 140)
+    (dcirc 181 210 18 30 52 104)
+    ;; 穹顶内的"雷达"同心弧
+    (dcirc 181 130 92 26 36 78)
+    (dcirc 181 130 78 24 33 72)
+    (dcirc 181 130 64 22 30 66)
+    ;; 中央霓虹环
+    (dcirc 181 106 46 30 44 92)
     ;; 落靶区底板
-    (Gfx.fill_rect 80 98 30 48 14 10 34)
-    (Gfx.draw_rect 80 98 30 48 40 60 110)
-    ;; 台面文字与箭头装饰（12px 抗锯齿字模）
-    (Gfx.set_font 1)
-    (Gfx.draw_text "JACKPOT" 200 144 120 90 60)
-    (Gfx.draw_text "BONUS" 86 150 90 120 170)
-    (Gfx.draw_text "RANK" 160 60 90 120 170)
-    (Gfx.set_font 1)
+    (frect 80 98 30 48 14 10 34)
+    (drect 80 98 30 48 40 60 110)
+    ;; 台面文字装饰
+    (Gfx.draw_text_px PM "JACKPOT" (rnd (mx 200)) (rnd (my 144)) 120 90 60)
+    (Gfx.draw_text_px PM "BONUS" (rnd (mx 86)) (rnd (my 150)) 90 120 170)
+    (Gfx.draw_text_px PM "RANK" (rnd (mx 160)) (rnd (my 60)) 90 120 170)
     0))
 
 (define draw_walls
@@ -1187,7 +1334,7 @@
     (line LANE_R 86 284 56 3 110 200 255)
     (line LANE_R 86 284 56 1 220 250 255)
     ;; 挡板下的排水口
-    (Gfx.fill_rect 150 232 62 8 4 3 10)
+    (frect 150 232 62 8 4 3 10)
     0))
 
 ;; ============================================================================
@@ -1201,11 +1348,11 @@
     (while (< i 3)
       { (set! y (+ 106 (* i 14)))
         (if (== (get_item tg_down i) 1)
-            { (Gfx.fill_rect 86 (+ y 1) 18 3 30 30 44)
-              (Gfx.draw_rect 86 (+ y 1) 18 3 60 60 90) }
-            { (Gfx.fill_rect 85 (- y 2) 20 5 40 190 120)
-              (Gfx.fill_rect 86 (- y 1) 18 3 120 255 170)
-              (Gfx.draw_rect 85 (- y 2) 20 5 200 255 220) })
+            { (frect 86 (+ y 1) 18 3 30 30 44)
+              (drect 86 (+ y 1) 18 3 60 60 90) }
+            { (frect 85 (- y 2) 20 5 40 190 120)
+              (frect 86 (- y 1) 18 3 120 255 170)
+              (drect 85 (- y 2) 20 5 200 255 220) })
         (set! i (+ i 1)) })
     0))
 
@@ -1214,12 +1361,12 @@
     (define a 0) (define b 0) (define c 0)
     (set! a (if (> sling_flash 0.0) 1 0))
     ;; 左
-    (Gfx.draw_triangle 96 150 96 196 136 196 0 90 40 130 1)
+    (tri 96 150 96 196 136 196 0 90 40 130 1)
     (line 96 150 136 196 3 (if (== a 1) 255 200) (if (== a 1) 240 80) 120)
     (line 96 150 96 196 2 120 60 170)
     (line 96 196 136 196 2 120 60 170)
     ;; 右
-    (Gfx.draw_triangle 266 150 266 196 226 196 0 90 40 130 1)
+    (tri 266 150 266 196 226 196 0 90 40 130 1)
     (line 266 150 226 196 3 (if (== a 1) 255 200) (if (== a 1) 240 80) 120)
     (line 266 150 266 196 2 120 60 170)
     (line 266 196 226 196 2 120 60 170)
@@ -1229,18 +1376,18 @@
   (lambda ()
     (define dx (* 13.0 (Math.cos spin_phase)))
     (define dy (* 4.0 (Math.sin spin_phase)))
-    (Gfx.draw_circle spin_x spin_y 14 50 60 120)
+    (dcirc spin_x spin_y 14 50 60 120)
     (line (- spin_x dx) (- spin_y dy) (+ spin_x dx) (+ spin_y dy) 3 255 170 60)
     (line (- spin_x (* dx 0.5)) (- spin_y (* dy 0.5)) (+ spin_x (* dx 0.5)) (+ spin_y (* dy 0.5)) 1 255 240 180)
     0))
 
 (define draw_hole
   (lambda ()
-    (Gfx.fill_circle_aa hole_x hole_y 10 8 6 20 1)
-    (Gfx.draw_circle hole_x hole_y 10 120 200 255)
-    (Gfx.draw_circle hole_x hole_y 7 60 110 180)
+    (fcircaa hole_x hole_y 10 8 6 20 1)
+    (dcirc hole_x hole_y 10 120 200 255)
+    (dcirc hole_x hole_y 7 60 110 180)
     (if (> hole_cd 0.0)
-        (Gfx.fill_circle hole_x hole_y 5 80 140 200))
+        (fcirc hole_x hole_y 5 80 140 200) #f)
     0))
 
 (define draw_lanes
@@ -1250,10 +1397,10 @@
     (while (< i 3)
       { (set! p (get_item lane_px i))
         (if (== (get_item lane_lit i) 1)
-            { (Gfx.fill_circle (get_item p 0) (get_item p 1) 6 90 220 255)
-              (Gfx.draw_circle (get_item p 0) (get_item p 1) 8 150 240 255) }
-            { (Gfx.fill_circle (get_item p 0) (get_item p 1) 6 30 34 70)
-              (Gfx.draw_circle (get_item p 0) (get_item p 1) 8 60 90 150) })
+            { (fcirc (get_item p 0) (get_item p 1) 6 90 220 255)
+              (dcirc (get_item p 0) (get_item p 1) 8 150 240 255) }
+            { (fcirc (get_item p 0) (get_item p 1) 6 30 34 70)
+              (dcirc (get_item p 0) (get_item p 1) 8 60 90 150) })
         (set! i (+ i 1)) })
     0))
 
@@ -1269,18 +1416,18 @@
         (set! cy (get_item cy_ i))
         (set! f (get_item bumper_flash i))
         ;; 光晕
-        (Gfx.draw_circle cx cy (+ 17 (* 3 f)) (Math.floor (+ 40.0 (* 120.0 f))) 20 60)
+        (dcirc cx cy (+ 17 (* 3 f)) (Math.floor (+ 40.0 (* 120.0 f))) 20 60)
         ;; 外圈
-        (Gfx.draw_circle cx cy 14 (Math.floor (+ 150.0 (* 105.0 f))) 70 170)
+        (dcirc cx cy 14 (Math.floor (+ 150.0 (* 105.0 f))) 70 170)
         ;; 本体
-        (Gfx.fill_circle_aa cx cy 12 (Math.floor (+ 96.0 (* 150.0 f)))
-                            (Math.floor (+ 36.0 (* 90.0 f)))
-                            (Math.floor (+ 118.0 (* 90.0 f))) 1)
+        (fcircaa cx cy 12 (Math.floor (+ 96.0 (* 150.0 f)))
+                 (Math.floor (+ 36.0 (* 90.0 f)))
+                 (Math.floor (+ 118.0 (* 90.0 f))) 1)
         ;; 内环与中心
-        (Gfx.draw_circle cx cy 8 (Math.floor (+ 200.0 (* 55.0 f))) 120 220)
-        (Gfx.fill_circle cx cy 4 (Math.floor (+ 190.0 (* 65.0 f)))
-                         (Math.floor (+ 130.0 (* 120.0 f))) 80)
-        (Gfx.fill_circle (- cx 1) (- cy 1) 2 255 250 225)
+        (dcirc cx cy 8 (Math.floor (+ 200.0 (* 55.0 f))) 120 220)
+        (fcirc cx cy 4 (Math.floor (+ 190.0 (* 65.0 f)))
+               (Math.floor (+ 130.0 (* 120.0 f))) 80)
+        (fcirc (- cx 1) (- cy 1) 2 255 250 225)
         (set! i (+ i 1)) })
     ;; 立靶
     (set! i 0)
@@ -1288,12 +1435,12 @@
       { (set! cx (get_item cx_ (+ NBUMP i)))
         (set! cy (get_item cy_ (+ NBUMP i)))
         (if (== (get_item su_lit i) 1)
-            { (Gfx.draw_circle cx cy 9 120 90 40)
-              (Gfx.fill_circle_aa cx cy 6 255 210 80 1)
-              (Gfx.fill_circle cx cy 3 255 250 200) }
-            { (Gfx.draw_circle cx cy 9 50 60 110)
-              (Gfx.fill_circle_aa cx cy 6 56 58 92 1)
-              (Gfx.draw_circle cx cy 4 110 120 170) })
+            { (dcirc cx cy 9 120 90 40)
+              (fcircaa cx cy 6 255 210 80 1)
+              (fcirc cx cy 3 255 250 200) }
+            { (dcirc cx cy 9 50 60 110)
+              (fcircaa cx cy 6 56 58 92 1)
+              (dcirc cx cy 4 110 120 170) })
         (set! i (+ i 1)) })
     0))
 
@@ -1305,8 +1452,8 @@
     (line px py tx ty 8 200 70 30)
     (line px py tx ty 5 255 140 60)
     (line px py tx ty 2 255 225 180)
-    (Gfx.fill_circle_aa px py 5 255 190 120 1)
-    (Gfx.fill_circle_aa tx ty 3 255 210 150 1)
+    (fcircaa px py 5 255 190 120 1)
+    (fcircaa tx ty 3 255 210 150 1)
     0))
 
 (define draw_flippers
@@ -1324,14 +1471,14 @@
     (while (< i 5)
       { (set! k (mod (+ btrail_head (- 5 i)) 8))
         (if (> (get_item btrail_x k) -50.0)
-            (Gfx.fill_circle (get_item btrail_x k) (get_item btrail_y k)
-                             (- 4 i) (+ 30 (* i 12)) (+ 40 (* i 14)) (+ 60 (* i 18))))
+            (fcirc (get_item btrail_x k) (get_item btrail_y k)
+                   (- 4 i) (+ 30 (* i 12)) (+ 40 (* i 14)) (+ 60 (* i 18))))
         (set! i (+ i 1)) })
     (if (< bst 2)
-        { (Gfx.fill_circle_aa (+ bx 1) (+ by 2) BALL_R 0 0 0 1)
-          (Gfx.fill_circle_aa bx by BALL_R 220 225 240 1)
-          (Gfx.fill_circle_aa bx by 3 245 250 255 1)
-          (Gfx.fill_circle (- bx 1.5) (- by 1.5) 1.6 255 255 255) })
+        { (fcircaa (+ bx 1) (+ by 2) BALL_R 0 0 0 1)
+          (fcircaa bx by BALL_R 220 225 240 1)
+          (fcircaa bx by 3 245 250 255 1)
+          (fcirc (- bx 1.5) (- by 1.5) 1.6 255 255 255) })
     0))
 
 (define draw_particles
@@ -1343,11 +1490,11 @@
       { (set! l (get_item part_life i))
         (if (> l 0.0)
             { (set! c (get_item part_col i))
-              (if (== c 1) (Gfx.fill_circle (get_item part_x i) (get_item part_y i) 2 255 200 120)
-                  (if (== c 2) (Gfx.fill_circle (get_item part_x i) (get_item part_y i) 2 120 255 170)
-                      (if (== c 3) (Gfx.fill_circle (get_item part_x i) (get_item part_y i) 2 255 220 120)
-                          (if (== c 4) (Gfx.fill_circle (get_item part_x i) (get_item part_y i) 2 255 160 80)
-                              (Gfx.fill_circle (get_item part_x i) (get_item part_y i) 2 150 220 255))))) })
+              (if (== c 1) (fcirc (get_item part_x i) (get_item part_y i) 2 255 200 120)
+                  (if (== c 2) (fcirc (get_item part_x i) (get_item part_y i) 2 120 255 170)
+                      (if (== c 3) (fcirc (get_item part_x i) (get_item part_y i) 2 255 220 120)
+                          (if (== c 4) (fcirc (get_item part_x i) (get_item part_y i) 2 255 160 80)
+                              (fcirc (get_item part_x i) (get_item part_y i) 2 150 220 255))))) })
         (set! i (+ i 1)) })
     0))
 
@@ -1371,60 +1518,64 @@
 
 (define draw_hud
   (lambda ()
+    (define i 0)
+    (define yy 0)
+    (define cy 0)
     ;; 分数
-    (txt "SCORE" 4 62 110 150 200)
+    (txt "SCORE" PADX SCORE_LY 110 150 200)
     (if (== score_dirty 1)
         { (set! score_str (fmt_num score 8))
           (set! ball_str (String.atom_to_string (Math.floor balls)))
           (set! score_dirty 0) })
-    (txtb score_str 4 74 255 230 90)
+    (txtb score_str PADX SCORE_VY 255 230 90)
     ;; 球数
-    (txt "BALL" 4 92 110 150 200)
-    (txtb ball_str 40 92 255 255 255)
+    (txt "BALL" PADX BALL_Y 110 150 200)
+    (txtb ball_str VAL_X BALL_Y 255 255 255)
     ;; 倍数
-    (txt "MULT" 4 106 110 150 200)
-    (txtb mult_str 40 106 120 250 160)
+    (txt "MULT" PADX MULT_Y 110 150 200)
+    (txtb mult_str VAL_X MULT_Y 120 250 160)
     ;; 军衔阶梯
-    (define i 0)
-    (define yy 0)
     (set! i 0)
     (while (< i 5)
-      { (set! yy (+ 118 (* i 12)))
+      { (set! yy (+ RANK_Y0 (* i RANK_DY)))
+        (set! cy (+ yy (rnd (* 4.0 SY))))
         (if (<= i rankidx)
-            { (Gfx.fill_circle_aa 8 (+ yy 4) 3 120 250 160 1)
-              (txtb (get_item RANK_NAME i) 15 yy 180 255 200) }
-            { (Gfx.fill_circle_aa 8 (+ yy 4) 3 46 46 60 1)
-              (txtb (get_item RANK_NAME i) 15 yy 90 100 120) })
+            { (Gfx.fill_circle_aa RANK_DX cy RANK_R 120 250 160 1)
+              (txtb (get_item RANK_NAME i) RANK_X yy 180 255 200) }
+            { (Gfx.fill_circle_aa RANK_DX cy RANK_R 46 46 60 1)
+              (txtb (get_item RANK_NAME i) RANK_X yy 90 100 120) })
         (set! i (+ i 1)) })
     ;; 操作提示（三分区 + 键盘）
-    (txtb "Z/< =L" 4 184 100 150 200)
-    (txtb "MID=LR" 4 196 150 220 255)
-    (txtb "X/> =R" 4 208 100 150 200)
-    (txtb "SPACE:GO" 4 220 150 130 90)
+    (txtb "Z/< =L" PADX HINT_Y0 100 150 200)
+    (txtb "MID=LR" PADX (+ HINT_Y0 HINT_DY) 150 220 255)
+    (txtb "X/> =R" PADX (+ HINT_Y0 (* 2 HINT_DY)) 100 150 200)
+    (txtb "SPACE:GO" PADX (+ HINT_Y0 (* 3 HINT_DY)) 150 130 90)
     0))
 
 ;; 底部三分区指示条：一根手指按在哪一段就抬哪一枚（中间 = 两枚一起）
 (define draw_zones
   (lambda ()
     (define mid 26)
+    (define lw 1)
     (if (and (== fl_on 1) (== fr_on 1)) (set! mid 62))
-    (Gfx.fill_rect 0 235 ZONE_L 5 40 12 18)
-    (Gfx.fill_rect ZONE_L 235 (- ZONE_R ZONE_L) 5 46 mid 12)
-    (Gfx.fill_rect ZONE_R 235 (- 320 ZONE_R) 5 40 12 18)
-    (Gfx.fill_rect 0 235 ZONE_L 1 110 40 50)
-    (Gfx.fill_rect ZONE_L 235 (- ZONE_R ZONE_L) 1 (+ 110 mid) (+ 60 mid) (+ 30 mid))
-    (Gfx.fill_rect ZONE_R 235 (- 320 ZONE_R) 1 110 40 50)
+    (set! lw (max2 1 (rnd (* 1.0 SY))))
+    (Gfx.fill_rect 0 ZBY ZONE_L_S ZBH 40 12 18)
+    (Gfx.fill_rect ZONE_L_S ZBY (- ZONE_R_S ZONE_L_S) ZBH 46 mid 12)
+    (Gfx.fill_rect ZONE_R_S ZBY (- SW ZONE_R_S) ZBH 40 12 18)
+    (Gfx.fill_rect 0 ZBY ZONE_L_S lw 110 40 50)
+    (Gfx.fill_rect ZONE_L_S ZBY (- ZONE_R_S ZONE_L_S) lw (+ 110 mid) (+ 60 mid) (+ 30 mid))
+    (Gfx.fill_rect ZONE_R_S ZBY (- SW ZONE_R_S) lw 110 40 50)
     0))
 
 (define draw_msg
   (lambda ()
     (if (> msg_timer 0.0)
-        { (Gfx.rounded_rect 76 168 210 18 4 4 4 4 6 6 18 150)
-          (Gfx.fill_rect 78 169 206 1 60 90 150)
-          (if (== msg_color 1) (txtc msg_text 181 171 150 230 255)
-              (if (== msg_color 2) (txtc msg_text 181 171 120 250 160)
-                  (if (== msg_color 6) (txtc msg_text 181 171 255 200 80)
-                      (txtc msg_text 181 171 255 120 140)))) })
+        { (rrect 76 168 210 18 4 6 6 18 150)
+          (frect 78 169 206 1 60 90 150)
+          (if (== msg_color 1) (txtc msg_text (rnd (mx 181)) (rnd (my 171)) 150 230 255)
+              (if (== msg_color 2) (txtc msg_text (rnd (mx 181)) (rnd (my 171)) 120 250 160)
+                  (if (== msg_color 6) (txtc msg_text (rnd (mx 181)) (rnd (my 171)) 255 200 80)
+                      (txtc msg_text (rnd (mx 181)) (rnd (my 171)) 255 120 140)))) })
     0))
 
 (define draw_lane_hint
@@ -1432,30 +1583,191 @@
     (define pul 0)
     (set! pul (Math.floor (+ 70.0 (* 90.0 (Math.sin (* 0.09 frame_no))))))
     (if (and (== bst 0) (== game_over 0))
-        { ;; 待发：向上的呼吸箭头（静止画面也有生气，兼作存活心跳）
-          (Gfx.draw_triangle 298 126 308 126 303 117 0 24 (Math.floor (* 0.55 pul)) 110 1)
-          (Gfx.draw_triangle 298 150 308 150 303 141 0 24 (Math.floor (* 0.55 pul)) 110 1) })
+        { ;; 待发：向上的呼吸箭头
+          (tri 298 126 308 126 303 117 0 24 (Math.floor (* 0.55 pul)) 110 1)
+          (tri 298 150 308 150 303 141 0 24 (Math.floor (* 0.55 pul)) 110 1) })
     (if (> charge 0.0)
         { ;; 蓄力条
-          (Gfx.fill_rect 292 100 16 100 20 20 40)
-          (Gfx.fill_rect 294 (+ 198 (Math.floor (* -96.0 charge))) 12
-                         (Math.floor (* 96.0 charge)) 255 200 60)
-          (Gfx.draw_rect 292 100 16 100 90 120 180) })
+          (frect 292 100 16 100 20 20 40)
+          (frect 294 (+ 198 (Math.floor (* -96.0 charge))) 12
+                 (Math.floor (* 96.0 charge)) 255 200 60)
+          (drect 292 100 16 100 90 120 180) })
     0))
 
 (define draw_over
   (lambda ()
+    (define ocx (rnd (mx 180)))
+    (define scs "")
     (if (== game_over 1)
-        { (Gfx.rounded_rect 84 86 194 92 6 6 6 6 4 4 14 175)
-          (Gfx.rounded_rect 86 88 190 88 6 6 6 6 14 10 40 95)
-          (Gfx.fill_rect 88 88 186 1 70 100 160)
-          (txtc "GAME OVER" 180 94 255 110 130)
-          (txtc "FINAL SCORE" 180 112 130 170 220)
-          (Gfx.set_font 1)
-          (Gfx.draw_text (fmt_g score) (Math.floor (- 180 (/ (* (String.length (fmt_g score)) 7) 2))) 126 255 230 90)
-          (txtc (String.concat "RANK: " (get_item RANK_NAME rankidx)) 180 142 120 250 160)
-          (txtc "TAP TO PLAY AGAIN" 180 160 150 220 255) })
+        { (rrect 84 86 194 92 6 4 4 14 175)
+          (rrect 86 88 190 88 6 14 10 40 95)
+          (frect 88 88 186 1 70 100 160)
+          (txtc "GAME OVER" ocx (rnd (my 94)) 255 110 130)
+          (txtc "FINAL SCORE" ocx (rnd (my 112)) 130 170 220)
+          (set! scs (fmt_g score))
+          (txtc scs ocx (rnd (my 126)) 255 230 90)
+          (txtc (String.concat "RANK: " (get_item RANK_NAME rankidx))
+                ocx (rnd (my 142)) 120 250 160)
+          (txtc "TAP TO PLAY AGAIN" ocx (rnd (my 160)) 150 220 255) })
     0))
+
+;; ============================================================================
+;; 版面现算（启动一次；从设置页/后台返回时经 (EX.on_resume relayout) 再算）
+;; ============================================================================
+
+(define layout_init
+  (lambda ()
+    {
+      (define kx 0.0)
+      (define ky 0.0)
+      (define content 0)
+      (define rightpad 0)
+      (define logow 0.0)
+      (define needw 0.0)
+      (define rankw 0.0)
+      (define base_rx 0)
+      (define min_rx 0)
+      (define done 0)
+      (set! SW (max2 (rnd (Gfx.width)) 1))
+      (set! SH (max2 (rnd (Gfx.height)) 1))
+      (set! kx (/ (* 1.0 SW) 320.0))
+      (set! ky (/ (* 1.0 SH) 240.0))
+      (set! SX kx)
+      (set! SY ky)
+      (set! SC (max2 (min2 SX SY) 0.01))
+      (set! PMW (max2 (min2 (rnd (Gfx.font_role_px 1)) 48) 8))
+      (set! PLW (max2 (min2 (rnd (Gfx.font_role_px 2)) 48) 8))
+      (set! KS (/ (* 1.0 PMW) 12.0))
+      (set! K (min2 (max2 (max2 SC KS) 0.05) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (set! GS (/ (+ SX SY) 2.0))
+      (if (< GS 0.01) (set! GS 0.01) #f)
+      (set! PM (min2 PMW (max2 (rnd (* 12.0 K)) 8)))
+      (set! PL (min2 PLW (max2 (rnd (* 16.0 K)) 8)))
+
+      ;; 面板 / 底部三分区条几何
+      (set! PW (max2 (rnd (* 66.0 SX)) 16))
+      (set! SEP (max2 (rnd (* 2.0 SX)) 1))
+      (set! PANEL_TOT (+ PW SEP))
+      (set! PADX (max2 (rnd (* 4.0 SX)) 1))
+      (set! RIGHTM (max2 (rnd (* 4.0 SX)) 1))
+      (set! ZBH (max2 (rnd (* 5.0 SY)) 2))
+      (set! ZBY (- SH ZBH))
+      (set! ZONE_L_S (min2 (max2 (rnd (* 106.0 SX)) 1) (- SW 2)))
+      (set! ZONE_R_S (min2 (max2 (rnd (* 214.0 SX)) (+ ZONE_L_S 1)) (- SW 1)))
+
+      ;; 纵向行位置（设计比例 × SY；320×240 逐值等于旧常量）
+      (set! PADT (max2 (rnd (* 6.0 SY)) 1))
+      (set! LOGO_Y1 PADT)
+      (set! LOGO_Y2 (rnd (* 25.0 SY)))
+      (set! LOGO_Y3 (rnd (* 48.0 SY)))
+      (set! LOGO_CX (Math.floor (/ (* 1.0 PW) 2.0)))
+      (set! SHOFF (max2 (rnd (* 1.0 K)) 1))
+      (set! SCORE_LY (rnd (* 62.0 SY)))
+      (set! SCORE_VY (rnd (* 74.0 SY)))
+      (set! BALL_Y (rnd (* 92.0 SY)))
+      (set! MULT_Y (rnd (* 106.0 SY)))
+      (set! RANK_Y0 (rnd (* 118.0 SY)))
+      (set! RANK_DY (max2 (rnd (* 12.0 SY)) 1))
+      (set! RANK_X (rnd (* 15.0 SX)))
+      (set! RANK_DX (rnd (* 8.0 SX)))
+      (set! RANK_R (max2 (rnd (* 3.0 GS)) 1))
+      (set! HINT_Y0 (rnd (* 184.0 SY)))
+      (set! HINT_DY (max2 (rnd (* 12.0 SY)) 1))
+      (set! VAL_X (max2 (rnd (* 40.0 SX)) 1))
+
+      ;; 先让 exit.scm 用当前字号重算按钮几何（面板/布局诊断要用）
+      (EX.set_bar_h 0)
+      (set! rightpad (max2 (rnd (* 1.0 SX)) 1))
+      (set! content (max2 (- PW PADX) 8))
+      (set! base_rx (rnd (* 15.0 SX)))
+      (set! min_rx (max2 (+ RANK_DX RANK_R) 1))
+
+      ;; LOGO 大号字：放不下面板内容宽时逐 px 收小（下限 8）
+      (set! logow (max2 (twp PL "SPACE") (twp PL "CADET")))
+      (while (and (> PL 8) (> logow (- PW (* 2 PADX))))
+        { (set! PL (- PL 1))
+          (set! logow (max2 (twp PL "SPACE") (twp PL "CADET"))) })
+
+      ;; 中号字：宽度/行底越界时逐 px 收小（下限 8）；军衔列起点可在
+      ;; [min_rx, 15SX] 内左移让出宽度（避免为「ADMIRAL」把整套字缩小）
+      (set! done 0)
+      (while (== done 0)
+        {
+          (metrics)
+          (set! VAL_X (max2 (rnd (* 40.0 SX))
+                            (+ PADX (+ (max2 (twp PM "BALL") (twp PM "MULT")) (u 4)))))
+          (set! needw (max2 (twp PM "00000000")
+                       (max2 (twp PM "SPACE:GO")
+                        (max2 (twp PM "PINBALL")
+                         (twp PM "ADMIRAL")))))
+          (set! rankw (twp PM "ADMIRAL"))
+          (set! RANK_X (min2 base_rx
+                             (max2 min_rx (- (- PW rightpad) rankw))))
+          (if (and (> PM 8)
+                   (or (> needw content)
+                       (> rankw (max2 (- (- PW min_rx) rightpad) 1))
+                       (> (+ (+ RANK_X rankw) rightpad) PW)
+                       (> (+ VAL_X (twp PM "X9")) (- PW rightpad))
+                       (> (+ HINT_Y0 (+ (* 3 HINT_DY) IH)) (- ZBY 1))))
+              (set! PM (- PM 1))
+              (set! done 1))
+        })
+      (metrics)
+      (set! VAL_X (max2 (rnd (* 40.0 SX))
+                        (+ PADX (+ (max2 (twp PM "BALL") (twp PM "MULT")) (u 4)))))
+      (set! rankw (twp PM "ADMIRAL"))
+      (set! RANK_X (min2 base_rx (max2 min_rx (- (- PW rightpad) rankw))))
+      (layout_log)
+      #t }))
+
+(define layout_log
+  (lambda ()
+    {
+      (display "[pinball] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " gs=") (display (Math.to_fixed GS 3))
+      (display " pmw=") (display PMW)
+      (display " pm=") (display PM)
+      (display " plw=") (display PLW)
+      (display " pl=") (display PL)
+      (display " lh=") (display LH)
+      (display " ih=") (display IH)
+      (display " llh=") (display LLH)
+      (display " lih=") (display LIH)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+                      (display (rnd EX.btn_y)) (display ",")
+                      (display (rnd EX.btn_w)) (display ",")
+                      (display (rnd EX.btn_h))
+      (display " panel=") (display PW) (display ",") (display SEP)
+                         (display ",") (display PADX)
+      (display " zone=") (display ZBH) (display ",")
+                        (display ZONE_L_S) (display ",") (display ZONE_R_S)
+      (display " valx=") (display VAL_X)
+      (display " logo=") (display LOGO_Y1) (display ",") (display LOGO_Y2)
+                        (display ",") (display LOGO_Y3) (display ",") (display LOGO_CX)
+      (display " score=") (display SCORE_LY) (display ",") (display SCORE_VY)
+      (display " ball=") (display BALL_Y)
+      (display " mult=") (display MULT_Y)
+      (display " rank=") (display RANK_Y0) (display ",") (display RANK_DY)
+                        (display ",") (display RANK_X) (display ",") (display RANK_DX)
+                        (display ",") (display RANK_R)
+      (display " hint=") (display HINT_Y0) (display ",") (display HINT_DY)
+      (display " zby=") (display ZBY)
+      (newline)
+      #t }))
+
+;; 字号/画布变了就重算 + 重绘（从设置页/后台回来时由 exit.scm 调用）
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (draw_all)
+    }))
 
 (define draw_all
   (lambda ()
@@ -1608,9 +1920,11 @@
     (build_table)
     (build_standups)
     (build_stars)
+    (EX.install_with draw_all)
+    (EX.on_resume relayout)
+    (layout_init)
     (reset_game)
     (set! last_ts (System.timestamp))
-    (EX.install_with draw_all)
     (display "[pinball] start segs=") (display nseg)
     (display " circles=") (display ncir) (newline)
     (set! last_stat 120)
