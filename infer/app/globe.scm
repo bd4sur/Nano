@@ -1,6 +1,6 @@
 ;@id=globe
 ;@title=玲珑地球仪
-;@version=2026-12-07
+;@version=2026-12-18
 ;; ============================================================================
 ;; 玲珑地球仪（Globe）—— 灵机应用程序
 ;;
@@ -10,7 +10,7 @@
 ;; 落在晨昏线的夜侧，大气散射的蓝色边缘与海面太阳反光随太阳方位实时变化。
 ;; 云层（低云 + 高空卷云）可开关；不做极光/闪电（按需求范围）。
 ;;
-;; 画面构成（**屏幕尺寸自适应**；地球半径固定 90px，球心恒在屏幕正中）：
+;; 画面构成（**任意分辨率/任意字号自适应**；地球半径 = 90px × GSC、球心在屏幕正中）：
 ;;   · 地表：NASA Blue Marble（无云）1° 网格 —— 数据在 app/lib/earth_tex.scm（生成物）
 ;;   · 夜灯：NASA Black Marble 1° 网格 —— 同一份贴图的第四通道（含水面标记）
 ;;   · 大气：**视线方向的空气柱密度**（Kasten 型空气量）+ 大气自身照明 → 色调映射加色。
@@ -29,10 +29,10 @@
 ;;     轨道高度在画面上只有 5.5 px —— 轨道环就贴着地球边缘外面一小圈（这是真实比例，
 ;;     不是画小了）。被地球挡住的弧段不画（正交投影：天顶分量 < 0 且在视盘内）。
 ;;     左下角给出推算值：距地高度 / 轨道速度 / 星下点大地纬经度。
-;;   · HUD：左上角**北京日期 + 时刻**（YYYY-MM-DD 换行 hh:mm:ss，左对齐）；
-;;     底部信息行：左侧**视角读数**（纬度 N/S、经度 E/W、滚转角 R±），右端时间徽标
+;;   · HUD：顶栏（高 = 1.6×中号行高）内左侧**北京日期 + 时刻**（YYYY-MM-DD / hh:mm:ss
+;;     两行）、正中**视角读数**（整数度）、右侧「退出」按钮；底部信息行右端时间徽标
 ;;     （暂停或 ±h:mm，琥珀色；时间机器的键位仍在，只是不再占按钮）
-;;   · 底部控制条（5 枚）：[-15°] [+15°] [复位] [有云/无云] [空间站]
+;;   · 底部控制条（5 枚，矩形在底栏内垂直居中）：[-15°] [+15°] [复位] [有云/无云] [空间站]
 ;;   · 右上角：「退出」（app/lib/exit.scm 画在右上角，随屏宽定位）
 ;;
 ;; 相机（视点在任意点、任意滚转角）：
@@ -111,31 +111,328 @@
 (import Orb "app/lib/orbit.scm")    ; 空间站 TLE + 本地轨道推算（开普勒 + J2）
 (import ET "app/lib/earth_tex.scm") ; 地表四通道贴图（生成物，见 tools/gen_earth_tex.py）
 
-;; ---- 版面（屏幕尺寸自适应）-------------------------------------------------
+;; ---- 版面（320x240 设计基准 → 任意分辨率 / 任意字号）-----------------------
 ;;
-;; 地球的**绝对尺寸不变**：RAD 固定 90px，贴图/轨道/大气/极光的所有几何量都是 RAD
-;; 的倍数（比例同一把尺），所以换屏幕只是"球心挪到屏幕正中"，球本身一像素不变。
-;; 其余元素全部按 W/H 定位：时钟贴左上、退出按钮贴右上、信息行与控制条贴底边、
-;; 星图按面积撒点、空间站信息卡挂在**球心的左下**（与球/轨道环的相对关系不变）。
+;; 设计基准：320x240、中号 12px / 行高 16px。所有屏幕几何由 layout_init 按
+;; 实际画布尺寸与宿主语义中号字号现算（单位/比例见下方各字段注释）：
+;;   · SX=W/320、SY=H/240、SC=min(SX,SY)、KS=PM/12、
+;;     K=min(max(SC,KS),SY)  —— 边距/厚度/控件缩放（与 kelp/verlet/svm 同一口径）；
+;;   · GSC=min(SC, (屏高-顶栏-底栏)/188) —— 地球及其全部同心几何的缩放
+;;     （320x240 基准下 GSC=1、RAD=90；顶/底栏因字号增大而变高时球自动收小）；
+;;   · 顶栏 / 底栏高度 = round(1.6 × 中号行高)（下限容下墨高与右上角「退出」按钮）；
+;;     顶栏内两行时钟块、居中视角读数、退出按钮都垂直居中；底栏 5 枚按钮矩形在栏内
+;;     垂直居中，按钮标签按墨迹盒在按钮内居中。
 
-(define W (Gfx.width))              ; 屏宽（Nano-WASM-GUI：480）
-(define H (Gfx.height))             ; 屏高（360）
-(define CX (/ W 2.0))               ; 球心 = 屏幕水平正中
-(define CY (/ H 2.0))               ; 球心 = 屏幕垂直正中
-(define RAD 90.0)                   ; 球半径（像素）—— **固定值**：不随屏幕缩放
-(define RINV (/ 1.0 RAD))           ; 1/R
-(define R2I (/ 1.0 (* RAD RAD)))    ; 1/R²
+(define DW 320.0)                   ; 设计基准宽
+(define DH 240.0)                   ; 设计基准高
+(define W 320)                      ; 画布宽（layout_init 现测）
+(define H 240)                      ; 画布高
+(define SX 1.0)                     ; W / 320
+(define SY 1.0)                     ; H / 240
+(define SC 1.0)                     ; min(SX, SY)
+(define GSC 1.0)                    ; 地球几何比例（可在极小高度下再收缩）
+(define KS 1.0)                     ; PM / 12
+(define K 1.0)                      ; min(max(SC, KS), SY)
+(define PMW 12)                     ; 宿主语义中号字号
+(define PM 12)                      ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)                      ; 中号行高（现问宿主）
+(define IH 11)                      ; 中号墨高（「中」基线上高 + 下深）
+(define CX 160.0)                   ; 球心 = 屏幕水平正中
+(define CY 120.0)                   ; 球心 = 屏幕垂直正中
+(define RAD 90.0)                   ; 球半径（= 90 × GSC）
+(define RINV (/ 1.0 90.0))          ; 1/R
+(define R2I (/ 1.0 8100.0))         ; 1/R²
 (define DEG 57.29577951308232)      ; 180/π
 (define PI 3.141592653589793)
 
-;; 贴在屏幕角上的控件（随屏宽/屏高定位）
-(define EXIT_X (- W 50))            ; 右上角「退出/返回」按钮（46x16，贴右边）
-(define EXIT_Y 3)
-(define CLK_W 96)                   ; 左上角时钟带宽（两行日期/时刻 + 余量）
-;; 顶栏**正中**的视角读数（整数度）：“180S 180W R-180°” 最多 15 字 × 7 = 105px，
-;; 擦除带取 112px 居中 —— 与左侧时钟墨迹（4..76）、右侧退出按钮（W-50..）都不相碰。
-(define VIEW_W 112)
-(define VIEW_Y 3)
+;; 顶栏 / 底栏与控件（初值 = 320x240 基准；layout_init 现算）
+(define BAR_H 26)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define VH 188)
+(define EXIT_X 270)                 ; 右上角「退出/返回」按钮（由 exit.scm 现算）
+(define EXIT_Y 4)
+(define EXIT_W 46)
+(define EXIT_H 18)
+(define CLK_X 6)
+(define CLK_W 68)
+(define CLK_Y1 1)
+(define CLK_Y2 13)
+(define CLK_LS 12)
+(define VIEW_W 110)
+(define VIEW_TY 2)
+(define INFO_H 16)
+(define INFO_Y 198)
+(define INFO_MAXW 44)
+(define INFO_X0 270)
+(define BTN_H 18)
+(define BTN_N 5)
+(define BTN_GAP 4)
+(define BTN_X0 4)
+(define BTN_Y 218)
+(define BTN_W 59.2)
+(define BTN_R 4)
+(define ST_CARD_X 6)
+(define ST_CARD_Y 169)
+(define CARD_LS 14)
+(define CARD_W1 72)
+(define CARD_W2 76)
+(define CARD_W3 84)
+(define CARD_WMAX 84)
+(define CARD_H 44)
+(define STAR_TOP 33)
+(define STAR_N 200)
+(define BG_BAND 6)
+(define DRAG_TH 3.0)
+(define ST_MR 7.0)                  ; 空间站标记光晕半径
+(define ST_CR 5)                    ; 标记准星圈半径
+(define ST_DR 2.0)                  ; 标记亮核半径
+(define ST_PAD 9.0)                 ; 标记包围盒半边长
+(define cam_k (/ DEG 90.0))         ; 拖动一像素对应的角位移（度）
+(define DIAL_K 0.5)                 ; 拨轮灵敏度：滑动一像素转多少度
+
+;; ---- 版面小工具（任意分辨率 / 任意字号）----------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 15))
+      (set! IH (ink_h_of PM 11))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按像素宽裁剪（正常字号不触发；极端字号下作兜底）
+(define clip_px
+  (lambda (s maxw)
+    {
+      (define n (String.length s))
+      (define i 0)
+      (define acc "")
+      (define keep 1)
+      (if (<= (tw s) maxw)
+          s
+          {
+            (while (and (< i n) (== keep 1))
+              {
+                (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                    (set! acc (String.concat acc (String.charAt s i)))
+                    (set! keep 0))
+                (set! i (+ i 1))
+              })
+            acc
+          })
+    }))
+
+(define layout_calc
+  (lambda ()
+    {
+      (define ok 1)
+      (define clock_need 0.0)
+      (define view_need 0.0)
+      (define view_x0 0)
+      (define view_x1 0)
+      (define label_need 0.0)
+      (define info_need 0.0)
+      (define card_w 0)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 (max2 SC KS) 0.05) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- H BOT_H))
+      (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+      (set! VH (- BOT_Y TOP_H))
+      (if (< VH 1) (set! VH 1) #f)
+
+      ;; 地球几何：基准比例 min(SX,SY)；两栏占高后再按可用高度收缩
+      (set! GSC (min2 SC (/ (+ 0.0 VH) 188.0)))
+      (if (< GSC 0.01) (set! GSC 0.01) #f)
+      (set! CX (/ (+ 0.0 W) 2.0))
+      (set! CY (/ (+ 0.0 H) 2.0))
+      (set! RAD (* 90.0 GSC))
+      (if (< RAD 1.0) (set! RAD 1.0) #f)
+      (set! RINV (/ 1.0 RAD))
+      (set! R2I (/ 1.0 (* RAD RAD)))
+      (set! XMAXR (* RAD XMAX))
+      (set! XMAX2 (* XMAXR XMAXR))
+      (set! ROW_Y0 (Math.ceil (- CY XMAXR)))
+      (if (< ROW_Y0 0) (set! ROW_Y0 0) #f)
+      (set! ROW_Y1 (Math.ceil (+ CY XMAXR)))
+      (if (> ROW_Y1 H) (set! ROW_Y1 H) #f)
+      (set! STRIP (max2 1 (rnd (* 10.0 SY))))
+      (set! ST_PREV (max2 1.0 (* 4.0 GSC)))
+      (set! ST_MR (max2 1.0 (* 7.0 GSC)))
+      (set! ST_CR (max2 1 (rnd (* 5.0 GSC))))
+      (set! ST_DR (max2 1.0 (* 2.0 GSC)))
+      (set! ST_PAD (max2 3.0 (* 9.0 GSC)))
+      (set! cam_k (/ DEG RAD))
+      (set! DIAL_K (/ 0.5 (max2 0.01 SX)))
+      (set! DRAG_TH (max2 1.0 (* 3.0 SC)))
+      (set! STAR_N (Math.floor (/ (* (+ 0.0 W) (+ 0.0 H)) 384.0)))
+      (set! STAR_TOP (rnd (* 33.0 SY)))
+      (set! BG_BAND (max2 1 (rnd (* 6.0 SY))))
+
+      ;; 顶栏：左侧两行时钟块 / 正中视角读数 / 右侧退出按钮（全部垂直居中）
+      (set! CLK_X (u 6))
+      (set! CLK_LS (max2 IH PM))
+      (set! CLK_Y1 (max2 0 (Math.floor (/ (- TOP_H (+ CLK_LS IH)) 2.0))))
+      (set! CLK_Y2 (+ CLK_Y1 CLK_LS))
+      (set! clock_need (max2 (tw "9999-99-99") (tw "99:99:99")))
+      (set! CLK_W (max2 1 (rnd clock_need)))
+      (set! view_need (tw "180S 180W R-180°"))
+      (set! VIEW_W (max2 1 (+ (rnd view_need) (* 2 (u 2)))))
+      (set! VIEW_TY (vcen 0 TOP_H))
+      (set! EXIT_X (rnd (EX.bx)))
+      (set! EXIT_Y (rnd EX.btn_y))
+      (set! EXIT_W (rnd EX.btn_w))
+      (set! EXIT_H (rnd EX.btn_h))
+      (set! view_x0 (rnd (/ (- (+ 0.0 W) VIEW_W) 2.0)))
+      (set! view_x1 (+ view_x0 VIEW_W))
+      (if (< (+ (+ CLK_X CLK_W) (u 4)) view_x0) #f (set! ok 0))
+      (if (< (+ view_x1 (u 4)) EXIT_X) #f (set! ok 0))
+      (if (< (+ CLK_X CLK_W) W) #f (set! ok 0))
+      (if (< (+ EXIT_X EXIT_W) W) #f (set! ok 0))
+
+      ;; 底栏：5 枚按钮等分屏宽、在栏内垂直居中；标签按墨迹盒在按钮内居中
+      (set! BTN_X0 (u 4))
+      (set! BTN_GAP (u 4))
+      (set! BTN_H (max2 1 (min2 BOT_H (max2 (u 18) LH))))
+      (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BOT_H BTN_H) 2.0))))
+      (set! BTN_W (/ (- (- (+ 0.0 W) (* 2 BTN_X0)) (* (- BTN_N 1) BTN_GAP)) BTN_N))
+      (if (< BTN_W 1.0) (set! BTN_W 1.0) #f)
+      (set! BTN_R (u 4))
+      (if (< BTN_R 1) (set! BTN_R 1) #f)
+      (set! label_need (max2 (tw "-15°")
+                       (max2 (tw "+15°")
+                       (max2 (tw "复位")
+                       (max2 (tw "有云")
+                       (max2 (tw "无云") (tw "空间站")))))))
+      (if (< (+ label_need (* 2 (u 2))) BTN_W) #f (set! ok 0))
+      (if (< BTN_Y BOT_Y) (set! ok 0) #f)
+      (if (< (+ BTN_Y BTN_H) (+ (+ BOT_Y BOT_H) 1)) #f (set! ok 0))
+
+      ;; 底部信息行（控制条正上方）：右端时间徽标，按墨迹盒垂直居中
+      (set! INFO_H (max2 LH (+ IH (* 2 (u 2)))))
+      (set! INFO_Y (- BOT_Y INFO_H))
+      (if (< INFO_Y TOP_H) (set! INFO_Y TOP_H) #f)
+      (set! info_need (max2 (tw "暂停") (max2 (tw "+99:59") (tw "-99:59"))))
+      (set! INFO_MAXW (+ (rnd info_need) (u 4)))
+      (set! INFO_X0 (max2 0 (- (- W (u 4)) INFO_MAXW)))
+      (if (< (+ INFO_X0 INFO_MAXW) (+ W 1)) #f (set! ok 0))
+
+      ;; 左下角空间站信息卡：随球心左下位置，按字号行距排三行
+      (set! ST_CARD_X (u 6))
+      (set! CARD_LS (max2 (+ IH (u 1)) (rnd (* 0.875 LH))))
+      (set! CARD_W1 (rnd (+ (tw "距地 999km") (u 4))))
+      (set! CARD_W2 (rnd (+ (tw "v 99.99km/s") (u 4))))
+      (set! CARD_W3 (rnd (+ (tw "90.0N 180.0W") (u 4))))
+      (set! CARD_WMAX (max2 CARD_W1 (max2 CARD_W2 CARD_W3)))
+      (set! CARD_H (+ (+ (* 2 CARD_LS) IH) (* 2 (u 2))))
+      (set! card_w (+ ST_CARD_X CARD_WMAX))
+      (set! ST_CARD_Y (rnd (min2 (+ CY (* 56.0 GSC)) (- (- BOT_Y CARD_H) (u 1)))))
+      (if (< ST_CARD_Y 0) (set! ST_CARD_Y 0) #f)
+
+      ;; 放不下吗？放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+      (if (> (* 2 BAR_H) (* H 0.70)) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) W) (set! ok 0) #f)
+      (if (> card_w W) (set! ok 0) #f)
+      (if (> (+ INFO_X0 INFO_MAXW) (+ W 1)) (set! ok 0) #f)
+      (if (> (+ ST_CARD_X CARD_WMAX) (+ W 1)) (set! ok 0) #f)
+      ok
+    }))
+
+(define layout_log
+  (lambda () {
+    (display "[globe] layout screen=") (display W) (display "x") (display H)
+    (display " sx=") (display (Math.to_fixed SX 3))
+    (display " sy=") (display (Math.to_fixed SY 3))
+    (display " sc=") (display (Math.to_fixed SC 3))
+    (display " gsc=") (display (Math.to_fixed GSC 3))
+    (display " ks=") (display (Math.to_fixed KS 3))
+    (display " k=") (display (Math.to_fixed K 3))
+    (display " pmw=") (display PMW) (display " pm=") (display PM)
+    (display " lh=") (display LH) (display " ih=") (display IH)
+    (display " bar=") (display BAR_H)
+    (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+    (display " boty=") (display BOT_Y)
+    (display " ex=") (display EXIT_X) (display ",") (display EXIT_Y)
+    (display ",") (display EXIT_W) (display ",") (display EXIT_H)
+    (display " clk=") (display CLK_X) (display ",") (display CLK_Y1)
+    (display ",") (display CLK_Y2) (display ",") (display CLK_W)
+    (display " view=") (display VIEW_TY) (display ",") (display VIEW_W)
+    (display " info=") (display INFO_X0) (display ",") (display INFO_Y)
+    (display ",") (display INFO_MAXW) (display ",") (display INFO_H)
+    (display " btn=") (display BTN_X0) (display ",") (display BTN_Y)
+    (display ",") (display (Math.to_fixed BTN_W 2)) (display ",")
+    (display BTN_H) (display ",") (display BTN_GAP)
+    (display " geo=") (display (Math.floor CX)) (display ",")
+    (display (Math.floor CY)) (display ",")
+    (display (Math.to_fixed RAD 2)) (display ",")
+    (display ROW_Y0) (display "..") (display ROW_Y1)
+    (display " card=") (display ST_CARD_X) (display ",") (display ST_CARD_Y)
+    (display ",") (display CARD_LS) (display ",") (display CARD_WMAX)
+    (display ",") (display CARD_H)
+    (display " bg=") (display BG_BAND)
+    (newline)
+    #t
+  }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! W (max2 1 (rnd (Gfx.width))))
+      (set! H (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 W) DW))
+      (set! SY (/ (+ 0.0 H) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (EX.set_bar_h 0)
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (set! EXIT_X (rnd (EX.bx)))
+      (set! EXIT_Y (rnd EX.btn_y))
+      (set! EXIT_W (rnd EX.btn_w))
+      (set! EXIT_H (rnd EX.btn_h))
+      (layout_log)
+      #t
+    }))
 
 ;; 渲染窗口：球体 + 球外 HALO_U（≈4px）的一层薄辉光
 (define HALO_U 0.045)               ; 球外辉光的径向厚度（归一化半径；≈4px）。
@@ -162,12 +459,10 @@
 (define ATM_LIFT_K 4.5)             ; 斜率（抬升后的照明在此饱和）
 (define EDGE_FADE 0.071)            ; 地表边缘羽化（最外 ~7px 淡出，交给大气接管）
 
-;; 渲染行范围与每拍行数（球 + 球外辉光的整圈，随球心/屏高走）
-(define ROW_Y0 (Math.ceil (- CY XMAXR)))
-(define ROW_Y1 (Math.ceil (+ CY XMAXR)))
-(if (< ROW_Y0 0) (set! ROW_Y0 0) #f)
-(if (> ROW_Y1 H) (set! ROW_Y1 H) #f)
-(define STRIP 10)                   ; 整质量：每拍画 10 行
+;; 渲染行范围与每拍行数（初值；layout_init 按球心/屏高/字号现算）
+(define ROW_Y0 26)
+(define ROW_Y1 214)
+(define STRIP 10)                   ; 整质量：每拍画 STRIP(10×SY) 行
 (define ST_PREV 4.0)                ; 粗预览采样步长（像素）：像素量 1/16 ⇒ 实测 ≈33ms/整帧
 
 ;; 贴图取址（列数/行数取自生成模块，单一事实来源）
@@ -284,7 +579,6 @@
 (define ST_N 180)                   ; 轨道环采样数（每段 ≈3.3px，首尾闭合）
 (define ST_UPD_TK 500)              ; 每多少拍刷新一次图层位置（≈10 s；标记只走
                                     ;   0.09 px/s，一步不到 1 px，看着是连续移动）
-(define ST_PAD 9)                   ; 标记包围盒半边长（光晕 r=7 + 抗锯齿）
 (define ORB_R 255)                    ; 轨道环颜色：**亮黄**。按覆盖率不透明混合（mode 1）：
 (define ORB_G 232)                    ;   暗底上是一条鲜黄的细线，压在地球亮面上也不会
 (define ORB_B 60)                     ;   像加色混合那样过曝成白光
@@ -330,7 +624,6 @@
 (define RS 0.0)                     ; RINV·sinρ
 (define RSn 0.0)                    ; -RINV·sinρ
 (define lonbase 180.0)              ; 贴图列基准 = view_lon + 60（列中心经度 = 列 + 60）
-(define cam_k (/ DEG RAD))          ; 拖动一像素对应的角位移（度）
 (define cam_dirty 0)                ; 1 = 视角变了，待重画
 (define cam_settle 0)               ; 整质量重绘的倒计时（拍）
 (define dragging 0)                 ; 1 = 拖动手势进行中
@@ -344,7 +637,6 @@
 (define hold_ms 0)                  ; 按住已持续时长（ms）
 (define rep_done 0)                 ; 已连发的档数（滚转键）
 (define dial0 0.0)                  ; 按下滚转键时的滚转角（拨轮手势的起点）
-(define DIAL_K 0.5)                 ; 拨轮灵敏度：滑动一像素转多少度
 
 ;; ---- 太阳与世界状态 --------------------------------------------------------
 
@@ -420,9 +712,7 @@
 (define star_y '())
 (define star_b '())
 
-;; 星数按屏幕面积定（320x240 ⇒ 200，与原版一致；480x360 ⇒ 450）
-(define STAR_N (Math.floor (/ (* W H) 384.0)))
-
+;; 星数按屏幕面积定（layout_init 现算：320x240 ⇒ 200，480x360 ⇒ 450）
 (define mkc_stars
   (lambda ()
     (define n 0)
@@ -433,11 +723,13 @@
       (set! xx (* (Math.random) W))
       (set! yy (* (Math.random) H))
       (set! dd (Math.sqrt (+ (* (- xx CX) (- xx CX)) (* (- yy CY) (- yy CY)))))
-      ;; 只取辉光窗（1.2R = 108px）之外、且避开顶部/底部文字带与信息卡的点；
+      ;; 只取辉光窗外（1.2R）且避开顶部/底部文字带与信息卡的点；
       ;; 左下角留给空间站信息卡（那块会被每秒重画，星点被擦掉就补不回来）
       (if (and (> dd (* RAD 1.2))
-               (and (> yy 33.0) (< yy (- INFO_Y 7)))
-               (not (and (< xx (+ ST_CARD_X 96)) (> yy (- ST_CARD_Y 10)))))
+               (and (> yy (+ 0.0 STAR_TOP))
+                    (and (< yy (- INFO_Y (u 5)))
+                         (not (and (< xx (+ (+ ST_CARD_X CARD_WMAX) (u 4)))
+                                   (> yy (- ST_CARD_Y (u 10))))))))
           {
             (push star_x (Math.floor xx))
             (push star_y (Math.floor yy))
@@ -546,23 +838,8 @@
 ;; 在其上**横向滑动 = 拨轮**（连续滚转，任意角度）。时间机器的 -2/+2/实时/暂停
 ;; 按钮已去掉，只留键位（←/→/↑/↓），状态显示在底部信息行右端的徽标里。
 
-(define BTN_H 18)
-(define BTN_N 5)
-(define BTN_GAP 4)
-(define BTN_X0 4)                   ; 两侧各留 4px
-(define BTN_Y (- H 21))             ; 控制条顶（下边留 3px）
-(define BTN_W (/ (- (- W 8) (* (- BTN_N 1) BTN_GAP)) BTN_N))  ; 五等分屏宽
-(define INFO_Y (- BTN_Y 16))        ; 底部信息行（只剩时间徽标）：14px 高
-
-;; 左下角空间站信息卡（三行）的位置：**挂在球心的左下**。原版面里球心在 (160,104)、
-;; 卡片在 (6,160)，即球心左下 154/56 px 处 —— 正好落在视圆盘之外、轨道环内侧的空隙
-;; 里。球心现在居中，卡片随之平移，与球/轨道环的相对关系逐像素不变。
-;; 矮屏（320x240）上理想位置（CY+56=176）会顶到控制条，**往下让一行**到 171（末行擦除
-;; 矩形底 215，距按钮条 219 还有 4px）—— 正好整张卡片下移一行，且仍在球之外
-;; （越往下离球心越远，卡片右上角到球心 ≥104px > 窗体半径 94px）。
-(define ST_CARD_X (- CX 154))       ; 左下角信息卡：左边界
-(define ST_CARD_Y (+ CY 56))        ; 首行墨迹顶（理想位置；必要时下移，见上）
-(if (> ST_CARD_Y (- BTN_Y 48)) (set! ST_CARD_Y (- BTN_Y 48)) #f)
+;; 底部控制条 / 信息行 / 空间站信息卡的位置与尺寸由 layout_init 现算
+;; （320x240 基准：按钮 y=218..236、信息行 y=198..214、卡片在球心左下）。
 
 (define btn_x (lambda (i) (+ BTN_X0 (* i (+ BTN_W BTN_GAP)))))
 
@@ -583,20 +860,22 @@
         (if (== i 3) clouds_on
             (if (== i 4) st_on 0)))))
 
-;; 一枚按钮（高亮版 / 常态）
+;; 一枚按钮（高亮版 / 常态）：标签按实测宽水平居中、按墨迹盒在按钮内垂直居中
 (define draw_btn
   (lambda (x y w h lab act)
     (define lx (+ x (* (- w (text_w lab)) 0.5)))
+    (define ty (vcen y h))
+    (define ri (max2 0 (- BTN_R 1)))
     (if (== act 1)
         {
-          (Gfx.rounded_rect x y w h 4 4 4 4 108 168 232 1)
-          (Gfx.rounded_rect (+ x 1) (+ y 1) (- w 2) (- h 2) 3 3 3 3 96 152 216 1)
-          (Gfx.draw_text lab lx (+ y 3) 8 16 28)
+          (Gfx.rounded_rect x y w h BTN_R BTN_R BTN_R BTN_R 108 168 232 1)
+          (Gfx.rounded_rect (+ x 1) (+ y 1) (- w 2) (- h 2) ri ri ri ri 96 152 216 1)
+          (Gfx.draw_text_px PM lab (rnd lx) ty 8 16 28)
         }
         {
-          (Gfx.rounded_rect x y w h 4 4 4 4 52 74 104 1)
-          (Gfx.rounded_rect (+ x 1) (+ y 1) (- w 2) (- h 2) 3 3 3 3 24 30 46 1)
-          (Gfx.draw_text lab lx (+ y 3) 186 208 232)
+          (Gfx.rounded_rect x y w h BTN_R BTN_R BTN_R BTN_R 52 74 104 1)
+          (Gfx.rounded_rect (+ x 1) (+ y 1) (- w 2) (- h 2) ri ri ri ri 24 30 46 1)
+          (Gfx.draw_text_px PM lab (rnd lx) ty 186 208 232)
         })))
 
 (define draw_btns
@@ -821,7 +1100,7 @@
     (set! dy (- y1 y0))
     (if (== dy 0.0)
         (if (and (>= y0 (* 1.0 ya)) (< y0 (* 1.0 yb)))
-            (Gfx.draw_line_aa_mode x0 y0 x1 y1 1.0 ORB_R ORB_G ORB_B 1)
+            (Gfx.draw_line_aa_mode x0 y0 x1 y1 (max2 1.0 GSC) ORB_R ORB_G ORB_B 1)
             #f)
         {
           (set! ta (/ (- ya y0) dy))
@@ -835,7 +1114,7 @@
               #f
               (Gfx.draw_line_aa_mode (+ x0 (* t0 dx)) (+ y0 (* t0 dy))
                                      (+ x0 (* t1 dx)) (+ y0 (* t1 dy))
-                                     1.0 ORB_R ORB_G ORB_B 1))
+                                     (max2 1.0 GSC) ORB_R ORB_G ORB_B 1))
         })))
 
 ;; 轨道环：只画两端都可见的弧段（被地球挡住的不画）。
@@ -875,9 +1154,9 @@
   (lambda ()
     (if (and (== st_on 1) (== st_mv 1))
         {
-          (Gfx.fill_glow_aa_add st_mx st_my 7.0 70 170 220 0.55)
-          (Gfx.draw_circle (Math.round st_mx) (Math.round st_my) 5 46 120 152)
-          (Gfx.fill_dot_aa st_mx st_my 2.0 210 246 255)
+          (Gfx.fill_glow_aa_add st_mx st_my ST_MR 70 170 220 0.55)
+          (Gfx.draw_circle (Math.round st_mx) (Math.round st_my) ST_CR 46 120 152)
+          (Gfx.fill_dot_aa st_mx st_my ST_DR 210 246 255)
         }
         #f)))
 
@@ -991,15 +1270,11 @@
 
 (define st_card_erase
   (lambda ()
-    ;; 只擦渲染窗之外那部分背景：卡片文本本身完全在窗体之外（三行墨迹右边界
-    ;; 72/76/83 px，而球在那些行上的窗体左边缘至少在 x≈100），所以不会留残影；
-    ;; 而矩形比文字宽出几像素，那几列会碰到球外辉光 —— 不能连辉光一起抹平。
-    ;; 宽度 = 该行墨迹宽度 + 4px 余量（三行分别是 "距地 396km" / "v 7.68km/s" /
-    ;; "38.2N 17.8W"：66 / 70 / 77px）。**不要随手加宽**：这些列在矮屏上贴着轨道环，
-    ;; 多擦出去的几列会把环的球外段擦掉（环只在整帧重绘/图层刷新时才补得回来）。
-    (bg_out_rect ST_CARD_X (- ST_CARD_Y 2) 72 16)
-    (bg_out_rect ST_CARD_X (+ ST_CARD_Y 12) 76 16)
-    (bg_out_rect ST_CARD_X (+ ST_CARD_Y 26) 84 18)))
+    ;; 只擦渲染窗之外那部分背景；每行擦除宽度按当前字号实测（三行样本串 + 余量），
+    ;; 不随手加宽：这些列贴着轨道环，多擦会蹭掉环的球外段。
+    (bg_out_rect ST_CARD_X (- ST_CARD_Y (u 2)) CARD_W1 (+ IH (u 4)))
+    (bg_out_rect ST_CARD_X (- (+ ST_CARD_Y CARD_LS) (u 2)) CARD_W2 (+ IH (u 4)))
+    (bg_out_rect ST_CARD_X (- (+ ST_CARD_Y (* 2 CARD_LS)) (u 2)) CARD_W3 (+ IH (u 4)))))
 
 ;; 左下角推算值：距地高度 / 轨道速度 / 星下点（大地纬经度）。数值**每秒**重算一次
 ;; （Orb.set_time 只有一次开普勒迭代 + 十几次三角函数，比画三行字便宜）。
@@ -1014,9 +1289,9 @@
           (Orb.set_time sim_d sim_s)
           (set! s (String.concat "距地 " (String.concat
                      (String.atom_to_string (Math.floor (+ Orb.orb_alt 0.5))) "km")))
-          (Gfx.draw_text s ST_CARD_X ST_CARD_Y HUD_R HUD_G HUD_B)
+          (Gfx.draw_text_px PM s ST_CARD_X ST_CARD_Y HUD_R HUD_G HUD_B)
           (set! s (String.concat "v " (String.concat (num_fix Orb.orb_v 2) "km/s")))
-          (Gfx.draw_text s ST_CARD_X (+ ST_CARD_Y 14) 150 208 236)
+          (Gfx.draw_text_px PM s ST_CARD_X (+ ST_CARD_Y CARD_LS) 150 208 236)
           (set! ala (Math.abs Orb.orb_latg))
           (set! alo Orb.orb_lon)
           (if (> alo 180.0) (set! alo (- 360.0 alo)) #f)
@@ -1024,7 +1299,7 @@
           (set! s (String.concat s (if (>= Orb.orb_latg 0.0) "N " "S ")))
           (set! s (String.concat s (num_fix alo 1)))
           (set! s (String.concat s (if (> Orb.orb_lon 180.0) "W" "E")))
-          (Gfx.draw_text s ST_CARD_X (+ ST_CARD_Y 28) HUD_R HUD_G HUD_B)
+          (Gfx.draw_text_px PM s ST_CARD_X (+ ST_CARD_Y (* 2 CARD_LS)) HUD_R HUD_G HUD_B)
         }
         #f)))
 
@@ -1104,19 +1379,20 @@
     (st_repaint y0 y1 x0 x1)        ; 这一带先精确擦回背景状态
     (st_ring y0 y1)                 ; 环只补这一带（AA 线不受裁剪区约束 ⇒ 行裁剪）
     (st_marker)
-    (if (rect_hit x0 y0 x1 y1 (- ST_CARD_X 2) (- ST_CARD_Y 4)
-                 (+ ST_CARD_X 94) (+ ST_CARD_Y 44)) (st_card) #f)
-    (if (rect_hit x0 y0 x1 y1 (- EXIT_X 2) 0 (+ EXIT_X 48) 21)
+    (if (rect_hit x0 y0 x1 y1 (- ST_CARD_X (u 2)) (- ST_CARD_Y (u 4))
+                 (+ (+ ST_CARD_X CARD_WMAX) (u 4)) (+ (+ ST_CARD_Y CARD_H) (u 2))) (st_card) #f)
+    (if (rect_hit x0 y0 x1 y1 (- EXIT_X (u 2)) (- EXIT_Y (u 2))
+                 (+ (+ EXIT_X EXIT_W) (u 2)) (+ (+ EXIT_Y EXIT_H) (u 2)))
         (if (== hud_dim 0) (EX.draw_button_at EXIT_X EXIT_Y) #f)
         #f)
-    (if (rect_hit x0 y0 x1 y1 4 (- INFO_Y 3) W (+ INFO_Y 15))
+    (if (rect_hit x0 y0 x1 y1 INFO_X0 (- INFO_Y (u 3)) W (+ (+ INFO_Y INFO_H) (u 2)))
         (if (== hud_dim 0) (draw_info) #f)
         #f)
-    (if (rect_hit x0 y0 x1 y1 (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y
-                 (+ (/ W 2.0) (/ VIEW_W 2.0)) (+ VIEW_Y 14))
+    (if (rect_hit x0 y0 x1 y1 (rnd (- (/ W 2.0) (/ VIEW_W 2.0))) 0
+                 (rnd (+ (/ W 2.0) (/ VIEW_W 2.0))) TOP_H)
         (if (== hud_dim 0) (draw_view) #f)
         #f)
-    (if (rect_hit x0 y0 x1 y1 4 0 CLK_W 34)
+    (if (rect_hit x0 y0 x1 y1 0 0 (+ (+ CLK_X CLK_W) (u 2)) TOP_H)
         (if (== hud_dim 0) (draw_clock) #f)
         #f)
     (Gfx.refresh)
@@ -1746,29 +2022,16 @@
       (String.concat (String.atom_to_string iv)
         (String.concat "." (String.concat pad (String.atom_to_string fr)))))))
 
-;; 单行文本宽度（12px 字模：半角 7px、全角 12px）—— 自算比调 draw_text_centered 可靠
+;; 单行文本宽度：用当前中号字号的实测步进宽（不再按 7/12px 估算）
 (define text_w
   (lambda (s)
-    (define i 0)
-    (define n (String.length s))
-    (define w 0)
-    (while (< i n) {
-      (if (> (String.charCodeAt i s) 255.0) (set! w (+ w 12)) (set! w (+ w 7)))
-      (set! i (+ i 1))
-    })
-    w))
+    (Gfx.text_width_px PM s)))
 
 (define pad2
   (lambda (v)
     (if (< v 10.0)
         (String.concat "0" (String.atom_to_string (Math.floor v)))
         (String.atom_to_string (Math.floor v)))))
-
-;; 一行 HUD：先擦底（背景纯色）再写字，避免残影。宽度按半角 7px/字 + 余量。
-(define hud_text
-  (lambda (s x y nch)
-    (Gfx.fill_rect x y (+ 6 (* nch 7)) 14 BG_R BG_G BG_B)
-    (Gfx.draw_text s x y HUD_R HUD_G HUD_B)))
 
 ;; 北京时间 = UTC + 8h：先按小时偏置拆出"北京日/当日秒"，民用历仍走共享星历
 ;; 的 (Ephem.civil)（跨日、跨月、跨年都由它处理）
@@ -1804,15 +2067,17 @@
     (String.concat (pad2 hr0) (String.concat ":" (String.concat (pad2 min0)
       (String.concat ":" (pad2 sec0)))))))
 
-;; 左上角时钟：两行左对齐（日期 / 时刻），每秒重画一次
+;; 左上角时钟：两行左对齐（日期 / 时刻），两行作为一块在顶栏内垂直居中；
+;; 行距 CLK_LS = max(IH, PM)（保证两行墨迹盒都在 1.6×行高的顶栏内）。
 (define draw_clock
   (lambda ()
     (if (== hud_dim 1)
         #f
         {
           (bj_sync)
-          (hud_text (bj_date_str) 6 3 10)      ; YYYY-MM-DD（10 字符）
-          (hud_text (bj_time_str) 6 18 8)      ; hh:mm:ss（8 字符）
+          (bg_out_rect 0 0 (+ (+ CLK_X CLK_W) (u 2)) TOP_H)
+          (Gfx.draw_text_px PM (bj_date_str) CLK_X CLK_Y1 HUD_R HUD_G HUD_B)
+          (Gfx.draw_text_px PM (bj_time_str) CLK_X CLK_Y2 HUD_R HUD_G HUD_B)
         })))
 
 ;; 视角读数（顶栏居中）：**整数度、不带小数点** ——
@@ -1842,18 +2107,18 @@
                               (Math.floor (+ (Math.abs rv) 0.5)))))
     (String.concat s "°")))
 
-;; 顶栏正中的视角读数（先擦后画，只擦渲染窗之外：这一带在球的正上方）。
+;; 顶栏正中的视角读数（先擦后画；按墨迹盒在顶栏内垂直居中、按实测宽水平居中）。
 (define draw_view
   (lambda ()
     (define s "")
-    (define vx 0.0)
+    (define vx 0)
     (if (== hud_dim 1)
         #f
         {
-          (bg_out_rect (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y VIEW_W 14)
           (set! s (view_str))
-          (set! vx (- (/ W 2.0) (* (text_w s) 0.5)))
-          (Gfx.draw_text s vx (+ VIEW_Y 1) HUD_R HUD_G HUD_B)
+          (bg_out_rect (rnd (- (/ W 2.0) (/ VIEW_W 2.0))) 0 VIEW_W TOP_H)
+          (set! vx (rnd (- (/ W 2.0) (* (text_w s) 0.5))))
+          (Gfx.draw_text_px PM s vx VIEW_TY HUD_R HUD_G HUD_B)
         })))
 
 ;; 时间状态徽标（底部信息行右端，琥珀色）：暂停 → "暂停"；有偏置 → ±h:mm；实时 → 空
@@ -1879,38 +2144,35 @@
             #f))
     s))
 
-;; 底部信息行的擦除（只擦渲染窗之外：球的视圆盘底缘就在这一带，整条刷背景会把它
-;; "切"成一条黑条）。矮屏上空间站信息卡的末行就落在这一带（卡片下移到 171..215），
-;; 而卡片自己负责擦自己的矩形 —— 这里从卡片右缘之后开始擦，于是"先画卡片还是先擦
-;; 信息行"都不影响结果。大屏（480x360）上卡片远离这一带，整行照常擦。
+;; 底部信息行的擦除：只擦右端时间徽标的固定最大宽度框（按字号现算，只擦渲染窗
+;; 之外，不会把球底缘切成黑条；左侧空间站信息卡自己擦自己的矩形）。
 (define info_erase
   (lambda ()
-    (define x0 4)
-    (if (and (< ST_CARD_Y (+ INFO_Y 14)) (< INFO_Y (+ ST_CARD_Y 44)))
-        (set! x0 (+ ST_CARD_X 92))
-        #f)
-    (bg_out_rect x0 INFO_Y (- (- W x0) 4) 14)))
+    (bg_out_rect INFO_X0 INFO_Y INFO_MAXW INFO_H)))
 
-;; 底部信息行（控制条正上方）：只放右端的时间徽标（视角读数已上提到顶栏，见 draw_view）。
+;; 底部信息行（控制条正上方）：只放右端的时间徽标（按墨迹盒在信息行内垂直居中）。
 (define draw_info
   (lambda ()
     (define b "")
+    (define tx 0)
     (if (== hud_dim 1)
         #f
         {
           (info_erase)
           (set! b (badge_str))
           (if (> (String.length b) 0)
-              (Gfx.draw_text b (- (- W 9) (text_w b)) (+ INFO_Y 1) 226 186 110)
+              {
+                (set! tx (- (- W (u 9)) (text_w b)))
+                (Gfx.draw_text_px PM b (rnd tx) (vcen INFO_Y INFO_H) 226 186 110)
+              }
               #f)
         })))
 
 ;; 只擦 HUD 文字所在的小矩形（不碰球/辉光/控制条/退出按钮/空间站图层）
 (define clear_hud
   (lambda ()
-    (Gfx.fill_rect 4 1 (- CLK_W 4) 16 BG_R BG_G BG_B)
-    (Gfx.fill_rect 4 16 (- CLK_W 22) 16 BG_R BG_G BG_B)
-    (bg_out_rect (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y VIEW_W 14)
+    (bg_out_rect 0 0 (+ (+ CLK_X CLK_W) (u 2)) TOP_H)
+    (bg_out_rect (rnd (- (/ W 2.0) (/ VIEW_W 2.0))) 0 VIEW_W TOP_H)
     (info_erase)
     (st_card_erase)))
 
@@ -1921,21 +2183,22 @@
 ;; 仅在真被碰到时补一次（与 st_patch 同一策略）。
 (define ui_repair
   (lambda (y0 y1)
-    (if (and (== hud_dim 0) (rect_in_win 4 0 CLK_W 34))
+    (if (and (== hud_dim 0) (rect_in_win 0 0 (+ (+ CLK_X CLK_W) (u 2)) TOP_H))
         (draw_clock)
         #f)
-    (if (and (== hud_dim 0) (rect_in_win (- (/ W 2.0) (/ VIEW_W 2.0)) VIEW_Y
-                                      (+ (/ W 2.0) (/ VIEW_W 2.0)) (+ VIEW_Y 14)))
+    (if (and (== hud_dim 0) (rect_in_win (rnd (- (/ W 2.0) (/ VIEW_W 2.0))) 0
+                                      (rnd (+ (/ W 2.0) (/ VIEW_W 2.0))) TOP_H))
         (draw_view)
         #f)
-    (if (and (== hud_dim 0) (rect_in_win (- EXIT_X 2) 0 (+ EXIT_X 48) 21))
+    (if (and (== hud_dim 0) (rect_in_win (- EXIT_X (u 2)) (- EXIT_Y (u 2))
+                                      (+ (+ EXIT_X EXIT_W) (u 2)) (+ (+ EXIT_Y EXIT_H) (u 2))))
         (EX.draw_button_at EXIT_X EXIT_Y)
         #f)
-    (if (and (== hud_dim 0) (rect_in_win 4 (- INFO_Y 3) W (+ INFO_Y 15)))
+    (if (and (== hud_dim 0) (rect_in_win INFO_X0 (- INFO_Y (u 3)) W (+ (+ INFO_Y INFO_H) (u 2))))
         (draw_info)
         #f)
-    (if (rect_in_win (- ST_CARD_X 2) (- ST_CARD_Y 4)
-                     (+ ST_CARD_X 94) (+ ST_CARD_Y 44))
+    (if (rect_in_win (- ST_CARD_X (u 2)) (- ST_CARD_Y (u 4))
+                     (+ (+ ST_CARD_X CARD_WMAX) (u 4)) (+ (+ ST_CARD_Y CARD_H) (u 2)))
         (st_card)
         #f)))
 
@@ -2004,7 +2267,7 @@
                       (if (== in_btn 2)
                           { ; 滚转键：横向滑动 = 拨轮（连续滚转）；不动则长按连发 ±15°
                             (if (== drag_moved 0)
-                                (if (> (Math.abs acc_x) 3.0)
+                                (if (> (Math.abs acc_x) DRAG_TH)
                                     (set! drag_moved 1)
                                     #f)
                                 #f)
@@ -2030,7 +2293,7 @@
                           (if (== in_btn 0)
                               { ; 空白处：超过阈值就成拖动（把已累计的位移一次性补上，不丢头）
                                 (if (== drag_moved 0)
-                                    (if (> (+ (Math.abs acc_x) (Math.abs acc_y)) 3.0)
+                                    (if (> (+ (Math.abs acc_x) (Math.abs acc_y)) DRAG_TH)
                                         (set! drag_moved 1)
                                         #f)
                                     #f)
@@ -2115,15 +2378,15 @@
     (define i 0)
     (define y 0)
     (define h 0)
-    ;; 横带固定 6px（bg_fill 的重填公式按 i = y/6 取色，两者必须同一条带划分），
-    ;; 带数按屏高算；末带可能不足 6px。
+    ;; 横带高 = 6×SY 取整（bg_fill 用同一条带划分），带数恒为约 40 条；
+    ;; 末带可能不足 BG_BAND。
     (while (< y H) {
-      (set! h 6)
-      (if (> (+ y 6) H) (set! h (- H y)) #f)
+      (set! h BG_BAND)
+      (if (> (+ y BG_BAND) H) (set! h (- H y)) #f)
       (Gfx.fill_rect 0 y W h
                      (+ BG_R (* i 0.02)) (+ BG_G (* i 0.035)) (+ BG_B (* i 0.09)))
       (set! i (+ i 1))
-      (set! y (+ y 6))
+      (set! y (+ y BG_BAND))
     })))
 
 ;; 同一套渐变重填一小块（供“只擦一小片”的场景更新用：空间站图层的行列重绘、
@@ -2135,8 +2398,8 @@
     (define i 0)
     (define y2 0.0)
     (while (< yy ye) {
-      (set! i (Math.floor (/ yy 6.0)))
-      (set! y2 (* (+ i 1) 6.0))
+      (set! i (Math.floor (/ yy (+ 0.0 BG_BAND))))
+      (set! y2 (* (+ i 1) (+ 0.0 BG_BAND)))
       (if (> y2 ye) (set! y2 ye) #f)
       (Gfx.fill_rect x yy w (- y2 yy)
                      (+ BG_R (* i 0.02)) (+ BG_G (* i 0.035)) (+ BG_B (* i 0.09)))
@@ -2240,19 +2503,28 @@
 
 ;; ---- 启动 ------------------------------------------------------------------
 
-(Gfx.set_font 1)            ; 12px 抗锯齿字模（HUD）
-;; 版面诊断行（e2e 用：断言屏幕尺寸自适应且地球半径固定 RAD）
-(display "[globe] layout=") (display (String.atom_to_string W)) (display "x")
-(display (String.atom_to_string H))
-(display " cx=") (display (Math.floor CX))
-(display " cy=") (display (Math.floor CY))
-(display " rad=") (display (String.atom_to_string RAD))
-(display " rows=") (display (String.atom_to_string ROW_Y0))
-(display "..") (display (String.atom_to_string ROW_Y1))
-(newline)
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (view_norm)
+      (draw_bg)
+      (draw_stars)
+      (EX.draw_button_at EXIT_X EXIT_Y)
+      (draw_btns)
+      (rnd_start)
+      (draw_clock)
+      (draw_view)
+      (draw_info)
+      (st_card)
+      (Gfx.refresh)
+    }))
+
+(EX.install_with redraw_all)
+(layout_init)
 (mkc_stars)
 (mkc_orb)                   ; 空间站图层缓存槽（一次性 push）
-(EX.install_with redraw_all)
+(EX.on_resume relayout)
 (view_norm)                 ; 初始视角：0°N 120°E、正北朝上（与定点俯视版逐位一致）
 (time_live)                 ; 初始：显示实时
 (draw_bg)
