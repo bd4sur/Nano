@@ -30361,3 +30361,82 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`
 - `python3 infer/tools/check_scm_arity.py infer/app/verlet.scm`：0 处问题。
 - 同步：`infer/app/verlet.scm` → `/home/bd4sur/linglong/app/verlet.scm`，更新
   `infer/webgui/manifest.json` 对应 size（34272）。
+
+# 2026-12-18 灵机 App 目标检测（app/frcnn.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/frcnn.scm`（`;@id=frcnn` / `;@title=目标检测` /
+`;@version=2026-12-18`）原按 **320×240 固定分辨率 + 固定 12px 字模**写死全部几何
+（结果页右栏 `RX=136`、左图 `(4,36)` 按 2px、绘制页画板 `(4,26)` 按 3px=192、
+右栏 `DCOL=200`、顶部按钮 `144/198×50×16`、步骤条 `4/26/48`、通道按钮
+`136/222`、细/粗/开始识别 `(200/260,28,52×24)/(200,84,112×32)`、底部阶段条
+`3+i·63,220,60×18`、信息面板 `(0,166,132×48)`、各步右栏行位与 11/26px 网格等）。
+现以 320×240 版面比例为设计基准，由「现测画布尺寸 + 宿主语义中号字号」在
+`layout_init` 现算全部几何；按要求**顶栏、底栏高度都 = round(1.6 × 中号行高)**
+（下限容下墨高与右上角「退出」按钮），栏内文字与按钮一律按墨迹盒/矩形垂直居中。
+只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 顶栏 / 底栏高 | `BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))` | 26（默认五档 26/37/37/48/72） |
+| 顶栏标题 / 头部两按钮 / 退出 | 标题左缘 `u(4)` 墨迹居中；两按钮右对齐于退出左侧（宽=max(u(50),标签宽+2u(6))，高=max(u(16),IH+2u(2))）；退出 `EX.set_bar_h(BAR_H)` | 标题 `(4,7)`；按钮 x=144/198 y=5 50×16；退出 46×18 |
+| 结果步骤条 | 高=max(u(16),IH+2u(2))；`<`/`>` 宽 max(u(20),标签+2u(4))、自动宽 max(u(44),标签+2u(8))、间距 u(2)、左距 u(4)；进度/计算中按栏高墨迹居中 | 高 16；x=4/26/48 w=20/20/44；进度 x=96 |
+| 结果左右分栏 | `RX=136×SX`、`RW=SW-RX-u(4)`；左图边长=min(左列可用宽,信息面板上方可用高)，方图等比 64×64 | RX=136；图像 116px（可绘图）；信息面板 `(0,162,132×48)` |
+| 结果右栏各行 | 标题起于 `RY0=BAR_H+SB_H+u(2)`；特征图网格 3/6px（按可用高度收放）；kstrip 格 7px/间距 34px/文字列 +104px；第 5 步 16×16 网格自下而上排；第 6/7/10 步行距 `max(IH,u(11/12))`；第 8 步 4×4 格 24(+2)px；第 9 步柱 13×82px、步距 15px | 全部按 320 原值（与旧布局逐项同源） |
+| 绘制页画板 / 右栏 | 画板边长=min(左列可用宽, D_TOP..D_BOT 可用高) 方图；右栏 `DCOL=200×SX`，细/粗宽=(右栏可用-2×u(8))/2、高=max(u(24),IH+2u(4))，开始识别宽=2×细宽+u(8)、高=max(u(32),IH+2u(4))；说明文字/分隔/步骤纵向顺序排布并随可用高度收紧间隙 | 画板 183px@(4,30)；右栏 x=200/260/200，细粗 52×24@y30，开始识别 112×32@y86；底栏提示高置中 |
+| 底栏阶段条 | 5 枚等分按钮：左/间距 u(3)，宽=floor((SW-2u3-4u3)/5)，高=max(u(18),IH+2u(2)) 且在底栏垂直居中 | y=218 h=18 x=3+i·63 w=60 |
+| 字号 / 字模 | `PMW=clamp(font_role_px(1),8,48)`，`PM` 逐 px 收小（下限 8）；行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`；文字一律 `Gfx.draw_text_px PM`，宽度 `text_width_px` 实测，超宽按面板/列宽裁剪 | PM=12 LH=16 IH=12 |
+
+## 实现要点
+
+- **版面模型**：`SX=SW/320`、`SY=SH/240`、`SC=min(SX,SY)`、`KS=PM/12`、
+  `K=min(max(SC,KS),SY)`（下限 0.05）；`u(n)=max(1,round(nK))`；所有几何在
+  `layout_calc` 现算并写入全局，极端字号下按「顶栏标题/阶段按钮标签/右栏步长与
+  列宽/绘制页纵向堆叠」逐项收小有效 PM，直到全部放得下（下限 8）。
+  `(EX.on_resume relayout)` 在字号变化恢复时重排并重绘。
+- **顶栏 / 底栏 / 步骤条**：顶栏、底栏等高 `BAR_H`，底栏贴底 `BOT_Y=SH-BAR_H`；
+  顶部标题/清空·示例·退出、步骤条 `<`/`>`/自动/进度/计算中、底部 5 枚阶段按钮与
+  绘制页底栏提示全部按墨迹盒或按钮矩形在各自栏内垂直居中（像素实测中线误差 ≤1px）。
+- **绘制页**：64×64 画板按现算显示边长逐像素缩放绘制（每格取整到像素边界，无缝隙），
+  8×8 参考格按 `CVW/8` 现算；触摸坐标按 `CVS=CVW/64` 映射；右栏按钮/文字纵向顺序
+  排布，可用高度不足时按比例收紧间隙（行距仍 ≥IH，不重叠）；底栏提示横跨整屏居中。
+- **结果页**：64×64 图像按左列可用宽高取方图等比显示，所有框/锚框/感受野映射共用
+  `IMS=IMW/64`；右栏 11 步按现算行位布局（第 0 步 9 行说明按可用高度收紧但不小于
+  墨高；第 1~4 步特征图网格按 FM_TOP..kstrip 空间取整缩放；第 5 步 16×16 网格
+  /9 柱自下而上排且网格随高度收放；第 6/7/10 步行距与高亮行高按墨高现算；
+  第 8 步 4×4 格按剩余高度自适应；第 9 步 11 柱随剩余高度收放），所有文本显式 PM
+  字号并按栏宽/列宽裁剪。
+- **交互命中**：全部按钮继续走 `BTN` 描述表（字号 `(+ 512 PM)`、圆角 `u(4)`），
+  位置在 `layout_init` 后统一写入；右栏点格/点通道/选 RoI/选 bin/选最终检测、
+  底部阶段条跳转、`<`/`>` 单步、画板笔划与示例/开始识别均使用同一套现算几何。
+- **诊断行**（每次 layout 一条）：
+  `[frcnn] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
+  boty= ex=x,y,w,h title=x,ty,tw,maxw hbtn=x0,x1,y,w,h sbar=bar,sh,by,bh
+  sbprev=x,w sbnext=x,w sbauto=x,w prog=x,ty,maxw busy=x,ty,w r=rx,rw,ry0,ryb
+  img=x,y,w,ims info=y,w,h,row ch=cy,ch,cw,chl,chr,cx fm=top,s32,s16,ksy,kds,kdgap,kdtx
+  d5=top,cell,bar_top,bar_h,label_y,h1,h2 d6=y0..y8,step,c2..c5 d7=sum,top,row,hlw,hint
+  d8=top,cell,step,h1,h2,txt d9=roi,bar_top,bar_h,label,pred,hint,off,bstep,bw,x0,confx
+  d10=cnt,top,row,hlw,ms draw=dcol,dtop,dbot,cvx,cvy,cvw,cvs,drmaxw,drcx
+  dbtn=w,h,gap,fine,coar,run,runy,runw,runh,sep,st1,st2 ph=y,h,w,gap,pad`。
+  原 `[frcnn] stage=… rois=… dets=… ms=…` 日志保持不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8947；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）
+  **105/105 PASS**：`pm=12/18/18/24/36`、`bar=26/37/37/48/72` 且顶/底栏等高贴底、
+  标题/头部按钮/退出按钮/步骤条/底栏阶段按钮墨迹或矩形垂直居中（像素实测中线误差
+  ≤1px），图像/信息面板/画板不越出主区；真触屏点「示例」→画板出现墨迹→点「开始
+  识别」→自动跑到最终检测 stage=10；无 pageerror。
+- **任意字号**（`font_scale.txt` + 矢量字体）：320×240+中号24（收小至 11）、
+  480×360+10、480×480+24（收小至 18）、640×480+40（收小至 24）、960×720+12
+  各 **22/22 PASS**（共 110/110），交互与流水线全部正常；另 320×240+中号48
+  收小至 8 时版面仍不越界（18/18）。
+- **交互补测**（320×240 / 480×480 / 960×720）：最终检测后点底部阶段条「骨干」
+  跳到 stage=3，再点步骤条 `>` 推进出 stage=4 日志；点右上「退出」→确认框→
+  Enter 返回主菜单（state=-2）；无 pageerror。
+- `python3 infer/tools/check_scm_arity.py infer/app/frcnn.scm`：0 处问题。
+- 同步：`infer/app/frcnn.scm` → `/home/bd4sur/linglong/app/frcnn.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（94797）。
