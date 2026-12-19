@@ -51,8 +51,8 @@
 //   · 自由流体模式：顶栏「自由/沙漏」胶囊切换（键盘 2 兜底）。自由模式用同一 FLIP
 //     求解器，只把固体边界换成矩形外壁（flip_init 的 hourglass_enabled=0）、粒子初始
 //     沉降在槽底，并**关闭全部节流机制**；没有流完判定/报警，计时退化为秒表。
-//   · 色彩风格：底部「配色」胶囊打开模态选择器，5 档——黄（暖沙，默认）/ 蓝 / 绿 /
-//     青 / 彩（原彩色：蓝粒子 + 彩虹密度网格）。风格同时驱动流体颜色（flip.c 的
+//   · 色彩风格：底部「配色」胶囊打开模态选择器，5 档——黄（暖沙）/ 蓝 / 绿 /
+//     青 / 彩（默认，原彩色：蓝粒子 + 彩虹密度网格）。风格同时驱动流体颜色（flip.c 的
 //     flip_set_color_style，纯渲染）与 UI 强调色（仪表/胶囊/按钮/完成态描边）。
 //   · 沙漏模式的物理与计时逻辑一行未改：dt、重力源与换算、节流自适应公式、翻转判定、
 //     报警状态机、粒子流量统计全部沿用；render_flip 只是把流体画进舞台视口（center/
@@ -71,7 +71,7 @@
 
 // ---- 色彩风格（与 flip.c 的 flip_set_color_style 一一对应）------------------
 #define FLIP_COLOR_STYLES  (5)   // 0黄 1蓝 2绿 3青 4彩（原彩色）
-static int32_t s_ui_flip_color_style = 0;
+static int32_t s_ui_flip_color_style = 4;   // 默认「彩」（原彩色）
 static int32_t s_ui_flip_picker_open = 0;
 static int32_t s_ui_flip_picker_pressed = FLIP_UI_NONE;
 
@@ -222,8 +222,7 @@ typedef struct {
     int32_t title_x, title_y;
     int32_t chip_x, chip_y, chip_w, chip_h;
     int32_t mode_x, mode_y, mode_w, mode_h, mode_r;
-    int32_t timer_y, timer_right;
-    int32_t seg_len, seg_thick, seg_gap;
+    int32_t timer_right, timer_gap;
     int32_t exit_x, exit_y, exit_w, exit_h, exit_r;
     // 舞台
     int32_t card_x, card_y, card_w, card_h, card_r;
@@ -278,13 +277,8 @@ static void flip_ui_layout(Nano_GFX *gfx, Flip_Ui *u) {
     u->mode_x = u->chip_x + u->chip_w + FX(2);
     u->mode_y = u->chip_y;
     u->mode_r = u->mode_h / 2;
-    u->timer_y = FY(4);
-    u->seg_len = FR(8);
-    if (u->seg_len < 4) u->seg_len = 4;
-    u->seg_thick = FR(2);
-    if (u->seg_thick < 1) u->seg_thick = 1;
-    u->seg_gap = FR(2);
-    if (u->seg_gap < 1) u->seg_gap = 1;
+    u->timer_gap = FR(2);
+    if (u->timer_gap < 1) u->timer_gap = 1;
     u->exit_w = FX(46);
     u->exit_h = FY(20);
     u->exit_r = u->exit_h / 2;
@@ -504,7 +498,7 @@ static int32_t flip_ui_rect_hit(int32_t x, int32_t y, int32_t w, int32_t h,
 }
 
 // ---- 顶栏 ------------------------------------------------------------------
-static void flip_ui_draw_header(Key_Event *key_event, Global_State *global_state,
+static void flip_ui_draw_header(Global_State *global_state,
                                 const Flip_Ui *u, const Flip_Ui_Palette *p,
                                 uint64_t elapsed_ms, int32_t running,
                                 int32_t pressed) {
@@ -549,28 +543,40 @@ static void flip_ui_draw_header(Key_Event *key_event, Global_State *global_state
                        (pressed == FLIP_UI_MODE) ? UI_BTN_VIS_PRESSED : UI_BTN_VIS_NORMAL);
     }
 
-    // 数码计时：MM:SS + 百分秒（右对齐到退出按钮左侧）
-    int32_t total_sec = (int32_t)(elapsed_ms / 1000u);
-    int32_t mm = total_sec / 60;
-    int32_t ss = total_sec % 60;
-    int32_t cs = (int32_t)(elapsed_ms % 1000u) / 10;
-    wchar_t tstr[16];
-    wchar_t cstr[8];
-    swprintf(tstr, sizeof(tstr) / sizeof(tstr[0]), L"%02d:%02d", mm, ss);
-    swprintf(cstr, sizeof(cstr) / sizeof(cstr[0]), L".%02d", cs);
+    // 计时：MM:SS 普通粗体文本 + 百分秒小字（自由模式不显示）
+    if (!s_ui_flip_free_mode) {
+        int32_t total_sec = (int32_t)(elapsed_ms / 1000u);
+        int32_t mm = total_sec / 60;
+        int32_t ss = total_sec % 60;
+        int32_t cs = (int32_t)(elapsed_ms % 1000u) / 10;
+        wchar_t tstr[16];
+        wchar_t cstr[8];
+        swprintf(tstr, sizeof(tstr) / sizeof(tstr[0]), L"%02d:%02d", mm, ss);
+        swprintf(cstr, sizeof(cstr) / sizeof(cstr[0]), L".%02d", cs);
 
-    int32_t tw = 0, th = 0;
-    ui_measure_7seg_string(tstr, (float)u->seg_len, (float)u->seg_thick, (float)u->seg_gap, &tw, &th);
-    int32_t cw = gfx_font_measure_text(GFX_FONT_ALPHA_12, cstr);
-    int32_t tx = u->timer_right - (tw + 2 * u->seg_gap + cw);
-    if (tx < u->mode_x + u->mode_w + 2) tx = u->mode_x + u->mode_w + 2;
-    const uint8_t *tcol = running ? p->timer : p->accent;
-    ui_draw_7seg_string(key_event, global_state, tx, u->timer_y, tstr,
-                        tcol[0], tcol[1], tcol[2],
-                        (float)u->seg_len, (float)u->seg_thick, (float)u->seg_gap, 0,
-                        &tw, &th);
-    int32_t cy_top = u->timer_y + th - 13;
-    flip_ui_text(g, GFX_FONT_ALPHA_12, cstr, tx + tw + 2 * u->seg_gap, cy_top, p->dim, 1);
+        const uint32_t tfont = GFX_FONT_BOLD(GFX_FONT_ALPHA_16);
+        const uint32_t cfont = GFX_FONT_ALPHA_12;
+        // 左侧 x 固定：按最宽数字预留大/小两段的宽度，避免数字宽度不等导致跳动
+        int32_t tdigw = 0, cdigw = 0;
+        for (uint32_t d = (uint32_t)'0'; d <= (uint32_t)'9'; d++) {
+            int32_t aw = gfx_font_char_advance(tfont, d);
+            int32_t cw2 = gfx_font_char_advance(cfont, d);
+            if (aw > tdigw) tdigw = aw;
+            if (cw2 > cdigw) cdigw = cw2;
+        }
+        int32_t tmaxw = tdigw * 4 + gfx_font_char_advance(tfont, (uint32_t)':');
+        int32_t cmaxw = cdigw * 2 + gfx_font_char_advance(cfont, (uint32_t)'.');
+        int32_t tx = u->timer_right - (tmaxw + u->timer_gap + cmaxw);
+        if (tx < u->mode_x + u->mode_w + 2) tx = u->mode_x + u->mode_w + 2;
+        // 两段共用同一基线；大号粗体行框在顶栏内垂直居中
+        int32_t tbase = gfx_font_baseline(tfont);
+        int32_t tline = gfx_font_line_height(tfont);
+        int32_t base_y = (u->header_h - tline) / 2 + tbase;
+        const uint8_t *tcol = running ? p->timer : p->accent;
+        flip_ui_text(g, tfont, tstr, tx, base_y - tbase, tcol, 1);
+        flip_ui_text(g, cfont, cstr, tx + tmaxw + u->timer_gap,
+                     base_y - gfx_font_baseline(cfont), p->dim, 1);
+    }
 
     // 退出按钮
     {
@@ -594,98 +600,28 @@ static void flip_ui_draw_header(Key_Event *key_event, Global_State *global_state
                        0, 0, 0, p->separator_alpha);
 }
 
-// ---- 舞台（拟物化：金属边框 + 上下压板 + 玻璃腔体 + 跟随重力的沙池底光）-------
-// 舞台在深浅两套主题下都保持深色（自发光玻璃窗）；金属/玻璃色是固定值，只有外框
-// 完成态描边、瓶颈光、沙池底光跟随色彩风格。
-static const uint8_t k_stage_bevel[3]    = {78, 94, 120};   // 边框倒角高光
-static const uint8_t k_stage_case[3]     = {34, 43, 58};    // 壳体
-static const uint8_t k_stage_plate_hi[3] = {70, 86, 112};   // 压板亮面
-static const uint8_t k_stage_plate_lo[3] = {16, 21, 30};    // 压板暗面
-
-// 平滑径向光晕（逐像素 alpha + 平方衰减）：比一圈圈同心圆更细腻，也不会有环带。
-// 只在粒子绘制之前铺底（瓶颈光 / 沙池底光），面积约 1 万像素，代价可控。
-static void flip_ui_radial_glow(Nano_GFX *g, int32_t cx, int32_t cy, int32_t r,
-                                const uint8_t c[3], int32_t alpha_max) {
-    if (r <= 1 || alpha_max <= 0) return;
-    int32_t x0 = cx - r, x1 = cx + r;
-    int32_t y0 = cy - r, y1 = cy + r;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= (int32_t)g->width) x1 = (int32_t)g->width - 1;
-    if (y1 >= (int32_t)g->height) y1 = (int32_t)g->height - 1;
-    int32_t r2 = r * r;
-    for (int32_t y = y0; y <= y1; y++) {
-        int32_t dy = y - cy;
-        for (int32_t x = x0; x <= x1; x++) {
-            int32_t dx = x - cx;
-            int32_t d2 = dx * dx + dy * dy;
-            if (d2 >= r2) continue;
-            float t = 1.0f - sqrtf((float)d2) / (float)r;
-            int32_t a = (int32_t)(alpha_max * t * t);
-            if (a > 0) gfx_blend_pixel(g, (uint32_t)x, (uint32_t)y, c[0], c[1], c[2], (uint8_t)a);
-        }
-    }
-}
+// ---- 舞台（简化：纯色卡片 + 平面沙漏实体/槽边，无玻璃反光等特效）--------
+// 舞台在深浅两套主题下都保持深色；这里只保留外框（完成态描边跟随色彩风格）、
+// 纯色流体视口、平面沙漏实体/矩形槽四壁，去掉倒角高光、压板、光晕、玻璃反光
+// 与内阴影等仿真层。
+static const uint8_t k_stage_edge[3] = {16, 21, 30};    // 视口/槽边
+static const uint8_t k_wall_body[3]  = {22, 29, 42};    // 沙漏实体纯色填充
 
 static void flip_ui_draw_stage_frame(Nano_GFX *g, const Flip_Ui *u, const Flip_Ui_Palette *p,
-                                     int32_t finished, int32_t sand_at_bottom,
-                                     int32_t free_mode) {
-    // 外框：1px 深边（完成态染强调色）+ 1px 倒角高光 + 壳体
+                                     int32_t finished) {
+    // 外框：1px 深边（完成态染强调色）+ 纯色卡片底
     flip_ui_round(g, u->card_x - 1, u->card_y - 1, u->card_w + 2, u->card_h + 2,
                   u->card_r + 1, finished ? p->accent_dim : p->card_edge, 1);
-    flip_ui_round(g, u->card_x, u->card_y, u->card_w, u->card_h, u->card_r, k_stage_bevel, 1);
-    flip_ui_round(g, u->card_x + 1, u->card_y + 1, u->card_w - 2, u->card_h - 2,
-                  u->card_r - 1, k_stage_case, 1);
+    flip_ui_round(g, u->card_x, u->card_y, u->card_w, u->card_h, u->card_r, p->panel, 1);
 
-    // 上下压板：让沙漏看起来被夹在两条金属板之间（都落在 4px 边框内，不遮流体）
-    int32_t plate_x = u->card_x + u->card_r / 2 + 1;
-    int32_t plate_w = u->card_w - 2 * (u->card_r / 2 + 1);
-    flip_ui_round(g, plate_x, u->card_y + 1, plate_w, 2, 1, k_stage_plate_hi, 1);
-    gfx_draw_rectangle(g, plate_x, u->card_y + 3, (uint32_t)plate_w, 1,
-                       k_stage_plate_lo[0], k_stage_plate_lo[1], k_stage_plate_lo[2], 1);
-    gfx_draw_rectangle(g, plate_x, u->card_y + u->card_h - 3, (uint32_t)plate_w, 1,
-                       k_stage_plate_hi[0], k_stage_plate_hi[1], k_stage_plate_hi[2], 1);
-    flip_ui_round(g, plate_x, u->card_y + u->card_h - 2, plate_w, 2, 1, k_stage_plate_lo, 1);
-
-    // 侧边框 1px 倒角：左亮右暗（光从左上来），两端留出圆角区
-    gfx_draw_rectangle(g, u->card_x + 2, u->card_y + u->card_r + 2, 1,
-                       (uint32_t)(u->card_h - 2 * (u->card_r + 2)), 52, 64, 84, 1);
-    gfx_draw_rectangle(g, u->card_x + u->card_w - 3, u->card_y + u->card_r + 2, 1,
-                       (uint32_t)(u->card_h - 2 * (u->card_r + 2)), 12, 16, 24, 1);
-
-    // 流体视口底色：上暗下更暗的竖向渐变（4 段）
-    int32_t fh = u->fluid_h;
-    for (int32_t i = 0; i < 4; i++) {
-        int32_t y0 = u->fluid_y + fh * i / 4;
-        int32_t y1 = u->fluid_y + fh * (i + 1) / 4;
-        int32_t t = i * 85;
-        uint8_t r = (uint8_t)(p->fluid_top[0] + ((int32_t)p->fluid_bot[0] - (int32_t)p->fluid_top[0]) * t / 255);
-        uint8_t gg = (uint8_t)(p->fluid_top[1] + ((int32_t)p->fluid_bot[1] - (int32_t)p->fluid_top[1]) * t / 255);
-        uint8_t b = (uint8_t)(p->fluid_top[2] + ((int32_t)p->fluid_bot[2] - (int32_t)p->fluid_top[2]) * t / 255);
-        gfx_draw_rectangle(g, u->fluid_x, y0, (uint32_t)u->fluid_w, (uint32_t)(y1 - y0), r, gg, b, 1);
-    }
-
-    // 瓶颈暖光：只透在空腔里（沙漏实体绘制后会盖掉外围）；自由模式没有瓶颈
-    int32_t gcx = u->fluid_x + u->fluid_w / 2;
-    int32_t gcy = u->fluid_y + u->fluid_h / 2;
-    int32_t rg = (u->fluid_w < u->fluid_h ? u->fluid_w : u->fluid_h) / 5;
-    if (!free_mode) {
-        flip_ui_radial_glow(g, gcx, gcy, rg, p->accent, 26);
-    }
-
-    // 沙池底光：跟随重力落在沙粒堆积的一侧（画在粒子之前 ⇒ 沙粒像浸在一团暖光里）
-    int32_t pool_y = u->fluid_y + (sand_at_bottom ? (u->fluid_h * 74 / 100)
-                                                   : (u->fluid_h * 26 / 100));
-    int32_t pr = (u->fluid_w < u->fluid_h ? u->fluid_w : u->fluid_h) / 4;
-    flip_ui_radial_glow(g, gcx, pool_y, pr, p->accent, 18);
+    // 流体视口底色：单一深色，不再做竖向渐变
+    gfx_draw_rectangle(g, u->fluid_x, u->fluid_y, (uint32_t)u->fluid_w,
+                       (uint32_t)u->fluid_h,
+                       p->fluid_top[0], p->fluid_top[1], p->fluid_top[2], 1);
 }
 
-// 沙漏实体：竖向 6 段环境光渐变（上亮下暗），内沿为 1.8px 玻璃辉光 + 1px 亮边（加色）。
-static void flip_ui_draw_walls(Nano_GFX *g, const Flip_Ui *u, const Flip_Ui_Palette *p) {
-    static const uint8_t k_wall_hi[3]  = {32, 41, 56};
-    static const uint8_t k_wall_lo[3]  = {19, 25, 37};
-    static const uint8_t k_rim[3]      = {104, 132, 170};
-    static const uint8_t k_rim_glow[3] = {34, 46, 66};
+// 沙漏实体：纯色平面图元（保留原沙漏边界比例，去掉渐变与玻璃内沿）。
+static void flip_ui_draw_walls(Nano_GFX *g, const Flip_Ui *u) {
     const int32_t BANDS = 6;
 
     int32_t fx = u->fluid_x;
@@ -701,13 +637,9 @@ static void flip_ui_draw_walls(Nano_GFX *g, const Flip_Ui *u, const Flip_Ui_Pale
     float xr = (float)fx + 0.55625f * (float)fw;
     float yn0 = (float)fy + 0.46667f * (float)fh;
     float yn1 = (float)fy + 0.5f * (float)fh;
-    int32_t ix = (int32_t)lroundf(xl);
-    int32_t iy0 = (int32_t)lroundf(yn0);
-    int32_t iy1 = (int32_t)lroundf(yn1);
-    int32_t ix2 = (int32_t)lroundf(xr);
 
     // 沙漏实体的内缘 x 随 y 变化：上半段沿斜边、颈部竖直、下半段沿斜边。
-    // 用 6 条水平带拼出竖向渐变（每带一个梯形 = 两个三角形），避免上下两色的接缝。
+    // 用 6 条水平带拼出实体（每带一个梯形 = 两个三角形），统一纯色。
     #define FLIP_WALL_EDGE(y, is_right) \
         ((y) <= yn0 ? ((is_right) ? (float)fxe + ((float)(y) - (float)fy) / (yn0 - (float)fy) * (xr - (float)fxe) \
                                   : (float)fx  + ((float)(y) - (float)fy) / (yn0 - (float)fy) * (xl - (float)fx)) \
@@ -717,51 +649,29 @@ static void flip_ui_draw_walls(Nano_GFX *g, const Flip_Ui *u, const Flip_Ui_Pale
     for (int32_t b = 0; b < BANDS; b++) {
         int32_t y0 = fy + fh * b / BANDS;
         int32_t y1 = fy + fh * (b + 1) / BANDS;
-        float t = ((float)b + 0.5f) / (float)BANDS;
-        uint8_t cr = (uint8_t)lroundf((float)k_wall_hi[0] + ((float)k_wall_lo[0] - (float)k_wall_hi[0]) * t);
-        uint8_t cg = (uint8_t)lroundf((float)k_wall_hi[1] + ((float)k_wall_lo[1] - (float)k_wall_hi[1]) * t);
-        uint8_t cb = (uint8_t)lroundf((float)k_wall_hi[2] + ((float)k_wall_lo[2] - (float)k_wall_hi[2]) * t);
         int32_t lx0 = (int32_t)lroundf(FLIP_WALL_EDGE(y0, 0));
         int32_t lx1 = (int32_t)lroundf(FLIP_WALL_EDGE(y1, 0));
         int32_t rx0 = (int32_t)lroundf(FLIP_WALL_EDGE(y0, 1));
         int32_t rx1 = (int32_t)lroundf(FLIP_WALL_EDGE(y1, 1));
-        gfx_draw_triangle(g, fx, y0, lx0, y0, lx1, y1, 1, cr, cg, cb, 1);
-        gfx_draw_triangle(g, fx, y0, lx1, y1, fx, y1, 1, cr, cg, cb, 1);
-        gfx_draw_triangle(g, fxe, y0, rx0, y0, rx1, y1, 1, cr, cg, cb, 1);
-        gfx_draw_triangle(g, fxe, y0, rx1, y1, fxe, y1, 1, cr, cg, cb, 1);
+        gfx_draw_triangle(g, fx, y0, lx0, y0, lx1, y1, 1,
+                          k_wall_body[0], k_wall_body[1], k_wall_body[2], 1);
+        gfx_draw_triangle(g, fx, y0, lx1, y1, fx, y1, 1,
+                          k_wall_body[0], k_wall_body[1], k_wall_body[2], 1);
+        gfx_draw_triangle(g, fxe, y0, rx0, y0, rx1, y1, 1,
+                          k_wall_body[0], k_wall_body[1], k_wall_body[2], 1);
+        gfx_draw_triangle(g, fxe, y0, rx1, y1, fxe, y1, 1,
+                          k_wall_body[0], k_wall_body[1], k_wall_body[2], 1);
     }
     #undef FLIP_WALL_EDGE
 
-    // 玻璃内沿：1.8px 低亮度辉光 + 1px 亮边（AA 线取**加色**模式 3：底色 + 覆盖率×颜色，
-    // 天然像自发光玻璃；mode 语义见 graphics.h，2026-11-24 起 AA 线才真的认 mode）
-    #define FLIP_RIM(x1, y1, x2, y2) do { \
-        gfx_draw_line_anti_aliasing(g, (x1), (y1), (x2), (y2), 1.8f, \
-            k_rim_glow[0], k_rim_glow[1], k_rim_glow[2], 3); \
-        gfx_draw_line_anti_aliasing(g, (x1), (y1), (x2), (y2), 1.0f, \
-            k_rim[0], k_rim[1], k_rim[2], 3); \
-    } while (0)
-    FLIP_RIM((float)fx, (float)fy, xl, yn0);
-    FLIP_RIM(xl, yn0, xl, yn1);
-    FLIP_RIM(xl, yn1, (float)fx, (float)fye);
-    FLIP_RIM((float)fxe, (float)fy, xr, yn0);
-    FLIP_RIM(xr, yn0, xr, yn1);
-    FLIP_RIM(xr, yn1, (float)fxe, (float)fye);
-    #undef FLIP_RIM
-
-    // 颈口一线微光（提示这里是通道）
-    gfx_draw_rectangle(g, ix, iy1, (uint32_t)(ix2 - ix), 1,
-                       p->accent_dim[0], p->accent_dim[1], p->accent_dim[2], 110);
-
-    // 压板内侧：顶部亮边 + 阴影（遮住粒子越界溢出的 1 像素）；底部阴影 + 暗边
+    // 视口上下 1px 暗边（遮住粒子越界溢出的边缘）
     gfx_draw_rectangle(g, fx, fy, (uint32_t)fw, 1,
-                       k_stage_plate_hi[0], k_stage_plate_hi[1], k_stage_plate_hi[2], 1);
-    gfx_draw_rectangle(g, fx, fy + 1, (uint32_t)fw, 1, 0, 0, 0, 90);
-    gfx_draw_rectangle(g, fx, fye - 2, (uint32_t)fw, 1, 0, 0, 0, 90);
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
     gfx_draw_rectangle(g, fx, fye - 1, (uint32_t)fw, 1,
-                       k_stage_plate_lo[0], k_stage_plate_lo[1], k_stage_plate_lo[2], 1);
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
 }
 
-// 自由流体：矩形槽的四壁（1px 暗边 + 顶部亮边/底部阴影，遮住粒子溢出的边缘）。
+// 自由流体：矩形槽的简单四壁（1px 暗边，遮住粒子溢出的边缘）。
 static void flip_ui_draw_tank_edges(Nano_GFX *g, const Flip_Ui *u) {
     int32_t fx = u->fluid_x;
     int32_t fy = u->fluid_y;
@@ -769,60 +679,14 @@ static void flip_ui_draw_tank_edges(Nano_GFX *g, const Flip_Ui *u) {
     int32_t fh = u->fluid_h;
     int32_t fxe = fx + fw;
     int32_t fye = fy + fh;
-    // 左右/底部槽壁
-    gfx_draw_rectangle(g, fx, fy + 1, 1, (uint32_t)(fh - 2),
-                       k_stage_plate_lo[0], k_stage_plate_lo[1], k_stage_plate_lo[2], 1);
-    gfx_draw_rectangle(g, fxe - 1, fy + 1, 1, (uint32_t)(fh - 2),
-                       k_stage_plate_lo[0], k_stage_plate_lo[1], k_stage_plate_lo[2], 1);
-    gfx_draw_rectangle(g, fx, fye - 1, (uint32_t)fw, 1,
-                       k_stage_plate_lo[0], k_stage_plate_lo[1], k_stage_plate_lo[2], 1);
-    // 顶部：亮边 + 阴影；底部：阴影 + 暗边
+    gfx_draw_rectangle(g, fx, fy, 1, (uint32_t)fh,
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
+    gfx_draw_rectangle(g, fxe - 1, fy, 1, (uint32_t)fh,
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
     gfx_draw_rectangle(g, fx, fy, (uint32_t)fw, 1,
-                       k_stage_plate_hi[0], k_stage_plate_hi[1], k_stage_plate_hi[2], 1);
-    gfx_draw_rectangle(g, fx, fy + 1, (uint32_t)fw, 1, 0, 0, 0, 90);
-    gfx_draw_rectangle(g, fx, fye - 2, (uint32_t)fw, 1, 0, 0, 0, 90);
-}
-
-// 前玻璃：斜向反光 + 上下内阴影，把粒子与沙漏实体统一到同一块玻璃后面。
-// 注：gfx_draw_triangle 的 mode>=4 在扫描线路径里按“加色”处理，故这里用低加色值
-// 叠 3 层形成柔和的斜向高光；矩形则走逐像素 alpha，用于压暗的内阴影。
-static void flip_ui_draw_glass(Nano_GFX *g, const Flip_Ui *u, int32_t free_mode) {
-    int32_t fx = u->fluid_x;
-    int32_t fy = u->fluid_y;
-    int32_t fw = u->fluid_w;
-    int32_t fh = u->fluid_h;
-    int32_t fxe = fx + fw;
-    int32_t fye = fy + fh;
-
-    // 斜向反光：三层由宽到窄、由暗到亮（低加色，避免压过粒子）
-    gfx_draw_triangle(g, fx + fw * 4 / 100, fy, fx + fw * 40 / 100, fy,
-                      fx + fw * 60 / 100, fye, 1, 2, 3, 4, 3);
-    gfx_draw_triangle(g, fx + fw * 4 / 100, fy, fx + fw * 60 / 100, fye,
-                      fx + fw * 26 / 100, fye, 1, 2, 3, 4, 3);
-    gfx_draw_triangle(g, fx + fw * 19 / 100, fy, fx + fw * 30 / 100, fy,
-                      fx + fw * 51 / 100, fye, 1, 3, 3, 5, 3);
-    gfx_draw_triangle(g, fx + fw * 19 / 100, fy, fx + fw * 51 / 100, fye,
-                      fx + fw * 40 / 100, fye, 1, 3, 3, 5, 3);
-    gfx_draw_triangle(g, fx + fw * 24 / 100, fy, fx + fw * 27 / 100, fy,
-                      fx + fw * 48 / 100, fye, 1, 3, 4, 6, 3);
-    gfx_draw_triangle(g, fx + fw * 24 / 100, fy, fx + fw * 48 / 100, fye,
-                      fx + fw * 45 / 100, fye, 1, 3, 4, 6, 3);
-
-    // 上下内阴影（逐像素 alpha）：玻璃凹陷的深度
-    for (int32_t i = 1; i <= 4; i++) {
-        uint8_t a = (uint8_t)(28 - (i - 1) * 7);
-        gfx_draw_rectangle(g, fx, fy + i, (uint32_t)fw, 1, 0, 0, 0, a);
-        gfx_draw_rectangle(g, fx, fye - 1 - i, (uint32_t)fw, 1, 0, 0, 0, a);
-    }
-
-    // 自由模式的矩形槽：左右内壁也补一道内阴影，强调“玻璃缸”四壁
-    if (free_mode) {
-        for (int32_t i = 1; i <= 3; i++) {
-            uint8_t a = (uint8_t)(22 - (i - 1) * 6);
-            gfx_draw_rectangle(g, fx + i, fy + 4, 1, (uint32_t)(fh - 8), 0, 0, 0, a);
-            gfx_draw_rectangle(g, fxe - 1 - i, fy + 4, 1, (uint32_t)(fh - 8), 0, 0, 0, a);
-        }
-    }
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
+    gfx_draw_rectangle(g, fx, fye - 1, (uint32_t)fw, 1,
+                       k_stage_edge[0], k_stage_edge[1], k_stage_edge[2], 1);
 }
 
 // ---- 左右仪表 --------------------------------------------------------------
@@ -943,11 +807,12 @@ static void flip_ui_palette_content(Nano_GFX *g, const Ui_Button *b,
                                     int32_t base_cx, int32_t base_cy,
                                     Ui_Button_Visual vis, void *user) {
     const Flip_Ui_Palette *p = (const Flip_Ui_Palette *)user;
-    int32_t group = 6 + 3 + 24;
+    int32_t tw = gfx_font_measure_text(GFX_FONT_ALPHA_12, L"配色");
+    int32_t group = 6 + 3 + tw;
     int32_t gx = base_cx - group / 2;
-    int32_t ty = ui_button_label_cy(b, vis);
+    int32_t ty = ui_button_text_cy(b, GFX_FONT_ALPHA_12, L"配色", vis);
     flip_ui_circle(g, gx + 3, base_cy, 3, p->accent, 1);
-    flip_ui_text(g, GFX_FONT_ALPHA_12, L"配色", gx + 9, ty - 7, p->text, 1);
+    flip_ui_text_centered(g, GFX_FONT_ALPHA_12, L"配色", gx + 9 + tw / 2, ty, p->text, 1);
 }
 
 // ---- 「配色」胶囊（底部控制条；打开模态色板）--------------------------------
@@ -1197,8 +1062,7 @@ void ui_flip_render_frame(Key_Event *key_event, Global_State *global_state) {
 
     // ---- 背景 + 舞台外框（用上一帧的运行态决定描边色，避免多算一次流体）----
     flip_ui_bg(global_state->gfx, &pal);
-    flip_ui_draw_stage_frame(global_state->gfx, &u, &pal, !s_ui_fanqie_is_running,
-                             gravity_y <= 0, free_mode);
+    flip_ui_draw_stage_frame(global_state->gfx, &u, &pal, !s_ui_fanqie_is_running);
 
     // ---- 流体：只画进舞台视口（视口与屏幕同宽高比 ⇒ 物理参数 k / 网格不变）----
     flip_set_color_style(s_ui_flip_color_style);   // 纯渲染配色（不影响物理）
@@ -1221,10 +1085,8 @@ void ui_flip_render_frame(Key_Event *key_event, Global_State *global_state) {
         flip_ui_draw_tank_edges(global_state->gfx, &u);
     }
     else {
-        flip_ui_draw_walls(global_state->gfx, &u, &pal);
+        flip_ui_draw_walls(global_state->gfx, &u);
     }
-    // 前玻璃：斜向反光 + 内阴影，让粒子与实体看起来在同一块玻璃后面
-    flip_ui_draw_glass(global_state->gfx, &u, free_mode);
 
     // ---- 沙漏重置判定（逻辑与旧版一致）；自由流体模式没有“流完”，计时器只做秒表 ----
     if (free_mode) {
@@ -1319,7 +1181,7 @@ void ui_flip_render_frame(Key_Event *key_event, Global_State *global_state) {
     }
 
     // ---- chrome：顶栏 / 左右仪表 / 底部控制条 ----
-    flip_ui_draw_header(key_event, global_state, &u, &pal, elapsed_ms,
+    flip_ui_draw_header(global_state, &u, &pal, elapsed_ms,
                         s_ui_fanqie_is_running, s_ui_flip_ui_pressed);
     if (free_mode) {
         flip_ui_draw_free_rails(global_state->gfx, &u, &pal, total_count);

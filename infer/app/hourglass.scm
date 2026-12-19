@@ -1,6 +1,6 @@
 ;@id=hourglass
 ;@title=电子沙漏
-;@version=2026-12-04
+;@version=2026-12-20
 ;; ============================================================================
 ;; 电子沙漏（沙漏番茄钟 · FLIP 流体）—— 灵机应用程序
 ;;
@@ -25,7 +25,7 @@
 ;;   · 版面：320×240 设计基准按 (SX,SY,RS) 三个比例缩放（= flip_ui_layout 的
 ;;     FX/FY/FR 宏）。所有控件矩形、仪表槽、弹层色块的位置与 320×240 时逐像素相同。
 ;;   · 配色：深/浅两套 chrome（跟随宿主全局主题，经 (Flip.theme) 查询）、5 档色彩风格
-;;     （黄/蓝/绿/青/彩）派生强调色（accent / accent_dim / accent_off / on_accent）。
+;;     （黄/蓝/绿/青/彩，默认彩）派生强调色（accent / accent_dim / accent_off / on_accent）。
 ;;   · 物理参数：pool_width = 屏宽/屏高、pool_height = 1.0、resolution = 24、
 ;;     dt = 1.6/60（节流时 0.6/60）、flip_ratio 0.8、压力迭代 20、粒子分离 2 轮、
 ;;     over_relaxation 1.0、compensate_drift 1、separate_particles 1。
@@ -35,7 +35,7 @@
 ;;     `thr = (1-50)·p² + 50`（C 版原式），自由模式整条机制关闭。
 ;;   · 计时/复位判定：上腔空 → 计时停止；下腔空（= 被翻转过来）→ 重新计时；
 ;;     自由模式没有"流完"，计时退化为秒表。
-;;   · 计时显示：MM:SS 七段码（段长 8、段粗 2、间隔 2，与 C 版同参数）+ 百分秒小字。
+;;   · 计时显示：MM:SS 普通粗体文本 + 百分秒小字（两段基线对齐）。
 ;;   · 报警：仅沙漏模式 + 节流开启 + 真实计时 ≥3s 流完才触发；鸣震 600ms / 静默 600ms，
 ;;     共 6 个周期，跨帧非阻塞状态机（同一套相位机）。
 ;;   · 流量读数：每 1000ms 统计一次上腔粒子数的变化率（首拍只建基线，避免假尖峰）。
@@ -65,7 +65,7 @@
 ;;     右栏滑杆的拖动优先级高于普通按钮、配色弹层是模态——这些都不是逐按钮电平记账
 ;;     能表达的。故本 App 用与 C 版逐句一致的按下/松开边沿状态机（flip_ui_hit /
 ;;     flip_ui_view_index / flip_ui_slider_set / flip_ui_swatch_hit 的直译）。
-;;   · 顶栏状态胶囊、七段码计时、左右仪表槽、沙漏实体/玻璃、配色弹层为自绘。
+;;   · 顶栏状态胶囊、粗体文本计时、左右仪表槽、沙漏实体、配色弹层为自绘。
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数、无一元取负（写 (- 0 x)）；
 ;; `/` 与 `mod` 恒返回浮点（取整一律 Math.floor / Math.round）；无 let/list/map/append/
@@ -139,10 +139,7 @@
 (define mode_x (+ chip_x (+ chip_w (fx 2))))
 (define mode_y chip_y)
 (define mode_r (idiv mode_h 2))
-(define timer_y (fy 4))
-(define seg_len (max2 (fr 8) 4))
-(define seg_thick (max2 (fr 2) 1))
-(define seg_gap (max2 (fr 2) 1))
+(define timer_gap (max2 (fr 2) 1))
 (define exit_w (fx 46))
 (define exit_h (fy 20))
 (define exit_r (idiv exit_h 2))
@@ -242,15 +239,9 @@
 (define P_FLUID_TOP 16)
 (define P_FLUID_BOT 17)
 
-;; 舞台拟物色（两套主题共用；= k_stage_bevel / k_stage_case / k_stage_plate_*）
-(define k_bevel_r 78) (define k_bevel_g 94) (define k_bevel_b 120)
-(define k_case_r 34) (define k_case_g 43) (define k_case_b 58)
-(define k_plhi_r 70) (define k_plhi_g 86) (define k_plhi_b 112)
-(define k_pllo_r 16) (define k_pllo_g 21) (define k_pllo_b 30)
-(define k_wallhi_r 32) (define k_wallhi_g 41) (define k_wallhi_b 56)
-(define k_walllo_r 19) (define k_walllo_g 25) (define k_walllo_b 37)
-(define k_rim_r 104) (define k_rim_g 132) (define k_rim_b 170)
-(define k_rimglow_r 34) (define k_rimglow_g 46) (define k_rimglow_b 66)
+;; 舞台简化色（两套主题共用；= k_stage_edge / k_wall_body）
+(define k_stage_edge_r 16) (define k_stage_edge_g 21) (define k_stage_edge_b 30)
+(define k_wall_r 22) (define k_wall_g 29) (define k_wall_b 42)
 
 (define PAL (cdr (cons 0 (quote ()))))
 (define sep_alpha 70)
@@ -359,19 +350,6 @@
         }
         #f)))
 
-(define rr_rgb
-  (lambda (x y w h r cr cg cb)
-    (define rm 0)
-    (define rad r)
-    (if (and (> w 0) (> h 0))
-        {
-          (set! rm (idiv (min2 w h) 2))
-          (if (< rad 0) (set! rad 0) #f)
-          (if (> rad rm) (set! rad rm) #f)
-          (Gfx.rounded_rect x y w h rad rad rad rad cr cg cb 1)
-        }
-        #f)))
-
 (define cir
   (lambda (cx cy r i)
     (if (> r 0) (Gfx.fill_circle_aa cx cy r (pr i) (pg i) (pb i) 1) #f)))
@@ -384,15 +362,46 @@
 ;; 而灵机 (Gfx.draw_text) 的 y 是墨迹顶；两者相差 = 基线 − 基线上高）。
 (define fi12 (Gfx.font_info 1))
 (define fi16 (Gfx.font_info 2))
-(define half_w (if (null? fi12) 7 (get_item fi12 0)))
+(define font16b (Gfx.font_bold 2))
+(define fi16b (Gfx.font_info font16b))
+(define line12 (if (null? fi12) 15 (get_item fi12 2)))
 (define base12 (if (null? fi12) 12 (get_item fi12 3)))
 (define base16 (if (null? fi16) 14 (get_item fi16 3)))
+(define line16b (if (null? fi16b) 18 (get_item fi16b 2)))
+(define base16b (if (null? fi16b) base16 (get_item fi16b 3)))
 (define gmCJK (Gfx.glyph_metrics 1 20013))
 (define asc12 (if (null? gmCJK) 10 (get_item gmCJK 1)))
 (define gmCJK16 (Gfx.glyph_metrics 2 20013))
 (define asc16 (if (null? gmCJK16) 13 (get_item gmCJK16 1)))
+(define gmCJK16b (Gfx.glyph_metrics font16b 20013))
+(define asc16b (if (null? gmCJK16b) asc16 (get_item gmCJK16b 1)))
 (define gap12 (max2 0 (- base12 (dround asc12))))
 (define gap16 (max2 0 (- base16 (dround asc16))))
+(define gap16b (max2 0 (- base16b (dround asc16b))))
+(define px12 (Math.floor (Gfx.font_px 1)))
+(define px16b (Math.floor (Gfx.font_px font16b)))
+(define pal_tw (Gfx.text_width_px_w px12 0 "配色"))
+(define pal_ink_dy (BTN.label_ink_dy "配色" 1))
+
+;; 计时文本固定几何：右侧锚定退出按钮左侧，左侧 x 按最宽数字预留大/小两段宽度，
+;; 数字宽度不等时刷新也不会整体左右跳动。
+(define max_digit_w
+  (lambda (px weight)
+    (define cp 48)
+    (define mw 0)
+    (define w 0)
+    (while (<= cp 57)
+      {
+        (set! w (Gfx.text_width_px_w px weight (String.fromCharCode cp)))
+        (if (> w mw) (set! mw w) #f)
+        (set! cp (+ cp 1))
+      })
+    mw))
+(define timer_tw (+ (* 4 (max_digit_w px16b 1)) (Gfx.text_width_px_w px16b 1 ":")))
+(define timer_cw (+ (* 2 (max_digit_w px12 0)) (Gfx.text_width_px_w px12 0 ".")))
+(define timer_x (- timer_right (+ (+ timer_tw timer_gap) timer_cw)))
+(if (< timer_x (+ (+ mode_x mode_w) 2)) (set! timer_x (+ (+ mode_x mode_w) 2)) #f)
+(define timer_cx (+ (+ timer_x timer_tw) timer_gap))
 
 ;; 注意： (Gfx.draw_text) 用的是**当前字模**（(Gfx.set_font) 设的宿主单例状态），
 ;; 所以 16px 的两处（标题、仪表读数）必须先切字模再切回来——与 app/pedometer.scm
@@ -408,98 +417,22 @@
       (Gfx.draw_text s x (+ y gap16) (pr i) (pg i) (pb i))
       (Gfx.set_font 1)
     }))
+(define txt16b
+  (lambda (s x y i)
+    {
+      (Gfx.set_font font16b)
+      (Gfx.draw_text s x (+ y gap16b) (pr i) (pg i) (pb i))
+      (Gfx.set_font 1)
+    }))
 (define txtc12 (lambda (s cx cy i) (Gfx.draw_text_centered 1 s cx cy (pr i) (pg i) (pb i) 1)))
 (define txtc16 (lambda (s cx cy i) (Gfx.draw_text_centered 2 s cx cy (pr i) (pg i) (pb i) 1)))
-
-;; 柔和光斑（= flip_ui_radial_glow 的近似：同色、同半径、同峰值 alpha；
-;; 剖面用图形层的 (1−(d/R)²)²，比 C 版 (1−d/R)² 中心更平、边缘更陡，视觉一致）
-(define glow (lambda (cx cy r i gain) (Gfx.fill_glow_aa cx cy r (pr i) (pg i) (pb i) gain)))
-
-;; ---- 七段码（= ui_draw_7seg_digit / ui_draw_7seg_colon 的精简直译）--------
-;; 段索引：0 上、1 右上、2 右下、3 下、4 左下、5 左上、6 中
-(define seg_map
-  '((1 1 1 1 1 1 0) (0 1 1 0 0 0 0) (1 1 0 1 1 0 1) (1 1 1 1 0 0 1) (0 1 1 0 0 1 1)
-    (1 0 1 1 0 1 1) (1 0 1 1 1 1 1) (1 1 1 0 0 0 0) (1 1 1 1 1 1 1) (1 1 1 1 0 1 1)))
-(define seg_on (lambda (d k) (get_item (get_item seg_map d) k)))
-
-;; 一段（含两端的圆头像素；= draw_seg_rect 在 1~2px 粗细下的等价画法）
-(define seg_rect
-  (lambda (x y w h on cr cg cb)
-    (define t 0)
-    (define i 1)
-    (define y1 0)
-    (define y2 0)
-    (define x1 0)
-    (define x2 0)
-    (if (== on 1)
-        {
-          (frect_rgb x y w h cr cg cb)
-          (if (> w h)
-              {
-                (set! t h)
-                (while (<= i (idiv t 2))
-                  {
-                    (set! y1 (+ y (+ (idiv t 2) (- 0 (idiv (- t (* 2 i)) 2)))))
-                    (set! y2 (+ y (+ (idiv t 2) (idiv (- t (* 2 i)) 2))))
-                    (frect_rgb (- x i) y1 1 (+ (- y2 y1) 1) cr cg cb)
-                    (frect_rgb (+ x w) y1 1 (+ (- y2 y1) 1) cr cg cb)
-                    (set! i (+ i 1))
-                  })
-              }
-              {
-                (set! t w)
-                (while (<= i (idiv t 2))
-                  {
-                    (set! x1 (+ x (+ (idiv t 2) (- 0 (idiv (- t (* 2 i)) 2)))))
-                    (set! x2 (+ x (+ (idiv t 2) (idiv (- t (* 2 i)) 2))))
-                    (frect_rgb x1 (- y i) (+ (- x2 x1) 1) 1 cr cg cb)
-                    (frect_rgb x1 (+ y h) (+ (- x2 x1) 1) 1 cr cg cb)
-                    (set! i (+ i 1))
-                  })
-              })
-        }
-        #f)))
-
-(define seg_digit
-  (lambda (d ox oy l w cr cg cb)
-    (seg_rect (+ ox w) oy l w (seg_on d 0) cr cg cb)
-    (seg_rect (+ (+ ox w) l) (+ oy w) w l (seg_on d 1) cr cg cb)
-    (seg_rect (+ (+ ox w) l) (+ (+ (+ oy w) l) w) w l (seg_on d 2) cr cg cb)
-    (seg_rect (+ ox w) (+ (+ (+ oy w) l) (+ w l)) l w (seg_on d 3) cr cg cb)
-    (seg_rect ox (+ (+ oy w) (+ l w)) w l (seg_on d 4) cr cg cb)
-    (seg_rect ox (+ oy w) w l (seg_on d 5) cr cg cb)
-    (seg_rect (+ ox w) (+ (+ oy w) l) l w (seg_on d 6) cr cg cb)))
-
-(define seg_colon
-  (lambda (ox oy l w cr cg cb)
-    (define h (+ (* 2 l) (* 3 w)))
-    (define dw (idiv (+ l (* 2 w)) 2))
-    (define cx (+ ox (idiv dw 2)))
-    (define x0 (- cx (idiv w 2)))
-    (define y1 (- (Math.floor (+ oy (* h 0.25))) (idiv w 2)))
-    (define y2 (- (Math.floor (+ oy (* h 0.75))) (idiv w 2)))
-    (frect_rgb x0 y1 w w cr cg cb)
-    (frect_rgb x0 y2 w w cr cg cb)))
-
-;; "MM:SS" 的总宽度（= ui_measure_7seg_string 的步进规则）
-(define seg_str_w
-  (lambda ()
-    (define dw (+ seg_len (* 2 seg_thick)))
-    (define colw (idiv dw 2))
-    (dround (+ (* 4 (+ dw seg_gap)) (+ colw seg_gap)))))
-
-(define seg_str_h (lambda () (+ (* 2 seg_len) (* 3 seg_thick))))
-
-(define seg_draw_2
-  (lambda (n ox oy cr cg cb)
-    (define dw (+ seg_len (* 2 seg_thick)))
-    (seg_digit (idiv n 10) ox oy seg_len seg_thick cr cg cb)
-    (seg_digit (Math.floor (mod n 10)) (+ ox (+ dw seg_gap)) oy seg_len seg_thick cr cg cb)))
 
 ;; ---- 文本缓存（避免每帧 String.concat 制造短串，见 manual §3.4）----------
 
 (define txt_cs ".")
 (define cache_cs -1)
+(define txt_time "00:00")
+(define cache_time -1)
 (define txt_prog "0%")
 (define cache_prog -1)
 (define txt_remain "余0")
@@ -539,7 +472,7 @@
 
 ;; ---- 状态 ---------------------------------------------------------------
 
-(define color_style 0)
+(define color_style 4)
 (define picker_open 0)
 (define picker_pressed UI_NONE)
 (define free_mode 0)
@@ -807,68 +740,20 @@
         (set! y (+ y 8))
       })))
 
-;; ---- 舞台外框（= flip_ui_draw_stage_frame）--------------------------------
+;; ---- 舞台外框（= flip_ui_draw_stage_frame：简化纯色卡片 + 视口底）----------
 
 (define draw_stage_frame
-  (lambda (finished sand_at_bottom)
-    (define plate_x 0)
-    (define plate_w 0)
-    (define gcx 0)
-    (define gcy 0)
-    (define rg 0)
-    (define pool_y 0)
-    (define prr 0)
-    (define i 0)
-    (define y0 0)
-    (define y1 0)
-    (define t 0)
-    (define cr 0)
-    (define cg 0)
-    (define cb 0)
-    ;; 外框：1px 深边（完成态染强调色）+ 1px 倒角高光 + 壳体
+  (lambda (finished)
+    ;; 外框：1px 深边（完成态染强调色）+ 纯色卡片底
     (if (== finished 1)
         (rr (- card_x 1) (- card_y 1) (+ card_w 2) (+ card_h 2) (+ card_r 1) P_ACCENT_DIM)
         (rr (- card_x 1) (- card_y 1) (+ card_w 2) (+ card_h 2) (+ card_r 1) P_CARD_EDGE))
-    (rr_rgb card_x card_y card_w card_h card_r k_bevel_r k_bevel_g k_bevel_b)
-    (rr_rgb (+ card_x 1) (+ card_y 1) (- card_w 2) (- card_h 2) (- card_r 1)
-            k_case_r k_case_g k_case_b)
-    ;; 上下压板
-    (set! plate_x (+ (+ card_x (idiv card_r 2)) 1))
-    (set! plate_w (- card_w (* 2 (+ (idiv card_r 2) 1))))
-    (rr_rgb plate_x (+ card_y 1) plate_w 2 1 k_plhi_r k_plhi_g k_plhi_b)
-    (frect_rgb plate_x (+ card_y 3) plate_w 1 k_pllo_r k_pllo_g k_pllo_b)
-    (frect_rgb plate_x (- (+ card_y card_h) 3) plate_w 1 k_plhi_r k_plhi_g k_plhi_b)
-    (rr_rgb plate_x (- (+ card_y card_h) 2) plate_w 2 1 k_pllo_r k_pllo_g k_pllo_b)
-    ;; 侧边框 1px 倒角（左亮右暗）
-    (frect_rgb (+ card_x 2) (+ (+ card_y card_r) 2) 1 (- card_h (* 2 (+ card_r 2))) 52 64 84)
-    (frect_rgb (- (+ card_x card_w) 3) (+ (+ card_y card_r) 2) 1 (- card_h (* 2 (+ card_r 2))) 12 16 24)
-    ;; 流体视口底色：上暗下更暗的竖向渐变（4 段）
-    (set! i 0)
-    (while (< i 4)
-      {
-        (set! y0 (+ fluid_y (idiv (* fluid_h i) 4)))
-        (set! y1 (+ fluid_y (idiv (* fluid_h (+ i 1)) 4)))
-        (set! t (* i 85))
-        (set! cr (+ (pr P_FLUID_TOP) (idiv (* (- (pr P_FLUID_BOT) (pr P_FLUID_TOP)) t) 255)))
-        (set! cg (+ (pg P_FLUID_TOP) (idiv (* (- (pg P_FLUID_BOT) (pg P_FLUID_TOP)) t) 255)))
-        (set! cb (+ (pb P_FLUID_TOP) (idiv (* (- (pb P_FLUID_BOT) (pb P_FLUID_TOP)) t) 255)))
-        (frect_rgb fluid_x y0 fluid_w (- y1 y0) cr cg cb)
-        (set! i (+ i 1))
-      })
-    ;; 瓶颈暖光（自由模式没有瓶颈）
-    (set! gcx (+ fluid_x (idiv fluid_w 2)))
-    (set! gcy (+ fluid_y (idiv fluid_h 2)))
-    (set! rg (idiv (min2 fluid_w fluid_h) 5))
-    (if (== free_mode 0) (glow gcx gcy rg P_ACCENT 0.102) #f)
-    ;; 沙池底光：跟随重力落在沙粒堆积的一侧
-    (if (== sand_at_bottom 1)
-        (set! pool_y (+ fluid_y (idiv (* fluid_h 74) 100)))
-        (set! pool_y (+ fluid_y (idiv (* fluid_h 26) 100))))
-    (set! prr (idiv (min2 fluid_w fluid_h) 4))
-    (glow gcx pool_y prr P_ACCENT 0.071)
+    (rr card_x card_y card_w card_h card_r P_PANEL)
+    ;; 流体视口底色：单一深色，不再做竖向渐变
+    (frect_rgb fluid_x fluid_y fluid_w fluid_h (pr P_FLUID_TOP) (pg P_FLUID_TOP) (pb P_FLUID_TOP))
     #t))
 
-;; ---- 沙漏实体（= flip_ui_draw_walls：6 段梯形渐变 + 玻璃内沿）--------------
+;; ---- 沙漏实体（= flip_ui_draw_walls：纯色平面图元，无渐变与玻璃内沿）-------
 
 (define wall_edge
   (lambda (y is_right)
@@ -902,123 +787,37 @@
     (define b 0)
     (define y0 0)
     (define y1 0)
-    (define t 0.0)
-    (define cr 0)
-    (define cg 0)
-    (define cb 0)
     (define lx0 0)
     (define lx1 0)
     (define rx0 0)
     (define rx1 0)
-    (define iy0 (dround yn0))
-    (define iy1 (dround yn1))
-    (define ix (dround xl))
-    (define ix2 (dround xr))
     (while (< b bands)
       {
         (set! y0 (+ fy2 (idiv (* fluid_h b) bands)))
         (set! y1 (+ fy2 (idiv (* fluid_h (+ b 1)) bands)))
-        (set! t (/ (+ b 0.5) bands))
-        (set! cr (dround (+ k_wallhi_r (* (- k_walllo_r k_wallhi_r) t))))
-        (set! cg (dround (+ k_wallhi_g (* (- k_walllo_g k_wallhi_g) t))))
-        (set! cb (dround (+ k_wallhi_b (* (- k_walllo_b k_wallhi_b) t))))
         (set! lx0 (dround (wall_edge y0 0)))
         (set! lx1 (dround (wall_edge y1 0)))
         (set! rx0 (dround (wall_edge y0 1)))
         (set! rx1 (dround (wall_edge y1 1)))
-        (Gfx.draw_triangle fx2 y0 lx0 y0 lx1 y1 1 cr cg cb 1)
-        (Gfx.draw_triangle fx2 y0 lx1 y1 fx2 y1 1 cr cg cb 1)
-        (Gfx.draw_triangle fxe y0 rx0 y0 rx1 y1 1 cr cg cb 1)
-        (Gfx.draw_triangle fxe y0 rx1 y1 fxe y1 1 cr cg cb 1)
+        (Gfx.draw_triangle fx2 y0 lx0 y0 lx1 y1 1 k_wall_r k_wall_g k_wall_b 1)
+        (Gfx.draw_triangle fx2 y0 lx1 y1 fx2 y1 1 k_wall_r k_wall_g k_wall_b 1)
+        (Gfx.draw_triangle fxe y0 rx0 y0 rx1 y1 1 k_wall_r k_wall_g k_wall_b 1)
+        (Gfx.draw_triangle fxe y0 rx1 y1 fxe y1 1 k_wall_r k_wall_g k_wall_b 1)
         (set! b (+ b 1))
       })
-    ;; 玻璃内沿：1.8px 低亮度辉光 + 1px 亮边（加色模式 3）
-    (Gfx.draw_line_aa_mode fx2 fy2 xl yn0 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode fx2 fy2 xl yn0 1.0 k_rim_r k_rim_g k_rim_b 3)
-    (Gfx.draw_line_aa_mode xl yn0 xl yn1 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode xl yn0 xl yn1 1.0 k_rim_r k_rim_g k_rim_b 3)
-    (Gfx.draw_line_aa_mode xl yn1 fx2 fye 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode xl yn1 fx2 fye 1.0 k_rim_r k_rim_g k_rim_b 3)
-    (Gfx.draw_line_aa_mode fxe fy2 xr yn0 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode fxe fy2 xr yn0 1.0 k_rim_r k_rim_g k_rim_b 3)
-    (Gfx.draw_line_aa_mode xr yn0 xr yn1 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode xr yn0 xr yn1 1.0 k_rim_r k_rim_g k_rim_b 3)
-    (Gfx.draw_line_aa_mode xr yn1 fxe fye 1.8 k_rimglow_r k_rimglow_g k_rimglow_b 3)
-    (Gfx.draw_line_aa_mode xr yn1 fxe fye 1.0 k_rim_r k_rim_g k_rim_b 3)
-    ;; 颈口一线微光
-    (frect_a ix iy1 (- ix2 ix) 1 P_ACCENT_DIM 110)
-    ;; 压板内侧：顶部亮边 + 阴影；底部阴影 + 暗边
-    (frect_rgb fluid_x fluid_y fluid_w 1 k_plhi_r k_plhi_g k_plhi_b)
-    (frect_ar fluid_x (+ fluid_y 1) fluid_w 1 0 0 0 90)
-    (frect_ar fluid_x (- fye 2) fluid_w 1 0 0 0 90)
-    (frect_rgb fluid_x (- fye 1) fluid_w 1 k_pllo_r k_pllo_g k_pllo_b)
+    ;; 视口上下 1px 暗边（遮住粒子越界溢出的边缘）
+    (frect_rgb fluid_x fluid_y fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
+    (frect_rgb fluid_x (- fye 1) fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
     #t))
 
-;; ---- 自由模式矩形槽四壁（= flip_ui_draw_tank_edges）------------------------
+;; ---- 自由模式矩形槽四壁（= flip_ui_draw_tank_edges：简单 1px 暗边）---------
 
 (define draw_tank_edges
   (lambda ()
-    (frect_rgb fluid_x (+ fluid_y 1) 1 (- fluid_h 2) k_pllo_r k_pllo_g k_pllo_b)
-    (frect_rgb (- (+ fluid_x fluid_w) 1) (+ fluid_y 1) 1 (- fluid_h 2) k_pllo_r k_pllo_g k_pllo_b)
-    (frect_rgb fluid_x (- (+ fluid_y fluid_h) 1) fluid_w 1 k_pllo_r k_pllo_g k_pllo_b)
-    (frect_rgb fluid_x fluid_y fluid_w 1 k_plhi_r k_plhi_g k_plhi_b)
-    (frect_ar fluid_x (+ fluid_y 1) fluid_w 1 0 0 0 90)
-    (frect_ar fluid_x (- (+ fluid_y fluid_h) 2) fluid_w 1 0 0 0 90)
-    #t))
-
-;; ---- 前玻璃（= flip_ui_draw_glass：斜向反光 + 上下内阴影）------------------
-
-(define draw_glass
-  (lambda ()
-    (define i 0)
-    (define a 0)
-    ;; 斜向反光：三层由宽到窄、由暗到亮（低加色值，避免压过粒子）
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 4) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 40) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 60) 100)) (+ fluid_y fluid_h)
-                       1 2 3 4 3)
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 4) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 60) 100)) (+ fluid_y fluid_h)
-                       (+ fluid_x (idiv (* fluid_w 26) 100)) (+ fluid_y fluid_h)
-                       1 2 3 4 3)
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 19) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 30) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 51) 100)) (+ fluid_y fluid_h)
-                       1 3 3 5 3)
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 19) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 51) 100)) (+ fluid_y fluid_h)
-                       (+ fluid_x (idiv (* fluid_w 40) 100)) (+ fluid_y fluid_h)
-                       1 3 3 5 3)
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 24) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 27) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 48) 100)) (+ fluid_y fluid_h)
-                       1 3 4 6 3)
-    (Gfx.draw_triangle (+ fluid_x (idiv (* fluid_w 24) 100)) fluid_y
-                       (+ fluid_x (idiv (* fluid_w 48) 100)) (+ fluid_y fluid_h)
-                       (+ fluid_x (idiv (* fluid_w 45) 100)) (+ fluid_y fluid_h)
-                       1 3 4 6 3)
-    ;; 上下内阴影（逐像素 alpha）：玻璃凹陷的深度
-    (set! i 1)
-    (while (<= i 4)
-      {
-        (set! a (- 28 (* (- i 1) 7)))
-        (frect_ar fluid_x (+ fluid_y i) fluid_w 1 0 0 0 a)
-        (frect_ar fluid_x (- (- (+ fluid_y fluid_h) 1) i) fluid_w 1 0 0 0 a)
-        (set! i (+ i 1))
-      })
-    ;; 自由模式的矩形槽：左右内壁也补一道内阴影
-    (if (== free_mode 1)
-        {
-          (set! i 1)
-          (while (<= i 3)
-            {
-              (set! a (- 22 (* (- i 1) 6)))
-              (frect_ar (+ fluid_x i) (+ fluid_y 4) 1 (- fluid_h 8) 0 0 0 a)
-              (frect_ar (- (- (+ fluid_x fluid_w) 1) i) (+ fluid_y 4) 1 (- fluid_h 8) 0 0 0 a)
-              (set! i (+ i 1))
-            })
-        }
-        #f)
+    (frect_rgb fluid_x fluid_y 1 fluid_h k_stage_edge_r k_stage_edge_g k_stage_edge_b)
+    (frect_rgb (- (+ fluid_x fluid_w) 1) fluid_y 1 fluid_h k_stage_edge_r k_stage_edge_g k_stage_edge_b)
+    (frect_rgb fluid_x fluid_y fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
+    (frect_rgb fluid_x (- (+ fluid_y fluid_h) 1) fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
     #t))
 
 ;; ---- 左仪表：进度竖槽（= flip_ui_draw_progress_rail）-----------------------
@@ -1134,12 +933,21 @@
     (define ss (Math.floor (mod total_sec 60)))
     (define cs (idiv (Math.floor (mod elapsed 1000)) 10))
     (define chip_cy (+ chip_y (idiv chip_h 2)))
-    (define tw (seg_str_w))
-    (define th (seg_str_h))
-    (define cw (dround (* 3 half_w)))
-    (define tx 0)
-    (define dw (+ seg_len (* 2 seg_thick)))
-    (define colw (idiv dw 2))
+    (define base_y 0)
+    (define y_big 0)
+    (define y_small 0)
+    (define tcol P_TIMER)
+    ;; 计时文本缓存（每秒/每厘秒更新一次，避免每帧拼串；自由模式不显示计时）
+    (if (== free_mode 0)
+        {
+          (if (not (== total_sec cache_time))
+              { (set! cache_time total_sec)
+                (set! txt_time (String.concat (pad2 mm) (String.concat ":" (pad2 ss)))) } #f)
+          (if (not (== cs cache_cs))
+              { (set! cache_cs cs)
+                (set! txt_cs (String.concat "." (pad2 cs))) } #f)
+        }
+        #f)
     ;; 标题
     (txt16 "电子沙漏" title_x title_y P_TEXT)
     ;; 状态胶囊
@@ -1161,28 +969,17 @@
         (btn_brd btn_mode (pal P_ACCENT))
         (btn_brd btn_mode (pal P_SURFACE_EDGE)))
     (BTN.draw_state btn_mode (== pressed UI_MODE))
-    ;; 数码计时：MM:SS + 百分秒（右对齐到退出按钮左侧）
-    (set! tx (- timer_right (+ (+ tw (* 2 seg_gap)) cw)))
-    (if (< tx (+ (+ mode_x mode_w) 2)) (set! tx (+ (+ mode_x mode_w) 2)) #f)
-    (if (== running 1)
+    ;; 计时：MM:SS 普通粗体文本 + 百分秒小字（自由模式不显示；左侧 x 固定）
+    (if (== free_mode 0)
         {
-          (seg_draw_2 mm tx timer_y (pr P_TIMER) (pg P_TIMER) (pb P_TIMER))
-          (seg_colon (+ tx (* 2 (+ dw seg_gap))) timer_y seg_len seg_thick
-                     (pr P_TIMER) (pg P_TIMER) (pb P_TIMER))
-          (seg_draw_2 ss (+ (+ tx (* 2 (+ dw seg_gap))) (+ colw seg_gap)) timer_y
-                      (pr P_TIMER) (pg P_TIMER) (pb P_TIMER))
+          (set! base_y (+ (idiv (- header_h line16b) 2) base16b))
+          (set! y_big (- base_y base16b))
+          (set! y_small (- base_y base12))
+          (set! tcol (if (== running 1) P_TIMER P_ACCENT))
+          (txt16b txt_time timer_x y_big tcol)
+          (txt12 txt_cs timer_cx y_small P_DIM)
         }
-        {
-          (seg_draw_2 mm tx timer_y (pr P_ACCENT) (pg P_ACCENT) (pb P_ACCENT))
-          (seg_colon (+ tx (* 2 (+ dw seg_gap))) timer_y seg_len seg_thick
-                     (pr P_ACCENT) (pg P_ACCENT) (pb P_ACCENT))
-          (seg_draw_2 ss (+ (+ tx (* 2 (+ dw seg_gap))) (+ colw seg_gap)) timer_y
-                      (pr P_ACCENT) (pg P_ACCENT) (pb P_ACCENT))
-        })
-    (if (not (== cs cache_cs))
-        { (set! cache_cs cs)
-          (set! txt_cs (String.concat "." (pad2 cs))) } #f)
-    (txt12 txt_cs (+ (+ tx tw) (* 2 seg_gap)) (+ timer_y (- th 13)) P_DIM)
+        #f)
     ;; 退出胶囊
     (if (== pressed UI_EXIT)
         {
@@ -1239,6 +1036,7 @@
     (define gy btn_y)
     (define gw view_w)
     (define gh btn_h_final)
+    (define pal_cy 0)
     ;; 复位
     (BTN.draw_state btn_reset (== pressed UI_RESET))
     ;; 画风：三分段控件（容器底 + 1px 描边 + 三个格子）
@@ -1255,11 +1053,14 @@
     ;; 节流开关
     (BTN.draw_state btn_thr (== pressed UI_THROTTLE))
     (btn_label (+ thr_x (idiv thr_w 2)) (+ btn_y (idiv btn_h_final 2)) (thr_text) (thr_text_color) (== pressed UI_THROTTLE))
-    ;; 配色胶囊（底板由控件画，圆点 + 文字自绘）
+    ;; 配色胶囊（底板由控件画，圆点 + 文字自绘；文字按实际墨迹盒垂直居中）
     (BTN.draw_state btn_pal (== pressed UI_PALETTE))
-    (set! gx (- (+ pal_x (idiv pal_w 2)) 16))
+    (set! gx (- (+ pal_x (idiv pal_w 2)) (idiv (+ 9 pal_tw) 2)))
     (cir (+ gx 3) (+ btn_y (idiv btn_h_final 2)) 3 P_ACCENT)
-    (txt12 "配色" (+ gx 9) (- (+ btn_y (idiv btn_h_final 2)) 7) P_TEXT)
+    (set! pal_cy (+ (+ btn_y (idiv btn_h_final 2)) pal_ink_dy))
+    (if (== pressed UI_PALETTE) (set! pal_cy (+ pal_cy 1)) #f)
+    (Gfx.draw_text_centered 1 "配色" (+ (+ gx 9) (idiv pal_tw 2)) pal_cy
+                            (pr P_TEXT) (pg P_TEXT) (pb P_TEXT) 1)
     ;; 流量读数
     (txtc12 "流量" stat_cx stat_y1 P_DIM)
     (if (< flow 0.5)
@@ -1355,7 +1156,7 @@
     (set! sand_bottom (if (<= gravity_y 0.0) 1 0))
     ;; ---- 背景 + 舞台外框 ----
     (draw_bg)
-    (draw_stage_frame finished sand_bottom)
+    (draw_stage_frame finished)
     ;; ---- 流体：只画进舞台视口（视口与屏幕同宽高比 ⇒ 物理参数不变）----
     (if (== free_mode 1)
         (set! dt FLIP_DT_FREE)
@@ -1367,9 +1168,8 @@
                fluid_x fluid_y fluid_w fluid_h)
     (set! upper_count (Flip.upper))
     (set! lower_count (Flip.lower))
-    ;; 沙漏实体 / 矩形槽四壁盖在粒子之上；前玻璃再压一层
+    ;; 沙漏实体 / 矩形槽四壁盖在粒子之上
     (if (== free_mode 1) (draw_tank_edges) (draw_walls))
-    (draw_glass)
     ;; ---- 沙漏重置判定；自由模式没有"流完"，计时器只做秒表 ----
     (if (== free_mode 1)
         { (set! stop_ts 0) (set! is_running 1) }
