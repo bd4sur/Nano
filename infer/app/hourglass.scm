@@ -250,10 +250,13 @@
 (define elist (lambda () (cdr (cons 0 (quote ())))))
 (define d3 (lambda (a b c) (cons a (cons b (cons c (elist))))))
 
+(define PAL_R (elist))
+(define PAL_G (elist))
+(define PAL_B (elist))
 (define pal (lambda (i) (get_item PAL i)))
-(define pr (lambda (i) (get_item (pal i) 0)))
-(define pg (lambda (i) (get_item (pal i) 1)))
-(define pb (lambda (i) (get_item (pal i) 2)))
+(define pr (lambda (i) (get_item PAL_R i)))
+(define pg (lambda (i) (get_item PAL_G i)))
+(define pb (lambda (i) (get_item PAL_B i)))
 (define c0 (lambda (t) (get_item t 0)))
 (define c1 (lambda (t) (get_item t 1)))
 (define c2 (lambda (t) (get_item t 2)))
@@ -280,6 +283,8 @@
     (define offw 0)
     (define on #f)
     (define l (elist))
+    (define pi 0)
+    (define ent #null)
     ;; 深/浅两套 chrome（逐值照抄 flip_ui_palette 的 dark/light 表）
     (if (== is_light 1)
         {
@@ -333,6 +338,19 @@
     (push l (d3 8 12 19))           ; fluid_top
     (push l (d3 3 5 9))             ; fluid_bot
     (set! PAL l)
+    (set! PAL_R (elist))
+    (set! PAL_G (elist))
+    (set! PAL_B (elist))
+    (set! pi 0)
+    (while (< pi (length l))
+      {
+        (set! ent (get_item l pi))
+        (push PAL_R (get_item ent 0))
+        (push PAL_G (get_item ent 1))
+        (push PAL_B (get_item ent 2))
+        (set! pi (+ pi 1))
+      })
+    (set! full_dirty 1)
     (sync_buttons)))
 
 ;; ---- 绘图小工具（= flip_ui_round / flip_ui_circle / flip_ui_text）----------
@@ -402,6 +420,15 @@
 (define timer_x (- timer_right (+ (+ timer_tw timer_gap) timer_cw)))
 (if (< timer_x (+ (+ mode_x mode_w) 2)) (set! timer_x (+ (+ mode_x mode_w) 2)) #f)
 (define timer_cx (+ (+ timer_x timer_tw) timer_gap))
+(define timer_bg_x (- timer_x 2))
+(define timer_bg_w (+ (- timer_right timer_bg_x) 1))
+(define timer_bg_h (- header_h 1))
+(define flow_bg_x (- stat_cx 28))
+(define flow_bg_w 56)
+(define flow_bg_y (+ dock_y 1))
+(define flow_bg_h (- dock_h 1))
+(define rail_text_clear_y (- gauge_value_cy 12))
+(define rail_text_clear_h (- (+ gauge_caption_cy 12) (- gauge_value_cy 12)))
 
 ;; 注意： (Gfx.draw_text) 用的是**当前字模**（(Gfx.set_font) 设的宿主单例状态），
 ;; 所以 16px 的两处（标题、仪表读数）必须先切字模再切回来——与 app/pedometer.scm
@@ -454,21 +481,26 @@
     (define fl (Math.floor (+ flow 0.5)))
     (if (not (== pct cache_prog))
         { (set! cache_prog pct)
-          (set! txt_prog (String.concat (String.atom_to_string pct) "%")) } #f)
+          (set! txt_prog (String.concat (String.atom_to_string pct) "%"))
+          (set! rail_left_text_dirty 1) } #f)
     (if (not (== remaining cache_remain))
         { (set! cache_remain remaining)
-          (set! txt_remain (String.concat "余" (String.atom_to_string remaining))) } #f)
+          (set! txt_remain (String.concat "余" (String.atom_to_string remaining)))
+          (set! rail_left_text_dirty 1) } #f)
     (if (not (== thrv cache_thrv))
         { (set! cache_thrv thrv)
-          (set! txt_thrv (String.concat (String.atom_to_string thrv) "%")) } #f)
+          (set! txt_thrv (String.concat (String.atom_to_string thrv) "%"))
+          (set! rail_right_text_dirty 1) } #f)
     (if (not (== (* eff (if (== is_throttle 1) 1 -1)) cache_cur_raw))
         { (set! cache_cur_raw (* eff (if (== is_throttle 1) 1 -1)))
           (if (== is_throttle 1)
               (set! txt_cur (String.concat "当前" (String.atom_to_string eff)))
-              (set! txt_cur "已关闭")) } #f)
+              (set! txt_cur "已关闭"))
+          (set! rail_right_text_dirty 1) } #f)
     (if (not (== fl cache_flow))
         { (set! cache_flow fl)
-          (set! txt_flow (String.concat (String.atom_to_string fl) "/s")) } #f)))
+          (set! txt_flow (String.concat (String.atom_to_string fl) "/s"))
+          (set! flow_text_dirty 1) } #f)))
 
 ;; ---- 状态 ---------------------------------------------------------------
 
@@ -505,6 +537,26 @@
 (define esc_guard 0)
 ;; 收尾只做一次（自绘胶囊的确认流程与 EX 的确认流程共用同一份收尾）
 (define exiting 0)
+
+;; 增量重绘状态：静态 chrome 只在 full_dirty 时重画，逐帧只刷新流体/计时/仪表/流量
+(define full_dirty 1)
+(define flow_text_dirty 1)
+(define prev_pressed UI_NONE)
+(define prev_running 1)
+(define prev_free 0)
+(define prev_view VIEW_PARTICLE)
+(define prev_is_throttle 0)
+(define prev_picker 0)
+(define prev_sand 0)
+(define prev_total 0)
+(define prev_throttle_base -1)
+(define rail_left_text_dirty 1)
+(define rail_right_text_dirty 1)
+(define rail_prog_fill_prev -1)
+(define rail_thr_knob_prev -999)
+(define rail_thr_marker_prev -999)
+(define rail_thr_enabled_prev -1)
+(define rail_thr_pressed_prev -1)
 
 ;; 物理输出（每拍由 Flip.step 之后的两个访问器刷新）
 (define upper_count 0)
@@ -740,32 +792,34 @@
         (set! y (+ y 8))
       })))
 
+;; 局部清背景：小区域渐变差不足 1~2 级，取区域中心色一次填充即可（省去逐条带调用）
+(define clear_bg_rect
+  (lambda (x y w h)
+    (define cy (if (> h 0) (+ y (idiv h 2)) y))
+    (define t (if (> SH 1) (idiv (* cy 255) (- SH 1)) 0))
+    (define cr (+ (pr P_BG_TOP) (idiv (* (- (pr P_BG_BOT) (pr P_BG_TOP)) t) 255)))
+    (define cg (+ (pg P_BG_TOP) (idiv (* (- (pg P_BG_BOT) (pg P_BG_TOP)) t) 255)))
+    (define cb (+ (pb P_BG_TOP) (idiv (* (- (pb P_BG_BOT) (pb P_BG_TOP)) t) 255)))
+    (if (and (> w 0) (> h 0)) (frect_rgb x y w h cr cg cb) #f)
+    #t))
+
 ;; ---- 舞台外框（= flip_ui_draw_stage_frame：简化纯色卡片 + 视口底）----------
 
-(define draw_stage_frame
+(define draw_stage_static
   (lambda (finished)
     ;; 外框：1px 深边（完成态染强调色）+ 纯色卡片底
     (if (== finished 1)
         (rr (- card_x 1) (- card_y 1) (+ card_w 2) (+ card_h 2) (+ card_r 1) P_ACCENT_DIM)
         (rr (- card_x 1) (- card_y 1) (+ card_w 2) (+ card_h 2) (+ card_r 1) P_CARD_EDGE))
     (rr card_x card_y card_w card_h card_r P_PANEL)
-    ;; 流体视口底色：单一深色，不再做竖向渐变
+    #t))
+
+(define clear_fluid
+  (lambda ()
     (frect_rgb fluid_x fluid_y fluid_w fluid_h (pr P_FLUID_TOP) (pg P_FLUID_TOP) (pb P_FLUID_TOP))
     #t))
 
 ;; ---- 沙漏实体（= flip_ui_draw_walls：纯色平面图元，无渐变与玻璃内沿）-------
-
-(define wall_edge
-  (lambda (y is_right)
-    (if (<= y yn0)
-        (if (== is_right 1)
-            (+ fxe (/ (* (- y fy2) (- xr fxe)) (- yn0 fy2)))
-            (+ fx2 (/ (* (- y fy2) (- xl fx2)) (- yn0 fy2))))
-        (if (<= y yn1)
-            (if (== is_right 1) xr xl)
-            (if (== is_right 1)
-                (+ xr (/ (* (- y yn1) (- fxe xr)) (- fye yn1)))
-                (+ xl (/ (* (- y yn1) (- fx2 xl)) (- fye yn1))))))))
 
 (define fx2 0) (define fy2 0) (define fxe 0) (define fye 0)
 (define xl 0.0) (define xr 0.0) (define yn0 0.0) (define yn1 0.0)
@@ -781,30 +835,20 @@
     (set! yn0 (+ fy2 (* 0.46667 fluid_h)))
     (set! yn1 (+ fy2 (* 0.5 fluid_h)))))
 
+;; 纯色沙漏实体：几何上就是上下四个三角形 + 颈部两块矩形，6 个图元即可（原 24 个三角形）
 (define draw_walls
   (lambda ()
-    (define bands 6)
-    (define b 0)
-    (define y0 0)
-    (define y1 0)
-    (define lx0 0)
-    (define lx1 0)
-    (define rx0 0)
-    (define rx1 0)
-    (while (< b bands)
-      {
-        (set! y0 (+ fy2 (idiv (* fluid_h b) bands)))
-        (set! y1 (+ fy2 (idiv (* fluid_h (+ b 1)) bands)))
-        (set! lx0 (dround (wall_edge y0 0)))
-        (set! lx1 (dround (wall_edge y1 0)))
-        (set! rx0 (dround (wall_edge y0 1)))
-        (set! rx1 (dround (wall_edge y1 1)))
-        (Gfx.draw_triangle fx2 y0 lx0 y0 lx1 y1 1 k_wall_r k_wall_g k_wall_b 1)
-        (Gfx.draw_triangle fx2 y0 lx1 y1 fx2 y1 1 k_wall_r k_wall_g k_wall_b 1)
-        (Gfx.draw_triangle fxe y0 rx0 y0 rx1 y1 1 k_wall_r k_wall_g k_wall_b 1)
-        (Gfx.draw_triangle fxe y0 rx1 y1 fxe y1 1 k_wall_r k_wall_g k_wall_b 1)
-        (set! b (+ b 1))
-      })
+    (define ix (dround xl))
+    (define ix2 (dround xr))
+    (define iy0 (dround yn0))
+    (define iy1 (dround yn1))
+    (define kr k_wall_r) (define kg k_wall_g) (define kb k_wall_b)
+    (Gfx.draw_triangle fx2 fy2 ix iy0 fx2 iy0 1 kr kg kb 1)
+    (Gfx.draw_triangle fxe fy2 ix2 iy0 fxe iy0 1 kr kg kb 1)
+    (frect_rgb fx2 iy0 (- ix fx2) (- iy1 iy0) kr kg kb)
+    (frect_rgb ix2 iy0 (- fxe ix2) (- iy1 iy0) kr kg kb)
+    (Gfx.draw_triangle fx2 iy1 ix iy1 fx2 fye 1 kr kg kb 1)
+    (Gfx.draw_triangle fxe iy1 ix2 iy1 fxe fye 1 kr kg kb 1)
     ;; 视口上下 1px 暗边（遮住粒子越界溢出的边缘）
     (frect_rgb fluid_x fluid_y fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
     (frect_rgb fluid_x (- fye 1) fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
@@ -814,39 +858,62 @@
 
 (define draw_tank_edges
   (lambda ()
-    (frect_rgb fluid_x fluid_y 1 fluid_h k_stage_edge_r k_stage_edge_g k_stage_edge_b)
-    (frect_rgb (- (+ fluid_x fluid_w) 1) fluid_y 1 fluid_h k_stage_edge_r k_stage_edge_g k_stage_edge_b)
-    (frect_rgb fluid_x fluid_y fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
-    (frect_rgb fluid_x (- (+ fluid_y fluid_h) 1) fluid_w 1 k_stage_edge_r k_stage_edge_g k_stage_edge_b)
+    (Gfx.draw_rect fluid_x fluid_y fluid_w fluid_h
+                   k_stage_edge_r k_stage_edge_g k_stage_edge_b)
     #t))
 
 ;; ---- 左仪表：进度竖槽（= flip_ui_draw_progress_rail）-----------------------
 
 (define draw_progress_rail
-  (lambda (progress remaining grow_up)
-    (define fill_h 0)
+  (lambda (progress remaining grow_up full)
+    (define fill_h (dround (* progress gauge_h)))
     (define fy3 0)
     (define i 1)
     (define ty 0)
-    (txtc12 "进度" lrail_cx label_cy P_DIM)
-    (rr lgauge_x gauge_y gauge_w gauge_h (idiv gauge_w 2) P_TRACK)
-    (set! fill_h (dround (* progress gauge_h)))
-    (if (> fill_h 0)
+    (define text_dirty (if (or (== full 1) (== rail_left_text_dirty 1)) 1 0))
+    (define geom_dirty (if (or (== full 1)
+                               (not (== fill_h rail_prog_fill_prev))
+                               (not (== grow_up prev_sand)))
+                           1 0))
+    (if (or (== text_dirty 1) (== geom_dirty 1))
         {
-          (if (== grow_up 1)
-              (set! fy3 (+ gauge_y (- gauge_h fill_h)))
-              (set! fy3 gauge_y))
-          (rr lgauge_x fy3 gauge_w fill_h (idiv gauge_w 2) P_ACCENT)
+          (if (== text_dirty 1)
+              {
+                (if (== full 1)
+                    (txtc12 "进度" lrail_cx label_cy P_DIM)
+                    (clear_bg_rect 0 rail_text_clear_y lrail_w rail_text_clear_h))
+                #f)
+              #f)
+          (if (== geom_dirty 1)
+              {
+                (rr lgauge_x gauge_y gauge_w gauge_h (idiv gauge_w 2) P_TRACK)
+                (if (> fill_h 0)
+                    {
+                      (if (== grow_up 1)
+                          (set! fy3 (+ gauge_y (- gauge_h fill_h)))
+                          (set! fy3 gauge_y))
+                      (rr lgauge_x fy3 gauge_w fill_h (idiv gauge_w 2) P_ACCENT)
+                    }
+                    #f)
+                (set! i 1)
+                (while (< i 4)
+                  {
+                    (set! ty (+ gauge_y (idiv (* gauge_h i) 4)))
+                    (frect_a (+ lgauge_x 1) ty (- gauge_w 2) 1 P_BG_TOP 90)
+                    (set! i (+ i 1))
+                  })
+                (set! rail_prog_fill_prev fill_h)
+              }
+              #f)
+          (if (== text_dirty 1)
+              {
+                (txtc16 txt_prog lrail_cx gauge_value_cy P_TEXT)
+                (txtc12 txt_remain lrail_cx gauge_caption_cy P_DIM)
+                (set! rail_left_text_dirty 0)
+              }
+              #f)
         }
         #f)
-    (while (< i 4)
-      {
-        (set! ty (+ gauge_y (idiv (* gauge_h i) 4)))
-        (frect_a (+ lgauge_x 1) ty (- gauge_w 2) 1 P_BG_TOP 90)
-        (set! i (+ i 1))
-      })
-    (txtc16 txt_prog lrail_cx gauge_value_cy P_TEXT)
-    (txtc12 txt_remain lrail_cx gauge_caption_cy P_DIM)
     #t))
 
 ;; 节流度 → 推钮 y（= flip_ui_slider_knob_y）
@@ -860,52 +927,93 @@
 ;; ---- 右仪表：节流度竖槽（= flip_ui_draw_throttle_rail）--------------------
 
 (define draw_throttle_rail
-  (lambda (value effective enabled)
-    (define knob_y 0)
+  (lambda (value effective enabled full)
+    (define knob_y (knob_y_of value))
     (define fill_y 0)
     (define fill_h 0)
-    (define eff_y 0)
+    (define eff_y -1)
     (define knob_w (* gauge_w 2))
     (define knob_h (* knob_r 2))
     (define kx 0)
     (define ky 0)
-    (txtc12 "节流度" rrail_cx label_cy P_DIM)
-    (rr rgauge_x gauge_y gauge_w gauge_h (idiv gauge_w 2) P_TRACK)
-    (set! knob_y (knob_y_of value))
-    (set! fill_y knob_y)
-    (if (< fill_y gauge_y) (set! fill_y gauge_y) #f)
-    (set! fill_h (- (+ gauge_y gauge_h) fill_y))
-    (if (> fill_h 0)
-        (if (== enabled 1)
-            (rr rgauge_x fill_y gauge_w fill_h (idiv gauge_w 2) P_ACCENT)
-            (rr rgauge_x fill_y gauge_w fill_h (idiv gauge_w 2) P_ACCENT_OFF))
+    (define text_dirty (if (or (== full 1) (== rail_right_text_dirty 1)) 1 0))
+    (define geom_dirty 0)
+    (if (== enabled 1) (set! eff_y (knob_y_of effective)) #f)
+    (if (or (== full 1)
+            (not (== knob_y rail_thr_knob_prev))
+            (not (== enabled rail_thr_enabled_prev))
+            (not (== eff_y rail_thr_marker_prev))
+            (not (== (if (== pressed UI_SLIDER) 1 0) rail_thr_pressed_prev)))
+        (set! geom_dirty 1)
         #f)
-    ;; 当前自适应节流值：槽内一道细标线（关闭时不画）
-    (if (== enabled 1)
+    (if (or (== text_dirty 1) (== geom_dirty 1))
         {
-          (set! eff_y (knob_y_of effective))
-          (frect_a (- rgauge_x 2) eff_y (+ gauge_w 4) 1 P_TEXT 120)
+          (if (== text_dirty 1)
+              {
+                (if (== full 1)
+                    (txtc12 "节流度" rrail_cx label_cy P_DIM)
+                    (clear_bg_rect rrail_x rail_text_clear_y rrail_w rail_text_clear_h))
+                #f)
+              #f)
+          (if (== geom_dirty 1)
+              {
+                (if (== full 0)
+                    {
+                      (if (not (== knob_y rail_thr_knob_prev))
+                          {
+                            (set! kx (- rrail_cx (idiv knob_w 2)))
+                            (set! ky (- rail_thr_knob_prev (idiv knob_h 2)))
+                            (clear_bg_rect (- kx 1) (- ky 1) (+ knob_w 2) (+ knob_h 2))
+                          }
+                          #f)
+                      (if (>= rail_thr_marker_prev 0)
+                          (clear_bg_rect (- rgauge_x 2) rail_thr_marker_prev (+ gauge_w 4) 1)
+                          #f)
+                    }
+                    #f)
+                (rr rgauge_x gauge_y gauge_w gauge_h (idiv gauge_w 2) P_TRACK)
+                (set! fill_y knob_y)
+                (if (< fill_y gauge_y) (set! fill_y gauge_y) #f)
+                (set! fill_h (- (+ gauge_y gauge_h) fill_y))
+                (if (> fill_h 0)
+                    (if (== enabled 1)
+                        (rr rgauge_x fill_y gauge_w fill_h (idiv gauge_w 2) P_ACCENT)
+                        (rr rgauge_x fill_y gauge_w fill_h (idiv gauge_w 2) P_ACCENT_OFF))
+                    #f)
+                (if (== enabled 1)
+                    (frect_a (- rgauge_x 2) eff_y (+ gauge_w 4) 1 P_TEXT 120)
+                    #f)
+                (set! kx (- rrail_cx (idiv knob_w 2)))
+                (set! ky (- knob_y (idiv knob_h 2)))
+                (rr (- kx 1) (- ky 1) (+ knob_w 2) (+ knob_h 2) (+ (idiv knob_h 2) 1) P_BG_TOP)
+                (if (== pressed UI_SLIDER)
+                    (if (== enabled 1)
+                        (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT)
+                        (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT_DIM))
+                    (if (== enabled 1)
+                        (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT)
+                        (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT_OFF)))
+                (frect_a (- (+ kx (idiv knob_w 2)) 3) (+ ky (idiv knob_h 2)) 6 1
+                          P_ON_ACCENT (if (== enabled 1) 90 40))
+                (set! rail_thr_knob_prev knob_y)
+                (set! rail_thr_marker_prev eff_y)
+                (set! rail_thr_enabled_prev enabled)
+                (set! rail_thr_pressed_prev (if (== pressed UI_SLIDER) 1 0))
+              }
+              #f)
+          (if (== text_dirty 1)
+              {
+                (if (== enabled 1)
+                    (txtc16 txt_thrv rrail_cx gauge_value_cy P_TEXT)
+                    (txtc16 txt_thrv rrail_cx gauge_value_cy P_DIM))
+                (if (== enabled 1)
+                    (txtc12 txt_cur rrail_cx gauge_caption_cy P_ACCENT)
+                    (txtc12 txt_cur rrail_cx gauge_caption_cy P_DIM))
+                (set! rail_right_text_dirty 0)
+              }
+              #f)
         }
         #f)
-    ;; 推钮：横向小胶囊（比槽宽，像推子）
-    (set! kx (- rrail_cx (idiv knob_w 2)))
-    (set! ky (- knob_y (idiv knob_h 2)))
-    (rr (- kx 1) (- ky 1) (+ knob_w 2) (+ knob_h 2) (+ (idiv knob_h 2) 1) P_BG_TOP)
-    (if (== pressed UI_SLIDER)
-        (if (== enabled 1)
-            (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT)
-            (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT_DIM))
-        (if (== enabled 1)
-            (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT)
-            (rr kx ky knob_w knob_h (idiv knob_h 2) P_ACCENT_OFF)))
-    (frect_a (- (+ kx (idiv knob_w 2)) 3) (+ ky (idiv knob_h 2)) 6 1
-              P_ON_ACCENT (if (== enabled 1) 90 40))
-    (if (== enabled 1)
-        (txtc16 txt_thrv rrail_cx gauge_value_cy P_TEXT)
-        (txtc16 txt_thrv rrail_cx gauge_value_cy P_DIM))
-    (if (== enabled 1)
-        (txtc12 txt_cur rrail_cx gauge_caption_cy P_ACCENT)
-        (txtc12 txt_cur rrail_cx gauge_caption_cy P_DIM))
     #t))
 
 ;; ---- 自由模式仪表（= flip_ui_draw_free_rails）------------------------------
@@ -926,28 +1034,9 @@
 
 ;; ---- 顶栏（= flip_ui_draw_header）-----------------------------------------
 
-(define draw_header
+(define draw_header_static
   (lambda (elapsed running)
-    (define total_sec (idiv elapsed 1000))
-    (define mm (idiv total_sec 60))
-    (define ss (Math.floor (mod total_sec 60)))
-    (define cs (idiv (Math.floor (mod elapsed 1000)) 10))
     (define chip_cy (+ chip_y (idiv chip_h 2)))
-    (define base_y 0)
-    (define y_big 0)
-    (define y_small 0)
-    (define tcol P_TIMER)
-    ;; 计时文本缓存（每秒/每厘秒更新一次，避免每帧拼串；自由模式不显示计时）
-    (if (== free_mode 0)
-        {
-          (if (not (== total_sec cache_time))
-              { (set! cache_time total_sec)
-                (set! txt_time (String.concat (pad2 mm) (String.concat ":" (pad2 ss)))) } #f)
-          (if (not (== cs cache_cs))
-              { (set! cache_cs cs)
-                (set! txt_cs (String.concat "." (pad2 cs))) } #f)
-        }
-        #f)
     ;; 标题
     (txt16 "电子沙漏" title_x title_y P_TEXT)
     ;; 状态胶囊
@@ -969,17 +1058,6 @@
         (btn_brd btn_mode (pal P_ACCENT))
         (btn_brd btn_mode (pal P_SURFACE_EDGE)))
     (BTN.draw_state btn_mode (== pressed UI_MODE))
-    ;; 计时：MM:SS 普通粗体文本 + 百分秒小字（自由模式不显示；左侧 x 固定）
-    (if (== free_mode 0)
-        {
-          (set! base_y (+ (idiv (- header_h line16b) 2) base16b))
-          (set! y_big (- base_y base16b))
-          (set! y_small (- base_y base12))
-          (set! tcol (if (== running 1) P_TIMER P_ACCENT))
-          (txt16b txt_time timer_x y_big tcol)
-          (txt12 txt_cs timer_cx y_small P_DIM)
-        }
-        #f)
     ;; 退出胶囊
     (if (== pressed UI_EXIT)
         {
@@ -994,6 +1072,30 @@
     ;; 顶栏分隔线（半透明黑，深浅主题用不同 alpha）
     (Gfx.rounded_rect 0 (- header_h 1) SW 1 0 0 0 0 0 0 0 sep_alpha)
     #t))
+
+(define draw_timer
+  (lambda (elapsed running clear)
+    (define total_sec (idiv elapsed 1000))
+    (define mm (idiv total_sec 60))
+    (define ss (Math.floor (mod total_sec 60)))
+    (define cs (idiv (Math.floor (mod elapsed 1000)) 10))
+    (define base_y (+ (idiv (- header_h line16b) 2) base16b))
+    (define y_big (- base_y base16b))
+    (define y_small (- base_y base12))
+    (define tcol (if (== running 1) P_TIMER P_ACCENT))
+    (if (== free_mode 0)
+        {
+          (if (not (== total_sec cache_time))
+              { (set! cache_time total_sec)
+                (set! txt_time (String.concat (pad2 mm) (String.concat ":" (pad2 ss)))) } #f)
+          (if (not (== cs cache_cs))
+              { (set! cache_cs cs)
+                (set! txt_cs (String.concat "." (pad2 cs))) } #f)
+          (if (== clear 1) (clear_bg_rect timer_bg_x 0 timer_bg_w timer_bg_h) #f)
+          (txt16b txt_time timer_x y_big tcol)
+          (txt12 txt_cs timer_cx y_small P_DIM)
+        }
+        #f)))
 
 ;; ---- 底部控制条（= flip_ui_draw_dock）-------------------------------------
 
@@ -1030,6 +1132,14 @@
     (if (== is_throttle 1) P_ON_ACCENT
         (if (== pressed UI_THROTTLE) P_TEXT P_DIM))))
 
+(define draw_flow
+  (lambda (flow)
+    (txtc12 "流量" stat_cx stat_y1 P_DIM)
+    (if (< flow 0.5)
+        (txtc12 txt_flow stat_cx stat_y2 P_DIM)
+        (txtc12 txt_flow stat_cx stat_y2 P_ACCENT))
+    #t))
+
 (define draw_dock
   (lambda (flow)
     (define gx view_x)
@@ -1062,10 +1172,7 @@
     (Gfx.draw_text_centered 1 "配色" (+ (+ gx 9) (idiv pal_tw 2)) pal_cy
                             (pr P_TEXT) (pg P_TEXT) (pb P_TEXT) 1)
     ;; 流量读数
-    (txtc12 "流量" stat_cx stat_y1 P_DIM)
-    (if (< flow 0.5)
-        (txtc12 txt_flow stat_cx stat_y2 P_DIM)
-        (txtc12 txt_flow stat_cx stat_y2 P_ACCENT))
+    (draw_flow flow)
     #t))
 
 ;; ---- 配色选择弹层（= flip_ui_draw_picker：模态遮罩 + 居中卡片 + 5 个色块）--
@@ -1149,15 +1256,29 @@
     (define dtms 0)
     (define finished 0)
     (define sand_bottom 0)
-    ;; 主题跟随宿主全局设置（深/浅色）
+    (define flow_abs 0.0)
+    ;; 主题/状态变化检测：静态 chrome 仅在需要时整体重画
     (if (not (== (Flip.theme) is_light))
         { (set! is_light (Flip.theme)) (apply_palette) } #f)
+    (if (not (== pressed prev_pressed)) { (set! prev_pressed pressed) (set! full_dirty 1) } #f)
+    (if (not (== is_running prev_running)) { (set! prev_running is_running) (set! full_dirty 1) } #f)
+    (if (not (== free_mode prev_free)) { (set! prev_free free_mode) (set! full_dirty 1) } #f)
+    (if (not (== view_mode prev_view)) { (set! prev_view view_mode) (set! full_dirty 1) } #f)
+    (if (not (== is_throttle prev_is_throttle)) { (set! prev_is_throttle is_throttle) (set! full_dirty 1) } #f)
+    (if (not (== picker_open prev_picker)) { (set! prev_picker picker_open) (set! full_dirty 1) } #f)
+    (if (== picker_open 1) (set! full_dirty 1) #f)
     (set! finished (if (== is_running 1) 0 1))
     (set! sand_bottom (if (<= gravity_y 0.0) 1 0))
-    ;; ---- 背景 + 舞台外框 ----
-    (draw_bg)
-    (draw_stage_frame finished)
-    ;; ---- 流体：只画进舞台视口（视口与屏幕同宽高比 ⇒ 物理参数不变）----
+    (if (not (== sand_bottom prev_sand)) { (set! prev_sand sand_bottom) (set! full_dirty 1) } #f)
+    ;; ---- 静态层（仅 full_dirty）----
+    (if (== full_dirty 1)
+        {
+          (draw_bg)
+          (draw_stage_static finished)
+        }
+        #f)
+    ;; ---- 流体：每帧清视口底 + 求解/粒子渲染 ----
+    (clear_fluid)
     (if (== free_mode 1)
         (set! dt FLIP_DT_FREE)
         (if (== is_throttle 1) (set! dt FLIP_DT_THROTTLE) (set! dt FLIP_DT_NORMAL)))
@@ -1207,6 +1328,7 @@
             #f))
     ;; ---- 沙漏进度：相对重力方向，已落下的沙量占比 ----
     (set! total (+ upper_count lower_count))
+    (if (not (== total prev_total)) { (set! prev_total total) (set! full_dirty 1) } #f)
     (set! progress 0.0)
     (if (> total 0)
         (if (<= gravity_y 0.0)
@@ -1243,17 +1365,45 @@
             #f))
     ;; ---- 文本缓存 ----
     (refresh_texts progress remaining init_throttle throttle (Math.abs flow_per_sec))
-    ;; ---- chrome：顶栏 / 左右仪表 / 底部控制条 ----
-    (draw_header elapsed is_running)
-    (if (== free_mode 1)
-        (draw_free_rails total)
+    (set! flow_abs (Math.abs flow_per_sec))
+    ;; ---- chrome：静态层与动态层按 full_dirty 分流 ----
+    (if (== full_dirty 1)
         {
-          (draw_progress_rail progress remaining sand_bottom)
-          (draw_throttle_rail init_throttle throttle is_throttle)
+          (draw_header_static elapsed is_running)
+          (draw_timer elapsed is_running 0)
+          (if (== free_mode 1)
+              (draw_free_rails total)
+              {
+                (draw_progress_rail progress remaining sand_bottom 1)
+                (draw_throttle_rail init_throttle throttle is_throttle 1)
+              })
+          (draw_dock flow_abs)
+          (set! flow_text_dirty 0)
+          (set! rail_left_text_dirty 0)
+          (set! rail_right_text_dirty 0)
+        }
+        {
+          ;; 顶栏：只重画计时区域（自由模式不显示计时）
+          (if (== free_mode 0) (draw_timer elapsed is_running 1) #f)
+          ;; 左右仪表：动态槽体/读数逐帧刷新（静态标签保留）
+          (if (== free_mode 0)
+              {
+                (draw_progress_rail progress remaining sand_bottom 0)
+                (draw_throttle_rail init_throttle throttle is_throttle 0)
+              }
+              #f)
+          ;; 底部：仅流量文字变化时局部重画
+          (if (== flow_text_dirty 1)
+              {
+                (clear_bg_rect flow_bg_x flow_bg_y flow_bg_w flow_bg_h)
+                (draw_flow flow_abs)
+                (set! flow_text_dirty 0)
+              }
+              #f)
         })
-    (draw_dock (Math.abs flow_per_sec))
-    ;; 配色选择弹层（模态）：画在全部 chrome 之上
+    ;; 配色选择弹层是模态叠加层：打开时强制整体重画（在上一步已置 full_dirty）
     (if (== picker_open 1) (draw_picker) #f)
+    (if (== full_dirty 1) (set! full_dirty 0) #f)
     (Gfx.refresh)
     #t))
 
