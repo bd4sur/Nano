@@ -30441,6 +30441,127 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`
 - 同步：`infer/app/frcnn.scm` → `/home/bd4sur/linglong/app/frcnn.scm`，更新
   `infer/webgui/manifest.json` 对应 size（94797）。
 
+# 2026-12-19 灵机 App 热羽流（app/plume.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/plume.scm`（`;@id=plume` / `;@title=热羽流` /
+`;@version=2026-12-19`）原按 **320×240 固定分辨率 + 固定 12px 字模** 写死全部几何
+（源轴 `CX=W/2`、初始散布 60、重投散布 96、浮力 330、剪切 260、初始下落 40、
+重投速度 26/30/55、底边余量 3、上边界 1、剪切空间频率 0.021、丝长曝光 0.16、
+热源光斑 `34 @ (CX, H-6)`、主/副丝宽 1.5/1.0、副丝偏移 0.8、HUD 文字固定 `(6,222)`，
+右上角退出按钮固定 `y=2`）。现以 320×240 + 中号 12px 为设计基准，由「现测画布尺寸 +
+宿主语义中号字号」在 `layout_init` 现算全部屏幕几何；按要求**顶栏、底栏虚拟布局高度
+都 = round(1.6 × 中号行高)**（下限容下墨高与右上角「退出」按钮），且内部文字与按钮
+都垂直居中。只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 画布比例 / 视觉比例 / 厚度比例 | `SX=SW/320、SY=SH/240、SC=min(SX,SY)、KS=PM/12、K=min(max(SC,KS),SY)` | 1 / 1 / 1 |
+| 虚拟顶栏 / 底栏高 | `BAR_H=max(round(1.6×LH), IH+2u(2), round(EX.btn_h))` | 26（默认五档 26/37/37/48/72） |
+| 底栏标题 | x=`u(6)`；墨迹顶 = `BOT_Y+floor((BAR_H−IH)/2)` | x=6；y=221（墨迹顶） |
+| 右上「退出」按钮 | 交给 `exit.scm`，`(EX.set_bar_h BAR_H)` 在顶栏内垂直居中 | 46×18 @(270,4) |
+| 源轴 / 初始散布 / 重投散布 | `0.5SW / 60SC / 96SC` | 160 / 60 / 96 |
+| 浮力 / 剪切 / 阻尼 / 冷却 | `330SC / 260SC / 0.85 / 1.10` | 330 / 260 / 0.85 / 1.10 |
+| 初速 / 重投速度 / 边界余量 | `40SC / (26SC,30SC,55SC) / 底3SC、上1SC` | 40 / 26,30,55 / 3,1 |
+| 剪切空间频率 / 丝长曝光 | `0.021/SC / 0.16` | 0.021 / 0.16 |
+| 热源炉口光斑 | `(0.5SW, SH−6SC), 半径 34SC` | (160,234), r=34 |
+| 主/副丝线宽 / 副丝偏移 | `max(1,1.5K) / max(1,1.0K) / 0.8K` | 1.5 / 1.0 / 0.8 |
+| 粒子数 | 固定 `NP=560`（不随面积膨胀，保帧率） | 560 |
+
+## 实现要点
+
+- **版面模型**：`u(n)=max(1,round(n·K))`；`PM` 取宿主语义中号 `(Gfx.font_role_px 1)`
+  （钳 8..48），行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D`；文字一律
+  `Gfx.draw_text_px PM`，宽度用 `Gfx.text_width_px` 实测并按可用宽 `clip_px` 裁剪；
+  极端字号下逐 px 收小有效 `PM`（下限 8）。`(EX.on_resume relayout)` 在字号变化恢复时
+  重排并重建羽流。
+- **虚拟顶栏 / 底栏**：仅作叠加内容的纵向锚点，**不画空白底色条**——羽流仍铺满整屏，
+  底栏标题与右上角「退出」按钮叠加在画面上；顶/底栏等高 `BAR_H`、底栏贴底
+  `BOT_Y=SH−BAR_H`，标题按墨迹盒、按钮按矩形在各自栏内垂直居中。
+- **物理/图元按 SC 缩放**：位置/速度/速度随机幅度/加速度/源散布/光斑半径均乘 `SC`；
+  剪切空间频率除以 `SC` 保持图案相对尺度；320×240 下与原值逐值相同。
+  粒子克隆/热更新路径把几何与常量读入局部槽，不改变物理方程与 `[fx] plume …` 诊断口径。
+- **诊断行**（每次 layout 一条）：
+  `[plume] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot= boty=
+  hud=x,ty,tw,maxw ex=x,y,w,h geo=cx,spread_i,spread_r,gb,wa,botm,topm,initvy,spawnvx,
+  spawnvy0,spawnvy1,shear,seg,glowx,glowy,glowr,lw1,lw2,off np=560`；
+  原 `[fx] plume flux=… Tmean=… ymean=… ms=…` 保持不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8771；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）
+  **115/115 PASS**：`pm=12/18/18/24/36`、`bar=26/37/37/48/72 = max(round(1.6×LH),
+  IH+2u(2), EX.btn_h)` 且顶/底栏等高贴底；底栏标题墨迹实测中心与栏中线误差 ≤1px，
+  「退出」按钮矩形/中心在顶栏内居中且贴右缘；羽流几何按 `SC/K` 缩放、中心有光丝、
+  底部有热源光斑、顶/底虚拟栏区均有羽流进入（无空白栏底）、画面动态变化正常；
+  真触屏点右上「退出」→确认框→Enter 回主菜单（state=-2），无 pageerror。
+- **任意字号**（`font_scale.txt` + `MiSans-Regular-subset.ttf`）：320×240+中号
+  8/20/48、480×360+10、480×480+24、640×480+40、960×720+12 共 **168/168 PASS**
+  （每档 24/24），版面公式与交互全部正常，无越界、无 pageerror。
+- `python3 infer/tools/check_scm_arity.py infer/app/plume.scm`：0 处问题。
+- 同步：`infer/app/plume.scm` → `/home/bd4sur/linglong/app/plume.scm`，更新
+  `infer/webgui/manifest.json` 对应 size（20539）。
+
+# 2026-12-19 灵机 App 热羽流（app/plume.scm）：性能优化（画质不变，帧率大幅提升）
+
+需求：在保证画质/物理观感的前提下优化 `infer/app/plume.scm` 性能、提升帧率。
+改动分两层：**纯 Scheme 热路径优化**（`infer/app/plume.scm`）+ **图形层粗抗锯齿线
+绘制优化**（`infer/graphics.c` 的 `gfx_draw_line_anti_aliasing`，同时惠及其它 App）。
+`infer/webgui/res/<W>x<H>/` 五档 WASM 已用 `bash build_wasm_gui.sh` 全量重建；
+`infer/app/plume.scm` 同步到 `/home/bd4sur/linglong/app/plume.scm`，manifest size
+更新（23503）。**9002 端口服务全程未启停。**
+
+## 根因
+
+- Scheme 层：每颗粒子每拍调用 `hsv` 1 次 + `seg` 2 次 = 3 个用户 lambda
+  （1680 次/拍闭包分配与 GC 压力）、2 次 `Math.sin` + 1 次未使用的 `Math.sqrt`。
+- 图形层：`gfx_draw_line_anti_aliasing` 线宽 >1 时按**整条线段外接矩形**逐像素
+  计算点到线段距离并 `sqrtf`。热羽流丝长随分辨率/速度变长，长斜线的外接矩形面积
+  按长度平方增长（960×720 下主/副丝宽 4.5/3.0，外接盒逐像素扫描成为绝对瓶颈）。
+
+## 改法
+
+- **Scheme 热路径**：
+  1. 内联 `hsv`/`seg`（颜色计算改查启动时预计算的 512 级温度→RGB 表，`tf` 直接
+     按浮点索引取最近格）；去掉未使用的 `Math.sqrt`。
+  2. 剪切空间风 `sin(y·k + t·0.9)` 查 2048+1 项共享正弦表；余烬闪烁相位
+     `sin(i·1.7 + t·9)` 用 `(sin,cos)` 复数旋转逐颗递推（每颗省一次 `Math.sin`）；
+     每拍 `dt` 相关系数与全局几何/表句柄全部局部槽化。
+  3. 节拍 `TICK_MS 33 → 16`（最高 60fps；`dt` 仍按 `Diag.ms` 墙钟实测，物理速度/
+     方程/配色/诊断口径不变）。
+- **图形层（精确像素等价优化）**：`gfx_draw_line_anti_aliasing` 线宽 >1 时改为沿
+  长轴只扫描线段附近的窄带（带半宽 `half_w + 3px` 安全余量覆盖原 int32 截断
+  距离误差，带外像素必然 `dist > half_w`），带内仍走原距离/覆盖率公式；先用距离
+  平方 `dist_sq > half_w²` 跳过绝大多数 `sqrtf`，仅对落入线宽内的像素开方。
+  用 20000 条随机线段（水平/垂直/对角/越界，线宽 1.05~6.04）逐像素比对旧实现：
+  `badcase=0 max_badpix=0 maxdiff=0`（像素输出完全一致，画质不变）。
+
+## 性能对比（真 WASM + headless Chromium shell 1248，6s 窗口，默认字号，本地静态服务 8771）
+
+| 分辨率 | 优化前 avg_ms / fps | 优化后 avg_ms / fps |
+|---|---|---|
+| 320×240 | 8.26 / 30.0 | 3.92 / 54.4（页面状态 59fps） |
+| 480×360 | 11.23 / 29.7 | 6.12 / 47.1 |
+| 480×480 | 11.52 / 29.1 | 5.86 / 51.1 |
+| 640×480 | 14.77 / 27.4 | 7.36 / 47.8 |
+| 960×720 | 25.11 / 24.2 | 10.25 / 57.0 |
+
+（fps 受浏览器事件循环/16ms 节拍量化影响；`[fx] plume … ms=` 每拍耗时降为原来的
+约 0.4~0.5 倍。）
+
+## 验证
+
+- 真 WASM 五档默认字号版面/帧缓冲/交互探针 **115/115 PASS**；任意字号覆盖
+  （320×240+中号 8/20/48、480×360+10、480×480+24、640×480+40、960×720+12）
+  **168/168 PASS**；无 pageerror，退出链路正常。
+- 图形层随机线逐像素一致性测试 20000/20000 完全一致。
+- `python3 infer/tools/check_scm_arity.py infer/app/plume.scm`：0 处问题。
+- 同步：`infer/app/plume.scm` → `/home/bd4sur/linglong/app/plume.scm`，
+  `infer/webgui/manifest.json` size=23503；五档 wasm 已重建。
+
 # 2026-12-19 灵机 App 光线追踪（app/pathtracer.scm）：任意分辨率 / 任意字号版面适配
 
 需求：`infer/app/pathtracer.scm`（`;@id=pathtracer` / `;@title=光线追踪` /
@@ -30502,3 +30623,21 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
   `check_multi_operand.py` 通过。
 - 同步：`infer/app/pathtracer.scm` → `/home/bd4sur/linglong/app/pathtracer.scm`，
   更新 `infer/webgui/manifest.json` 对应 size（55461）。
+
+# 2026-12-19 热羽流亮度/火焰色盘调整（app/plume.scm）
+
+用户反馈太暗，要求提亮到「像火焰一样明亮」。仅调整渲染着色（物理、布局、性能优化
+结构均不变，无需重编 wasm）：
+
+- **火焰色盘**：温度→RGB 预计算表由 `hue=-0.02+0.16tf, sat=0.86` 改为
+  `hue=0.02+0.15tf, sat=0.88-0.42tf`（低温橙红 → 中温橙 → 高温黄白），
+  配合原有加色丝呈现白热核心。
+- **亮度**：`kk` 由 `(0.30+0.70tf)×(0.78+0.22flicker)` 提亮为
+  `(1.05+0.85tf)×(0.85+0.15flicker)`，副丝系数 `0.30→0.50`，炉口光斑
+  gain `0.18→0.30`；高温通道自然饱和到白黄。
+- 验证：320×240 画面平均亮度 8.2→21.7（p95 55→158，亮像素占比 0.21%→3.15%），
+  960×720 17.7→32.4（p95 132→255，1.98%→10.04%）；五档默认字号 **115/115 PASS**，
+  任意字号 **168/168 PASS**，无 pageerror；性能保持（320×240 约 4.7ms/51fps，
+  960×720 约 10.5ms/54fps）。`check_scm_arity.py` 0 问题。
+- 同步 `/home/bd4sur/linglong/app/plume.scm` 与 manifest size（23530），
+  9002 端口服务未启停。

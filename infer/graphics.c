@@ -1192,13 +1192,8 @@ void gfx_draw_line_anti_aliasing(Nano_GFX *gfx,
     }
 
     float len = sqrtf(len_sq);
-    float inv_len = 1.0f / len;
-    float nx = -dy * inv_len; // 法向量（垂直于线段）
-    float ny = dx * inv_len;
-
-    (void)nx; (void)ny;
-
     float half_w = line_width / 2.0f;
+    float half_w2 = half_w * half_w;
 
     // 包围盒（含线宽）
     int32_t xMin = MAX(0, (int32_t)floorf(MIN(x1, x2) - half_w));
@@ -1206,42 +1201,91 @@ void gfx_draw_line_anti_aliasing(Nano_GFX *gfx,
     int32_t yMin = MAX(0, (int32_t)floorf(MIN(y1, y2) - half_w));
     int32_t yMax = MIN(fb_height - 1, (int32_t)ceilf(MAX(y1, y2) + half_w));
 
-    for (int32_t y = yMin; y <= yMax; y++) {
-        for (int32_t x = xMin; x <= xMax; x++) {
-            // 计算点 (x, y) 到线段的有符号距离
-            int32_t px = x - x1;
-            int32_t py = y - y1;
+    if (xMin > xMax || yMin > yMax) return;
 
-            // 投影长度（参数 t）
-            float t = (float)(px * dx + py * dy) / len_sq;
-            float closest_x = x1;
-            float closest_y = y1;
-
-            if (t < 0.0f) {
-                closest_x = x1;
-                closest_y = y1;
+    // 只扫描线段附近可能落在线宽内的窄带（原来扫整个外接矩形：长斜线的矩形
+    // 面积随长度平方增长，是线宽 >1 时的性能悬崖）。扫描按长轴推进，横/纵带
+    // 半宽包含 3px 安全余量（覆盖原实现里 int32 截断导致的距离误差），带外
+    // 像素的距离必然 > half_w，不会改变任何有效像素；带内仍走原距离/覆盖率
+    // 公式（且先用距离平方跳过 sqrtf），像素输出与逐盒扫描一致。
+    float scan_margin = half_w + 3.0f;
+    if (fabsf(dx) >= fabsf(dy)) {
+        float slope = dy / dx;
+        float yhalf = scan_margin * len / fabsf(dx);
+        float yline = y1 + ((float)xMin - x1) * slope;
+        for (int32_t x = xMin; x <= xMax; x++, yline += slope) {
+            int32_t ya = (int32_t)floorf(yline - yhalf) - 1;
+            int32_t yb = (int32_t)ceilf(yline + yhalf) + 1;
+            if (ya < yMin) ya = yMin;
+            if (yb > yMax) yb = yMax;
+            for (int32_t y = ya; y <= yb; y++) {
+                int32_t px = x - x1;
+                int32_t py = y - y1;
+                float t = (float)(px * dx + py * dy) / len_sq;
+                float closest_x;
+                float closest_y;
+                if (t < 0.0f) {
+                    closest_x = x1;
+                    closest_y = y1;
+                } else if (t > 1.0f) {
+                    closest_x = x2;
+                    closest_y = y2;
+                } else {
+                    closest_x = x1 + t * dx;
+                    closest_y = y1 + t * dy;
+                }
+                float ddx = x - closest_x;
+                float ddy = y - closest_y;
+                float dist_sq = ddx * ddx + ddy * ddy;
+                if (dist_sq > half_w2) continue;
+                float dist = sqrtf(dist_sq);
+                float alpha = 1.0f;
+                float edge_fade = MIN(1.0f, half_w);
+                if (dist > half_w - edge_fade) {
+                    alpha = (half_w - dist) / edge_fade;
+                    alpha = MAX(0.0f, MIN(1.0f, alpha));
+                }
+                gfx_aa_line_pixel(gfx, x, y, alpha, cr, cg, cb, mode);
             }
-            else if (t > 1.0f) {
-                closest_x = x2;
-                closest_y = y2;
+        }
+    } else {
+        float slope = dx / dy;
+        float xhalf = scan_margin * len / fabsf(dy);
+        float xline = x1 + ((float)yMin - y1) * slope;
+        for (int32_t y = yMin; y <= yMax; y++, xline += slope) {
+            int32_t xa = (int32_t)floorf(xline - xhalf) - 1;
+            int32_t xb = (int32_t)ceilf(xline + xhalf) + 1;
+            if (xa < xMin) xa = xMin;
+            if (xb > xMax) xb = xMax;
+            for (int32_t x = xa; x <= xb; x++) {
+                int32_t px = x - x1;
+                int32_t py = y - y1;
+                float t = (float)(px * dx + py * dy) / len_sq;
+                float closest_x;
+                float closest_y;
+                if (t < 0.0f) {
+                    closest_x = x1;
+                    closest_y = y1;
+                } else if (t > 1.0f) {
+                    closest_x = x2;
+                    closest_y = y2;
+                } else {
+                    closest_x = x1 + t * dx;
+                    closest_y = y1 + t * dy;
+                }
+                float ddx = x - closest_x;
+                float ddy = y - closest_y;
+                float dist_sq = ddx * ddx + ddy * ddy;
+                if (dist_sq > half_w2) continue;
+                float dist = sqrtf(dist_sq);
+                float alpha = 1.0f;
+                float edge_fade = MIN(1.0f, half_w);
+                if (dist > half_w - edge_fade) {
+                    alpha = (half_w - dist) / edge_fade;
+                    alpha = MAX(0.0f, MIN(1.0f, alpha));
+                }
+                gfx_aa_line_pixel(gfx, x, y, alpha, cr, cg, cb, mode);
             }
-            else {
-                closest_x = x1 + t * dx;
-                closest_y = y1 + t * dy;
-            }
-
-            float dist = sqrtf((x - closest_x) * (x - closest_x) + (y - closest_y) * (y - closest_y));
-
-            if (dist > half_w) continue;
-
-            // 抗锯齿：边缘平滑过渡
-            float alpha = 1.0f;
-            float edge_fade = MIN(1.0f, half_w); // 自适应边缘宽度，防止细线中心像素过淡
-            if (dist > half_w - edge_fade) {
-                alpha = (half_w - dist) / edge_fade;
-                alpha = MAX(0.0f, MIN(1.0f, alpha));
-            }
-            gfx_aa_line_pixel(gfx, x, y, alpha, cr, cg, cb, mode);
         }
     }
 }
