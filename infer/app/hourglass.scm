@@ -427,8 +427,14 @@
 (define flow_bg_w 56)
 (define flow_bg_y (+ dock_y 1))
 (define flow_bg_h (- dock_h 1))
-(define rail_text_clear_y (- gauge_value_cy 12))
-(define rail_text_clear_h (- (+ gauge_caption_cy 12) (- gauge_value_cy 12)))
+;; 文字清理区从仪表槽下沿开始，且限制在左右栏内部（不含舞台外框 1px 边框），
+;; 避免擦掉上方条/滑块底部或舞台边框
+(define rail_text_clear_y (+ gauge_y gauge_h))
+(define rail_text_clear_h (- (+ gauge_caption_cy 12) rail_text_clear_y))
+(define rail_clear_lx 0)
+(define rail_clear_lw (- card_x 1))
+(define rail_clear_rx (+ rrail_x 1))
+(define rail_clear_rw (- rrail_w 1))
 
 ;; 注意： (Gfx.draw_text) 用的是**当前字模**（(Gfx.set_font) 设的宿主单例状态），
 ;; 所以 16px 的两处（标题、仪表读数）必须先切字模再切回来——与 app/pedometer.scm
@@ -881,7 +887,7 @@
               {
                 (if (== full 1)
                     (txtc12 "进度" lrail_cx label_cy P_DIM)
-                    (clear_bg_rect 0 rail_text_clear_y lrail_w rail_text_clear_h))
+                    (clear_bg_rect rail_clear_lx rail_text_clear_y rail_clear_lw rail_text_clear_h))
                 #f)
               #f)
           (if (== geom_dirty 1)
@@ -907,8 +913,10 @@
               #f)
           (if (== text_dirty 1)
               {
+                (Gfx.set_clip rail_clear_lx rail_text_clear_y rail_clear_lw rail_text_clear_h)
                 (txtc16 txt_prog lrail_cx gauge_value_cy P_TEXT)
                 (txtc12 txt_remain lrail_cx gauge_caption_cy P_DIM)
+                (Gfx.reset_clip)
                 (set! rail_left_text_dirty 0)
               }
               #f)
@@ -940,6 +948,7 @@
     (define geom_dirty 0)
     (if (== enabled 1) (set! eff_y (knob_y_of effective)) #f)
     (if (or (== full 1)
+            (== text_dirty 1)
             (not (== knob_y rail_thr_knob_prev))
             (not (== enabled rail_thr_enabled_prev))
             (not (== eff_y rail_thr_marker_prev))
@@ -952,7 +961,7 @@
               {
                 (if (== full 1)
                     (txtc12 "节流度" rrail_cx label_cy P_DIM)
-                    (clear_bg_rect rrail_x rail_text_clear_y rrail_w rail_text_clear_h))
+                    (clear_bg_rect rail_clear_rx rail_text_clear_y rail_clear_rw rail_text_clear_h))
                 #f)
               #f)
           (if (== geom_dirty 1)
@@ -1003,12 +1012,14 @@
               #f)
           (if (== text_dirty 1)
               {
+                (Gfx.set_clip rail_clear_rx rail_text_clear_y rail_clear_rw rail_text_clear_h)
                 (if (== enabled 1)
                     (txtc16 txt_thrv rrail_cx gauge_value_cy P_TEXT)
                     (txtc16 txt_thrv rrail_cx gauge_value_cy P_DIM))
                 (if (== enabled 1)
                     (txtc12 txt_cur rrail_cx gauge_caption_cy P_ACCENT)
                     (txtc12 txt_cur rrail_cx gauge_caption_cy P_DIM))
+                (Gfx.reset_clip)
                 (set! rail_right_text_dirty 0)
               }
               #f)
