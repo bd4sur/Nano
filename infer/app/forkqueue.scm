@@ -1,6 +1,6 @@
 ;@id=forkqueue
 ;@title=IPC演示
-;@version=2026-11-17
+;@version=2026-12-20
 ;; ============================================================================
 ;; forkqueue —— 多进程 / 队列 IPC 演示（灵机 Scheme App）
 ;;
@@ -54,13 +54,13 @@
 ;;   堆内索引（manual §3.4：fork 深拷贝堆，父子进程的"同名"对象身份不同），
 ;;   把一个列表塞进队列，接收方拿到的是**它自己堆里同号的对象**——纯属巧合。
 ;;   所以这里只传**立即值**，一颗粒子用两个数编码：
-;;     位置 msg（偶数）= 2 * (xq + 160*yq)   xq=x/2∈[0,159]，yq=(y-区顶)/2∈[0,71]
-;;     速度 msg（奇数）= 2 * ((vxq+16) + 32*(vyq+16)) + 1     速度按 1/4 像素量化
+;;     位置 msg（偶数）= 2 * (xq + 160*yq)   xq=x/SW*160∈[0,159]，yq=(y-区顶)/区高*72∈[0,71]
+;;     速度 msg（奇数）= 2 * ((vxq+16) + 32*(vyq+16)) + 1     速度按 VMAX/16 量化（基准 1/4 px）
 ;;   偶数/奇数即"记录类型"，接收方据此**自同步**：万一位置已写、速度那条写失败
 ;;   （队列恰好满），接收方看到的是两个偶数——旧的半条被新位置覆盖，丢一颗而已，
 ;;   不会错配成畸形粒子。数值都压在 2^19 以内：32 位宿主（wasm32）浮点只有
 ;;   约 19 位有效位（见 infer/am_native_Time.h），再大就做不了 mod/floor 解码。
-;;   统计上报同理：每条 = 6*值 + 标签（标签 0..5 在低位），按标签归位，
+;;   统计上报同理：每条 = 7*值 + 标签（标签 0..6 在低位），按标签归位，
 ;;   丢一条也不会错位。
 ;;
 ;; 四、HUD 里的数从哪来
@@ -93,7 +93,7 @@
 ;;     （直接往 '() 字面量上 push 会改到模块级静态槽）；
 ;;   · 语句位置的分支一律写成 { ... } 块；
 ;;   · while 循环体不是独立词法区域；
-;;   · 计数值做**饱和**（≤50000）：上报报文用「6*值+标签」，值太大就超出
+;;   · 计数值做**饱和**（≤50000）：上报报文用「7*值+标签」，值太大就超出
 ;;     32 位宿主浮点的精确整数范围，标签解码会错。
 ;; ============================================================================
 
@@ -106,16 +106,335 @@
 (native App)
 
 ;; ---------------------------------------------------------------------------
-;; 一、布局
+;; 一、布局（320×240 基准 → 任意分辨率 / 任意字号）
 ;; ---------------------------------------------------------------------------
+;; 设计基准：320×240 + 中号 12px（行高 16、墨高 12）。
+;;   · 顶栏（标题 / 总计 / 右上「退出」按钮）高 = round(1.6 × 中号行高)，
+;;     栏内文字按墨迹盒、按钮按矩形垂直居中；
+;;   · 顶栏下是「池级内存条」与 4 行进程表，行高/条高与边距按中号字号和
+;;     画布比例 min(W/320,H/240) 现算；整块 HUD 吃掉最小必要高度，剩余全给粒子区；
+;;   · 粒子区按 SW/4 等分四列；粒子边长、边界白点阈值、速度、抖动与限速按
+;;     SC 缩放，波动空间频率按 1/SC 缩放（320×240 上与原值逐项相同）；
+;;   · 跨进程报文仍只传立即值：位置压进固定的 160×72 归一化网格、速度压进
+;;     32 级（±4 VMAX）网格，解码时按当前 SW / AREA_H / SC 还原（与分辨率无关）；
+;;   · 极端字号（小屏 + 超大中号字）下自动逐 px 收小有效字号，保证 HUD 不挤掉粒子区、
+;;     顶栏/内存行/进程行不横向越界。
 
-(define SW (Gfx.width))            ; 320
-(define SH (Gfx.height))           ; 240
-(define HUD_H 96)                  ; 顶部进程表高度
-(define AREA_Y HUD_H)              ; 粒子区顶边
-(define AREA_H (- SH HUD_H))       ; 144
-(define AREA_END (+ AREA_Y AREA_H))
-(define COLW 80)                   ; (/ SW 4)：每列宽度
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)                    ; 画布宽度（layout_init 现测）
+(define SH 240)                    ; 画布高度
+(define SX 1.0)                    ; SW / 320
+(define SY 1.0)                    ; SH / 240
+(define SC 1.0)                    ; min(SX, SY)：粒子场景/厚度比例
+(define KS 1.0)                    ; 有效字号 / 12：行距比例
+(define K 1.0)                     ; min(max(SC, KS), SY)：边距/控件比例
+(define PMW 12)                    ; 宿主语义中号字号（诊断）
+(define PM 12)                     ; 有效中号字号（极端字号下收小，下限 8）
+(define LH 16)                     ; 中号行高（现问宿主）
+(define IH 12)                     ; 中号墨高（「中」基线上高 + 下深）
+(define TOP_H 26)                  ; 顶栏高 = max(round(1.6×LH), 按钮/墨高下限)
+(define MEM_H 16)                  ; 池级内存行高
+(define ROW_H 15)                  ; 进程表每行行距
+(define SEP_H 2)                   ; HUD 与粒子区分隔线厚度
+(define HUD_H 104)                 ; 顶部 HUD 总高
+(define AREA_Y 104)                ; 粒子区顶边
+(define AREA_H 136)                ; 粒子区高度
+(define AREA_END 240)
+(define COLW 80.0)                 ; SW / 4：每列宽度（浮点）
+(define COL_LINE_W 1)              ; 列分隔线宽
+(define PART 2)                    ; 粒子边长（px）
+(define BND 4.0)                   ; 靠近列边框的白色提示阈值（px）
+(define MEM_TY 28)                 ; 内存行文字墨迹顶
+(define BAR_Y 30)                  ; 内存条顶
+(define BAR_H 8)                   ; 内存条高
+(define BAR_W 88)                  ; 内存条宽（layout_init 按屏宽伸缩）
+(define POOL_X 6)
+(define VM_X 22)
+(define BAR1_X 40)
+(define PCT1_X 132)
+(define HEAP_X 174)
+(define BAR2_X 190)
+(define PCT2_X 282)
+(define ROWS_Y 42)                 ; 进程表首行顶
+(define ROW_PAD 1)                 ; 行内文字墨迹顶相对行顶偏移
+(define ROW_TX 16)                 ; 行文字左缘
+(define SWATCH_X 6)
+(define SWATCH_W 6)
+(define SWATCH_H 10)
+(define TITLE_X 6)
+(define TOT_X 118)
+(define TOP_TY 7)
+(define BTN_W 36)
+(define BTN_H 16)
+(define BTN_X 280)
+(define BTN_Y 5)
+(define BTN_BW 1)
+(define DRIFT_S 1.30)              ; 缩放后的流速/限速（layout_init 现算）
+(define SHEAR_S 0.90)
+(define JIT_S 0.70)
+(define VMAX_S 4.0)
+(define WAVE_S 0.055)
+
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 设计 px → 屏幕 px（厚度/边距量；至少 1px，0 保持 0）
+(define uu
+  (lambda (n k)
+    (if (<= n 0)
+        0
+        (max2 1 (rnd (* (* 1.0 n) k))))))
+
+;; 文本度量（一律向宿主要真实字体度量，不假设等宽）
+(define tw_px (lambda (px s) (Gfx.text_width_px px s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+
+;; 按当前候选字号 pm 算一套版面；全部条件满足返回 #t，否则返回 #f（供 layout_init 收字号）
+(define layout_try
+  (lambda (pm)
+    (define lh 16)
+    (define ih 12)
+    (define ks 1.0)
+    (define k 1.0)
+    (define ok #t)
+    (define tw_title 0.0)
+    (define tw_total 0.0)
+    (define tw_exit 0.0)
+    (define tw_pool 0.0)
+    (define tw_vm 0.0)
+    (define tw_heap 0.0)
+    (define tw_pct 0.0)
+    (define tw_row 0.0)
+    (define gap 0)
+    (define gsmall 0)
+    (define gmid 0)
+    (define mg_l 0)
+    (define mg_r 0)
+    (define btnw 36)
+    (define btnh 16)
+    (define toph 26)
+    (define memh 16)
+    (define rowh 15)
+    (define seph 2)
+    (define hudh 104)
+    (define areah 136)
+    (define minarea 0)
+    (define barh 8)
+    (define barw 88)
+    (define minbar 0)
+    (define fixedw 0)
+    (define avail 0)
+    (define swx 6)
+    (define swxw 6)
+    (define swxh 10)
+    (define rowtx 16)
+    (define title_x 6)
+    (define total_x 118)
+    (define exit_x 280)
+    (define top_ty 7)
+    (define mem_ty 28)
+    (define bar_y 30)
+    (define row_pad 1)
+    (define bar1x 40)
+    (define pct1x 132)
+    (define heapx 174)
+    (define bar2x 190)
+    (define pct2x 282)
+    {
+      (set! lh (line_h_of pm 16))
+      (set! ih (ink_h_of pm 12))
+      (set! ks (/ (+ 0.0 pm) 12.0))
+      (set! k (min2 (max2 (max2 SC ks) 0.05) SY))
+
+      (set! tw_title (rnd (tw_px pm "多进程 IPC 演示")))
+      (set! tw_total (rnd (tw_px pm "总  50000  丢 50000")))
+      (set! tw_exit (rnd (tw_px pm "退出")))
+      (set! tw_pool (rnd (tw_px pm "池")))
+      (set! tw_vm (rnd (tw_px pm "VM")))
+      (set! tw_heap (rnd (tw_px pm "堆")))
+      (set! tw_pct (rnd (tw_px pm "100%")))
+      (set! tw_row (rnd (tw_px pm "P1234 发 1234 收 1198 队峰  2/64 堆  842 栈 12")))
+
+      (set! gap (uu 4 k))
+      (set! gsmall (uu 2 k))
+      (set! gmid (uu 12 k))
+      (set! mg_l (uu 6 k))
+      (set! mg_r (uu 8 k))
+
+      ;; 「退出」按钮：宽 = max(基准 36k, 标签宽 + 两侧 6k)，高 = max(16k, 墨高+2×2k)
+      (set! btnw (max2 (rnd (* 36.0 k)) (+ tw_exit (* 2 (uu 6 k)))))
+      (set! btnh (max2 (rnd (* 16.0 k)) (+ ih (* 2 (uu 2 k)))))
+
+      ;; 顶栏 = round(1.6×中号行高)，下限容下墨高与退出按钮
+      (set! toph (max2 (rnd (* 1.6 lh)) (max2 (+ ih (* 2 (uu 2 k))) btnh)))
+      ;; 内存行 / 进程行：行高跟字号走，下限容下一行墨迹与行间留白
+      (set! memh (max2 (rnd (* 16.0 k)) (+ ih (* 2 (uu 2 k)))))
+      (set! rowh (max2 (rnd (* 15.0 ks)) (+ ih (uu 3 k))))
+      (set! seph (max2 1 (rnd (* 2.0 k))))
+      (set! hudh (+ toph (+ memh (+ (* 4 rowh) seph))))
+      (set! areah (- SH hudh))
+      (set! minarea (max2 (rnd (* 0.28 SH)) 24))
+      (if (< areah minarea) (set! ok #f) #f)
+
+      ;; 内存条厚度：基准 8k，且至少约半行墨高
+      (set! barh (max2 (rnd (* 8.0 k)) (max2 2 (rnd (* 0.5 ih)))))
+
+      ;; 内存行两组的固定文字/间距，剩余宽度均分给两条（上限基准 88k）
+      (set! fixedw (+ mg_l tw_pool))
+      (set! fixedw (+ fixedw gap))
+      (set! fixedw (+ fixedw tw_vm))
+      (set! fixedw (+ fixedw gsmall))
+      (set! fixedw (+ fixedw gap))
+      (set! fixedw (+ fixedw tw_pct))
+      (set! fixedw (+ fixedw gmid))
+      (set! fixedw (+ fixedw tw_heap))
+      (set! fixedw (+ fixedw gap))
+      (set! fixedw (+ fixedw gap))
+      (set! fixedw (+ fixedw tw_pct))
+      (set! fixedw (+ fixedw mg_r))
+      (set! avail (- SW fixedw))
+      (set! minbar (max2 4 (uu 12 k)))
+      (set! barw (min2 (rnd (* 88.0 k)) (Math.floor (/ avail 2.0))))
+      (if (< barw minbar) (set! ok #f) #f)
+      (if (< barw 1) (set! barw 1) #f)
+
+      (set! swx (uu 6 k))
+      (set! swxw (uu 6 k))
+      (set! swxh (min2 (max2 2 (rnd (* 0.66 rowh))) (max2 2 (- rowh (uu 1 k)))))
+      (set! rowtx (+ swx (+ swxw (uu 4 k))))
+      (if (> (+ rowtx tw_row) SW) (set! ok #f) #f)
+
+      ;; 顶栏文字：标题左缘 6k，总计按基准 118/320 屏宽起排（避让标题），右缘不碰退出按钮
+      (set! title_x (uu 6 k))
+      (set! exit_x (- SW (+ btnw (uu 4 k))))
+      (set! total_x (max2 (rnd (/ (* 118.0 SW) 320.0)) (+ title_x (+ tw_title (uu 8 k)))))
+      (if (> (+ total_x tw_total) (- exit_x (uu 8 k))) (set! ok #f) #f)
+
+      (set! top_ty (max2 0 (Math.floor (/ (- toph ih) 2.0))))
+      (set! mem_ty (+ toph (max2 0 (Math.floor (/ (- memh ih) 2.0)))))
+      (set! bar_y (+ toph (max2 0 (Math.floor (/ (- memh barh) 2.0)))))
+      (set! row_pad (max2 0 (Math.floor (/ (- rowh ih) 2.0))))
+
+      (set! bar1x (+ (+ mg_l (+ tw_pool gap)) (+ tw_vm gsmall)))
+      (set! pct1x (+ (+ bar1x barw) gap))
+      (set! pct2x (- (- SW mg_r) tw_pct))
+      (set! bar2x (- (- pct2x gap) barw))
+      (set! heapx (- (- bar2x gap) tw_heap))
+
+      ;; 落盘到模块寄存器（循环里最后一次调用即最终版面）
+      (set! PM pm)
+      (set! LH lh)
+      (set! IH ih)
+      (set! KS ks)
+      (set! K k)
+      (set! TOP_H toph)
+      (set! MEM_H memh)
+      (set! ROW_H rowh)
+      (set! SEP_H seph)
+      (set! HUD_H hudh)
+      (set! AREA_Y hudh)
+      (set! AREA_H (max2 1 areah))
+      (set! AREA_END (+ AREA_Y AREA_H))
+      (set! MEM_TY mem_ty)
+      (set! BAR_Y bar_y)
+      (set! BAR_H barh)
+      (set! BAR_W barw)
+      (set! POOL_X mg_l)
+      (set! VM_X (+ (+ mg_l tw_pool) gap))
+      (set! BAR1_X bar1x)
+      (set! PCT1_X pct1x)
+      (set! HEAP_X heapx)
+      (set! BAR2_X bar2x)
+      (set! PCT2_X pct2x)
+      (set! ROWS_Y (+ toph memh))
+      (set! ROW_PAD row_pad)
+      (set! ROW_TX rowtx)
+      (set! SWATCH_X swx)
+      (set! SWATCH_W swxw)
+      (set! SWATCH_H swxh)
+      (set! TITLE_X title_x)
+      (set! TOT_X total_x)
+      (set! TOP_TY top_ty)
+      (set! BTN_W btnw)
+      (set! BTN_H btnh)
+      (set! BTN_X exit_x)
+      (set! BTN_Y (max2 0 (Math.floor (/ (- toph btnh) 2.0))))
+      (set! BTN_BW (max2 1 (rnd k)))
+      ok }))
+
+(define layout_log
+  (lambda ()
+    {
+      (display "[forkqueue] layout screen=") (display SW) (display "x") (display SH)
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " top=") (display TOP_H) (display " mem=") (display MEM_H)
+      (display " rowh=") (display ROW_H) (display " sep=") (display SEP_H)
+      (display " hud=") (display HUD_H) (display " areay=") (display AREA_Y)
+      (display " areah=") (display AREA_H) (display " colw=") (display (Math.to_fixed COLW 2))
+      (display " btn=") (display BTN_X) (display ",") (display BTN_Y)
+      (display ",") (display BTN_W) (display "x") (display BTN_H)
+      (display " title=") (display TITLE_X) (display ",") (display TOP_TY)
+      (display " tot=") (display TOT_X)
+      (display " memx=") (display POOL_X) (display ",") (display VM_X)
+      (display ",") (display BAR1_X) (display ",") (display BAR_W)
+      (display ",") (display PCT1_X) (display ",") (display HEAP_X)
+      (display ",") (display BAR2_X) (display ",") (display PCT2_X)
+      (display " bar=") (display BAR_Y) (display ",") (display BAR_H)
+      (display " rows=") (display ROWS_Y) (display ",") (display ROW_TX)
+      (display ",") (display ROW_PAD)
+      (display " part=") (display PART) (display " bnd=") (display (Math.to_fixed BND 2))
+      (newline)
+      #undefined }))
+
+(define layout_init
+  (lambda ()
+    (define pm 12)
+    (define ok #f)
+    {
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 (min2 SX SY) 0.05))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! pm PMW)
+      (set! ok #f)
+      (while (not ok)
+        {
+          (set! ok (layout_try pm))
+          (if (not ok)
+              (if (> pm 8) (set! pm (- pm 1)) (set! ok #t))
+              #f)
+        })
+      (set! COLW (/ (+ 0.0 SW) 4.0))
+      (set! COL_LINE_W (max2 1 (rnd SC)))
+      (set! PART (max2 1 (rnd (* 2.0 SC))))
+      (set! BND (* 4.0 SC))
+      (set! DRIFT_S (* DRIFT SC))
+      (set! SHEAR_S (* SHEAR SC))
+      (set! JIT_S (* JIT SC))
+      (set! VMAX_S (* VMAX SC))
+      (set! WAVE_S (/ WAVE SC))
+      (layout_log)
+      #t }))
 
 ;; ---------------------------------------------------------------------------
 ;; 二、物理与节奏
@@ -197,7 +516,7 @@
 ;; 四、文本小工具
 ;; ---------------------------------------------------------------------------
 
-;; 右对齐到 w 个字符（12px 等宽字模，1 字符 = 7px，便于对齐成表）
+;; 右对齐到 w 个字符（空格补位；比例字体下仍按字符数近似对齐成表）
 (define padn
   (lambda (n w) {
     (define s (String.atom_to_string n))
@@ -218,6 +537,32 @@
     (if (> fw 0.0) (Gfx.fill_rect x y fw h r g b) #f)
   }))
 
+;; ---- 文本绘制助手（显式字号 PM，不吃 Gfx.set_font 的单例状态）----
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define draw-t
+  (lambda (s x y r g b)
+    (Gfx.draw_text_px PM s (rnd x) (rnd y) r g b)))
+
+;; 以 (cx, cy) 为墨迹盒中心画一行（水平按实测宽，垂直按 CJK 墨高 IH）
+(define draw-tc
+  (lambda (s cx cy r g b)
+    (Gfx.draw_text_px PM s
+      (- (rnd cx) (Math.floor (/ (tw s) 2.0)))
+      (- (rnd cy) (Math.floor (/ IH 2.0)))
+      r g b)))
+
+;; 按 K 加粗的 1 设计 px 描边：基准分辨率走整型 draw_rect，高分辨率用四条实心边
+(define drect
+  (lambda (x y w h bw r g b)
+    (if (<= bw 1)
+        (Gfx.draw_rect x y w h r g b)
+        {
+          (Gfx.fill_rect x y w bw r g b)
+          (Gfx.fill_rect x (- (+ y h) bw) w bw r g b)
+          (Gfx.fill_rect x y bw h r g b)
+          (Gfx.fill_rect (- (+ x w) bw) y bw h r g b)
+        })))
+
 ;; ---------------------------------------------------------------------------
 ;; 五、退出流程（父）
 ;;
@@ -228,19 +573,17 @@
 ;;      阻塞期间没有令牌，子进程自然停笔；"留下"之后补一个"重绘令牌"即可。
 ;; ---------------------------------------------------------------------------
 
-(define btn_w 36)
-(define btn_h 16)
-(define btn_x (- SW (+ btn_w 4)))
-(define btn_y 2)
-
 (define draw-exit-button
   (lambda () {
-    (Gfx.fill_rect btn_x btn_y btn_w btn_h 60 62 74)
-    (Gfx.draw_rect btn_x btn_y btn_w btn_h 120 124 140)
-    (Gfx.draw_text "退出" (+ btn_x 6) (+ btn_y 2) 225 228 235)
+    (Gfx.fill_rect BTN_X BTN_Y BTN_W BTN_H 60 62 74)
+    (drect BTN_X BTN_Y BTN_W BTN_H BTN_BW 120 124 140)
+    (draw-tc "退出"
+             (+ BTN_X (Math.floor (/ BTN_W 2.0)))
+             (+ BTN_Y (Math.floor (/ BTN_H 2.0)))
+             225 228 235)
     ;; 热区登记给宿主：点按由宿主在触摸边沿判定（与 App 节拍快慢无关）
     (if (Touch.is_available)
-        (App.set_exit_button btn_x btn_y btn_w btn_h)
+        (App.set_exit_button BTN_X BTN_Y BTN_W BTN_H)
         (App.set_exit_button 0 0 0 0))
   }))
 
@@ -266,7 +609,7 @@
 ;; 六、父进程：统计汇总 + HUD
 ;; ---------------------------------------------------------------------------
 
-;; 归位一条统计报文（6*值+标签）
+;; 归位一条统计报文（7*值+标签）
 (define take-stat
   (lambda (c msg) {
     (define tag (Math.floor (mod msg 7)))
@@ -328,29 +671,34 @@
 (define draw-hud
   (lambda () {
     (Gfx.fill_rect 0 0 SW HUD_H 14 16 22)
-    (Gfx.fill_rect 0 (- HUD_H 2) SW 2 34 38 48)   ; 与粒子区的分隔线
-    ;; 标题行
-    (Gfx.draw_text "多进程 IPC 演示" 6 2 230 234 240)
-    (Gfx.draw_text (String.concat "总 " (String.concat (padn tot-msg 6)
+    (Gfx.fill_rect 0 (- HUD_H SEP_H) SW SEP_H 34 38 48)   ; 与粒子区的分隔线
+    ;; 顶栏（高 = max(round(1.6×中号行高), 按钮/墨高下限)）：标题 / 总计 / 退出按钮
+    (draw-t "多进程 IPC 演示" TITLE_X TOP_TY 230 234 240)
+    (draw-t (String.concat "总 " (String.concat (padn tot-msg 6)
                             (String.concat "  丢 " (padn tot-lost 3))))
-                   118 2 140 200 225)
+            TOT_X TOP_TY 140 200 225)
     (draw-exit-button)
     ;; 池级内存（System.memstat：VM 工作区 / 用户堆，全进程共享口径）
-    (Gfx.draw_text "池" 6 18 170 180 196)
-    (Gfx.draw_text "VM" 22 18 170 180 196)
+    (draw-t "池" POOL_X MEM_TY 170 180 196)
+    (draw-t "VM" VM_X MEM_TY 170 180 196)
     (define ms (System.memstat))
     (define vmp (pct (get_item ms 1) (get_item ms 0)))
     (define hmp (pct (get_item ms 3) (get_item ms 2)))
-    (bar 40 20 88 8 vmp 90 200 255)
-    (Gfx.draw_text (String.concat (padn vmp 3) "%") 132 18 190 220 245)
-    (Gfx.draw_text "堆" 174 18 170 180 196)
-    (bar 190 20 88 8 hmp 255 190 90)
-    (Gfx.draw_text (String.concat (padn hmp 3) "%") 282 18 245 210 160)
-    ;; 4 行进程表
+    (bar BAR1_X BAR_Y BAR_W BAR_H vmp 90 200 255)
+    (draw-t (String.concat (padn vmp 3) "%") PCT1_X MEM_TY 190 220 245)
+    (draw-t "堆" HEAP_X MEM_TY 170 180 196)
+    (bar BAR2_X BAR_Y BAR_W BAR_H hmp 255 190 90)
+    (draw-t (String.concat (padn hmp 3) "%") PCT2_X MEM_TY 245 210 160)
+    ;; 4 行进程表（文字墨迹与色块都在各自行内垂直居中）
     (define c 0)
+    (define ry 0)
+    (define sy 0)
     (while (< c 4) {
-      (Gfx.fill_rect 6 (+ 37 (* 15 c)) 6 10 (get_item col-r c) (get_item col-g c) (get_item col-b c))
-      (Gfx.draw_text (get_item row-strings c) 16 (+ 34 (* 15 c)) 205 212 225)
+      (set! ry (+ ROWS_Y (* ROW_H c)))
+      (set! sy (+ ry (max2 0 (Math.floor (/ (- ROW_H SWATCH_H) 2.0)))))
+      (Gfx.fill_rect SWATCH_X sy SWATCH_W SWATCH_H
+                     (get_item col-r c) (get_item col-g c) (get_item col-b c))
+      (draw-t (get_item row-strings c) ROW_TX (+ ry ROW_PAD) 205 212 225)
       (set! c (+ c 1))
     })
   }))
@@ -372,16 +720,16 @@
 ;; ---------------------------------------------------------------------------
 
 ;; 画一个粒子：正常情况下用本列的颜色（颜色 = 归属进程），
-;; 距离本列左右边框不足 4px 时画成白色 —— 那是"正要交出去 / 刚被移交进来"的
+;; 距离本列左右边框不足 4×SC 时画成白色 —— 那是"正要交出去 / 刚被移交进来"的
 ;; 位置，一眼就能看出跨界的流量（不需要额外状态：纯几何判定）。
 (define paint-at
   (lambda (x y) {
     (define d0 (- x (* COLW my-id)))
     (define d1 (- (+ (* COLW my-id) COLW) x))
     (define d (if (< d0 d1) d0 d1))
-    (if (< d 4.0)
-        (Gfx.fill_rect (Math.floor x) (Math.floor y) 2 2 245 250 255)
-        (Gfx.fill_rect (Math.floor x) (Math.floor y) 2 2
+    (if (< d BND)
+        (Gfx.fill_rect (Math.floor x) (Math.floor y) PART PART 245 250 255)
+        (Gfx.fill_rect (Math.floor x) (Math.floor y) PART PART
                        (get_item col-r my-id) (get_item col-g my-id) (get_item col-b my-id)))
   }))
 
@@ -389,11 +737,13 @@
 ;; （首次进入、确认框关闭、后台恢复时调用——每列的重绘只依赖自己）
 (define paint-full
   (lambda () {
-    (define x0 (* COLW my-id))
+    (define x0f (* COLW my-id))
+    (define cx (Math.floor x0f))
+    (define cw (- (Math.floor (* COLW (+ my-id 1))) cx))
     (define i 0)
     (define n 0)
-    (Gfx.fill_rect x0 AREA_Y COLW AREA_H 0 0 0)
-    (if (> my-id 0) (Gfx.fill_rect x0 AREA_Y 1 AREA_H 36 40 50) #f)
+    (Gfx.fill_rect cx AREA_Y cw AREA_H 0 0 0)
+    (if (> my-id 0) (Gfx.fill_rect (Math.floor x0f) AREA_Y COL_LINE_W AREA_H 36 40 50) #f)
     (set! n (length xs))
     (while (< i n) {
       (paint-at (get_item xs i) (get_item ys i))
@@ -401,7 +751,7 @@
     })
   }))
 
-;; 撒点：本列内均匀随机
+;; 撒点：本列内均匀随机（初速随 SC 缩放）
 (define seed
   (lambda () {
     (define i 0)
@@ -409,13 +759,14 @@
     (while (< i NP) {
       (push xs (+ x0 (* COLW (Math.random))))
       (push ys (+ AREA_Y (* AREA_H (Math.random))))
-      (push vxs (* 2.0 (- (Math.random) 0.5)))
-      (push vys (* 2.0 (- (Math.random) 0.5)))
+      (push vxs (* (* 2.0 SC) (- (Math.random) 0.5)))
+      (push vys (* (* 2.0 SC) (- (Math.random) 0.5)))
       (set! i (+ i 1))
     })
   }))
 
 ;; 接管一个跨界的粒子（位置报文 pm 是偶数，速度报文 vm 是奇数）
+;; 位置/速度网格是分辨率无关的固定量化（160×72 / 32 级），解码按当前 SW/AREA_H/SC 还原。
 (define adopt
   (lambda (pm vm) {
     (define p (Math.floor (/ pm 2.0)))
@@ -424,10 +775,13 @@
     (define yq (Math.floor (/ p 160.0)))
     (define vxq (Math.floor (mod vv 32.0)))
     (define vyq (Math.floor (/ vv 32.0)))
-    (push xs (+ (* 2.0 xq) 0.5))
-    (push ys (+ AREA_Y (+ (* 2.0 yq) 0.5)))
-    (push vxs (* 0.25 (- vxq 16.0)))
-    (push vys (* 0.25 (- vyq 16.0)))
+    (define cellx (/ (+ 0.0 SW) 160.0))
+    (define celly (/ (+ 0.0 AREA_H) 72.0))
+    (define voff (* 0.25 SC))
+    (push xs (+ (* xq cellx) (* 0.5 SC)))
+    (push ys (+ AREA_Y (+ (* yq celly) (* 0.5 SC))))
+    (push vxs (* (- vxq 16.0) voff))
+    (push vys (* (- vyq 16.0) voff))
     (set! rc (bump rc))
   }))
 
@@ -461,13 +815,13 @@
     (if (> arrived peakq) (set! peakq arrived) #f)
   }))
 
-;; 把粒子打包成两条报文交给 tgt 列
+;; 把粒子打包成两条报文交给 tgt 列（量化网格固定，不随分辨率改变）
 (define send-record
   (lambda (tgt x y vx vy) {
-    (define xq (Math.floor (* 0.5 x)))
-    (define yq (Math.floor (* 0.5 (- y AREA_Y))))
-    (define vxq (Math.round (* 4.0 vx)))
-    (define vyq (Math.round (* 4.0 vy)))
+    (define xq (Math.floor (* x (/ 160.0 (+ 0.0 SW)))))
+    (define yq (Math.floor (* (- y AREA_Y) (/ 72.0 (+ 0.0 AREA_H)))))
+    (define vxq (Math.round (* vx (/ 4.0 SC))))
+    (define vyq (Math.round (* vy (/ 4.0 SC))))
     (if (< xq 0.0) (set! xq 0.0) #f)
     (if (> xq 159.0) (set! xq 159.0) #f)
     (if (< yq 0.0) (set! yq 0.0) #f)
@@ -490,7 +844,8 @@
 (define transfer
   (lambda (i tgt x y vx vy) {
     (define last 0)
-    (Gfx.fill_rect (Math.floor (get_item xs i)) (Math.floor (get_item ys i)) 2 2 0 0 0)
+    (Gfx.fill_rect (Math.floor (get_item xs i)) (Math.floor (get_item ys i))
+                   PART PART 0 0 0)
     (send-record tgt x y vx vy)
     (set! last (- (length xs) 1))
     (set_item! xs i (get_item xs last))
@@ -525,13 +880,13 @@
       ;;   —— 刻意不用"向中心吸引/涡旋"之类的场：那类场会把粒子挤到某几列，
       ;;      密度不均就看不出"每列一个进程"的画面。只随 y 变化的速度场
       ;;      不改变横向密度，粒子因此均匀铺满全屏，持续从左向右穿越边界。
-      (set! vx (+ DRIFT (* SHEAR (Math.sin (* WAVE y)))))
-      (set! vx (+ vx (* JIT (- (Math.random) 0.5))))
-      (set! vy (+ (* vy DAMP) (* JIT (- (Math.random) 0.5))))
-      (if (> vx VMAX) (set! vx VMAX) #f)
-      (if (< vx (- 0.0 VMAX)) (set! vx (- 0.0 VMAX)) #f)
-      (if (> vy VMAX) (set! vy VMAX) #f)
-      (if (< vy (- 0.0 VMAX)) (set! vy (- 0.0 VMAX)) #f)
+      (set! vx (+ DRIFT_S (* SHEAR_S (Math.sin (* WAVE_S y)))))
+      (set! vx (+ vx (* JIT_S (- (Math.random) 0.5))))
+      (set! vy (+ (* vy DAMP) (* JIT_S (- (Math.random) 0.5))))
+      (if (> vx VMAX_S) (set! vx VMAX_S) #f)
+      (if (< vx (- 0.0 VMAX_S)) (set! vx (- 0.0 VMAX_S)) #f)
+      (if (> vy VMAX_S) (set! vy VMAX_S) #f)
+      (if (< vy (- 0.0 VMAX_S)) (set! vy (- 0.0 VMAX_S)) #f)
       (set! x (+ x vx))
       (set! y (+ y vy))
       ;; 纵向环绕（列内，不跨进程）
@@ -546,7 +901,8 @@
                 { (if (== my-id 3) (set! x (- x SW)) #f) (transfer i rid x y vx vy) }
                 {
                   ;; 本列内：擦旧 → 更新 → 画新（增量重绘：不整列清屏，避免撕裂）
-                  (Gfx.fill_rect (Math.floor (get_item xs i)) (Math.floor (get_item ys i)) 2 2 0 0 0)
+                  (Gfx.fill_rect (Math.floor (get_item xs i)) (Math.floor (get_item ys i))
+                                 PART PART 0 0 0)
                   (set_item! xs i x)
                   (set_item! ys i y)
                   (set_item! vxs i vx)
@@ -635,6 +991,7 @@
 
 (define parent-entry
   (lambda () {
+    (rebuild-rows)
     (draw-hud)
     (Gfx.refresh)
     (System.set_interval TICK_MS parent-tick)
@@ -702,4 +1059,5 @@
 (define col-g '(215 200 250 120))
 (define col-b '(255 90 140 200))
 
+(layout_init)                      ; 版面在 fork 之前算好（子进程继承同一套几何）
 (boot)

@@ -30641,3 +30641,42 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
   960×720 约 10.5ms/54fps）。`check_scm_arity.py` 0 问题。
 - 同步 `/home/bd4sur/linglong/app/plume.scm` 与 manifest size（23530），
   9002 端口服务未启停。
+
+# 2026-12-20 灵机 App 多进程 IPC 演示（app/forkqueue.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/forkqueue.scm`（`;@id=forkqueue` / `;@title=IPC演示` /
+`;@version=2026-12-20`）原按 320×240 + 固定 12px 字模写死 HUD（96px）、行距 15、
+内存条 88×8、列宽 80、粒子 2×2、白点阈值 4px 与速度/限速常量。现以 320×240 +
+中号 12px（行高 16 / 墨高 12）为基准，由画布尺寸与宿主语义中号字号在 `layout_init`
+现算全部几何；只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标，
+与 `infer/web/` 无关，9002 端口服务未启停。
+
+## 相对度量（320×240 基准）
+
+- 顶栏（标题/总计/退出按钮）高 = `max(round(1.6×LH), IH+2u(2), 按钮高)`；基准
+  26px，内部文字按墨迹盒、按钮按矩形垂直居中（默认五档 26/37/37/48/72）。
+- 内存行高 = `max(round(16K), IH+2u(2))`（基准 16）；进程行行距 =
+  `max(round(15KS), IH+u(3))`（基准 15）；HUD 总高 = 顶栏 + 内存行 + 4 行 +
+  分隔线，剩余全给粒子区（基准 104，粒子区 136）。
+- 厚度/边距比例 `K=min(max(SC,KS),SY)`，`SC=min(W/320,H/240)`，
+  `KS=PM/12`；内存条宽 `min(round(88K), 可用宽度/2)`，高 `max(round(8K), IH/2)`；
+  退出按钮宽 `max(36K, 标签宽+2u(6))`、高 `max(16K, IH+2u(2))`，热区同步。
+- 列宽 = `SW/4`；粒子边长 `max(1,round(2SC))`、白点阈值 `4SC`；初速/漂移/剪切/
+  抖动/限速乘 `SC`，波动空间频率除 `SC`；`NP=40/列` 保持恒等（覆盖密度随 SC²）。
+- 跨进程报文仍只传立即值：位置压进固定 160×72 归一化网格、速度压进 32 级
+  （±4 VMAX）网格，收发按当前 SW/AREA_H/SC 还原，分辨率无关。
+- 极端字号（小屏 + 超大中号字）自动逐 px 收小有效字号 `PM`（下限 8），保证
+  HUD 不挤掉粒子区且顶栏/内存行/进程行不横向越界。
+
+## 验证
+
+- 真 WASM + headless Chromium shell（本地静态服务 17871，未碰 9002）：
+  五档默认分辨率 320×240 / 480×360 / 480×480 / 640×480 / 960×720 均正常渲染
+  （HUD 几何按上述公式、粒子四列跨界流量与统计计数正常），点右上「退出」→
+  Enter 回主菜单（state=-2），无 pageerror。
+- 任意字号覆盖（`font_scale.txt` + MiSans 子集）：320×240+8/20/48、
+  480×360+10、480×480+24、640×480+40、960×720+12 均正常（极端档自动收小
+  有效字号，界面不越界、退出链路正常）。
+- `python3 infer/tools/check_scm_arity.py infer/app/forkqueue.scm` 0 问题；
+  `check_multi_operand.py` 通过；同步 `infer/app/forkqueue.scm` →
+  `/home/bd4sur/linglong/app/forkqueue.scm`，manifest 对应 size=46121。
