@@ -30440,3 +30440,65 @@ Nano-WASM-GUI 目标（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`
 - `python3 infer/tools/check_scm_arity.py infer/app/frcnn.scm`：0 处问题。
 - 同步：`infer/app/frcnn.scm` → `/home/bd4sur/linglong/app/frcnn.scm`，更新
   `infer/webgui/manifest.json` 对应 size（94797）。
+
+# 2026-12-19 灵机 App 光线追踪（app/pathtracer.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/pathtracer.scm`（`;@id=pathtracer` / `;@title=光线追踪` /
+`;@version=2026-12-19`）原按 **320×240 固定分辨率 + 固定 12px 字体** 写死上屏几何
+（画面方块预算左右各留 4px、上下共留 56px；HUD 底板 200×14 + 2px 进度条、文字固定
+`(4,1)`；底栏提示带 `CH-34..CH`、文字中心 `CH-18`；右上角退出按钮未接栏高，贴顶
+`y=2`；拖动灵敏度固定 0.006 rad/px）。现以 320×240 布局为设计基准，由「现测画布
+尺寸 + 宿主语义中号字号」在 `layout_init` 现算全部屏幕几何；按要求**虚拟顶栏、
+底栏布局高度都 = round(1.6 × 中号行高)**（下限容下墨高与右上角「退出」按钮），
+栏内文字按墨迹盒、按钮按矩形垂直居中。**路径追踪核心（76×57 渲染分辨率、相机、
+NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只改上屏与控件的相对几何。
+只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 画布比例 / 视觉比例 / 厚度比例 | `SX=CW/320、SY=CH/240、SC=min(SX,SY)、KS=PM/12、K=min(max(SC,KS),SY)` | 1 / 1 / 1 |
+| 虚拟顶栏 / 底栏高 | `BAR_H=max(round(1.6×LH), IH+2u(2), round(EX.btn_h))` | 26（默认五档 26/37/37/48/72） |
+| 画面区（RW×RH=76×57） | 左右留 `u(4)`、上下放在顶/底栏之间；`PXW=min(floor(可用宽/76),floor(可用高/57))`，居中 | `PXW=3`、228×171 @(46,34)，与旧版逐像素一致 |
+| HUD 底板 / 文字 / 进度条 | 底板宽=`max(u(200), 最长样本文字宽+2u(4))` 且不碰退出按钮；高=`TOP_H`；文字左缘 `u(4)`、按实际墨迹框（含 `spp` 下伸部）居中；进度条贴栏底高 `u(2)` | 200×26；文字 `(4,6)`；进度条 y=24 h=2 |
+| 底栏操作提示 | 水平居中；墨迹顶=`BOT_Y+floor((BOT_H−IH)/2)`；每拍擦底栏再画 | `(104,221)`（中线 227 = 栏中线），旧版基线中线 222 |
+| 右上「退出」按钮 | 交给 `exit.scm`，`(EX.set_bar_h BAR_H)` 栏内垂直居中 | 46×18 @(270,4)，中心 y=13 |
+| 拖动灵敏度 | `TURN_K=0.006/SC`（拖过同样屏幕比例转同样角度） | 0.006 rad/px |
+| 字号 / 字模 | `PMW=clamp(font_role_px(1),8,48)`；`PM` 极端时逐 px 收小（下限 8）；行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D` | PM=12 LH=16 IH=12 |
+
+## 实现要点
+
+- **版面模型**：`SX/SY/SC/KS/K` 与 `u(n)=max(1,round(n·K))` 同其它灵机 App；
+  `layout_calc` 现算 `BAR_H/TOP_H/BOT_H/BOT_Y/PXW/PWW/PHH/OX/OY/HUD_W/HUD_TY/PROG_H/
+  HINT_TX/HINT_TY/TURN_K`。可行域检查 HUD 样本宽、底栏提示宽、`u(200)` 不碰退出按钮、
+  画面宽高不被两栏挤没；放不下逐 px 收小有效 `PM`。`(EX.on_resume relayout)` 在
+  字号变化恢复时重排并重绘（丢在途手势 `drag=0`）。
+- **虚拟顶栏 / 底栏**：两栏等高同 `BAR_H`、底栏贴底；HUD 底板高 = `TOP_H`、进度条
+  均按 `HUD_W` 伸缩；HUD 文案固定含拉丁下伸部 `spp`，按「p 下深 − 中 下深」的一半
+  上移 `HUD_TY`，使含下伸部的实际墨迹框中线与栏中线一致。提示文字用 `draw_text_px`
+  按墨迹盒居中（不再用默认字体 `draw_text_centered`），每拍擦 `[BOT_Y,CH)` 底栏。
+- **画面区**：仍按整数方块边长 `PXW` 用 `fill_rect` 上屏；`320×240` 下 `PXW=3`、
+  `(OX,OY)=(46,34)` 与旧版逐像素一致；高分辨率/大字号下保证画面完全落在顶/底栏之间
+  （640×480 得 `PXW=6`，960×720 得 `PXW=10`）。
+- **诊断行**（每次 layout 一条）：
+  `[pathtracer] layout screen=WxH sx= sy= sc= ks= k= pmw= pm= lh= ih= bar= top= bot=
+  boty= ex=x,y,w,h hud=x,ty,w,maxw,prog= hint=x,ty,tw,maxw pic=pxw,pww,phh,ox,oy turn=`。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 8923；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**129/129 PASS**：
+  实测 `bar=26/37/37/48/72 = max(round(1.6×LH), IH+2u(2), EX.btn_h)` 且顶/底栏等高
+  贴底、底栏提示墨迹/HUD 文字墨迹/退出按钮矩形中线与栏中线误差 ≤1px、画面区落在
+  两栏之间且 `PXW×PXW` 同色块、画面外侧留白纯黑；真触屏拖动后画面变化且提示消失、
+  Esc→确认退出返回主菜单（state=-2），无 pageerror。
+- **任意字号**（`font_scale.txt` + MiSans-Regular-subset.ttf）：320×240+中号24
+  （收小到16）、480×360+10、480×480+24（收小到23）、640×480+40（收小到33）、
+  960×720+12 各 **27/27 PASS**（共 135/135）；另 320×240+中号48 极端档（收小到13，
+  栏高被 EX 按钮撑到61）**25/25 PASS**，版面自洽不越界、交互/退出正常。
+- `python3 infer/tools/check_scm_arity.py infer/app/pathtracer.scm`：0 处问题；
+  `check_multi_operand.py` 通过。
+- 同步：`infer/app/pathtracer.scm` → `/home/bd4sur/linglong/app/pathtracer.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（55461）。

@@ -1,6 +1,6 @@
 ;@id=pathtracer
 ;@title=光线追踪
-;@version=2026-12-08
+;@version=2026-12-19
 ;; ============================================================================
 ;; 渐进路径追踪（Progressive Path Tracer）—— 灵机应用程序
 ;;
@@ -12,14 +12,15 @@
 ;; sdfprog 的"逐行显影"同哲学（重活摊到多帧的解释器协作调度），但观感不同：
 ;; 这里是整幅画面同步地"从噪声里长出来"。
 ;;
-;; 上屏布局：**1 个画面像素 = 3×3 = 9 个画布像素**，于是 76×57 的画面在画布上占
-;; **228×171**（320×240 屏上左右留 46px、上下留 34px），**整幅居中**（偏移按
-;; (Gfx.width)/(Gfx.height) 现算，换屏幕不用改常量）。
+;; 上屏布局（**320×240 为设计基准，任意分辨率/字号自适应**）：基准下 1 个画面
+;; 像素 = 3×3 画布像素，76×57 的画面占 **228×171**（左右各留 46、上下各留 34），
+;; **整幅居中**放在顶栏与底栏之间（偏移与方块边长在 layout_init 按画布尺寸和宿主
+;; 语义中号字号现算；见上方“画布 / 设计基准 / 版面”段）。
 ;; **精细度与舞台分开调**：视场放大到能装下任意视角的整个房间（见相机段），
 ;; 像素数按同一比例放大（40×30 → 76×57），每像素的角分辨率仍是 0.030 rad
-;;（1.72°/px）；方块边长保持 3，于是内容在屏幕上的尺度也仍是 100 px/rad。
-;; 结果就是"内容不变粗、舞台大一圈"：画布 120×90 → 228×171（面积 3.6 倍）。
-;; HUD 条与右上角退出按钮画在上方留白、操作提示画在下方留白，都不压画面。
+;;（1.72°/px）；320 基准下方块边长保持 3，于是内容在屏幕上的尺度也仍是 100 px/rad。
+;; 虚拟顶栏（HUD + 右上角退出按钮）与虚拟底栏（操作提示）等高 = round(1.6×中号
+;; 行高)，栏内文字按墨迹盒、按钮按矩形垂直居中，都不压画面。
 ;;
 ;; 交互：**拖动画面 = 环绕观察**（轨道相机）。相机在"目标点为中心的球面"上跑：
 ;; 拖动既移动了机位、也改变了相机在空间中的三维指向（始终看向目标），于是可以
@@ -121,23 +122,50 @@
 (define RWF 76.0)
 (define RHF 57.0)
 
-;; ---- 上屏布局（画面居中）--------------------------------------------------
-;; PWW×PHH 是画面在画布上占的矩形（320×240 屏上为 228×171），(OX, OY) 是它的左上角。
-;; 方块边长由画布反算：左右各留 4px、上下留给 HUD 条与操作提示共 56px，
-;; 320×240 上得 3（画面 228×171，内容屏幕尺度 = 3/0.03 = 100 px/rad，与改造前一致），
-;; 640×480 上得 7（画面 532×399）。
-(define CW (Gfx.width))                   ; 画布（屏幕）宽度
-(define CH (Gfx.height))                  ; 画布（屏幕）高度
-(define PW_W (Math.floor (/ (- CW 8) RW)))
-(define PW_H (Math.floor (/ (- CH 56) RH)))
-(define PXW (if (< PW_W PW_H) PW_W PW_H))
-(if (< PXW 1) { (set! PXW 1) })
-(define PWW (* RW PXW))
-(define PHH (* RH PXW))
-(define OX (Math.floor (/ (- CW PWW) 2.0)))   ; 水平居中偏移（画布更窄时夹到 0）
-(define OY (Math.floor (/ (- CH PHH) 2.0)))   ; 垂直居中偏移
-(if (< OX 0.0) { (set! OX 0.0) })
-(if (< OY 0.0) { (set! OY 0.0) })
+;; ---- 画布 / 设计基准 / 版面（320x240 → 任意分辨率 / 任意字号）--------------
+;; 设计基准：320×240 + 中号 12px。所有屏幕几何由 layout_init 现算：
+;;   SX=CW/320、SY=CH/240、SC=min(SX,SY)、KS=PM/12、
+;;   K=min(max(SC,KS),SY) —— 边距/厚度/控件缩放（与其它灵机 App 同一口径）；
+;;   BAR_H = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))。
+;; 虚拟顶栏（HUD）与底栏（操作提示）等高，底栏贴底 BOT_Y=CH-BAR_H；栏内文字按
+;; 墨迹盒垂直居中，右上角「退出」按钮经 (EX.set_bar_h BAR_H) 按矩形垂直居中。
+;; 画面区（RW×RH 画面像素）仍按方块边长等比放大，居中放在顶/底栏之间：
+;; 320×240 下 PXW=3、画面 228×171 @(46,34) 与旧版逐像素一致；RW/RH、相机、
+;; 追踪算法与累积缓冲完全不改，只改上屏与控件的相对几何。
+(define DW 320.0)
+(define DH 240.0)
+(define CW 320)                   ; 画布（屏幕）宽度（layout_init 现测）
+(define CH 240)                   ; 画布（屏幕）高度
+(define SX 1.0)                   ; CW / 320
+(define SY 1.0)                   ; CH / 240
+(define SC 1.0)                   ; min(SX, SY)
+(define KS 1.0)                   ; PM / 12
+(define K 1.0)                    ; min(max(SC, KS), SY)
+(define PMW 12)                   ; 宿主语义中号字号（诊断）
+(define PM 12)                    ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH 16)                    ; 中号行高（现问宿主）
+(define IH 12)                    ; 中号墨高（「中」基线上高 + 下深）
+(define BAR_H 26)                 ; 虚拟顶栏 / 底栏高 = max(round(1.6×LH), ...)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define PXW 3)                    ; 画面像素上屏方块边长（layout_init 现算）
+(define PWW 228)                  ; 画面宽 = RW × PXW
+(define PHH 171)                  ; 画面高 = RH × PXW
+(define OX 46)                    ; 画面区左上角 x
+(define OY 34)                    ; 画面区左上角 y
+(define HUD_W 200)                ; 顶栏 HUD 底板宽（随字号/屏宽伸缩）
+(define HUD_X 4)                  ; HUD 文字左缘
+(define HUD_TY 7)                 ; HUD 文字墨迹顶（顶栏内按墨迹盒居中）
+(define HUD_OFF 0)                ; HUD 文本含拉丁下伸部（spp）的视觉补偿
+(define HUD_MAXW 196)             ; HUD 可用文字宽
+(define PROG_H 2)                 ; 显影进度条厚度（贴顶栏底边）
+(define HUD_SAMPLE_A "路径追踪 · spp 4096 · 9999ms")
+(define HUD_SAMPLE_B "路径追踪 · spp 4096 · 显影完成")
+(define HINT_S "拖动画面 · 环绕观察")
+(define HINT_TX 94)               ; 底栏提示文字左缘（水平居中）
+(define HINT_TY 221)              ; 底栏提示文字墨迹顶（底栏内按墨迹盒居中）
+(define HINT_MAXW 308)            ; 底栏提示可用宽
 (define SPP_MAX 4096)             ; 累积上限（浮点有效位与时长双保险）
 (define TICK_MS 40)
 (define MAXD 3)                   ; 弹射深度（相机命中 + 2 次间接弹射）
@@ -146,6 +174,189 @@
 (define TAU 6.28318530717959)
 (define EXPOS 1.9)                ; 曝光
 (define GAMMA 0.4545)             ; 1/2.2
+
+;; ---- 版面小工具 / 现算（启动与从后台恢复时各跑一次）------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+(define desc_of
+  (lambda (px cp fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) cp))
+      (if (list? gm) (rnd (get_item gm 2)) fb)
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 16))
+      (set! IH (ink_h_of PM 12))
+      ;; HUD 文案固定含 "spp"（拉丁下伸部）：按「p 下深 − 中 下深」的一半上移，
+      ;; 使整行实际墨迹框（含下伸部）也在顶栏内垂直居中。
+      (set! HUD_OFF (max2 0 (Math.floor (/ (max2 0 (- (desc_of PM 112 2) (desc_of PM 20013 1))) 2.0))))
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen
+  (lambda (y h)
+    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+
+(define layout_calc
+  (lambda ()
+    {
+      (define ok 1)
+      (define mx 0)
+      (define aw 0)
+      (define ah 0)
+      (define wcap 0)
+      (define hcap 0)
+      (define need_w 0)
+      (define exit_x 0)
+      (define hud_cap 0)
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 (max2 SC KS) 0.05) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- CH BOT_H))
+      (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+
+      ;; 画面区：左右各留 u(4)，上下放在顶/底栏之间；方块边长取宽/高约束的较小者
+      (set! mx (u 4))
+      (set! aw (- CW (* 2 mx)))
+      (set! ah (- BOT_Y TOP_H))
+      (if (< aw 1) (set! aw 1) #f)
+      (if (< ah 1) (set! ah 1) #f)
+      (set! wcap (Math.floor (/ aw RW)))
+      (set! hcap (Math.floor (/ ah RH)))
+      (set! PXW (if (< wcap hcap) wcap hcap))
+      (if (< PXW 1) (set! PXW 1) #f)
+      (set! PWW (* RW PXW))
+      (set! PHH (* RH PXW))
+      (set! OX (Math.floor (/ (- CW PWW) 2.0)))
+      (if (< OX 0.0) (set! OX 0.0) #f)
+      (set! OY (+ TOP_H (max2 0 (Math.floor (/ (- ah PHH) 2.0)))))
+      (if (< OY 0.0) (set! OY 0.0) #f)
+
+      ;; 顶栏 HUD：底板高 = TOP_H、宽 = max(u(200), 最长样本文字宽 + 2u(4))，不碰退出按钮
+      (set! HUD_X (u 4))
+      (set! PROG_H (max2 1 (u 2)))
+      (set! exit_x (rnd (EX.bx)))
+      (set! hud_cap (- exit_x (u 4)))
+      (if (< hud_cap 1) (set! hud_cap 1) #f)
+      (set! need_w (max2 (tw HUD_SAMPLE_A) (tw HUD_SAMPLE_B)))
+      (set! HUD_W (max2 (u 200) (+ (rnd need_w) (* 2 (u 4)))))
+      (if (> HUD_W hud_cap) { (set! HUD_W hud_cap) })
+      (if (< HUD_W 1) (set! HUD_W 1) #f)
+      (set! HUD_MAXW (max2 1 (- HUD_W (* 2 HUD_X))))
+      (set! HUD_TY (max2 0 (- (vcen 0 TOP_H) HUD_OFF)))
+
+      ;; 底栏提示：水平居中，按墨迹盒在底栏内垂直居中
+      (set! HINT_MAXW (max2 1 (- CW (* 2 (u 6)))))
+      (set! need_w (tw HINT_S))
+      (set! HINT_TX (max2 0 (Math.floor (/ (- CW need_w) 2.0))))
+      (set! HINT_TY (vcen BOT_Y BOT_H))
+
+      ;; 拖动灵敏度：拖过同样的屏幕比例 → 转同样的角度（320 基准 0.006 rad/px）
+      (set! TURN_K (/ 0.006 (max2 0.01 SC)))
+
+      ;; 放不下就逐 px 收小有效字号（下限 8，见 layout_init）
+      (if (> (tw HUD_SAMPLE_A) HUD_MAXW) (set! ok 0) #f)
+      (if (> (tw HUD_SAMPLE_B) HUD_MAXW) (set! ok 0) #f)
+      (if (> (tw HINT_S) HINT_MAXW) (set! ok 0) #f)
+      (if (> (u 200) hud_cap) (set! ok 0) #f)
+      (if (> (rnd EX.btn_w) CW) (set! ok 0) #f)
+      (if (< aw RW) (set! ok 0) #f)
+      (if (> (* 2 BAR_H) (- CH RH)) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda ()
+    {
+      (display "[pathtracer] layout screen=") (display CW) (display "x") (display CH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " hud=") (display HUD_X) (display ",") (display HUD_TY)
+      (display ",") (display HUD_W) (display ",") (display HUD_MAXW)
+      (display ",") (display PROG_H)
+      (display " hint=") (display HINT_TX) (display ",") (display HINT_TY)
+      (display ",") (display (rnd (tw HINT_S))) (display ",") (display HINT_MAXW)
+      (display " pic=") (display PXW) (display ",") (display PWW)
+      (display ",") (display PHH) (display ",") (display OX)
+      (display ",") (display OY)
+      (display " turn=") (display (Math.to_fixed TURN_K 5))
+      (newline)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! CW (max2 1 (rnd (Gfx.width))))
+      (set! CH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 CW) DW))
+      (set! SY (/ (+ 0.0 CH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      (set! done 0)
+      (EX.set_bar_h 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (set! drag 0)
+      (redraw_all)
+      (EX.draw_button)
+      (Gfx.refresh)
+      #t
+    }))
 
 ;; ---- 场景常量（球：心/半径/半径平方/半径倒数/反照率）------------------------
 
@@ -199,7 +410,7 @@
 (define cam_pitch (Math.atan2 edy edz))        ; ≈0.0997（机位在目标上方）
 (define cam_yaw (Math.atan2 edx edz))          ; = 0（正对盒前口）
 (define PITCH_LIM 1.35)           ; 俯仰限位（±，弧度）：再往上就跨极点，右手基退化
-(define TURN_K 0.006)             ; 拖动灵敏度（弧度/像素）
+(define TURN_K 0.006)             ; 拖动灵敏度（弧度/像素；layout_init 按 SC 缩放）
 
 (define eye_x EYE0_X) (define eye_y EYE0_Y) (define eye_z EYE0_Z)
 (define fwd_x 0.0) (define fwd_y 0.0) (define fwd_z 0.0)
@@ -293,9 +504,7 @@
 (define NCROW (* RW 3))            ; 一行（RW 个 rgb）在累积缓冲里的项数
 (define acc (cdr '(0.0)))          ; 扁平 rgb 交错的累积缓冲
 (define last_ms 0)
-(define hint_on 1)                 ; 1 = 底部留白显示操作提示（首次拖动后关掉）
-(define HINT_Y (- CH 18))          ; 提示文字的行框中心 y（落在下方留白里）
-(define HINT_Y0 (- CH 34))         ; 提示带的顶边（整条下留白，擦除用）
+(define hint_on 1)                 ; 1 = 底栏显示操作提示（首次拖动后关掉）
 
 ;; ---- 隔拍交错采样（相位 A = 偶数行，相位 B = 奇数行）------------------------
 ;; 每拍只采一半的行、并且**只重绘这一半**（另一半的数据没变，没必要重画）：
@@ -427,9 +636,9 @@
     (if (== hint_on 1)
         {
           ;; 抗锯齿字模的"覆盖率"是当 alpha 用的：同一位置反复叠画会越画越糊
-          ;; （实测几拍后笔画发胖、相邻笔画黏连）。所以每拍先把提示带擦黑再画。
-          (Gfx.fill_rect 0 HINT_Y0 CW (- CH HINT_Y0) 0 0 0)
-          (Gfx.draw_text_centered 1 "拖动画面 · 环绕观察" (/ CW 2.0) HINT_Y 96 104 122 1)
+          ;; （实测几拍后笔画发胖、相邻笔画黏连）。所以每拍先把底栏擦黑再画。
+          (Gfx.fill_rect 0 BOT_Y CW BOT_H 0 0 0)
+          (Gfx.draw_text_px PM HINT_S HINT_TX HINT_TY 96 104 122)
         }
         #f)
     (draw_hud)))
@@ -452,7 +661,7 @@
 (define draw_hud
   (lambda ()
     (define pw 0)
-    (Gfx.fill_rect 0 0 200 14 8 10 14)
+    (Gfx.fill_rect 0 0 HUD_W TOP_H 8 10 14)
     ;; 文案节流：只在 spp 变化时重建。隔拍交错时 spp 两拍才 +1，于是有一半的拍
     ;; 完全省掉 4 次 String.concat 与 2 次 atom_to_string（它们都是要分配字符串的
     ;; 本地库调用）；ms 读数最多滞后一层，肉眼无差别。
@@ -465,12 +674,12 @@
               (set! hud_s (cat3 "路径追踪 · spp " (String.atom_to_string spp) " · 显影完成")))
         }
         #f)
-    (Gfx.draw_text hud_s 4 1 228 224 208)
-    ;; 显影进度条
-    (set! pw (Math.floor (/ (* 200.0 spp) 4096.0)))
-    (if (> pw 200) { (set! pw 200) })
-    (Gfx.fill_rect 0 14 pw 2 215 178 92)
-    (Gfx.fill_rect pw 14 (- 200 pw) 2 40 42 50)))
+    (Gfx.draw_text_px PM hud_s HUD_X HUD_TY 228 224 208)
+    ;; 显影进度条（贴顶栏底边）
+    (set! pw (Math.floor (/ (* (+ 0.0 HUD_W) spp) (+ 0.0 SPP_MAX))))
+    (if (> pw HUD_W) { (set! pw HUD_W) })
+    (Gfx.fill_rect 0 (- TOP_H PROG_H) pw PROG_H 215 178 92)
+    (Gfx.fill_rect pw (- TOP_H PROG_H) (- HUD_W pw) PROG_H 40 42 50)))
 
 ;; ---- 主流程：一个 tick = 全画面各加 1 个采样 ---------------------------------
 ;;
@@ -864,16 +1073,6 @@
 (define init_i 0)
 (while (< init_i NC) { (push acc 0.0) (set! init_i (+ init_i 1)) })
 
-(setup_camera)
-(build_tables)
-(Gfx.clear)
-(redraw_all)
-(EX.draw_button)
-(Gfx.refresh)
-
-(define _timer 0)
-(set! _timer (System.set_interval TICK_MS tick_fn))
-
 ;; ---- 退出：硬 A/ESC / 右上角「退出」按钮 → 宿主全局确认框 ------------------
 ;;  确认 → 宿主本帧末销毁本 App；留下 → 重绘当前显影进度（累积缓冲仍在）。
 ;;  同时丢掉在途手势：确认框打开期间手指已抬起，若还留着 drag=1，下一拍会把那次
@@ -885,3 +1084,14 @@
     (redraw_all)))
 
 (EX.install_with stay_redraw)
+(EX.on_resume relayout)
+(layout_init)
+(setup_camera)
+(build_tables)
+(Gfx.clear)
+(redraw_all)
+(EX.draw_button)
+(Gfx.refresh)
+
+(define _timer 0)
+(set! _timer (System.set_interval TICK_MS tick_fn))
