@@ -1,8 +1,7 @@
-;@id=lorenz
-;@title=混沌蝴蝶
-;@version=2026-12-17
 ;; ============================================================================
-;; 混沌蝴蝶（lorenz）—— 灵机 App：420 个示踪点在洛伦兹吸引子上积分，拖出光的轨迹
+;; 混沌蝴蝶（lorenz）—— 流场 App 库（算法/状态/本模式版面，原 app/lorenz.scm）
+;;
+;; 420 个示踪点在洛伦兹吸引子上积分，拖出光的轨迹
 ;;
 ;; 物理就是那组经典方程（E. Lorenz, 1963，确定性混沌的招牌）：
 ;;     ẋ = σ(y − x),  ẏ = x(ρ − z) − y,  ż = xy − βz     (σ=10, ρ=28, β=8/3)
@@ -53,14 +52,12 @@
 (native Gfx)
 (native Math)
 (native Diag)
-(native System)
 
 (import EX "app/lib/exit.scm")
 
 ;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 15）-----------------------
 (define DW 320.0)
 (define DH 240.0)
-(define TICK_MS 33)
 (define NP 420)                    ; 相点数（与基准一致；线段长度/宽度随分辨率放大）
 (define SIG 10.0)
 (define RHO 28.0)
@@ -99,76 +96,9 @@
 (define LW2 1.0)                   ; 副线线宽
 (define OFF 0.7)                   ; 副线偏移（px）
 
-;; ---- 版面小工具 -----------------------------------------------------------
+;; ---- 版面小工具（诊断取整 / 线宽下限）--------------------------------------
 (define max2 (lambda (a b) (if (> a b) a b)))
-(define min2 (lambda (a b) (if (< a b) a b)))
 (define rnd (lambda (x) (Math.round x)))
-(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
-;; 设计 px → 屏幕 px（线宽/偏移/边距用；0 仍为 0，其余下限 1）
-(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
-
-;; 字模度量（layout_init 现测，不写死 15/11）
-(define line_h_of
-  (lambda (px fb)
-    {
-      (define fi (Gfx.font_info_px px))
-      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
-    }))
-(define ink_h_of
-  (lambda (px fb)
-    {
-      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
-      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
-    }))
-(define metrics
-  (lambda ()
-    {
-      (set! LH (line_h_of PM 15))
-      (set! IH (ink_h_of PM 11))
-    }))
-
-;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
-(define vcen
-  (lambda (y h)
-    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
-
-;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）------
-(define layout_calc
-  (lambda ()
-    {
-      (define ok 1)
-      (set! KS (/ (+ 0.0 PM) 12.0))
-      (set! K (min2 (max2 SC KS) SY))
-      (if (< K 0.05) (set! K 0.05) #f)
-      (metrics)
-
-      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
-      (set! BAR_H (max2 (rnd (* 1.6 LH))
-                         (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
-      (if (< BAR_H 1) (set! BAR_H 1) #f)
-      (set! TOP_H BAR_H)
-      (set! BOT_H BAR_H)
-      (set! BOT_Y (- SH BOT_H))
-
-      ;; 底部标题（原 HUD 左下角）：水平左缘按 K，垂直按墨迹盒在底部布局区内居中
-      (set! HUD_X (u 6))
-      (set! HUD_TY (+ BOT_Y (vcen 0 BOT_H)))
-      (set! HUD_TW (max2 1 (rnd (Gfx.text_width_px PM "混沌蝴蝶"))))
-
-      ;; 相图铺满整屏（虚拟栏区不遮挡主内容）：按 320x240 基准的相对比例缩放
-      (set! CX (* SW 0.5))
-      (set! SCX (* 7.0 SX))
-      (set! SCZ (* 3.9 SY))
-      (set! SY0 (* 0.95 SH))
-      (set! LW1 (max2 1.0 (* 1.5 K)))
-      (set! LW2 (max2 1.0 (* 1.0 K)))
-      (set! OFF (* 0.7 K))
-
-      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
-      (if (> (+ HUD_X HUD_TW) (- SW HUD_X)) (set! ok 0) #f)
-      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
-      ok
-    }))
 
 (define diag_layout
   (lambda () {
@@ -200,38 +130,27 @@
     #t
   }))
 
-(define layout_init
-  (lambda ()
+;; 共用外壳算好屏幕/字号/栏高后调用：设置本模式版面并输出诊断
+(define set_metrics
+  (lambda (sw sh sx sy sc ks k pmw pm lh ih bar top bot boty hudx hudty hudtw)
     {
-      (define done 0)
-      (set! SW (max2 1 (rnd (Gfx.width))))
-      (set! SH (max2 1 (rnd (Gfx.height))))
-      (set! SX (/ (+ 0.0 SW) DW))
-      (set! SY (/ (+ 0.0 SH) DH))
-      (set! SC (max2 0.01 (min2 SX SY)))
-      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
-      (set! PM PMW)
-      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
-      (EX.set_bar_h 0)
-      (while (== done 0)
-        {
-          (set! done (layout_calc))
-          (if (== done 1)
-              #f
-              (if (> PM 8)
-                  (set! PM (- PM 1))
-                  (set! done 1)))
-        })
-      (EX.set_bar_h BAR_H)
+      (set! SW sw) (set! SH sh)
+      (set! SX sx) (set! SY sy) (set! SC sc)
+      (set! KS ks) (set! K k)
+      (set! PMW pmw) (set! PM pm)
+      (set! LH lh) (set! IH ih)
+      (set! BAR_H bar) (set! TOP_H top)
+      (set! BOT_H bot) (set! BOT_Y boty)
+      (set! HUD_X hudx) (set! HUD_TY hudty) (set! HUD_TW hudtw)
+      ;; 相图铺满整屏（虚拟栏区不遮挡主内容）：按 320x240 基准的相对比例缩放
+      (set! CX (* SW 0.5))
+      (set! SCX (* 7.0 SX))
+      (set! SCZ (* 3.9 SY))
+      (set! SY0 (* 0.95 SH))
+      (set! LW1 (max2 1.0 (* 1.5 K)))
+      (set! LW2 (max2 1.0 (* 1.0 K)))
+      (set! OFF (* 0.7 K))
       (diag_layout)
-      #t
-    }))
-
-(define relayout
-  (lambda ()
-    {
-      (layout_init)
-      #t
     }))
 
 ;; ---- 状态 ----------------------------------------------------------------
@@ -441,29 +360,19 @@
     (set! HG hg)
     (set! HB hb)
     (if (> XMAX XMW) (set! XMW XMAX) #f)))
-(define hud
-  (lambda ()
-    (Gfx.draw_text_px PM "混沌蝴蝶" HUD_X HUD_TY 150 255 215)))
-
-;; ---- 每拍 ----------------------------------------------------------------
-(define tick
-  (lambda ()
-    (define now 0)
+;; ---- 每拍（外壳调用）：推进 + 绘制；诊断计时由 frame_done 收尾 --------------
+(define step
+  (lambda (now)
     (define dt 0.0)
-    (define w0 0)
-    (define sep 0.0)
-    (set! w0 (Diag.ms))
-    (set! now w0)
     (set! dt (/ (- now LASTMS) 1000.0))
     (set! LASTMS now)
     (if (> dt 0.2) (set! dt 0.033) #f)
     (set! T (+ T dt))
     (set! TRST (+ TRST (* HL NSUB)))   ; TRST = 自启动以来的模型时间（不重置）
-    (EX.check)
-    (draw T dt)
-    (hud)
-    (EX.draw_button)
-    (Gfx.refresh)
+    (draw T dt)))
+
+(define frame_done
+  (lambda (w0)
     (set! TICKS (+ TICKS 1))
     (set! ACC (+ ACC (- (Diag.ms) w0)))
     (set! FRAMES (+ FRAMES 1))
@@ -483,16 +392,17 @@
         }
         #f)))
 
-;; ---- 启动 ----------------------------------------------------------------
-(define _timer 0)
+(define first_frame
+  (lambda ()
+    (draw 0.0 0.0)))
 
-(EX.install)
-(EX.on_resume relayout)
-(layout_init)
-(build)
-(set! LASTMS (Diag.ms))
-(draw 0.0 0.0)
-(hud)
-(EX.draw_button)
-(Gfx.refresh)
-(set! _timer (System.set_interval TICK_MS tick))
+(define init
+  (lambda ()
+    (build)))
+
+(define reset_clock
+  (lambda ()
+    {
+      (set! LASTMS (Diag.ms))
+      #t
+    }))

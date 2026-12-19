@@ -1,8 +1,7 @@
-;@id=plume
-;@title=热羽流
-;@version=2026-12-19
 ;; ============================================================================
-;; 热羽流（plume）—— 灵机 App：热浮力羽流 / 余烬（Rayleigh–Bénard 的粗糙版）
+;; 热羽流（plume）—— 流场 App 库（算法/状态/本模式版面，原 app/plume.scm）
+;;
+;; 热浮力羽流 / 余烬（Rayleigh–Bénard 的粗糙版）
 ;;
 ;; 物理：每颗粒子带一个温度 T（0..1 的无量纲"超温"），受三件事支配：
 ;;   ① **浮力**：a_y = −(T − T_amb)·g   —— 热的上浮、冷的下沉（这就是羽流的唯一驱动）；
@@ -55,9 +54,7 @@
 
 (native Gfx)
 (native Math)
-(native String)
 (native Diag)
-(native System)
 
 (import EX "app/lib/exit.scm")
 
@@ -86,7 +83,6 @@
 (define HUD_TY 221)                ; 底栏标题墨迹顶（按墨迹盒垂直居中）
 (define HUD_TW 48)                 ; 标题实测像素宽（诊断用）
 (define HUD_MAXW 308)              ; 标题可用宽
-(define HUD_S "热羽流")
 
 ;; ---- 羽流几何/物理（初值 = 320x240 基准；layout_init 按 SC 现算）----------
 (define CX 160.0)                  ; 源轴 / 屏幕水平中心
@@ -109,116 +105,14 @@
 (define LW2 1.0)                   ; 副丝线宽
 (define OFF 0.8)                   ; 副丝偏移
 
-(define TICK_MS 16)                ; 60fps 节拍（dt 实测，物理与帧率无关）
 (define NP 560)                    ; 粒子（余烬）数（与基准一致，不随面积膨胀）
 (define AMB 0.06)                  ; 环境温度（无量纲）
 (define KC 1.10)                   ; 冷却系数（1/s）
 (define DRAG 0.85)                 ; 阻尼（1/s）
 
-;; ---- 版面小工具（本解释器没有 min/max/let；算术恒二元）--------------------
+;; ---- 版面小工具（诊断取整 / 线宽下限；算术恒二元）--------------------------
 (define max2 (lambda (a b) (if (> a b) a b)))
-(define min2 (lambda (a b) (if (< a b) a b)))
 (define rnd (lambda (x) (Math.round x)))
-(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
-;; 设计 px → 屏幕 px（边距/厚度用；0 仍为 0，其余下限 1）
-(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
-;; 文本像素宽（按当前有效 PM 实测）
-(define tw (lambda (s) (Gfx.text_width_px PM s)))
-;; 字模度量：行高 / 墨高（墨高 = CJK「中」的基线上高 + 基线下深）
-(define line_h_of
-  (lambda (px fb)
-    {
-      (define fi (Gfx.font_info_px px))
-      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
-    }))
-(define ink_h_of
-  (lambda (px fb)
-    {
-      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
-      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
-    }))
-(define metrics
-  (lambda ()
-    {
-      (set! LH (line_h_of PM 15))
-      (set! IH (ink_h_of PM 11))
-    }))
-;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
-(define vcen
-  (lambda (y h)
-    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
-;; 按像素宽裁剪（放得下原样返回，只在 layout 时调用）
-(define clip_px
-  (lambda (s maxw)
-    (define n (String.length s))
-    (define i 0)
-    (define acc "")
-    (define keep 1)
-    (if (<= (tw s) maxw)
-        s
-        {
-          (while (and (< i n) (== keep 1))
-            {
-              (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
-                  (set! acc (String.concat acc (String.charAt s i)))
-                  (set! keep 0))
-              (set! i (+ i 1))
-            })
-          acc
-        })))
-
-;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）-----
-(define layout_calc
-  (lambda ()
-    {
-      (define ok 1)
-      (set! KS (/ (+ 0.0 PM) 12.0))
-      (set! K (min2 (max2 SC KS) SY))
-      (if (< K 0.05) (set! K 0.05) #f)
-      (metrics)
-
-      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
-      (set! BAR_H (max2 (rnd (* 1.6 LH))
-                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
-      (if (< BAR_H 1) (set! BAR_H 1) #f)
-      (set! TOP_H BAR_H)
-      (set! BOT_H BAR_H)
-      (set! BOT_Y (- SH BOT_H))
-      (if (< BOT_Y 1) (set! BOT_Y 1) #f)
-
-      ;; 底部标题（原 HUD 左下角）：水平左缘按 K，垂直按墨迹盒在底栏内居中
-      (set! HUD_X (u 6))
-      (set! HUD_MAXW (max2 1 (- SW (* 2 HUD_X))))
-      (set! HUD_S (clip_px "热羽流" HUD_MAXW))
-      (set! HUD_TW (max2 1 (rnd (tw HUD_S))))
-      (set! HUD_TY (+ BOT_Y (vcen 0 BOT_H)))
-
-      ;; 羽流几何/物理按 SC 等比缩放（320x240 下与原值逐值相同）
-      (set! CX (* (+ 0.0 SW) 0.5))
-      (set! SPREAD_I (* 60.0 SC))
-      (set! SPREAD_R (* 96.0 SC))
-      (set! GB (* 330.0 SC))
-      (set! WA (* 260.0 SC))
-      (set! BOT_M (* 3.0 SC))
-      (set! TOP_M (* 1.0 SC))
-      (set! INIT_VY (* 40.0 SC))
-      (set! SPAWN_VX (* 26.0 SC))
-      (set! SPAWN_VY0 (* 30.0 SC))
-      (set! SPAWN_VY1 (* 55.0 SC))
-      (set! SHEAR_K (/ 0.021 (max2 0.01 SC)))
-      (set! LW1 (max2 1.0 (* 1.5 K)))
-      (set! LW2 (max2 1.0 (* 1.0 K)))
-      (set! OFF (* 0.8 K))
-      (set! GLOW_X CX)
-      (set! GLOW_Y (- (+ 0.0 SH) (* 6.0 SC)))
-      (set! GLOW_R (* 34.0 SC))
-
-      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
-      (if (> (tw "热羽流") HUD_MAXW) (set! ok 0) #f)
-      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
-      (if (> BAR_H SH) (set! ok 0) #f)
-      ok
-    }))
 
 (define diag_layout
   (lambda () {
@@ -262,40 +156,39 @@
     #t
   }))
 
-(define layout_init
-  (lambda ()
+;; 共用外壳算好屏幕/字号/栏高后调用：设置本模式版面并输出诊断
+(define set_metrics
+  (lambda (sw sh sx sy sc ks k pmw pm lh ih bar top bot boty hudx hudty hudtw)
     {
-      (define done 0)
-      (set! SW (max2 1 (rnd (Gfx.width))))
-      (set! SH (max2 1 (rnd (Gfx.height))))
-      (set! SX (/ (+ 0.0 SW) DW))
-      (set! SY (/ (+ 0.0 SH) DH))
-      (set! SC (max2 0.01 (min2 SX SY)))
-      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
-      (set! PM PMW)
-      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
-      (EX.set_bar_h 0)
-      (while (== done 0)
-        {
-          (set! done (layout_calc))
-          (if (== done 1)
-              #f
-              (if (> PM 8)
-                  (set! PM (- PM 1))
-                  (set! done 1)))
-        })
-      (EX.set_bar_h BAR_H)
+      (set! SW sw) (set! SH sh)
+      (set! SX sx) (set! SY sy) (set! SC sc)
+      (set! KS ks) (set! K k)
+      (set! PMW pmw) (set! PM pm)
+      (set! LH lh) (set! IH ih)
+      (set! BAR_H bar) (set! TOP_H top)
+      (set! BOT_H bot) (set! BOT_Y boty)
+      (set! HUD_X hudx) (set! HUD_TY hudty) (set! HUD_TW hudtw)
+      (set! HUD_MAXW (max2 1 (- SW (* 2 HUD_X))))
+      ;; 羽流几何/物理按 SC 等比缩放（320x240 下与原值逐值相同）
+      (set! CX (* (+ 0.0 SW) 0.5))
+      (set! SPREAD_I (* 60.0 SC))
+      (set! SPREAD_R (* 96.0 SC))
+      (set! GB (* 330.0 SC))
+      (set! WA (* 260.0 SC))
+      (set! BOT_M (* 3.0 SC))
+      (set! TOP_M (* 1.0 SC))
+      (set! INIT_VY (* 40.0 SC))
+      (set! SPAWN_VX (* 26.0 SC))
+      (set! SPAWN_VY0 (* 30.0 SC))
+      (set! SPAWN_VY1 (* 55.0 SC))
+      (set! SHEAR_K (/ 0.021 (max2 0.01 SC)))
+      (set! LW1 (max2 1.0 (* 1.5 K)))
+      (set! LW2 (max2 1.0 (* 1.0 K)))
+      (set! OFF (* 0.8 K))
+      (set! GLOW_X CX)
+      (set! GLOW_Y (- (+ 0.0 SH) (* 6.0 SC)))
+      (set! GLOW_R (* 34.0 SC))
       (diag_layout)
-      #t
-    }))
-
-(define relayout
-  (lambda ()
-    {
-      (layout_init)
-      (build)
-      (set! LASTMS (Diag.ms))
-      #t
     }))
 
 ;; ---- 状态 ----------------------------------------------------------------
@@ -534,27 +427,18 @@
     ;; 热源本体：底边中央一条柔光（羽流的"炉口"）
     (Gfx.fill_glow_aa GLOW_X GLOW_Y GLOW_R 255.0 170.0 70.0 0.30)))
 
-(define hud
-  (lambda ()
-    (Gfx.draw_text_px PM HUD_S HUD_X HUD_TY 150 255 215)))
-
-;; ---- 每拍 ----------------------------------------------------------------
-(define tick
-  (lambda ()
-    (define now 0)
+;; ---- 每拍（外壳调用）：推进 + 绘制；诊断计时由 frame_done 收尾 --------------
+(define step
+  (lambda (now)
     (define dt 0.0)
-    (define w0 0)
-    (set! w0 (Diag.ms))
-    (set! now w0)
     (set! dt (/ (- now LASTMS) 1000.0))
     (set! LASTMS now)
     (if (> dt 0.2) (set! dt 0.033) #f)
     (set! T (+ T dt))
-    (EX.check)
-    (draw T dt)
-    (hud)
-    (EX.draw_button)
-    (Gfx.refresh)
+    (draw T dt)))
+
+(define frame_done
+  (lambda (w0)
     (set! TICKS (+ TICKS 1))
     (set! ACC (+ ACC (- (Diag.ms) w0)))
     (set! FRAMES (+ FRAMES 1))
@@ -570,17 +454,24 @@
         }
         #f)))
 
-;; ---- 启动 ----------------------------------------------------------------
-(define _timer 0)
+(define first_frame
+  (lambda ()
+    (draw 0.0 0.0)))
 
-(EX.install)
-(EX.on_resume relayout)
-(layout_init)
-(build_tables)
-(build)
-(set! LASTMS (Diag.ms))
-(draw 0.0 0.0)
-(hud)
-(EX.draw_button)
-(Gfx.refresh)
-(set! _timer (System.set_interval TICK_MS tick))
+(define init
+  (lambda ()
+    {
+      (build_tables)
+      (build)
+    }))
+
+(define rebuild
+  (lambda ()
+    (build)))
+
+(define reset_clock
+  (lambda ()
+    {
+      (set! LASTMS (Diag.ms))
+      #t
+    }))

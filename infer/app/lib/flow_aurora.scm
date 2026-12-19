@@ -1,8 +1,7 @@
-;@id=aurora
-;@title=光绘流场
-;@version=2026-12-17
 ;; ============================================================================
-;; 光绘流场（aurora）—— 灵机 App：760 颗粒子沿平滑流场漂移，拖出短光丝（最高 60fps）
+;; 光绘流场（aurora）—— 流场 App 库（算法/状态/本模式版面，原 app/aurora.scm）
+;;
+;; 760 颗粒子沿平滑流场漂移，拖出短光丝（最高 60fps）
 ;;
 ;; 技法：**加色抗锯齿线**（Gfx.draw_line_aa 的 mode=3）＝"自发光"——黑底上叠线越多越亮，
 ;; 天然得到光丝的观感，不需要任何后期处理。
@@ -55,14 +54,12 @@
 (native Gfx)
 (native Math)
 (native Diag)
-(native System)
 
 (import EX "app/lib/exit.scm")
 
 ;; ---- 画布 / 设计基准（320x240 + 中号 12px / 行高 15）-----------------------
 (define DW 320.0)
 (define DH 240.0)
-(define TICK_MS 16)                ; 60fps 节拍（热路径已精简，有余量跑满刷新率）
 (define NP 760)                    ; 粒子数（与基准一致；大屏不再乘面积）
 
 (define SW 320)                    ; 屏宽（layout_init 现测）
@@ -97,39 +94,8 @@
 (define FLOW_FX 0.013)             ; x 空间频率（基准 0.013；屏幕坐标下除以 SC）
 (define FLOW_FY 0.011)             ; y 空间频率（基准 0.011；屏幕坐标下除以 SC）
 
-;; ---- 版面小工具 -----------------------------------------------------------
-(define max2 (lambda (a b) (if (> a b) a b)))
-(define min2 (lambda (a b) (if (< a b) a b)))
+;; ---- 版面小工具（诊断取整）-------------------------------------------------
 (define rnd (lambda (x) (Math.round x)))
-(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
-
-;; 设计 px → 屏幕 px（边距/厚度用；0 仍为 0，其余下限 1）
-(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* n K))))))
-
-;; 字模度量（layout_init 现测，不写死 15/11）
-(define line_h_of
-  (lambda (px fb)
-    {
-      (define fi (Gfx.font_info_px px))
-      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
-    }))
-(define ink_h_of
-  (lambda (px fb)
-    {
-      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
-      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
-    }))
-(define metrics
-  (lambda ()
-    {
-      (set! LH (line_h_of PM 15))
-      (set! IH (ink_h_of PM 11))
-    }))
-
-;; 在 [y, y+h) 里按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
-(define vcen
-  (lambda (y h)
-    (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
 
 ;; ---- 状态 ----------------------------------------------------------------
 (define T 0.0)                     ; 累计秒
@@ -235,45 +201,6 @@
     (set! PX lx) (set! PY ly) (set! PD ld)))
 
 ;; ---- 版面现算（启动一次；从后台/设置页返回时经 EX.on_resume 再算一次）------
-(define layout_calc
-  (lambda ()
-    {
-      (define ok 1)
-      (set! KS (/ (+ 0.0 PM) 12.0))
-      (set! K (min2 (max2 SC KS) SY))
-      (if (< K 0.05) (set! K 0.05) #f)
-      (metrics)
-
-      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与「退出」按钮
-      (set! BAR_H (max2 (rnd (* 1.6 LH))
-                         (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
-      (if (< BAR_H 1) (set! BAR_H 1) #f)
-      (set! TOP_H BAR_H)
-      (set! BOT_H BAR_H)
-      (set! BOT_Y (- SH BOT_H))
-      ;; 有效内容（流场）铺满整屏；栏高仅用于文字/按钮的纵向锚点
-      (set! PLAY_Y0 0)
-      (set! PLAY_Y1 SH)
-      (set! PLAY_H SH)
-
-      ;; 底部标题（原 HUD 左下角）：水平左缘按 K，垂直按墨迹盒在底部布局区内居中
-      (set! HUD_X (u 6))
-      (set! HUD_TY (+ BOT_Y (vcen 0 BOT_H)))
-      (set! HUD_TW (max2 1 (rnd (Gfx.text_width_px PM "光绘流场"))))
-
-      ;; 流场几何按画布比例 SC 缩放（320x240 下与原值逐值相同）
-      (set! FLOW_STEP (* 5.0 SC))
-      (set! FLOW_BIAS (* 0.6 SC))
-      (set! FLOW_COFF (* 0.6 SC))
-      (set! FLOW_FX (/ 0.013 SC))
-      (set! FLOW_FY (/ 0.011 SC))
-
-      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
-      (if (> (+ HUD_X HUD_TW) (- SW HUD_X)) (set! ok 0) #f)
-      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
-      ok
-    }))
-
 (define diag_layout
   (lambda () {
     (display "[aurora] layout screen=") (display SW) (display "x") (display SH)
@@ -301,38 +228,29 @@
     #t
   }))
 
-(define layout_init
-  (lambda ()
+;; 共用外壳算好屏幕/字号/栏高后调用：设置本模式版面并输出诊断
+(define set_metrics
+  (lambda (sw sh sx sy sc ks k pmw pm lh ih bar top bot boty hudx hudty hudtw)
     {
-      (define done 0)
-      (set! SW (max2 1 (rnd (Gfx.width))))
-      (set! SH (max2 1 (rnd (Gfx.height))))
-      (set! SX (/ (+ 0.0 SW) DW))
-      (set! SY (/ (+ 0.0 SH) DH))
-      (set! SC (max2 0.01 (min2 SX SY)))
-      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
-      (set! PM PMW)
-      ;; 先让 exit.scm 按当前字号重算按钮几何（拿 btn_h 作为栏高下限）
-      (EX.set_bar_h 0)
-      (while (== done 0)
-        {
-          (set! done (layout_calc))
-          (if (== done 1)
-              #f
-              (if (> PM 8)
-                  (set! PM (- PM 1))
-                  (set! done 1)))
-        })
-      (EX.set_bar_h BAR_H)
+      (set! SW sw) (set! SH sh)
+      (set! SX sx) (set! SY sy) (set! SC sc)
+      (set! KS ks) (set! K k)
+      (set! PMW pmw) (set! PM pm)
+      (set! LH lh) (set! IH ih)
+      (set! BAR_H bar) (set! TOP_H top)
+      (set! BOT_H bot) (set! BOT_Y boty)
+      (set! HUD_X hudx) (set! HUD_TY hudty) (set! HUD_TW hudtw)
+      ;; 有效内容（流场）铺满整屏；栏高仅用于文字/按钮的纵向锚点
+      (set! PLAY_Y0 0)
+      (set! PLAY_Y1 SH)
+      (set! PLAY_H SH)
+      ;; 流场几何按画布比例 SC 缩放（320x240 下与原值逐值相同）
+      (set! FLOW_STEP (* 5.0 SC))
+      (set! FLOW_BIAS (* 0.6 SC))
+      (set! FLOW_COFF (* 0.6 SC))
+      (set! FLOW_FX (/ 0.013 SC))
+      (set! FLOW_FY (/ 0.011 SC))
       (diag_layout)
-      #t
-    }))
-
-(define relayout
-  (lambda ()
-    {
-      (layout_init)
-      #t
     }))
 
 (define draw_flow
@@ -433,27 +351,18 @@
       (set! i (+ i 1))
     })))
 
-(define hud
-  (lambda ()
-    (Gfx.draw_text_px PM "光绘流场" HUD_X HUD_TY 150 255 215)))
-
-;; ---- 每拍 ----------------------------------------------------------------
-(define tick
-  (lambda ()
-    (define now 0)
+;; ---- 每拍（外壳调用）：推进 + 绘制；诊断计时由 frame_done 收尾 --------------
+(define step
+  (lambda (now)
     (define dt 0.0)
-    (define w0 0)
-    (set! w0 (Diag.ms))
-    (set! now w0)
     (set! dt (- now LASTMS))
     (set! LASTMS now)
     (if (> dt 200.0) (set! dt 33.0) #f)
     (set! T (+ T (/ dt 1000.0)))
-    (EX.check)
-    (draw_flow T)
-    (hud)
-    (EX.draw_button)
-    (Gfx.refresh)
+    (draw_flow T)))
+
+(define frame_done
+  (lambda (w0)
     (set! TICKS (+ TICKS 1))
     ;; 计时口径：**本拍实际干活的时间**（进入 tick 到推屏结束），不含定时器等待
     (set! ACC (+ ACC (- (Diag.ms) w0)))
@@ -468,17 +377,20 @@
         }
         #f)))
 
-;; ---- 启动 ----------------------------------------------------------------
-(define _timer 0)
+(define first_frame
+  (lambda ()
+    (draw_flow T)))
 
-(EX.install)
-(EX.on_resume relayout)
-(layout_init)
-(build_sintab)
-(build_parts)
-(set! LASTMS (Diag.ms))
-(draw_flow T)
-(hud)
-(EX.draw_button)
-(Gfx.refresh)
-(set! _timer (System.set_interval TICK_MS tick))
+(define init
+  (lambda ()
+    {
+      (build_sintab)
+      (build_parts)
+    }))
+
+(define reset_clock
+  (lambda ()
+    {
+      (set! LASTMS (Diag.ms))
+      #t
+    }))
