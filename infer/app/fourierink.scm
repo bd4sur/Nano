@@ -1,6 +1,6 @@
 ;@id=fourierink
 ;@title=傅里叶笔迹
-;@version=2026-12-06
+;@version=2026-12-20
 ;; ============================================================================
 ;; 傅里叶笔迹（fourierink）—— 灵机应用程序：自动签字机
 ;;
@@ -76,21 +76,76 @@
 (import EX "app/lib/exit.scm")
 (import BTN "app/lib/button.scm")
 
-;; ---- 布局 ----------------------------------------------------------------
-(define SW (Gfx.width))          ; 320
-(define SH (Gfx.height))         ; 240
-(define CAN_TOP 18)              ; 画框
-(define CAN_H 128)
-(define CAN_B 146)               ; = CAN_TOP + CAN_H
-(define INFO_Y 148)              ; 说明文字行
-(define SPEC_X0 4)               ; 频谱条区域
-(define SPEC_TOP 164)
-(define SPEC_B 202)
+;; ---- 布局：320×240 设计基准 → 任意分辨率 / 字号 ---------------------------
+;; 基准（320×240 + 中号 12px；行高一律问宿主字模，矢量 MiSans 12px 为 16）：
+;;   · 顶栏 / 底栏高度 = 1.6 × 中号字体实际行高（行高 15 的预置字模为 24、
+;;     行高 16 的矢量字模为 26）；栏内文字按墨迹盒、按钮按矩形在栏内垂直居中；
+;;   · 画框占顶栏与信息行之间全部剩余高度；频谱条宽 = 屏宽 − 2×4 设计 px，
+;;     高 = 38 设计 px × LK；信息行在频谱条上方 1 行中号字高；
+;;   · 底栏四枚按钮等宽，左右留 4 设计 px、按钮间距 6 设计 px，高度占满底栏
+;;     上下各留 3 设计 px 后的中间区域并在底栏内垂直居中。
+;; 两类比例分工：厚度/控件量跟 LK = min(max(SC, KS), SY)（SC=min(W/320,H/240)，
+;; KS=中号px/12）；竖向行距量跟字体实际行高/墨高。字号取宿主语义中号
+;; (Gfx.font_role_px 1)，极端放不下时逐 px 收小（下限 8）。
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)
+(define SH 240)
+(define SX 1.0)
+(define SY 1.0)
+(define SC 1.0)
+(define KS 1.0)
+(define LK 1.0)
+(define PMW 12)
+(define PM 12)
+(define LH 15)
+(define IH 11)
+(define BAR_H 24)
+(define TOP_H 24)
+(define BOT_H 24)
+(define BOT_Y 216)
+(define CAN_TOP 24)
+(define CAN_H 133)
+(define CAN_B 157)
+(define INFO_Y 159)
+(define SPEC_X0 4)
+(define SPEC_TOP 175)
+(define SPEC_B 213)
 (define SPEC_H 38)
 (define SPEC_W 312)
-(define BTN_Y 206)               ; 底栏按钮
-(define BTN_H 30)
+(define BTN_Y 219)
+(define BTN_H 18)
+(define BTN_X0 4)
+(define BTN_GAP 6)
+(define BTN_W 72)
+(define BTN_M 3)
+(define TITLE_X 6)
+(define TITLE_Y 6)
+(define STAT_X 202)
+(define STAT_Y 6)
 (define TICK_MS 25)
+
+;; ---- 版面小工具 -----------------------------------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* (* 1.0 n) LK))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define ink_h_of
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm) (max2 1 (rnd (+ (get_item gm 1) (get_item gm 2)))) fb)
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen (lambda (y h) (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
 
 ;; ---- 算法参数 ------------------------------------------------------------
 ;; N 决定"最多能表示多少细节"：N 点采样能精确表示折线的全部谐波（k=0..N/2 为正频率、
@@ -183,6 +238,28 @@
 (define b_play (BTN.make "暂停" 84 BTN_Y 74 BTN_H))
 (define b_kd (BTN.make "K-" 164 BTN_Y 74 BTN_H))
 (define b_ku (BTN.make "K+" 244 BTN_Y 74 BTN_H))
+
+(define style_btn
+  (lambda (b x y w h)
+    {
+      (BTN.set_rect b x y w h)
+      (BTN.set_font b (+ 512 PM))       ; 显式 px 字号，不跟宿主字模单例
+      (BTN.set_radius b (u 6))
+      #t
+    }))
+(define style_buttons
+  (lambda ()
+    (define x1 0)
+    (define x2 0)
+    (define x3 0)
+    (set! x1 (+ (+ BTN_X0 BTN_W) BTN_GAP))
+    (set! x2 (+ (+ x1 BTN_W) BTN_GAP))
+    (set! x3 (+ (+ x2 BTN_W) BTN_GAP))
+    (style_btn b_clear BTN_X0 BTN_Y BTN_W BTN_H)
+    (style_btn b_play x1 BTN_Y BTN_W BTN_H)
+    (style_btn b_kd x2 BTN_Y BTN_W BTN_H)
+    (style_btn b_ku x3 BTN_Y BTN_W BTN_H)
+    #t))
 
 ;; ---- 位反转（位数 = log2(N)，启动时算出来）------------------------------
 (define bitrev
@@ -717,13 +794,21 @@
   (lambda ()
     {
       ;; 没有触屏的设备（tty 键盘/无 HID 的板子）也不能给一句"用手指写"了事
-      (Gfx.draw_text_centered 1
+      (Gfx.draw_text_centered_px PM
                               (if (Touch.is_available)
                                   "用手指在框内写下签名"
                                   "此设备没有触屏，无法书写")
-                              160 76 130 152 184 1)
-      (Gfx.draw_text_centered 1 "松手即做 FFT，用旋转矢量重建" 160 98 96 114 144 1)
-      (Gfx.draw_text_centered 1 "矢量越多越像 · 频谱条可点" 160 118 74 92 120 1)
+                              (Math.floor (/ (+ 0.0 SW) 2.0))
+                              (+ CAN_TOP (Math.floor (* (* 1.0 CAN_H) (/ 58.0 128.0))))
+                              130 152 184 1)
+      (Gfx.draw_text_centered_px PM "松手即做 FFT，用旋转矢量重建"
+                              (Math.floor (/ (+ 0.0 SW) 2.0))
+                              (+ CAN_TOP (Math.floor (* (* 1.0 CAN_H) (/ 80.0 128.0))))
+                              96 114 144 1)
+      (Gfx.draw_text_centered_px PM "矢量越多越像 · 频谱条可点"
+                              (Math.floor (/ (+ 0.0 SW) 2.0))
+                              (+ CAN_TOP (Math.floor (* (* 1.0 CAN_H) (/ 100.0 128.0))))
+                              74 92 120 1)
     }))
 
 ;; 旋转矢量链 + 笔尖轨迹（重建动画）
@@ -830,8 +915,10 @@
             })
         }
         #f)
-    (Gfx.draw_text "频谱 |c_k| 对数轴 1..256" SPEC_X0 INFO_Y 96 116 148)
-    (Gfx.draw_text STR_ERR 240 INFO_Y 255 198 96)
+    (Gfx.draw_text_px PM "频谱 |c_k| 对数轴 1..256" SPEC_X0 INFO_Y 96 116 148)
+    (Gfx.draw_text_px PM STR_ERR
+                       (- (+ SPEC_X0 SPEC_W) (rnd (tw STR_ERR)))
+                       INFO_Y 255 198 96)
     #t))
 
 (define draw_buttons
@@ -843,13 +930,26 @@
       (BTN.draw_state b_ku (BTN.armed b_ku))
     }))
 
+(define draw_top
+  (lambda ()
+    {
+      (Gfx.draw_text_px PM "傅里叶笔迹" TITLE_X TITLE_Y 150 255 215)
+      ;; 右上角「退出」按钮左侧，与标题同一垂直中线
+      (set! STAT_X (- (- (rnd (EX.bx)) (u 5)) (rnd (tw STR_K))))
+      (if (< STAT_X (+ (+ TITLE_X (rnd (tw "傅里叶笔迹"))) (u 4)))
+          (set! STAT_X (+ (+ TITLE_X (rnd (tw "傅里叶笔迹"))) (u 4)))
+          #f)
+      (Gfx.draw_text_px PM STR_K STAT_X STAT_Y 190 210 235)
+      #t}))
+
 (define draw_all
   (lambda ()
     {
       (Gfx.fill_rect 0 0 SW SH 10 12 20)
+      (Gfx.fill_rect 0 0 SW TOP_H 14 18 30)
+      (Gfx.fill_rect 0 BOT_Y SW BOT_H 14 18 30)
       (Gfx.draw_rect 0 CAN_TOP SW CAN_H 32 44 66)
-      (Gfx.draw_text "傅里叶笔迹" 6 2 150 255 215)
-      (Gfx.draw_text STR_K 202 2 190 210 235)
+      (draw_top)
       (Gfx.set_clip 0 CAN_TOP SW CAN_H)
       (if (== MODE 2)
           (draw_anim)
@@ -865,6 +965,154 @@
       (draw_spec)
       (draw_buttons)
       (EX.draw_button)
+      #t}))
+
+;; ---- 版面现算（启动与从后台恢复时各跑一次）-------------------------------
+(define layout_calc
+  (lambda ()
+    (define ok 1)
+    (define exw 0)
+    (define exh 0)
+    (define exx 0)
+    (define titlew 0)
+    (define statw 0)
+    (define speclabw 0)
+    (define errw 0)
+    (define lblmax 0)
+    (define tmp 0)
+    (set! KS (/ (+ 0.0 PM) 12.0))
+    (set! LK (min2 (max2 SC KS) SY))
+    (if (< LK 0.05) (set! LK 0.05) #f)
+    (set! LH (line_h_of PM 15))
+    (set! IH (ink_h_of PM 11))
+
+    ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)；只有「退出」按钮更高时才撑开
+    (set! BAR_H (rnd (* 1.6 LH)))
+    (set! exh (rnd EX.btn_h))
+    (if (< BAR_H exh) (set! BAR_H exh) #f)
+    (if (< BAR_H 1) (set! BAR_H 1) #f)
+    (set! TOP_H BAR_H)
+    (set! BOT_H BAR_H)
+    (set! BOT_Y (- SH BOT_H))
+    (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+
+    ;; 顶栏：标题左对齐、K 状态右对齐到退出按钮左侧；文字按墨迹盒在栏内居中
+    (set! TITLE_X (u 6))
+    (set! TITLE_Y (vcen 0 TOP_H))
+    (set! STAT_Y TITLE_Y)
+    (set! exx (rnd (EX.bx)))
+    (set! exw (rnd EX.btn_w))
+    (set! titlew (rnd (tw "傅里叶笔迹")))
+    (set! statw (rnd (tw "K=511/511")))
+    (if (< exx (+ (+ TITLE_X titlew) (u 4))) (set! ok 0) #f)
+    (if (< (- exx (u 5)) (+ (+ TITLE_X titlew) (+ (u 4) statw))) (set! ok 0) #f)
+    (if (> (+ exx exw) SW) (set! ok 0) #f)
+
+    ;; 频谱条 / 信息行 / 画框：自底栏向上排，画框吃掉剩余全部高度
+    (set! SPEC_X0 (u 4))
+    (set! SPEC_W (max2 1 (- SW (* 2 SPEC_X0))))
+    (set! SPEC_H (max2 1 (rnd (* 38.0 LK))))
+    (set! SPEC_B (- BOT_Y (u 3)))
+    (set! SPEC_TOP (- SPEC_B SPEC_H))
+    (set! INFO_Y (- (- SPEC_TOP LH) (u 1)))
+    (set! CAN_TOP TOP_H)
+    (set! CAN_B (- INFO_Y (u 2)))
+    (set! CAN_H (- CAN_B CAN_TOP))
+
+    ;; 底栏四枚按钮：等宽、左右对称、在底栏内垂直居中
+    (set! BTN_GAP (u 6))
+    (set! tmp (- (- SW (* 2 (u 4))) (* 3 BTN_GAP)))
+    (if (< tmp 4) (set! tmp 4) #f)
+    (set! BTN_W (max2 1 (rnd (/ (+ 0.0 tmp) 4.0))))
+    (set! BTN_X0 (Math.floor (/ (- SW (+ (* 4 BTN_W) (* 3 BTN_GAP))) 2.0)))
+    (set! BTN_M (min2 (u 3) (max2 1 (Math.floor (/ (* 1.0 BOT_H) 6.0)))))
+    (set! BTN_H (max2 1 (- BOT_H (* 2 BTN_M))))
+    (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BOT_H BTN_H) 2.0))))
+
+    ;; 可行性检查（放不下 → layout_init 逐 px 收小有效字号，下限 8）
+    (set! lblmax (max2 (rnd (tw "暂停")) (rnd (tw "继续"))))
+    (if (< BTN_X0 0) (set! ok 0) #f)
+    (if (<= BTN_W 8) (set! ok 0) #f)
+    (if (> lblmax (- BTN_W 8)) (set! ok 0) #f)
+    (if (< BTN_H IH) (set! ok 0) #f)
+    (set! speclabw (rnd (tw "频谱 |c_k| 对数轴 1..256")))
+    (set! errw (rnd (tw "误差 100.0%")))
+    (if (> (+ (+ speclabw errw) (u 8)) SPEC_W) (set! ok 0) #f)
+    (if (< SPEC_TOP (+ CAN_TOP (u 8))) (set! ok 0) #f)
+    (if (< CAN_H (max2 (u 16) IH)) (set! ok 0) #f)
+    (if (<= INFO_Y CAN_TOP) (set! ok 0) #f)
+    (if (> (* 2 BAR_H) (- SH 1)) (set! ok 0) #f)
+    ok))
+
+(define diag_layout
+  (lambda ()
+    {
+      (display "[fink] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed LK 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " canvas=") (display 0) (display ",") (display CAN_TOP)
+      (display ",") (display SW) (display ",") (display CAN_H)
+      (display " info=") (display SPEC_X0) (display ",") (display INFO_Y)
+      (display " spec=") (display SPEC_X0) (display ",") (display SPEC_TOP)
+      (display ",") (display SPEC_W) (display ",") (display SPEC_H)
+      (display ",") (display SPEC_B)
+      (display " btn=") (display BTN_X0) (display ",") (display BTN_Y)
+      (display ",") (display BTN_W) (display ",") (display BTN_H)
+      (display ",") (display BTN_GAP)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " title=") (display TITLE_X) (display ",") (display TITLE_Y)
+      (display ",") (display (rnd (tw "傅里叶笔迹")))
+      (display " statw=") (display (rnd (tw "K=511/511")))
+      (newline)
+      #t}))
+
+(define layout_init
+  (lambda ()
+    {
+      (define done 0)
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号重算「退出」按钮几何（拿 btn_h/btn_w 作栏高约束）
+      (EX.set_bar_h 0)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (style_buttons)
+      (diag_layout)
+      #t}))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (build_binx)
+      (set! DIRTY 1)
+      (draw_all)
+      (EX.draw_button)
+      (Gfx.refresh)
       #t}))
 
 ;; ---- 动画推进 ------------------------------------------------------------
@@ -919,6 +1167,22 @@
 ;; ---- 启动 ----------------------------------------------------------------
 (define _timer 0)
 
+(define build_binx
+  (lambda ()
+    (define i 0)
+    (define lgd 0.0)
+    (define uu 0.0)
+    ;; 频谱条的对数频率轴边界：bin 1..NBIN 铺满 [SPEC_X0, SPEC_X0+SPEC_W]
+    (set! lgd (Math.log (+ 1.0 (/ NBIN LOGK0))))
+    (set! i 1)
+    (while (<= i (+ NBIN 1))
+      {
+        (set! uu (/ (Math.log (+ 1.0 (/ (- i 1) LOGK0))) lgd))
+        (set_item! BINX i (Math.floor (+ SPEC_X0 (* SPEC_W uu))))
+        (set! i (+ i 1))
+      })
+    #t))
+
 (define init_tables
   (lambda ()
     (define i 0)
@@ -926,8 +1190,6 @@
     (define p 1)
     (define half (Math.floor (/ N 2)))
     (define a 0.0)
-    (define lgd 1.0)
-    (define u 0.0)
     (set! RE (mkzeros N 0.0))
     (set! IM (mkzeros N 0.0))
     (set! MAG (mkzeros N 0.0))
@@ -954,15 +1216,7 @@
         (set_item! BREV i (bitrev i bits))
         (set! i (+ i 1))
       })
-    ;; 频谱条的对数频率轴边界：bin 1..NBIN 铺满 [SPEC_X0, SPEC_X0+SPEC_W]
-    (set! lgd (Math.log (+ 1.0 (/ NBIN LOGK0))))
-    (set! i 1)
-    (while (<= i (+ NBIN 1))
-      {
-        (set! u (/ (Math.log (+ 1.0 (/ (- i 1) LOGK0))) lgd))
-        (set_item! BINX i (Math.floor (+ SPEC_X0 (* SPEC_W u))))
-        (set! i (+ i 1))
-      })
+    (build_binx)
     (set! i 0)
     (while (< i half)
       {
@@ -974,6 +1228,8 @@
     #t))
 
 (EX.install_with draw_all)
+(EX.on_resume relayout)
+(layout_init)
 (init_tables)
 (update_inc)
 (set! DIRTY 1)

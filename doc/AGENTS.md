@@ -30680,3 +30680,52 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
 - `python3 infer/tools/check_scm_arity.py infer/app/forkqueue.scm` 0 问题；
   `check_multi_operand.py` 通过；同步 `infer/app/forkqueue.scm` →
   `/home/bd4sur/linglong/app/forkqueue.scm`，manifest 对应 size=46121。
+
+# 2026-12-20 灵机 App 傅里叶笔迹（app/fourierink.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/fourierink.scm`（`;@id=fourierink` / `;@title=傅里叶笔迹` /
+`;@version=2026-12-20`）原按 320×240 固定分辨率 + 固定 12px 字模写死画框（18,128）、
+信息行 148、频谱条（4,164,312,38）、底栏按钮（4/84/164/244, y=206, 74×30）与默认
+`Gfx.draw_text`/`Gfx.draw_text_centered`。现以 320×240 固定布局为设计基准，由
+`layout_init` 按画布尺寸与宿主语义中号字号 `(Gfx.font_role_px 1)` 现算全部几何；
+只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停**（验证用 9123 局部静态服务）。
+
+## 相对度量（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值（矢量 MiSans LH=16） |
+|---|---|---|
+| 比例尺 | `SX=W/320、SY=H/240、SC=min(SX,SY)、KS=PM/12、LK=min(max(SC,KS),SY)`；厚度量 `u(n)=max(1,round(n·LK))` | 1 / 1 / 1 / 1 / 1 |
+| 字号 / 字模 | `PMW=clamp(font_role_px(1),8,48)`，`PM` 极端放不下时逐 px 收小（下限 8）；行高/墨高问 `font_info_px` / `glyph_metrics U+4E2D` | PM=12、LH=16、IH=12 |
+| 顶栏 / 底栏 | **等高** `BAR_H=max(round(1.6×LH), round(EX.btn_h))`（退出按钮更高时才撑开）；底栏贴底 `BOT_Y=H−BAR_H` | 26 / 26 / 214 |
+| 顶栏文字 | 标题左缘 `u(6)`；K 状态右对齐到退出按钮左侧 `u(5)`；两者与退出按钮共用栏中线（按墨迹盒 `vcen(0,TOP_H)` 垂直居中） | 标题 (6,7)、状态 x≈208、退出 46×18@(270,4) |
+| 画框 | 顶=顶栏底 `TOP_H`，底=`INFO_Y−u(2)`，吃掉中间全部剩余高度，全宽 | (0,26,320,128) |
+| 信息行 | 墨迹顶 `INFO_Y=SPEC_TOP−LH−u(1)`；左侧标签贴频谱左缘、右侧「误差」右对齐频谱右缘（实测宽度 `text_width_px`） | y=156，右对齐 x=316 |
+| 频谱条 | 宽 `W−2u(4)`、高 `round(38×LK)`、底 `SPEC_B=BOT_Y−u(3)`；对数频率轴边界 `BINX` 按新几何重建 | (4,173,312,38)，基线 y=211 |
+| 底栏按钮 | 四枚等宽等距、整体水平居中：左右 `u(4)`、间距 `u(6)`，宽 `round((W−2u(4)−3u(6))/4)`；高 `BAR_H−2·min(u(3),floor(BAR_H/6))`，在底栏内矩形垂直居中 | 74×20 @ y=217，x=3/83/163/243，gap=6 |
+| 按钮字体 | 显式 `BTN.set_font (+ 512 PM)`（不跟宿主字模单例），圆角 `u(6)`；标签按控件内墨迹居中（与栏中线一致） | PM=12 |
+| 提示文字 | 三条居中提示按原画框内相对纵向位置（58/80/100 ÷ 128）映射到当前 `CAN_H`，字号 PM | 画框内纵向 ~45%/62.5%/78% |
+
+- `EX.on_resume relayout`：从设置页改字号/后台恢复时重算版面、重建频谱 `BINX` 并重绘。
+- 诊断行（每次 layout 一条）：`[fink] layout screen=WxH sx= sy= sc= ks= k= pmw= pm=
+  lh= ih= bar= top= bot= boty= canvas=x,y,w,h info=x,y spec=x,y,w,h,b
+  btn=x,y,w,h,gap ex=x,y,w,h title=x,y,w statw=w`。
+
+## 验证（真 WASM + headless Chromium shell，局部静态服务 9123；未碰 9002）
+
+- **五档默认分辨率**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）**160/160 PASS**：
+  ① 诊断公式自洽：顶=底栏=round(1.6×LH)（默认五档 26/37/37/48/72）、底栏贴底、
+  画框/信息行/频谱/底栏不重叠且频谱占满宽减 2u(4)、四按钮等宽对称且在底栏居中、
+  退出按钮与顶栏文字墨迹中线对齐（±1px）；② 帧缓冲实测：顶/底栏底色带高=栏高、
+  标题与 K 状态墨迹中心在栏中线、退出按钮与四枚按钮实际矩形/标签均在栏内居中、
+  频谱底线完整；③ 真实交互：按画框比例画签名 → FFT N=512、默认 K=192、能量占比
+  >0.99、动画轨迹/原线上屏、K−/K+/点按频谱中部（K=70/68）均可调、暂停冻结/继续恢复、
+  清除回空态、Esc→确认退出回主菜单（state=-2），无 pageerror、无 4xx/5xx。
+- **任意字号**（`font_scale.txt` + MiSans 子集）：320×240+中号24（收小到17）、
+  480×360+30（收小到27）、480×480+24、640×480+40（收小到36）、
+  960×720+12（栏高被退出按钮撑到48）均版面自洽、文字/按钮居中、交互与退出正常。
+- `python3 infer/tools/check_scm_arity.py infer/app/fourierink.scm` 0 问题；
+  `check_multi_operand.py` 通过。
+- 同步：`infer/app/fourierink.scm` → `/home/bd4sur/linglong/app/fourierink.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（45826）。
