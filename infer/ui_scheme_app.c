@@ -2080,7 +2080,7 @@ static void scheme_modal_open(Key_Event *key_event, Global_State *global_state) 
         ui_widget_textarea_reset_geometry(key_event, global_state, s_modal_ta);
         ui_widget_textarea_set(key_event, global_state, s_modal_ta,
                                (wchar_t *)am_native_ui_body(), 0, 1);
-        ui_draw_header(key_event, global_state, s_modal_title, 1);
+        ui_widget_textarea_set_header_title(s_modal_ta, s_modal_title);
         ui_widget_textarea_draw(key_event, global_state, s_modal_ta);
         ui_draw_footer(key_event, global_state, L"任意键 / 点按返回", 1);
         gfx_refresh(global_state->gfx);

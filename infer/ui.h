@@ -235,6 +235,10 @@ typedef struct Widget_Textarea_State {
     // 嵌入（裸）模式：1=本控件作为宿主的内嵌区域绘制——ui_widget_textarea_draw 不触碰页眉侧文本、
     // 不自行 gfx_refresh（由宿主统一推帧）。电子核桃控制台的日志区即以此模式嵌入输入控件画面。
     int32_t is_bare;
+    // 非裸模式下自绘菜单风格顶栏的标题（NULL=沿用旧式自定义页眉，由宿主自行绘制）。
+    // 生命周期由调用方保证；ui_widget_textarea_set 会清空它，需在 set 之后绑定。
+    const wchar_t *header_title;
+    int32_t header_padded; // 1=当前已按菜单风格顶栏应用左右水平 padding（几何复位用）
 
     // 像素级连续滚动（见 AGENTS.md 第九节）：
     // 不变量 scroll_px = current_line * line_height + scroll_sub_offset（行高恒定）。
@@ -372,6 +376,8 @@ void ui_widget_textarea_init(Key_Event *key_event, Global_State *global_state, W
     uint32_t max_len);
 void ui_widget_textarea_set(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state,
     wchar_t *text, int32_t current_line, int32_t is_show_scroll_bar);
+// 绑定菜单风格顶栏标题（在 ui_widget_textarea_set 之后调用；NULL 恢复旧式宿主自绘页眉）
+void ui_widget_textarea_set_header_title(Widget_Textarea_State *textarea_state, const wchar_t *title);
 // 复位文本框为标准布局几何（页眉与页脚之间的完整文本区，公式同 ui_widget_textarea_init）
 // 与滚动位置清零：供改造过几何的宿主（如电子核桃控制台的日志区）退出时善后。
 void ui_widget_textarea_reset_geometry(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state);
