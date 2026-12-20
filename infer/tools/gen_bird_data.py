@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gen_bird_data.py —— 生成「百鸟园」的鸟种参数文件（infer/app/lib/bird/*.txt）
+gen_bird_data.py —— 生成「百鸟园」的鸟种参数文件（infer/app/lib/bird.txt，单文件）
 
 为什么用"生成器 + 生成物入库"
 ==============================
@@ -15,6 +15,8 @@ gen_bird_data.py —— 生成「百鸟园」的鸟种参数文件（infer/app/l
     不同鸟种在时长/音高/间隔上各不相同，听起来是两种鸟而不是同一只鸟两次。
 
 生成物入库（运行时只读文件，不需要 Python），与仓库里 gen_* 工具的惯例一致。
+所有鸟种合并为一个文本文件（infer/app/lib/bird.txt）：每个 `id` 行开始一条新记录，
+解析器按 `id` 行切分记录，注释行（`#` 开头）忽略。
 
 参数格式（每行一条记录；`|` 是分隔符，两边留空格）
 ====================================================
@@ -33,7 +35,7 @@ gen_bird_data.py —— 生成「百鸟园」的鸟种参数文件（infer/app/l
 
 用法
 ====
-    cd infer && python3 tools/gen_bird_data.py            # 写 100 个文件
+    cd infer && python3 tools/gen_bird_data.py            # 写入 app/lib/bird.txt（100 种合并）
     cd infer && python3 tools/gen_bird_data.py --check    # 只打印统计
 """
 
@@ -42,7 +44,8 @@ import os
 import random
 import sys
 
-OUT_DIR = "app/lib/bird"
+OUT_FILE = "app/lib/bird.txt"
+OLD_DIR = "app/lib/bird"
 
 # ===========================================================================
 # 一、原有 12 种（参数与 C 版逐项一致；由 tools/ 从旧 am_native_Bird.c 提取）
@@ -548,14 +551,13 @@ def fmt_num(v):
     return ("%.3f" % v).rstrip('0').rstrip('.') if v != 0 else "0"
 
 
-def write_species(idx, rec, out_dir):
+def species_lines(idx, rec):
     name = rec["name"]
     latin = rec["latin"]
     mnemonic = rec["mnemonic"]
     lines = []
-    lines.append("# %03d %s（%s）—— 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成）" % (idx, name, latin))
-    lines.append("# s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...")
-    lines.append("# g 行：音节下标... | 间隔秒...")
+    lines.append("")
+    lines.append("# %03d %s（%s）" % (idx, name, latin))
     lines.append("id %03d" % idx)
     lines.append("name %s" % name)
     lines.append("latin %s" % latin)
@@ -572,10 +574,19 @@ def write_species(idx, rec, out_dir):
                          " ".join(fmt_num(g) for g in gaps))
         else:
             lines.append("g " + " ".join(str(i) for i in idxs) + " |")
-    path = os.path.join(out_dir, "%03d-%s.txt" % (idx, slug(latin)))
-    with open(path, "w") as f:
+    return lines
+
+
+def write_all(allsp):
+    lines = []
+    lines.append("# 百鸟园鸟种参数（由 tools/gen_bird_data.py 生成，共 %d 种）" % len(allsp))
+    lines.append("# 每个 id 行开始一个新鸟种；s 行：dur level timbre hold two attack harmonic am amDepth vibRate vibDepth | t:hz ...")
+    lines.append("# g 行：音节下标... | 间隔秒...")
+    for i, rec in enumerate(allsp, 1):
+        lines.extend(species_lines(i, rec))
+    with open(OUT_FILE, "w") as f:
         f.write("\n".join(lines) + "\n")
-    return path
+    return OUT_FILE
 
 
 def main():
@@ -611,15 +622,19 @@ def main():
                                                   len(rec["syl"]), len(rec["songs"])))
         return 0
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    # 清掉旧文件（避免改名后留下孤儿）
-    for fn in os.listdir(OUT_DIR):
-        if fn.endswith(".txt"):
-            os.remove(os.path.join(OUT_DIR, fn))
-    for i, rec in enumerate(allsp, 1):
-        write_species(i, rec, OUT_DIR)
-    total = sum(os.path.getsize(os.path.join(OUT_DIR, f)) for f in os.listdir(OUT_DIR))
-    print("已写出 %s/ 下 %d 个文件，合计 %.1f KB" % (OUT_DIR, len(allsp), total / 1024.0))
+    out_dir = os.path.dirname(OUT_FILE)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    path = write_all(allsp)
+    # 清理旧的多文件形态（避免残留文件被误读；目录为空时一并删除）
+    if os.path.isdir(OLD_DIR):
+        for fn in os.listdir(OLD_DIR):
+            if fn.endswith(".txt"):
+                os.remove(os.path.join(OLD_DIR, fn))
+        if not os.listdir(OLD_DIR):
+            os.rmdir(OLD_DIR)
+    total = os.path.getsize(path)
+    print("已写出 %s（%d 种合并），合计 %.1f KB" % (path, len(allsp), total / 1024.0))
     return 0
 
 

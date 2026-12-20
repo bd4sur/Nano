@@ -1,11 +1,13 @@
 ;; ============================================================================
-;; bird_data.scm —— 读「百鸟园」的鸟种参数文件（app/lib/bird/*.txt）
+;; bird_data.scm —— 读「百鸟园」的鸟种参数文件（app/lib/bird.txt，单文件）
 ;;
 ;; 为什么把参数放在文件里（而不是编进 .scm）
 ;; -------------------------------------------
 ;; 100 种鸟 × 3~6 个音节 × 12 个参数是几千个数字：编进源码会变成几千个 AST 字面量
 ;; （编译期内存与 IL 缓存都被它拖长），而且想调一只鸟的音高得改源码再重新链接。
-;; 放进数据文件后：启动时逐个读、逐个解析，改文件即改鸟，源码不动。
+;; 放进数据文件后：启动时读、按鸟种逐步解析，改文件即改鸟，源码不动。
+;; 全部鸟种合并在一个文件 app/lib/bird.txt 中（不再逐个列目录/读 100 个文件）；
+;; 每个 `id` 行开始一条新鸟种记录。
 ;; 生成器见 infer/tools/gen_bird_data.py（文件格式的说明也在那里）。
 ;;
 ;; 文件格式（每行一条记录，`|` 是分隔符且两边留空格）
@@ -22,14 +24,15 @@
 ;;   0 id 串 / 1 中文名 / 2 拉丁名 / 3 拟声词
 ;;   4 音节表（每项 12 元：11 个参数 + 轮廓 (t0 hz0 t1 hz1 ...) 扁平表）
 ;;   5 曲目表（每项 (音节下标表 间隔表)）
-;;   6 文件路径（诊断用）
+;;   6 数据文件路径（诊断用）
 ;;
-;; 逐个加载（不阻塞界面）
+;; 逐步加载（不阻塞界面）
 ;; ----------------------
-;; 100 个文件解析要几十万条指令，一口气做完会让首帧卡住几百毫秒。故按"文件清单 →
-;; 每拍读几个"的方式推进，界面显示「载入鸟种 n/100」：
-;;     (BD.start)            —— 列目录，返回文件数
-;;     (BD.step k)           —— 最多再读 k 个，返回累计已读个数
+;; 全部鸟种虽在一个文件里，但 100 条记录解析仍要几十万条指令，一口气做完会让首帧卡住。
+;; 故 start 只读文件并定位各记录的起始行，之后按"每拍解析几个鸟种"推进，
+;; 界面显示「载入鸟种 n/100」：
+;;     (BD.start)            —— 读单文件，返回鸟种总数
+;;     (BD.step k)           —— 最多再解析 k 个，返回累计已解析个数
 ;;     (BD.count) / (BD.species i) / (BD.field ...)
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数；没有一元取负 → (- 0 x)；
@@ -41,7 +44,7 @@
 (native String)
 (native Math)
 
-(define DIR "app/lib/bird")
+(define DATA_FILE "app/lib/bird.txt")
 
 ;; 记录字段
 (define F_ID 0)
@@ -106,6 +109,19 @@
 (define starts_hash
   (lambda (s)
     (if (== (String.length s) 0) #t (== (String.charCodeAt 0 s) 35))))
+
+;; 是否是记录起始行（"id ..."；忽略行首空白）
+(define is_id_line
+  (lambda (raw)
+    (define s (ltrim raw))
+    (define n (String.length s))
+    (if (and (>= n 3)
+             (== (String.charCodeAt 0 s) 105)
+             (== (String.charCodeAt 1 s) 100)
+             (or (== (String.charCodeAt 2 s) 32)
+                 (== (String.charCodeAt 2 s) 9)))
+        #t
+        #f)))
 
 ;; ============================================================================
 ;; 一行 → 解析结果（把结果塞进模块变量，避免每行分配返回表）
@@ -194,11 +210,11 @@
         #f)
     (cons idx (cons gaps (cdr '(0))))))
 
-;; 一个文件 → 记录（失败返回 #null）
-(define load_file
-  (lambda (path)
-    (define txt (Fs.read path))
-    (define lines (cdr '(0)))
+;; 一条记录（all_lines[a, b)）→ 记录（失败返回 #null）
+(define load_record
+  (lambda (k)
+    (define a (get_item rec_starts k))
+    (define b (get_item rec_starts (+ k 1)))
     (define rec (cdr '(0)))
     (define syls (cdr '(0)))
     (define songs (cdr '(0)))
@@ -207,43 +223,39 @@
     (define lt "")
     (define mn "")
     (define i 0)
-    (if (null? txt)
-        #null
-        {
-          (set! lines (split_code txt 10))
-          (set! i 0)
-          (while (< i (length lines))
+    (set! i a)
+    (while (< i b)
+      {
+        (if (parse_line (get_item all_lines i))
             {
-              (if (parse_line (get_item lines i))
-                  {
-                    (if (String.equals cur_key "id") (set! id cur_val) #f)
-                    (if (String.equals cur_key "name") (set! nm cur_val) #f)
-                    (if (String.equals cur_key "latin") (set! lt cur_val) #f)
-                    (if (String.equals cur_key "mnemonic") (set! mn cur_val) #f)
-                    (if (String.equals cur_key "s") (push syls (parse_syl)) #f)
-                    (if (String.equals cur_key "g") (push songs (parse_song)) #f)
-                  }
-                  #f)
-              (set! i (+ i 1)) })
-          (if (and (> (length syls) 0) (> (length songs) 0))
-              {
-                (push rec id)
-                (push rec nm)
-                (push rec lt)
-                (push rec mn)
-                (push rec syls)
-                (push rec songs)
-                (push rec path)
-                rec
-              }
-              #null)
-        })))
+              (if (String.equals cur_key "id") (set! id cur_val) #f)
+              (if (String.equals cur_key "name") (set! nm cur_val) #f)
+              (if (String.equals cur_key "latin") (set! lt cur_val) #f)
+              (if (String.equals cur_key "mnemonic") (set! mn cur_val) #f)
+              (if (String.equals cur_key "s") (push syls (parse_syl)) #f)
+              (if (String.equals cur_key "g") (push songs (parse_song)) #f)
+            }
+            #f)
+        (set! i (+ i 1)) })
+    (if (and (> (length syls) 0) (> (length songs) 0))
+        {
+          (push rec id)
+          (push rec nm)
+          (push rec lt)
+          (push rec mn)
+          (push rec syls)
+          (push rec songs)
+          (push rec DATA_FILE)
+          rec
+        }
+        #null)))
 
 ;; ============================================================================
-;; 逐个加载
+;; 逐步加载
 ;; ============================================================================
 
-(define files (cdr '(0)))
+(define all_lines (cdr '(0)))   ; 单文件按换行切出的行表
+(define rec_starts (cdr '(0)))  ; 每条记录起始行下标（末尾多一个哨兵 = 行数）
 (define loaded (cdr '(0)))
 (define n_files 0)
 (define n_loaded 0)
@@ -251,36 +263,42 @@
 ;; 注意：不能叫 begin —— 它是句法关键字（manual §2.6），会被当成块开头的 begin 形式
 (define start
   (lambda ()
-    (define names (Fs.list DIR))
+    (define txt #null)
     (define i 0)
-    (set! files (cdr '(0)))
+    (set! all_lines (cdr '(0)))
+    (set! rec_starts (cdr '(0)))
     (set! loaded (cdr '(0)))
     (set! n_loaded 0)
-    (if (null? names)
-        (set! n_files 0)
+    (set! n_files 0)
+    (set! txt (Fs.read DATA_FILE))
+    (if (null? txt)
+        #f
         {
+          (set! all_lines (split_code txt 10))
           (set! i 0)
-          (while (< i (length names))
+          (while (< i (length all_lines))
             {
-              (if (and (> (String.length (get_item names i)) 4)
-                       (String.equals (String.slice (get_item names i)
-                                                   (- (String.length (get_item names i)) 4)
-                                                   (String.length (get_item names i))) ".txt"))
-                  (push files (String.concat (String.concat DIR "/") (get_item names i)))
+              (if (is_id_line (get_item all_lines i))
+                  (push rec_starts i)
                   #f)
               (set! i (+ i 1)) })
-          (set! n_files (length files))
+          (if (> (length rec_starts) 0)
+              {
+                (push rec_starts (length all_lines))
+                (set! n_files (- (length rec_starts) 1))
+              }
+              #f)
         })
     n_files))
 
-;; 最多再读 k 个；返回累计已读（含解析失败而被跳过的）
+;; 最多再解析 k 个；返回累计已解析（含解析失败而被跳过的）
 (define step
   (lambda (k)
     (define n 0)
     (define rec (cdr '(0)))
     (while (and (< n k) (< n_loaded n_files))
       {
-        (set! rec (load_file (get_item files n_loaded)))
+        (set! rec (load_record n_loaded))
         (if (null? rec) #f (push loaded rec))
         (set! n_loaded (+ n_loaded 1))
         (set! n (+ n 1)) })
