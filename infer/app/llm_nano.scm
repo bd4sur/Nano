@@ -1,6 +1,6 @@
 ;@id=llm_nano
 ;@title=电子鹦鹉
-;@version=2026-12-15
+;@version=2026-12-20
 ;; ============================================================================
 ;; llm_nano.scm —— 电子鹦鹉：鹦鹉笼（端侧 LLM）的灵机应用程序
 ;;
@@ -55,6 +55,7 @@
 (native App)
 (import EX "app/lib/exit.scm")   ; 硬 A/ESC → 全局退出确认框 + 右上角「退出」按钮
 (import TXT "app/lib/chat_text.scm") ; 文本排版：硬换行(\n) + 软折行 + 控制字符
+(import TV "app/lib/text_view.scm") ; 通用文本显示控件（折行/滚动条/拖动/惯性）
 (import PICK "app/lib/chat_prompts.scm") ; 预置问题（输入为空时随机取一条，同 C 版实现）
 
 ;; ---------------------------------------------------------------- 版面（任意分辨率 / 任意字号）
@@ -251,7 +252,14 @@
 (define ln_text (cdr '(0)))
 (define ln_kind (cdr '(0)))     ; 1=用户标签 2=助手标签 3=用户正文 4=助手正文
 (define ln_dirty 1)
-(define scroll 0)               ; 距最新一行的上滚行数（0=看最新）
+(define conv_view (TV.new))      ; 通用文本显示控件（对话区：显示/折行/滚动条/拖动）
+(define force_bottom 0)          ; 1=下一次重建折行后强制贴到最新（发出新消息时）
+(TV.set_auto_bottom conv_view #t)
+(TV.set_color conv_view 230 236 244)
+(TV.set_scrollbar conv_view #t)
+(TV.set_scrollbar_colors conv_view 38 42 54 122 134 154)
+(TV.set_scrollbar_border conv_view #t 150 164 186)
+(TV.set_scrollbar_style conv_view #f 0 8)
 
 ;; 生成
 (define gen 0)                  ; 1=正在生成
@@ -286,9 +294,6 @@
 (define tap_new #f)
 (define tap_x 0)
 (define tap_y 0)
-(define drag_on 0)              ; 1=本次触摸序列处于拖拽滚动
-(define drag_y0 0)
-(define drag_scroll0 0)
 
 ;; 日志
 (define LOG_PATH "data/llm_nano.log")
@@ -440,6 +445,8 @@
     ;; ---- 对话区滚动条 ----
     (set! SB_W (max2 2 (sx 4)))
     (set! SB_X (- (- SW PAD) SB_W))
+    (TV.set_scrollbar_geom conv_view SB_X SB_W)
+    (TV.set_scrollbar_style conv_view #f 0 (max2 8 (sx 8)))
 
     ;; ---- 可视化：左列框图 + 右列概率图/对话 ----
     (set! VIS_X 0)
@@ -597,19 +604,33 @@
   (lambda () (if (== viz 1) TXT_Y_VIS CONV_Y)))
 
 ;; 对话区可用宽度（**半角单位数**：按实测全角步进折算，右侧让给滚动条；
-;; 折行器 TXT.wrap_lines 是按半角单位切的，故这里必须用单位数而不是像素）
+;; 折行器 TV.wrap_units 是按半角单位切的，故这里必须用单位数而不是像素）
 (define conv_units
   (lambda () (max2 4 (Math.floor (/ (- (- SB_X (conv_x)) (sx 2)) UH)))))
 
 (define conv_lines
   (lambda () (max2 1 (Math.floor (/ (- CONV_BOT (conv_y0)) LINE_H)))))
 
+;; 把通用文本控件的几何/字号同步为当前版面（可视化开关会改变对话区矩形与行距）
+(define sync_conv_view
+  (lambda ()
+    (define x (conv_x))
+    (define y (conv_y0))
+    (define w (max2 1 (- (- SB_X x) (sx 2))))
+    (define h (max2 1 (- CONV_BOT y)))
+    (TV.set_geom conv_view x y w h)
+    (TV.set_font conv_view FPX LINE_H)
+    (TV.set_text_dy conv_view 0)
+    (TV.set_scrollbar_geom conv_view SB_X SB_W)
+    (TV.set_scrollbar_style conv_view #f 0 (max2 8 (sx 8)))
+    #t))
+
 ;; 折行：把 s 切成若干行追加进 ln_text/ln_kind。
-;; 硬换行（'\n'）与软折行都在 app/lib/chat_text.scm 里做——模型输出里的换行符必须
-;; 真的换行（12px 字模没有 '\n' 字形，整段直接 draw_text 会"什么也不画"）。
+;; 硬换行（'\n'）与软折行由通用文本控件 TV.wrap_units 完成——模型输出里的换行符
+;; 必须真的换行（12px 字模没有 '\n' 字形，整段直接 draw_text 会"什么也不画"）。
 (define wrap_push
   (lambda (s kind maxu)
-    (define ls (TXT.wrap_lines s maxu))
+    (define ls (TV.wrap_units s maxu))
     (define n (length ls))
     (define i 0)
     (while (< i n) {
@@ -619,12 +640,39 @@
     })
     #t))
 
+;; 把 ln_text/ln_kind 转成带颜色行表喂给通用文本控件
+(define sync_view_lines
+  (lambda ()
+    (define out (cdr '(0)))
+    (define i 0)
+    (define kind 0)
+    (define r 230)
+    (define g 236)
+    (define b 244)
+    (while (< i (length ln_text)) {
+      (set! kind (get_item ln_kind i))
+      (cond ((== kind 1) { (set! r 110) (set! g 170) (set! b 250) })
+            ((== kind 2) { (set! r 110) (set! g 226) (set! b 160) })
+            (else { (set! r 230) (set! g 236) (set! b 244) }))
+      (push out (TV.make_line (get_item ln_text i) r g b))
+      (set! i (+ i 1))
+    })
+    (TV.set_lines conv_view out)
+    (if (== force_bottom 1)
+        {
+          (TV.scroll_end conv_view)
+          (set! force_bottom 0)
+        }
+        #f)
+    #t))
+
 ;; 重建折行缓存（内容/宽度变化时才调用）
 (define build_lines
   (lambda ()
     (define i 0)
     (define n (length c_text))
     (define mu (conv_units))
+    (sync_conv_view)
     (set! ln_text (cdr '(0)))
     (set! ln_kind (cdr '(0)))
     (while (< i n) {
@@ -670,6 +718,7 @@
         }
         #f)
     (set! ln_dirty 0)
+    (sync_view_lines)
     #t))
 
 ;; 对话行数
@@ -832,80 +881,24 @@
 
 ;; ---------------------------------------------------------------- 绘制：对话区
 
-(define draw_conv_line
-  (lambda (s kind x y)
-    (cond ((== kind 1) (Gfx.draw_text_px FPX s x y 110 170 250))
-          ((== kind 2) (Gfx.draw_text_px FPX s x y 110 226 160))
-          ((== kind 3) (Gfx.draw_text_px FPX s x y 230 236 244))   ; 用户正文
-          ((== kind 0) #f)                                  ; 空行（记录分隔）
-          ;; 助手正文：与用户正文同色（略偏蓝的亮灰，避免纯白对比度过高）；
-          ;; 「谁在说」由上方绿色/蓝色的身份标题区分，不靠正文颜色
-          (else        (Gfx.draw_text_px FPX s x y 230 236 244)))))
-
-;; 对话区滚动条：滑块长度 ∝ 可视行/总行，位置 ∝ 当前滚动；内容或滚动一变就重画
-;; （draw_conv 每帧都按最新的 (line_num) 与 scroll 计算，因此随生成/滚动即时刷新）
-(define draw_conv_scrollbar
-  (lambda ()
-    (define n (line_num))
-    (define vis (conv_lines))
-    (define y0 (conv_y0))
-    (define track (- CONV_BOT y0))
-    (define maxs (- n vis))
-    (define th 0)
-    (define ty 0)
-    (define frac 0.0)
-    (if (> n vis)
-        {
-          ;; 轨道
-          (Gfx.fill_rect SB_X y0 SB_W track 38 42 54)
-          ;; 滑块（太短时保底 8 设计 px，保证可点可见）
-          (set! th (Math.floor (/ (* track vis) (+ n 0.0))))
-          (if (< th (max2 8 (sx 8))) (set! th (max2 8 (sx 8))) #f)
-          (if (> th track) (set! th track) #f)
-          ;; scroll=0 看最新 → 滑块贴底；scroll=maxs 看最早 → 滑块贴顶
-          (set! frac (/ (- maxs scroll) (* 1.0 maxs)))
-          (if (< frac 0.0) (set! frac 0.0) #f)
-          (if (> frac 1.0) (set! frac 1.0) #f)
-          (set! ty (+ y0 (Math.floor (* (- track th) frac))))
-          (Gfx.fill_rect SB_X ty SB_W th 122 134 154)
-          (Gfx.draw_rect SB_X ty SB_W th 150 164 186)
-        }
-        #f)))
-
 (define draw_conv
   (lambda ()
-    (define n (line_num))
-    (define vis (conv_lines))
-    (define from 0)
-    (define i 0)
-    (define y (conv_y0))
+    (define n 0)
     (define x (conv_x))
+    (define y0 (conv_y0))
     (define cw (- (- SB_X x) (sx 2)))       ; 对话文本可用宽（右缘让给滚动条）
     (define eh (max2 LINE_H (max2 (sx 16) (+ (sx 8) G1))))   ; 空屏提示行距
-    ;; 滚动的合法范围：0（最新）…n-vis（最旧）
-    (if (> scroll (- n vis)) (set! scroll (max2 0 (- n vis))) #f)
-    (if (< scroll 0) (set! scroll 0) #f)
-    (if (> n vis) (set! from (- (- n vis) scroll)) (set! from 0))
+    (sync_conv_view)
+    (set! n (line_num))
     (if (== n 0)
         {
-          (Gfx.draw_text_px FPX (fit_text "点下面的输入框" FPX cw) x (+ (conv_y0) (sx 8)) 140 150 168)
-          (Gfx.draw_text_px FPX (fit_text "用软键盘拼音输入" FPX cw) x (+ (conv_y0) (+ (sx 8) eh)) 140 150 168)
-          (Gfx.draw_text_px FPX (fit_text "提交后逐词元流式作答" FPX cw) x (+ (conv_y0) (+ (sx 8) (* 2 eh))) 140 150 168)
-          (Gfx.draw_text_px FPX (fit_text "右上「可视化」开关" FPX cw) x (+ (conv_y0) (+ (sx 8) (* 3 eh))) 120 140 160)
+          (Gfx.draw_text_px FPX (fit_text "点下面的输入框" FPX cw) x (+ y0 (sx 8)) 140 150 168)
+          (Gfx.draw_text_px FPX (fit_text "用软键盘拼音输入" FPX cw) x (+ y0 (+ (sx 8) eh)) 140 150 168)
+          (Gfx.draw_text_px FPX (fit_text "提交后逐词元流式作答" FPX cw) x (+ y0 (+ (sx 8) (* 2 eh))) 140 150 168)
+          (Gfx.draw_text_px FPX (fit_text "右上「可视化」开关" FPX cw) x (+ y0 (+ (sx 8) (* 3 eh))) 120 140 160)
         }
-        {
-          (set! i from)
-          (while (and (< i n) (< y (+ CONV_BOT (- LINE_H (max2 2 (sx 2)))))) {
-            (draw_conv_line (get_item ln_text i) (get_item ln_kind i) x y)
-            (set! y (+ y LINE_H))
-            (set! i (+ i 1))
-          })
-          ;; 还有更多旧消息时给一个提示（列首小三角）
-          (if (> from 0)
-              (Gfx.draw_text_px FPX "^" (- SB_X (TWp FPX "^")) (+ (conv_y0) G1) 120 150 190)
-              #f)
-        })
-    (draw_conv_scrollbar)))
+        (TV.draw conv_view))
+    #t))
 
 ;; ---------------------------------------------------------------- 绘制：可视化
 ;;
@@ -1338,7 +1331,7 @@
       (push c_role role)
       (push c_text txt)
       (set! ln_dirty 1)
-      (set! scroll 0)
+      (set! force_bottom 1)
     }))
 
 ;; 载入模型（阻塞）：先画提示帧，再调 (Chat.load 配置)
@@ -1658,27 +1651,16 @@
     (set! dirty #t)
     #t))
 
-;; 拖拽滚动（对话区内上下拖动；按下点在对话区内才启动）
+;; 对话区拖动/惯性/滚轮（通用文本控件负责手势与滚动位置）
 (define scroll_drag
   (lambda ()
-    (define dy 0)
-    (define lines 0)
-    (define n (line_num))
-    (define vis (conv_lines))
-    (if (== (Touch.is_pressed) #f)
-        (set! drag_on 0)
-        #f)
-    (if (== drag_on 0)
-        #f
-        {
-          ;; 手指向下拖（dy>0）→ 内容跟着往下走 → 看到更早的行 → scroll 增大
-          (set! dy (- (Math.floor (Touch.y)) drag_y0))
-          (set! lines (Math.floor (/ dy LINE_H)))
-          (set! scroll (+ drag_scroll0 lines))
-          (if (> scroll (max2 0 (- n vis))) (set! scroll (max2 0 (- n vis))) #f)
-          (if (< scroll 0) (set! scroll 0) #f)
-          (set! dirty #t)
-        })))
+    (define r 0)
+    (sync_conv_view)
+    (Touch.wheel_enable)
+    (set! r (TV.track conv_view))
+    (if (== r 1) (set! dirty #t) #f)
+    (if (TV.wheel conv_view (Touch.wheel)) (set! dirty #t) #f)
+    #t))
 
 ;; ---------------------------------------------------------------- 退出落盘
 
@@ -1724,14 +1706,6 @@
           (set! tap_new #t)
           (set! tap_x (Math.floor (Touch.x)))
           (set! tap_y (Math.floor (Touch.y)))
-          ;; 对话区内的按下启动拖拽跟踪
-          (if (== (in_rect tap_x tap_y (conv_x) (conv_y0) (- SW (conv_x)) (- CONV_BOT (conv_y0))) 1)
-              {
-                (set! drag_on 1)
-                (set! drag_y0 tap_y)
-                (set! drag_scroll0 scroll)
-              }
-              (set! drag_on 0))
         }
         #f)
     ;; 事件分发

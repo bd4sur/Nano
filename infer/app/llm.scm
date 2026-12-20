@@ -1,6 +1,6 @@
 ;@id=llm_scm
 ;@title=语言模型
-;@version=2026-12-11
+;@version=2026-12-20
 ;; ============================================================================
 ;; llm_scm.scm —— 语言模型推理测试台（100% 纯 Scheme，不依赖 (native LLM)）
 ;;
@@ -57,6 +57,7 @@
 
 (import LLM "app/lib/llm_pure.scm")     ; 纯 Scheme 的 LLM 库（接口与 (native LLM) 同名）
 (import EX "app/lib/exit.scm")          ; 硬 A/ESC → 退出确认框 + 右上角「退出」按钮
+(import TV "app/lib/text_view.scm")      ; 通用文本显示控件（折行/滚动条/拖动/惯性）
 (import M6 "app/lib/llm/sort6/meta.scm")
 (import MP "app/lib/llm/psycho/meta.scm")
 
@@ -1393,6 +1394,14 @@
 (define s2_seed 0)
 (define s2_tps 0.0)
 (define s2_stopped 0)        ; 1=用户中途点了「停止生成」
+(define llm_view (TV.new))   ; 场景 2 流式文本的通用显示控件
+(TV.set_auto_bottom llm_view #t)
+(TV.set_color llm_view 232 236 226)
+(TV.set_scrollbar llm_view #t)
+(TV.set_scrollbar_colors llm_view 38 42 54 122 134 154)
+(TV.set_scrollbar_border llm_view #t 150 164 186)
+(TV.set_scrollbar_style llm_view #f 0 8)
+(TV.set_wrap_mode llm_view 1)
 
 ;; ---------------- 可视化状态（模型框图 + 相位高亮 + 候选词元）----------------
 ;; 相位编号与 infer.h 的 NANO_LLM_PHASE_* 对齐（上游 ui_llm.c 的框图按同一套相位高亮）
@@ -2112,33 +2121,19 @@
 
 ;; ---------------------------------------------------------------- 折行与绘制
 
-(define wrap_lines_n
-  (lambda (s maxu)
-    (define out (cdr '(0)))
-    (define n (String.length s))
-    (define i 0)
-    (define u 0)
-    (define start 0)
-    (define code 0)
-    (define w 1)
-    (while (< i n) {
-      (set! code (String.charCodeAt i s))
-      (set! w (if (is_wide code) 2 1))
-      (if (> (+ u w) maxu)
-          {
-            (push out (String.slice s start i))
-            (set! start i)
-            (set! u 0)
-          }
-          #f)
-      (set! u (+ u w))
-      (set! i (+ i 1))
-    })
-    (if (< start n) (push out (String.slice s start n)) #f)
-    out))
-
-;; 默认宽度（可视化关闭 = 整行；单位数由画布宽度现算）
-(define wrap_lines (lambda (s) (wrap_lines_n s WRAPU)))
+;; 把通用文本控件的几何/字号同步为当前版面（可视化开关改变右列文本区）
+(define sync_llm_view
+  (lambda ()
+    (define tx (if (== vis_on 1) TXT_X TXT_X_FULL))
+    (define ty (if (== vis_on 1) TXT_TOP_VIS TXT_TOP))
+    (define tw (if (== vis_on 1) (- COL_R TXT_X) (- SW (* 2 TXT_X_FULL))))
+    (define ts (if (== vis_on 1) TXT_STEP_VIS TXT_STEP))
+    (TV.set_geom llm_view tx ty tw (max2 1 (- TXT_BOT ty)))
+    (TV.set_font llm_view FPX ts)
+    (TV.set_text_dy llm_view 0)
+    (TV.set_scrollbar_geom llm_view -1 (max2 2 (sx 3)))
+    (TV.set_scrollbar_style llm_view #f 0 (max2 8 (sx 6)))
+    #t))
 
 ;; 按钮（active=高亮）：标签在按钮内**水平与垂直都居中**（draw_btn_px 的 px 参数
 ;; 允许个别按钮用小一号的字，例如标签页在窄屏上自动收缩）
@@ -2439,24 +2434,18 @@
 ;; 场景 2 的整屏绘制（不含框图本体：框图由 vis_draw 画）
 (define draw_scenario2
   (lambda ()
-    (define ls (cdr '(0)))
     (define tx 0)
     (define tu 0)
     (define ty 0)
     (define ts 0)
-    (define tn 0)
-    (define i 0)
-    (define from 0)
-    (define y 0)
-    (define line "")
     (define tw 0)
+    (define line "")
     (if (== vis_on 1)
         {
           (set! tx TXT_X)
           (set! tu WRAPU_VIS)
           (set! ty TXT_TOP_VIS)                             ; 概率图之下
           (set! ts TXT_STEP_VIS)
-          (set! tn TXT_LINES_VIS)
           (set! tw (- COL_R TXT_X))
           (vis_draw)
           (draw_prob_chart)
@@ -2466,7 +2455,6 @@
           (set! tu WRAPU)
           (set! ty TXT_TOP)
           (set! ts TXT_STEP)
-          (set! tn TXT_LINES)
           (set! tw (- (- SW TXT_X_FULL) TXT_X_FULL))
         })
     ;; 「种子 …」信息行（超出可用宽度就裁剪）
@@ -2476,16 +2464,10 @@
     (if (== s2_stage 0)
         (Gfx.draw_text_px FPX "准备中…" tx (+ BODY_Y LHM) 200 200 200)
         #f)
-    ;; 流式文本：只显示最后 tn 行
-    (set! ls (wrap_lines_n gen_line tu))
-    (if (> (length ls) tn) (set! from (- (length ls) tn)) #f)
-    (set! i from)
-    (set! y ty)
-    (while (< i (length ls)) {
-      (Gfx.draw_text_px FPX (get_item ls i) tx y 232 236 226)
-      (set! y (+ y ts))
-      (set! i (+ i 1))
-    })
+    ;; 流式文本：通用文本控件（折行/滚动条/拖动/惯性；默认自动贴底）
+    (sync_llm_view)
+    (TV.set_text llm_view gen_line tu)
+    (TV.draw llm_view)
     (draw_s2_status)
     (if (== s2_stage 1)
         (draw_btn_px STOP_X STOP_Y STOP_W STOP_H "停止生成" #f STOP_FPX)
@@ -2578,6 +2560,14 @@
                   }
                   #f)
               #f)
+        }
+        #f)
+    ;; 场景 2 文本区：拖动/惯性/滚轮（轻点=2 无动作，文本区不与按钮重叠）
+    (if (if (== scenario SC_GEN) (== loading 0) #f)
+        {
+          (Touch.wheel_enable)
+          (if (== (TV.track llm_view) 1) (set! dirty #t) #f)
+          (if (TV.wheel llm_view (Touch.wheel)) (set! dirty #t) #f)
         }
         #f)
     ;; 需要的模型没载入 → 先载入（互斥：模型是全局单例，切场景按需换）

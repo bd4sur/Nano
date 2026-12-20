@@ -1,6 +1,6 @@
 ;@id=notepad
 ;@title=记事本
-;@version=2026-12-10
+;@version=2026-12-20
 ;; ============================================================================
 ;; 记事本（Notepad）——灵机应用程序 · 基于宿主 C 文本编辑控件的纯文本编辑工具
 ;;
@@ -56,6 +56,7 @@
 (import FP "app/lib/filepicker.scm")
 (import FSX "app/lib/fsx.scm")
 (import BTN "app/lib/button.scm")
+(import TV "app/lib/text_view.scm")   ; 通用文本显示控件（折行/滚动条/拖动/惯性）
 
 ;; ---- 版面（boot 里按实际帧缓冲重算）--------------------------------------
 
@@ -79,7 +80,15 @@
 ;; ---- 状态 ----------------------------------------------------------------
 
 (define text "")             ;; 当前文档全文
-(define lines (cdr '(0)))    ;; 折行后的显示行（relayout 重建）
+(define np_view (TV.new))    ;; 正文显示控件
+(TV.set_auto_bottom np_view #f)
+(TV.set_color np_view 210 218 232)
+(TV.set_scrollbar np_view #t)
+(TV.set_scrollbar_colors np_view 30 36 46 96 120 154)
+(TV.set_scrollbar_border np_view #f 0 0 0)
+(TV.set_scrollbar_style np_view #f 0 8)
+(TV.set_wrap_mode np_view 0)
+(TV.set_measure np_view (lambda (cp) (FSX.char_w cp)))
 (define layout_dirty 1)
 (define cur_path "")         ;; 当前文件（资源根相对路径；"" = 新建未命名）
 (define dirty 0)             ;; 有未保存修改
@@ -117,39 +126,22 @@
     (if (> scroll_px (max_scroll)) (set! scroll_px (max_scroll)) #f)
     #t))
 
-;; 把整篇文本按 BODY_W 折成显示行；显式换行单独成行。
-;; 与旧便签同一算法，只把判宽换成 FSX.char_w（12px 半角 7 / 全角 12）。
+;; 把通用文本控件同步为当前版面（任意分辨率/字号下 BODY_W/H 由 layout 现算）
+(define sync_np_view
+  (lambda ()
+    (TV.set_geom np_view PAD_X BODY_Y BODY_W BODY_H)
+    (TV.set_font np_view 12 LINE_H)
+    (TV.set_text_dy np_view 0)
+    (TV.set_scrollbar_geom np_view (- SW 6) 2)
+    (TV.set_scrollbar_style np_view #f 0 8)
+    #t))
+
+;; 把整篇文本按 BODY_W 折成显示行（由通用文本控件按像素宽折行）。
 (define relayout
   (lambda ()
-    (define i 0)
-    (define n 0)
-    (define cp 0)
-    (define cw 0)
-    (define wrap_cur "")
-    (define wrap_w 0)
-    (set! lines (new_list))
-    (set! wrap_cur "")
-    (set! wrap_w 0)
-    (set! i 0)
-    (set! n (String.length text))
-    (while (< i n)
-      { (set! cp (String.charCodeAt i text))
-        (if (== cp 10)
-            { (push lines wrap_cur)
-              (set! wrap_cur "")
-              (set! wrap_w 0) }
-            { (set! cw (FSX.char_w cp))
-              (if (> (+ wrap_w cw) BODY_W)
-                  { (push lines wrap_cur)
-                    (set! wrap_cur "")
-                    (set! wrap_w 0) }
-                  #f)
-              (set! wrap_cur (String.concat wrap_cur (String.charAt text i)))
-              (set! wrap_w (+ wrap_w cw)) })
-        (set! i (+ i 1)) })
-    (push lines wrap_cur)
+    (sync_np_view)
+    (TV.set_text np_view text BODY_W)
     (set! layout_dirty 0)
-    (clamp_scroll)
     #t))
 
 ;; ---- 文件动作 ------------------------------------------------------------
@@ -201,9 +193,9 @@
         { (set! text "")
           (set! cur_path "")
           (set! dirty 0)
-          (set! scroll_px 0)
           (set! layout_dirty 1)
           (relayout)
+          (TV.scroll_home np_view)
           (set! status "新建文档 · 点「编辑」开始输入")
           (draw_all) })))
 
@@ -235,9 +227,9 @@
                         { (set! text loaded)
                           (set! cur_path p)
                           (set! dirty 0)
-                          (set! scroll_px 0)
                           (set! layout_dirty 1)
                           (relayout)
+                          (TV.scroll_home np_view)
                           (set! status
                                  (String.concat "已打开 "
                                    (String.concat (FSX.leaf p)
@@ -311,35 +303,7 @@
 
 (define draw_body
   (lambda ()
-    (define first 0)
-    (define y 0)
-    (define i 0)
-    (define track_h BODY_H)
-    (define thumb_h BODY_H)
-    (define thumb_y BODY_Y)
-    (Gfx.set_clip PAD_X BODY_Y BODY_W BODY_H)
-    (if (== (String.length text) 0)
-        { (Gfx.draw_text "点「编辑」输入文字" PAD_X (+ BODY_Y 8) 120 132 148)
-          (Gfx.draw_text "点「打开」选择文件（≤ 8 KB）" PAD_X (+ BODY_Y 28) 120 132 148) }
-        { (set! first (Math.floor (/ scroll_px LINE_H)))
-          (set! y (- BODY_Y (- scroll_px (* first LINE_H))))
-          (set! i first)
-          (while (and (< i (length lines)) (< y BODY_BOT))
-            { (Gfx.draw_text (get_item lines i) PAD_X y 210 218 232)
-              (set! y (+ y LINE_H))
-              (set! i (+ i 1)) }) })
-    (Gfx.reset_clip)
-    ;; 滚动条（内容超过一屏时）
-    (if (> (max_scroll) 0)
-        { (set! thumb_h (Math.floor (/ (* BODY_H BODY_H)
-                                      (* (length lines) LINE_H))))
-          (if (< thumb_h 8) (set! thumb_h 8) #f)
-          (set! thumb_y (+ BODY_Y
-                           (Math.floor (/ (* scroll_px (- track_h thumb_h))
-                                         (max_scroll)))))
-          (Gfx.fill_rect (- SW 6) BODY_Y 2 BODY_H 30 36 46)
-          (Gfx.fill_rect (- SW 6) thumb_y 2 thumb_h 96 120 154) }
-        #f)
+    (TV.draw np_view)
     #t))
 
 (define draw_buttons
@@ -400,6 +364,7 @@
     (style_btn b_new)
     (style_btn b_save)
     (style_btn b_saveas)
+    (sync_np_view)
     #t))
 
 (define handle_buttons
@@ -413,41 +378,17 @@
 
 (define handle_touch
   (lambda ()
-    (define down (if (Touch.is_pressed) 1 0))
-    (define ty (Touch.y))
-    (define d 0)
-    (if (and (== down 1) (== touch_prev 0))
-        { (set! press_y ty)
-          (set! drag_moved 0)
-          (if (and (>= ty BODY_Y) (< ty BODY_BOT))
-              { (set! drag_active 1)
-                (set! drag_anchor scroll_px) }
-              (set! drag_active 0)) }
-        #f)
-    (if (and (== down 1) (== drag_active 1))
-        { (set! d (Math.abs (- press_y ty)))
-          (if (> d drag_moved) (set! drag_moved d) #f)
-          (set! scroll_px (+ drag_anchor (- press_y ty)))
-          (clamp_scroll) }
-        #f)
-    (if (and (== down 0) (== touch_prev 1))
-        { (set! touch_prev 0)
-          (if (and (== drag_active 1) (< drag_moved 8))
-              (do_edit)
-              #f)
-          (set! drag_active 0) }
-        (set! touch_prev down))
+    (define r (TV.track np_view))
+    (if (== r 2) (do_edit) #f)
     #t))
 
 (define handle_wheel
   (lambda ()
     (if (== WHEEL_OK 1)
-        { (Touch.wheel_enable)
-          (set! wheel_dy (Touch.wheel))
-          (if (not (== wheel_dy 0))
-              { (set! scroll_px (+ scroll_px wheel_dy))
-                (clamp_scroll) }
-              #f) }
+        {
+          (Touch.wheel_enable)
+          (TV.wheel np_view (Touch.wheel))
+        }
         #f)
     #t))
 

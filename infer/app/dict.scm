@@ -1,6 +1,6 @@
 ;@id=dict
 ;@title=词典
-;@version=2026-12-13
+;@version=2026-12-20
 ;; ============================================================================
 ;; 词典（Dict）—— 灵机应用程序 · 英汉词典（C 版 ui_dict.c 的灵机重实现）
 ;;
@@ -64,6 +64,7 @@
 (import EX "app/lib/exit.scm")         ; 硬 A/ESC → 全局退出确认框 + 右上角「退出」按钮
 (import ML "app/lib/menu_list.scm")    ; 候选表控件（高亮/滚动/点选）
 (import TXT "app/lib/chat_text.scm")   ; 硬换行 / 控制字符清理（折行宽度由本文件按像素实测）
+(import TV "app/lib/text_view.scm")    ; 通用文本显示控件（显示/折行/滚动条/拖动/惯性）
 (import DI "app/lib/dict_index.scm")   ; 词典数据层（稀疏索引 + 前缀查询 + 字段解析）
 
 ;; ============================================================================
@@ -184,6 +185,14 @@
 (define d_phon "")
 (define d_def "")
 (define d_lines (cdr '(0)))      ; 折行后的正文行（第 0 行是音标）
+(define d_records (cdr '(0)))    ; 带颜色的行记录（喂给通用文本控件）
+(define d_view (TV.new))         ; 详情正文的通用文本显示控件
+(TV.set_auto_bottom d_view #f)
+(TV.set_scrollbar d_view #t)
+(TV.set_scrollbar_colors d_view 34 40 52 96 116 148)
+(TV.set_scrollbar_border d_view #f 0 0 0)
+(TV.set_scrollbar_style d_view #f 0 8)
+(TV.set_wrap_mode d_view 0)
 (define d_scroll 0)
 (define d_idx 0)                 ; 当前词条在候选表中的下标
 (define d_prev 0)                ; 详情页触屏上一拍是否按住
@@ -451,9 +460,20 @@
 ;; 详情：取字段 → 折行 → 展示
 ;; ============================================================================
 
+(define sync_dict_view
+  (lambda ()
+    (TV.set_geom d_view DET_TX DET_Y DET_MAXW (max2 1 (- DET_FOOT_Y DET_Y)))
+    (TV.set_font d_view BODY_PX BODY_LH)
+    (TV.set_text_dy d_view (max2 0 (Math.floor (/ (- BODY_LH BODY_IH) 2))))
+    (TV.set_scrollbar_geom d_view -1 (max2 2 (ksc 2)))
+    (TV.set_scrollbar_style d_view #f 0 (max2 8 (ksc 8)))
+    #t))
+
 (define build_detail
   (lambda ()
     (define ph "")
+    (define i 0)
+    (define ln "")
     (set! d_lines (new_list))
     ;; 与 C 版一致：正文第一行是**词条**（青色），接着音标（暗色）、一个空行、释义正文
     (push d_lines d_word)
@@ -463,6 +483,19 @@
     (push d_lines ph)
     (push d_lines "")
     (push_all d_lines (wrap_text d_def DET_MAXW))
+    ;; 转成带颜色行表（词条青色 / 音标暗色 / 释义正文常规色）
+    (set! d_records (new_list))
+    (while (< i (length d_lines)) {
+      (set! ln (get_item d_lines i))
+      (if (== i 0)
+          (push d_records (TV.make_line ln C_WRD_R C_WRD_G C_WRD_B))
+          (if (== i 1)
+              (push d_records (TV.make_line ln C_DIM_R C_DIM_G C_DIM_B))
+              (push d_records (TV.make_line ln C_TXT_R C_TXT_G C_TXT_B))))
+      (set! i (+ i 1))
+    })
+    (sync_dict_view)
+    (TV.set_lines d_view d_records)
     #t))
 
 ;; 打开展示候选表第 idx 条
@@ -490,6 +523,7 @@
     ;; 而按住翻词条时每一步都会走到这里（重置会让连发退化成每个节拍一次，
     ;; 且按住高亮会闪掉）。
     (build_detail)
+    (TV.scroll_home d_view)
     (set! page 1)
     (set! dirty 1)
     ;; 诊断行（浏览器探针据此验证详情页与折行，不必去认帧缓冲里的字）
@@ -510,15 +544,11 @@
         (if (< k n) (open_detail k) #f)
         #f)))
 
-;; 详情页滚动（按行，端点钳制；本词典释义最长 143 字节 ≈ 4 行，滚动是给
-;; 用户换成大词典（或更窄的屏）时留的余量）
+;; 详情页滚动（像素；由通用文本控件维护滚动位置/钳制/惯性）
 (define detail_scroll_by
-  (lambda (dy)
-    (define n (length d_lines))
-    (define mx (max2 0 (- n DET_LINES)))
-    (set! d_scroll (+ d_scroll dy))
-    (if (< d_scroll 0) (set! d_scroll 0) #f)
-    (if (> d_scroll mx) (set! d_scroll mx) #f)
+  (lambda (px)
+    (sync_dict_view)
+    (TV.scroll_by d_view px)
     (set! dirty 1)
     #t))
 
@@ -791,30 +821,13 @@
 
 (define draw_detail
   (lambda ()
-    (define i d_scroll)
-    (define n (length d_lines))
-    (define y DET_Y)
-    (define lim (+ DET_Y (* DET_LINES BODY_LH)))
-    (define ln "")
     (define idx_txt "")
     (Gfx.fill_rect 0 0 SW SH C_BG_R C_BG_G C_BG_B)
     ;; 页眉、页脚、按钮用中号档位；正文（含词条）用大号档位
     (draw_header "电子词典")
     (draw_back_btn)
-    (while (and (< i n) (< y lim)) {
-      (set! ln (get_item d_lines i))
-      ;; 正文第 0 行是词条（青色）、第 1 行是音标（暗色），其余是释义
-      (if (== i 0)
-          (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
-                            C_WRD_R C_WRD_G C_WRD_B)
-          (if (== i 1)
-              (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
-                                C_DIM_R C_DIM_G C_DIM_B)
-              (Gfx.draw_text_px BODY_PX ln DET_TX (vtop BODY_PX y BODY_LH)
-                                C_TXT_R C_TXT_G C_TXT_B)))
-      (set! y (+ y BODY_LH))
-      (set! i (+ i 1))
-    })
+    (sync_dict_view)
+    (TV.draw d_view)
     ;; 页脚：上一个 / 序号 / 下一个（页脚 = 底栏，高 = 1.6 x 中号行高）
     (Gfx.fill_rect 0 DET_FOOT_Y SW (- SH DET_FOOT_Y) 24 28 38)
     (draw_foot_btn 1 "上一个" FOOT_L_X)
@@ -904,13 +917,16 @@
 (define touch_detail
   (lambda ()
     (define now (System.timestamp))
-    (define dy 0)
     (define hit 0)
+    (define r 0)
+    (define ty 0)
+    (sync_dict_view)
+    (set! r (TV.track d_view))
+    (if (== r 1) (set! dirty 1) #f)
     (if (Touch.is_pressed) {
       (set! hit (det_hit (Touch.x) (Touch.y)))
       (if (== d_prev 0) {
         (set! d_prev 1)
-        (set! d_last (Touch.y))
         (set! d_y0 (Touch.y))
         (set! d_moved 0)
         (set! d_btn hit)
@@ -932,12 +948,12 @@
                       (set! d_rep_at (+ now REP_PERIOD))
                     }
                     #f))
-            ;; 普通拖动：滚动正文（1:1 跟手）
+            ;; 正文拖动由通用文本控件（TV.track）处理；这里只累计轻点位移
             {
-              (set! dy (- (Touch.y) d_last))
-              (set! d_last (Touch.y))
-              (set! d_moved (+ d_moved (Math.abs dy)))
-              (if (not (== dy 0)) (detail_scroll_by (- 0 dy)) #f)
+              (set! ty (Touch.y))
+              (if (> (Math.abs (- ty d_y0)) d_moved)
+                  (set! d_moved (Math.abs (- ty d_y0)))
+                  #f)
             })
       })
     } {
@@ -976,7 +992,7 @@
         (if (or (== k 2) (== k 4)) (detail_step 1)
             (if (or (== k 8) (== k 127) (== k 13) (== k 27))
                 { (set! page 0) (set! dirty 1) }
-                (if (== k 10) (detail_scroll_by 1) #f))))))
+                (if (== k 10) (detail_scroll_by BODY_LH) #f))))))
 
 ;; 实体键盘（浏览器物理键盘 / 掌机 16 键矩阵 / 终端）：一拍内可能积压多个按下沿
 (define handle_keys
