@@ -2190,7 +2190,7 @@ int32_t ui_widget_input_event_handler(
 
 
 
-// 顶栏“返回”标签：作为页眉右侧文本经 ui_draw_header_full 固有绘制（见 ui_widget_menu_refresh），
+// 顶栏“返回”胶囊由菜单控件自绘页眉绘制（见 ui_menu_draw_header / ui_widget_menu_refresh），
 // 同时作为触屏退出热区提示（顶栏最右侧 1/4 点击退出，见事件处理器）；菜单区滚动重绘
 // （ui_widget_menu_draw）不触碰页眉带，避免抗锯齿边缘被反复混合而模糊。
 
@@ -2243,91 +2243,360 @@ void ui_widget_menu_init(Key_Event *key_event, Global_State *global_state, Widge
     (void)key_event;
 }
 
+// ===============================================================================
+// 原生菜单视觉主题（菜单控件交互/几何保持不变，仅优化平面样式）
+//
+// 设计口径与 ui_settings.c 对齐：浅色/深色同一套顶栏/主体渐变、边框、强调色语义；
+// 菜单主体撑满原区域，选中行用 accent_soft 圆角胶囊；条目间细分隔线；滚动条为圆角轨道+滑块。
+// 亮暗两套调色板直接采用设置页的 UiSettingsPalette 数值，保证页面间观感一致。
+// ===============================================================================
+typedef struct {
+    uint8_t bg_top[3];      // 顶栏渐变起点
+    uint8_t bg_bot[3];      // 顶栏渐变终点
+    uint8_t body_top[3];    // 菜单主体渐变起点（亮色更亮 / 暗色更暗）
+    uint8_t body_bot[3];    // 菜单主体渐变终点
+    uint8_t card[3];
+    uint8_t card_edge[3];
+    uint8_t surface[3];
+    uint8_t text[3];
+    uint8_t dim[3];
+    uint8_t accent[3];
+    uint8_t accent_ink[3];
+    uint8_t accent_soft[3];
+    uint8_t on_accent[3];
+    uint8_t track[3];
+} UiMenuPalette;
+
+static void ui_menu_palette(Global_State *gs, UiMenuPalette *p) {
+    static const UiMenuPalette dark = {
+        .bg_top        = {13, 16, 22},
+        .bg_bot        = {22, 28, 38},
+        .body_top      = {5, 7, 11},
+        .body_bot      = {9, 12, 18},
+        .card          = {27, 33, 44},
+        .card_edge     = {42, 52, 68},
+        .surface       = {37, 46, 60},
+        .text          = {237, 242, 249},
+        .dim           = {138, 150, 168},
+        .accent        = {102, 204, 255},
+        .accent_ink    = {102, 204, 255},
+        .accent_soft   = {26, 52, 70},
+        .on_accent     = {10, 20, 32},
+        .track         = {52, 63, 79},
+    };
+    static const UiMenuPalette light = {
+        .bg_top        = {246, 248, 252},
+        .bg_bot        = {228, 235, 245},
+        .body_top      = {255, 255, 255},
+        .body_bot      = {244, 248, 253},
+        .card          = {255, 255, 255},
+        .card_edge     = {218, 226, 238},
+        .surface       = {238, 243, 250},
+        .text          = {24, 32, 46},
+        .dim           = {104, 118, 136},
+        .accent        = {102, 204, 255},
+        .accent_ink    = {12, 132, 186},
+        .accent_soft   = {222, 242, 253},
+        .on_accent     = {8, 24, 36},
+        .track         = {223, 230, 240},
+    };
+    *p = (gs->ui_color_style == UI_COLOR_LIGHT) ? light : dark;
+}
+
+// 与 ui_settings.c 相同的基准单位：分辨率基准 + 当前中/大号字取最大，保证换字号时同步缩放
+static int32_t ui_menu_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (12 * k2 + 1) / 2;
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    int32_t large_a = (large * 3 + 2) / 4;
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    return a;
+}
+
+static inline int32_t ui_menu_sc(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + 6) / 12;
+    return -(((-design) * a + 6) / 12);
+}
+
+static inline int32_t ui_menu_sc_min1(int32_t design, int32_t a) {
+    int32_t v = ui_menu_sc(design, a);
+    return (v < 1) ? 1 : v;
+}
+
+// 纵向渐变填充：按目标矩形高度做整段线性插值（顶栏与菜单主体各自独立成段）
+static void ui_menu_bg_fill(Nano_GFX *gfx, const uint8_t top[3], const uint8_t bot[3],
+                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return;
+    int32_t denom = (h > 1) ? (h - 1) : 1;
+    int32_t y_end = y + h;
+    for (int32_t yy = y; yy < y_end; yy += 8) {
+        int32_t ye = yy + 8;
+        if (ye > y_end) ye = y_end;
+        int32_t dy = yy - y;
+        int32_t t = (dy * 255) / denom;
+        if (t < 0) t = 0;
+        if (t > 255) t = 255;
+        uint8_t r = (uint8_t)(top[0] + ((int32_t)bot[0] - (int32_t)top[0]) * t / 255);
+        uint8_t g = (uint8_t)(top[1] + ((int32_t)bot[1] - (int32_t)top[1]) * t / 255);
+        uint8_t b = (uint8_t)(top[2] + ((int32_t)bot[2] - (int32_t)top[2]) * t / 255);
+        gfx_draw_rectangle(gfx, (uint32_t)x, (uint32_t)yy, (uint32_t)w, (uint32_t)(ye - yy), r, g, b, 1);
+    }
+}
+
+// 在给定高度内选能放下的最大字号；正常版面下就是 max_px（bold=1 时套粗体）
+static uint32_t ui_menu_fit_font(int32_t box_h, int32_t pad, int32_t max_px, int32_t bold, int32_t *out_lh) {
+    if (max_px > FONT_SCALE_MAX_PX) max_px = FONT_SCALE_MAX_PX;
+    if (max_px < FONT_SCALE_MIN_PX) max_px = FONT_SCALE_MIN_PX;
+    for (int32_t px = max_px; px >= FONT_SCALE_MIN_PX; px--) {
+        uint32_t fid = GFX_FONT_PX(px);
+        if (bold) fid = GFX_FONT_BOLD(fid);
+        int32_t lh = gfx_font_line_height(fid);
+        if (lh + pad <= box_h) {
+            if (out_lh != NULL) *out_lh = lh;
+            return fid;
+        }
+    }
+    uint32_t fid = GFX_FONT_PX(FONT_SCALE_MIN_PX);
+    if (bold) fid = GFX_FONT_BOLD(fid);
+    if (out_lh != NULL) *out_lh = gfx_font_line_height(fid);
+    return fid;
+}
+
+// 单行标题截断（保留开头，超宽加省略号）
+static void ui_menu_fit_title(uint32_t font, const wchar_t *src, int32_t max_w,
+                              wchar_t *out, size_t n) {
+    if (n == 0) return;
+    if (n == 1 || src == NULL) {
+        out[0] = L'\0';
+        return;
+    }
+    wcsncpy(out, src, n - 1);
+    out[n - 1] = L'\0';
+    if (max_w <= 0) {
+        out[0] = L'\0';
+        return;
+    }
+    if (gfx_font_measure_text(font, out) <= max_w) return;
+    int32_t len = (int32_t)wcslen(out);
+    if (len > (int32_t)n - 2) len = (int32_t)n - 2;
+    while (len > 0) {
+        out[len] = L'\u2026';
+        out[len + 1] = L'\0';
+        if (gfx_font_measure_text(font, out) <= max_w) return;
+        len--;
+    }
+    out[0] = L'\u2026';
+    out[1] = L'\0';
+}
+
+// 菜单页眉：与设置页同风格的「强调竖条 + 粗体标题 + 右侧胶囊返回」，底色渐变与菜单体连续。
+// 交互热区不变（仍由事件处理器判定顶栏最右侧 1/4）。
+static void ui_menu_draw_header(Global_State *global_state, Widget_Menu_State *menu_state) {
+    Nano_GFX *gfx = global_state->gfx;
+    int32_t W = (int32_t)gfx->width;
+    int32_t header_h = menu_state->header_height;
+    if (header_h <= 0 || W <= 0) return;
+
+    UiMenuPalette p;
+    ui_menu_palette(global_state, &p);
+    int32_t a = ui_menu_unit(gfx);
+
+    // 页眉底色：用顶栏渐变，与菜单主体拉开明度层次
+    ui_menu_bg_fill(gfx, p.bg_top, p.bg_bot, 0, 0, W, header_h);
+    // 页眉分隔线
+    gfx_draw_rectangle(gfx, 0, (uint32_t)(header_h - 1), (uint32_t)W, 1,
+                       p.card_edge[0], p.card_edge[1], p.card_edge[2], 1);
+
+    // 右侧「返回」胶囊
+    const wchar_t *back = L"返回";
+    int32_t pill_h = header_h - ui_menu_sc(4, a);
+    if (pill_h > ui_menu_sc(22, a)) pill_h = ui_menu_sc(22, a);
+    if (pill_h < 1) pill_h = 1;
+    uint32_t pill_font = ui_menu_fit_font(pill_h, 2, font_scale_px(FONT_ROLE_MEDIUM), 0, NULL);
+    int32_t back_w = gfx_font_measure_text(pill_font, (wchar_t *)back);
+    int32_t pill_hpad = ui_menu_sc_min1(9, a);
+    int32_t pill_w = back_w + pill_hpad * 2;
+    int32_t pill_x = W - ui_menu_sc(10, a) - pill_w;
+    if (pill_x < 0) pill_x = 0;
+    int32_t pill_y = (header_h - pill_h) / 2;
+    if (pill_y < 0) pill_y = 0;
+    int32_t pill_r = pill_h / 2;
+    gfx_draw_rounded_rectangle(gfx, pill_x, pill_y, pill_w, pill_h,
+                                pill_r, pill_r, pill_r, pill_r,
+                                p.surface[0], p.surface[1], p.surface[2], 1);
+    gfx_font_draw_text_centered(gfx, pill_font, (wchar_t *)back,
+                                pill_x + pill_w / 2, pill_y + pill_h / 2,
+                                p.text[0], p.text[1], p.text[2], 1);
+
+    // 左侧强调竖条 + 标题
+    int32_t bar_w = ui_menu_sc_min1(3, a);
+    int32_t bar_h = ui_menu_sc(14, a);
+    int32_t bar_max_h = header_h - ui_menu_sc(4, a);
+    if (bar_h > bar_max_h) bar_h = bar_max_h;
+    if (bar_h < bar_w) bar_h = bar_w;
+    if (bar_h > header_h) bar_h = header_h;
+    int32_t left = ui_menu_sc(10, a);
+    int32_t bar_y = (header_h - bar_h) / 2;
+    gfx_draw_rounded_rectangle(gfx, left, bar_y, bar_w, bar_h,
+                                bar_w / 2, bar_w / 2, bar_w / 2, bar_w / 2,
+                                p.accent[0], p.accent[1], p.accent[2], 1);
+
+    int32_t title_x = left + bar_w + ui_menu_sc(6, a);
+    int32_t title_max_w = pill_x - ui_menu_sc(6, a) - title_x;
+    if (title_max_w < 0) title_max_w = 0;
+    int32_t title_lh = 0;
+    uint32_t title_font = ui_menu_fit_font(header_h, 2, font_scale_px(FONT_ROLE_LARGE), 1, &title_lh);
+    wchar_t title_buf[64];
+    ui_menu_fit_title(title_font, (menu_state->title != NULL) ? menu_state->title : L"",
+                      title_max_w, title_buf, sizeof(title_buf) / sizeof(title_buf[0]));
+    int32_t title_y = (header_h - title_lh) / 2;
+    if (title_y < 0) title_y = 0;
+    if (title_buf[0] != L'\0') {
+        gfx_font_draw_text(gfx, title_font, title_buf, title_x, title_y,
+                           p.text[0], p.text[1], p.text[2], 1);
+    }
+}
+
 void ui_widget_menu_refresh(Key_Event *key_event, Global_State *global_state, Widget_Menu_State *menu_state) {
-    // 菜单控件自绘页眉（若干倍字体行高，标题居中），“返回”标签作为页眉右侧文本固有绘制：
-    // 本函数的全部调用点均为状态进入/整体重绘分支，标签与页眉同生命周期。调用点先画的标准高度
-    // 页眉会被此处完整覆盖（同为置色模式，无残影）；随后在 ui_widget_menu_draw 的 gfx_refresh
-    // 中同帧推屏，不会被滚动重绘反复混合。
-    ui_draw_header_full(key_event, global_state, (wchar_t *)menu_state->title, 1, menu_state->header_height, NULL, L"返回 ");
+    // 菜单控件自绘页眉（与设置页同风格）与菜单体，随后在 ui_widget_menu_draw 的 gfx_refresh
+    // 中同帧推屏。调用点先画的标准页眉会被此处按整段页眉高度完整覆盖（同为置色模式，无残影），
+    // 滚动重绘只调用 ui_widget_menu_draw，不触碰页眉带。
+    ui_menu_draw_header(global_state, menu_state);
     ui_widget_menu_draw(key_event, global_state, menu_state); // 内含 gfx_refresh 统一推屏
 }
 
 void ui_widget_menu_draw(Key_Event *key_event, Global_State *global_state, Widget_Menu_State *menu_state) {
-
-    uint32_t x_indent = 6;
-
-    // 配色随全局色彩风格（ui_color.h）：亮色保持原配色；
-    // 暗色：背景纯黑(#000000)、文字白(#ffffff)、选中条高亮底色 #003399（文字仍白）
-    uint8_t bg_r = 255, bg_g = 255, bg_b = 255;  // 菜单背景
-    uint8_t hl_r = 222, hl_g = 222, hl_b = 222;  // 选中条高亮底色
-    uint8_t fg_r = 0,   fg_g = 0,   fg_b = 0;    // 文字
-    if (global_state->ui_color_style == UI_COLOR_DARK) {
-        bg_r = 0x00; bg_g = 0x00; bg_b = 0x00;
-        hl_r = 0x00; hl_g = 0x33; hl_b = 0x99;
-        fg_r = 0xff; fg_g = 0xff; fg_b = 0xff;
+    (void)key_event;
+    Nano_GFX *gfx = global_state->gfx;
+    if (menu_state->width <= 0 || menu_state->height <= 0) {
+        gfx_reset_clip(gfx);
+        gfx_refresh(gfx);
+        return;
     }
 
-    // 清除背景
-    gfx_draw_rectangle(global_state->gfx, menu_state->x, menu_state->y, menu_state->width, menu_state->height, bg_r, bg_g, bg_b, 1);
+    UiMenuPalette p;
+    ui_menu_palette(global_state, &p);
+    int32_t a = ui_menu_unit(gfx);
 
-    // 裁剪到菜单区：亚行滚动时顶/底条目部分可见，防止文字与高亮块画进页眉/页脚
-    gfx_set_clip(global_state->gfx, menu_state->x, menu_state->y, menu_state->width, menu_state->height);
+    // 背景：菜单主体渐变撑满整个菜单区域（亮色更亮 / 暗色更暗，无外框）
+    ui_menu_bg_fill(gfx, p.body_top, p.body_bot,
+                    menu_state->x, menu_state->y, menu_state->width, menu_state->height);
 
-    // 菜单首行：标题和选项数
-    // gfx_draw_textline(global_state->gfx, menu_state->title, x_indent, 0, 0, 255, 255, 1);
-    // wchar_t item_counter[13];
-    // swprintf(item_counter, 13, L"%d/%d", menu_state->current_item_index + 1, menu_state->item_num);
-    // int32_t iclen = wcslen(item_counter);
-    // gfx_draw_textline(global_state->gfx, item_counter, (global_state->gfx->width-2) - iclen * 6, 0, 255, 255, 0, 1);
+    // 裁剪到菜单区：亚行滚动/回弹时条目不会画出页眉或屏底
+    gfx_set_clip(gfx, menu_state->x, menu_state->y, menu_state->width, menu_state->height);
 
     uint32_t font_id = global_state->ui_font;
     int32_t line_height = gfx_font_line_height(font_id);
     int32_t item_height = menu_state->item_height; // 条目行高（默认 1.5 倍字体行高）
     // 像素级滚动：首条目向上平移 scroll_sub_offset（亚行偏移），循环按可见像素区终止，
     // 顶/底各可能出现一个被裁剪的部分可见条目（最多比整行时多画 1 个）；
-    // bounce_offset_px 为到顶/到底碰撞回弹的纯视觉位移（顶端下拉为正、底端上拉为负，
-    // 拉出的空白区由上方背景清除与裁剪矩形兜底），逻辑滚动位置不含回弹
+    // bounce_offset_px 为到顶/到底碰撞回弹的纯视觉位移（顶端下拉为正、底端上拉为负），
+    // 逻辑滚动位置不含回弹。条目纵向几何与命中判定保持原样，仅调整平面视觉。
     int32_t y_pos = (int32_t)menu_state->y + 1 - menu_state->scroll_sub_offset
                   + (int32_t)menu_state->bounce_offset_px;
     int32_t y_end = (int32_t)menu_state->y + menu_state->height;
-    uint8_t is_highlight = 0;
-    for (uint32_t i = menu_state->first_item_intex; i < menu_state->item_num; i++) {
+
+    int32_t pill_inset = ui_menu_sc_min1(2, a);
+    int32_t pill_x = menu_state->x + pill_inset;
+    int32_t pill_w = menu_state->width - pill_inset * 2;
+    if (pill_w < 1) {
+        pill_x = menu_state->x;
+        pill_w = menu_state->width;
+    }
+    // 横向 padding 与页眉标题文字左起始位置对齐：sc(10) 左边距 + 强调竖条宽 + sc(6) 间距
+    int32_t text_pad_x = ui_menu_sc(10, a) + ui_menu_sc_min1(3, a) + ui_menu_sc(6, a);
+    int32_t text_x = menu_state->x + text_pad_x;
+    int32_t divider_x = text_x;
+    int32_t divider_w = menu_state->width - text_pad_x - ui_menu_sc(10, a);
+    int32_t pill_r_max = ui_menu_sc_min1(8, a);
+
+    for (uint32_t i = (uint32_t)menu_state->first_item_intex; i < (uint32_t)menu_state->item_num; i++) {
         if (y_pos >= y_end) {
             break;
         }
-        if (i != menu_state->current_item_index) {
-            is_highlight = 0;
-        }
-        else {
-            is_highlight = 1;
-        }
-        // 绘制高亮底色（覆盖整个条目行高）
+        int32_t item_i = (int32_t)i;
+        int32_t is_highlight = (item_i == menu_state->current_item_index);
+
+        // 选中行：accent_soft 圆角胶囊（无左侧亮条）
         if (is_highlight) {
-            for (int32_t j = y_pos; j < y_pos + item_height; j++) {
-                gfx_draw_line(global_state->gfx, menu_state->x, j, menu_state->x + menu_state->width, j, hl_r, hl_g, hl_b, 1);
+            int32_t pill_y = y_pos + pill_inset;
+            int32_t pill_h = item_height - pill_inset * 2;
+            if (pill_h < 2) {
+                pill_y = y_pos;
+                pill_h = (item_height > 0) ? item_height : 1;
+            }
+            int32_t pill_r = pill_r_max;
+            if (pill_r > pill_h / 2) pill_r = pill_h / 2;
+            if (pill_r < 0) pill_r = 0;
+            gfx_draw_rounded_rectangle(gfx, pill_x, pill_y, pill_w, pill_h,
+                                        pill_r, pill_r, pill_r, pill_r,
+                                        p.accent_soft[0], p.accent_soft[1], p.accent_soft[2], 1);
+        }
+
+        // 条目文字（行顶偏移使文字在条目行内纵向居中）
+        gfx_font_draw_text(gfx, font_id, (wchar_t *)menu_state->items[i], text_x,
+            y_pos + (item_height - line_height) / 2,
+            p.text[0], p.text[1], p.text[2], 1);
+
+        // 条目间细分隔线（选中行上下不画）
+        if (item_i + 1 < menu_state->item_num && item_i != menu_state->current_item_index
+            && item_i + 1 != menu_state->current_item_index && divider_w > 0) {
+            int32_t sep_y = y_pos + item_height - 1;
+            if (sep_y >= menu_state->y && sep_y < y_end) {
+                gfx_draw_rectangle(gfx, (uint32_t)divider_x, (uint32_t)sep_y,
+                                   (uint32_t)divider_w, 1,
+                                   p.card_edge[0], p.card_edge[1], p.card_edge[2], 1);
             }
         }
-        // 绘制文字（行顶偏移使文字在条目行内纵向居中）
-        gfx_font_draw_text(global_state->gfx, font_id, (wchar_t *)menu_state->items[i], menu_state->x + x_indent,
-            y_pos + (item_height - line_height) / 2, fg_r, fg_g, fg_b, 1);
 
         y_pos += item_height;
     }
 
-    // 菜单的滚动条（像素单位：滚动位置/内容高度/可视高度，随触点平滑移动）
+    // 菜单滚动条：与设置页同风格的圆角轨道 + accent 滑块（仅内容溢出时显示）
     int32_t content_px = (int32_t)menu_state->item_num * item_height;
     int32_t view_px = (int32_t)menu_state->height - 1; // 条目自 y+1 起绘，可视高度少 1px
-    int32_t scroll_px = (int32_t)menu_state->first_item_intex * item_height + menu_state->scroll_sub_offset;
-    ui_draw_scroll_bar(
-        key_event, global_state,
-        scroll_px, content_px, view_px,
-        menu_state->x, menu_state->y, menu_state->width, menu_state->height);
+    if (content_px > view_px && view_px > 0) {
+        int32_t max_scroll_px = content_px - view_px;
+        int32_t scroll_px = (int32_t)menu_state->first_item_intex * item_height
+                          + menu_state->scroll_sub_offset;
+        if (scroll_px < 0) scroll_px = 0;
+        if (scroll_px > max_scroll_px) scroll_px = max_scroll_px;
+        int32_t sw = ui_menu_sc_min1(3, a);
+        int32_t sb_x = menu_state->x + menu_state->width - ui_menu_sc(7, a);
+        int32_t sb_y = menu_state->y + ui_menu_sc(4, a);
+        int32_t sb_h = (int32_t)menu_state->height - ui_menu_sc(8, a);
+        if (sb_h > sw) {
+            int32_t sb_r = sw / 2;
+            gfx_draw_rounded_rectangle(gfx, sb_x, sb_y, sw, sb_h,
+                                        sb_r, sb_r, sb_r, sb_r,
+                                        p.track[0], p.track[1], p.track[2], 1);
+            int32_t thumb_h = (int32_t)(((int64_t)sb_h * view_px) / content_px);
+            int32_t min_thumb = ui_menu_sc_min1(18, a);
+            if (thumb_h < min_thumb) thumb_h = min_thumb;
+            if (thumb_h > sb_h) thumb_h = sb_h;
+            int32_t travel = sb_h - thumb_h;
+            int32_t thumb_y = sb_y;
+            if (max_scroll_px > 0 && travel > 0) {
+                thumb_y = sb_y + (int32_t)(((int64_t)travel * scroll_px) / max_scroll_px);
+            }
+            gfx_draw_rounded_rectangle(gfx, sb_x, thumb_y, sw, thumb_h,
+                                        sb_r, sb_r, sb_r, sb_r,
+                                        p.accent[0], p.accent[1], p.accent[2], 150);
+        }
+    }
 
-    // NOTE 因fb_draw_textline会额外给文字上方增加一行，因此这个横线在菜单文字绘制之后再绘制
-    // gfx_draw_line(global_state->gfx, 0, 12, global_state->gfx->width, 12, 128, 128, 128, 1);
-
-    gfx_reset_clip(global_state->gfx); // 恢复整屏裁剪，避免泄漏到后续帧的其它绘制
-    gfx_refresh(global_state->gfx);
+    gfx_reset_clip(gfx); // 恢复整屏裁剪，避免泄漏到后续帧的其它绘制
+    gfx_refresh(gfx);
 }
 
 
