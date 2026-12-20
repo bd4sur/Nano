@@ -2194,6 +2194,11 @@ int32_t ui_widget_input_event_handler(
 // 同时作为触屏退出热区提示（顶栏最右侧 1/4 点击退出，见事件处理器）；菜单区滚动重绘
 // （ui_widget_menu_draw）不触碰页眉带，避免抗锯齿边缘被反复混合而模糊。
 
+// 触屏按住菜单项时的 active 高亮条目（-1 = 未按住）：按下时高亮从当前选中项
+// 转移到按住的条目（仅视觉转移，不改 current_item_index），拖动期间保持高亮，
+// 松手后才真正选中并触发动作（与既有“非拖动才触发”的行为一致）。
+static int32_t s_menu_touch_pressed_index = -1;
+
 void ui_widget_menu_init(Key_Event *key_event, Global_State *global_state, Widget_Menu_State *menu_state) {
     // 菜单位于页眉与屏幕底边之间（页脚底栏已取消，菜单有效高度填满原页脚区域）。
     // 页眉高度与条目行高与所使用字体行高成倍数关系（文字在页眉/条目内纵向居中）。
@@ -2218,6 +2223,7 @@ void ui_widget_menu_init(Key_Event *key_event, Global_State *global_state, Widge
     menu_state->items_per_page = (menu_state->item_num > max_items_per_page) ? max_items_per_page : menu_state->item_num;
 
     // 触屏交互状态复位（菜单场景互斥，进入时重新初始化）
+    s_menu_touch_pressed_index = -1;
     menu_state->touch_active = 0;
     menu_state->touch_is_dragging = 0;
     menu_state->touch_start_x = 0;
@@ -2399,6 +2405,17 @@ static void ui_menu_fit_title(uint32_t font, const wchar_t *src, int32_t max_w,
     out[1] = L'\0';
 }
 
+// 根据触点 y 取命中的菜单条目索引（与既有按下/抬起命中公式一致）；-1 = 未命中
+static int32_t ui_menu_row_index_at(const Widget_Menu_State *ms, int32_t y) {
+    if (ms == NULL || ms->item_height <= 0) return -1;
+    if (y < ms->y || y >= ms->y + ms->height) return -1;
+    int32_t row = (y - (ms->y + 1) + ms->scroll_sub_offset) / ms->item_height;
+    if (row < 0 || row > ms->items_per_page) return -1;
+    int32_t idx = ms->first_item_intex + row;
+    if (idx < 0 || idx >= ms->item_num) return -1;
+    return idx;
+}
+
 // 菜单页眉：与设置页同风格的「强调竖条 + 粗体标题 + 右侧胶囊返回」，底色渐变与菜单体连续。
 // 交互热区不变（仍由事件处理器判定顶栏最右侧 1/4）。
 static void ui_menu_draw_header(Global_State *global_state, Widget_Menu_State *menu_state) {
@@ -2525,9 +2542,13 @@ void ui_widget_menu_draw(Key_Event *key_event, Global_State *global_state, Widge
             break;
         }
         int32_t item_i = (int32_t)i;
-        int32_t is_highlight = (item_i == menu_state->current_item_index);
+        // 高亮转移：按住某条目期间，高亮从 current_item_index 转移到被按住的条目
+        int32_t highlight_index = (s_menu_touch_pressed_index >= 0)
+                                ? s_menu_touch_pressed_index
+                                : menu_state->current_item_index;
+        int32_t is_highlight = (item_i == highlight_index);
 
-        // 选中行：accent_soft 圆角胶囊（无左侧亮条）
+        // 选中/按住行：accent_soft 圆角胶囊（同一套高亮，仅位置转移）
         if (is_highlight) {
             int32_t pill_y = y_pos + pill_inset;
             int32_t pill_h = item_height - pill_inset * 2;
@@ -2549,8 +2570,8 @@ void ui_widget_menu_draw(Key_Event *key_event, Global_State *global_state, Widge
             p.text[0], p.text[1], p.text[2], 1);
 
         // 条目间细分隔线（选中行上下不画）
-        if (item_i + 1 < menu_state->item_num && item_i != menu_state->current_item_index
-            && item_i + 1 != menu_state->current_item_index && divider_w > 0) {
+        if (item_i + 1 < menu_state->item_num && item_i != highlight_index
+            && item_i + 1 != highlight_index && divider_w > 0) {
             int32_t sep_y = y_pos + item_height - 1;
             if (sep_y >= menu_state->y && sep_y < y_end) {
                 gfx_draw_rectangle(gfx, (uint32_t)divider_x, (uint32_t)sep_y,
@@ -2772,6 +2793,12 @@ int32_t ui_widget_menu_event_handler(
         ms->touch_track_scroll = ms->touch_anchor_scroll_px;
         ms->touch_track_ts = get_timestamp_in_ms();
         ms->touch_track_vel = 0.0f;
+        // 按下即高亮命中的菜单项（松手才触发；开始拖动时取消高亮）
+        int32_t prev_pressed = s_menu_touch_pressed_index;
+        s_menu_touch_pressed_index = ui_menu_row_index_at(ms, ms->touch_start_y);
+        if (s_menu_touch_pressed_index != prev_pressed) {
+            ui_widget_menu_draw(ke, gs, ms);
+        }
     }
     else if (ke->is_touching && ms->touch_active) {
             int32_t dy = ke->touch_y - ms->touch_start_y; // >0：手指下滑
@@ -2826,8 +2853,10 @@ int32_t ui_widget_menu_event_handler(
     }
     // 触摸序列结束：UP 边沿（可靠事件；同帧 DOWN+UP 的亚帧点按亦走到这里）或电平兜底
     if (((ke->touch_edge & TOUCH_EDGE_UP) || !ke->is_touching) && ms->touch_active) {
-        // 构成拖动则按松手速度启动惯性滚动，否则按点击处理
+        // 构成拖动则按松手速度启动惯性滚动，否则按点击处理；松手先清掉按住高亮
         ms->touch_active = 0;
+        int32_t had_pressed = (s_menu_touch_pressed_index >= 0);
+        s_menu_touch_pressed_index = -1;
         if (ms->touch_is_dragging) {
             if (ms->bounce_offset_px != 0.0f) {
                 // 过界松手：不启动惯性，弹簧回位（从当前位移、零初速释放；顶端下拉为正）
@@ -2845,6 +2874,10 @@ int32_t ui_widget_menu_event_handler(
                     ms->fling_scroll_px = (float)((int32_t)ms->first_item_intex * item_height + ms->scroll_sub_offset);
                     ms->fling_last_timestamp = now;
                 }
+            }
+            // 拖动松手不触发点击：恢复当前选中项的高亮（active 高亮转移的逆过程）
+            if (had_pressed) {
+                ui_widget_menu_draw(ke, gs, ms);
             }
         }
         else if (!ms->touch_is_dragging) {
