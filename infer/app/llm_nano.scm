@@ -1,8 +1,8 @@
-;@id=nanochat
+;@id=llm_nano
 ;@title=电子鹦鹉
 ;@version=2026-12-15
 ;; ============================================================================
-;; nanochat.scm —— 电子鹦鹉：鹦鹉笼（端侧 LLM）的灵机应用程序
+;; llm_nano.scm —— 电子鹦鹉：鹦鹉笼（端侧 LLM）的灵机应用程序
 ;;
 ;; 定位：本 App 是「鹦鹉笼」的**灵机（Scheme）实现**——推理全部交给 C 语言写的端侧
 ;; 推理引擎（infer.c：Q80 量化 前向 / KV-Cache / 采样 / 分词器），经新增的本地库
@@ -291,7 +291,7 @@
 (define drag_scroll0 0)
 
 ;; 日志
-(define LOG_PATH "data/nanochat.log")
+(define LOG_PATH "data/llm_nano.log")
 
 ;; ---------------------------------------------------------------- 版面工具
 
@@ -485,7 +485,7 @@
     (layout_diag)
     #t))
 
-;; 版面诊断行：端到端回归据此核对几何（不写死基准坐标，见 tools/e2e/browser/probe_nanochat_res.js）
+;; 版面诊断行：端到端回归据此核对几何（不写死基准坐标，见 tools/e2e/browser/probe_llm_nano_res.js）
 (define ld_s "")
 
 (define dlog
@@ -501,7 +501,7 @@
 
 (define layout_diag
   (lambda ()
-    (set! ld_s (String.concat "[nanochat] layout screen="
+    (set! ld_s (String.concat "[llm_nano] layout screen="
       (String.concat (String.atom_to_string SW)
       (String.concat "x" (String.atom_to_string SH)))))
     (dlog (String.concat "k=" (String.atom_to_string (Math.to_fixed K 4))))
@@ -570,7 +570,7 @@
 
 (define logln                    ; 日志前缀统一（便于端到端测试断言）
   (lambda (s)
-    (log (String.concat "[nanochat] " s))))
+    (log (String.concat "[llm_nano] " s))))
 
 (define max2
   (lambda (a b) (if (> a b) a b)))
@@ -1682,7 +1682,7 @@
 
 ;; ---------------------------------------------------------------- 退出落盘
 
-;; 退出前把整段对话写入 data/nanochat.log（一次整写，避免每轮 I/O）
+;; 退出前把整段对话写入 data/llm_nano.log（一次整写，避免每轮 I/O）
 (define save_log
   (lambda ()
     (define i 0)

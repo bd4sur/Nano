@@ -1,8 +1,8 @@
-;@id=llm
+;@id=llm_scm
 ;@title=语言模型
 ;@version=2026-12-11
 ;; ============================================================================
-;; llm.scm —— 语言模型推理测试台（100% 纯 Scheme，不依赖 (native LLM)）
+;; llm_scm.scm —— 语言模型推理测试台（100% 纯 Scheme，不依赖 (native LLM)）
 ;;
 ;; 参照上游 /home/bd4sur/Animac/test/llm.scm 这个语言模型推理测试用例改写：
 ;; 模型解析、分词、矩阵乘法一律由 app/lib/llm_pure.scm（**纯 Scheme 实现**的等价库）
