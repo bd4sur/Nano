@@ -7,8 +7,8 @@
 ;; 参照实现：https://github.com/gdut-yy/MagicTower （Java/Swing 仿制版 魔塔 v1.12）
 ;;   · 素材（贴图/玩家精灵/应用图标）与 27 层关卡数据都由 tools/gen_mtower_assets.py
 ;;     从该仓库离线导出（见该脚本头部的说明），产物已入库：
-;;        app/mt/t0/<id>.png  app/mt/t1/<id>.png   20x20 图块，两帧动画（原版 500ms 交替）
-;;        app/mt/p0..p3.png                        玩家四向精灵（RGBA，透明背景）
+;;        app/mt/tiles.png                         20x20 图块图集（两帧，200x400）
+;;        app/mt/player.png                        玩家四向精灵图集（4 格横排 RGBA）
 ;;        app/lib/mtower_maps.scm                  27 层 x 121 格关卡数据（行优先展平）
 ;;     导出后运行期不再依赖上游仓库。
 ;;   · 规则逐条对照上游 MTGame.interaction / BattleUtil / ForecastUtil / ShopUtil /
@@ -87,6 +87,7 @@
 (native Fs)    ; 存档读写（Fs.read/write/list/mkdir）
 
 (import M "app/lib/mtower_maps.scm")
+(import MT "app/lib/mtower_tiles.scm")   ; 图块/玩家图集参数与 id→槽位表（生成产物）
 (import EX "app/lib/exit.scm")
 (import FSX "app/lib/fsx.scm")          ; join / ext_of（与文件管理器/选择器同一套路径规则）
 (import FP "app/lib/filepicker.scm")    ; 载入存档用的文件选择器（状态机 + 每拍 step）
@@ -187,10 +188,22 @@
 (define C_SEL_R 52)   (define C_SEL_G 60)   (define C_SEL_B 82)
 (define C_OK_R 140)   (define C_OK_G 212)   (define C_OK_B 150)
 
-;; 玩家四向精灵（0 下 1 左 2 右 3 上）与贴图前缀
-(define PSPR '("app/mt/p0.png" "app/mt/p1.png" "app/mt/p2.png" "app/mt/p3.png"))
-(define PFX0 "app/mt/t0/")
-(define PFX1 "app/mt/t1/")
+;; 图块 id -> 图集槽位表（由 app/lib/mtower_tiles.scm 的 CELLS 建立）
+(define TCELL (Table.make))
+(define init_tcell
+  (lambda ()
+    {
+      (define i 0)
+      (define n (length MT.CELLS))
+      (define e '())
+      (while (< i n)
+        {
+          (set! e (get_item MT.CELLS i))
+          (Table.set TCELL (get_item e 0) (get_item e 1))
+          (set! i (+ i 1))
+        })
+    }))
+(init_tcell)
 
 ;; 怪物属性表 id -> (生命 攻击 防御 金币 经验 名字)（逐条照抄上游 MonsterData.java）
 (define MONS (Table.make))
@@ -478,12 +491,38 @@
     (and (and (>= px rx) (< px (+ rx rw)))
          (and (>= py ry) (< py (+ ry rh))))))
 
-;; 贴图路径（frame 0/1）
-(define tpath
-  (lambda (id)
-    (if (== frame 0)
-        (String.concat PFX0 (String.concat (String.atom_to_string id) ".png"))
-        (String.concat PFX1 (String.concat (String.atom_to_string id) ".png")))))
+;; 从图块图集裁一格并缩放到 (x,y,w,h)：frame 0/1（失败返回 #f）
+(define draw_tile_cell
+  (lambda (id fr x y w h)
+    {
+      (define slot (Table.get TCELL id))
+      (define col 0)
+      (define row 0)
+      (if (number? slot)
+          {
+            (set! col (mod slot MT.SHEET_COLS))
+            (set! row (Math.floor (/ slot (* 1.0 MT.SHEET_COLS))))
+            (Gfx.draw_image_region MT.SHEET
+                                   (* col MT.SHEET_PX)
+                                   (* (+ row (* fr MT.SHEET_ROWS)) MT.SHEET_PX)
+                                   MT.SHEET_PX MT.SHEET_PX
+                                   x y w h)
+          }
+          #f)
+    }))
+
+;; 当前动画帧的图块
+(define draw_tile
+  (lambda (id x y w h)
+    (draw_tile_cell id frame x y w h)))
+
+;; 玩家四向精灵（0 下 1 左 2 右 3 上）：player.png 横排 4 格
+(define draw_player
+  (lambda (dir x y w h)
+    (Gfx.draw_image_region MT.PLAYER_SHEET
+                           (* dir MT.PLAYER_PX) 0
+                           MT.PLAYER_PX MT.PLAYER_PX
+                           x y w h)))
 
 ;; 一局新游戏的说明消息（放得进消息条就走消息条，否则另开浮条）
 (define say
@@ -2418,7 +2457,7 @@
               (set! tid (tile_get rr cc))
               (set! sx (+ MX (* cc TILE)))
               (set! sy (+ MY (* rr TILE)))
-              (if (not (Gfx.draw_image (tpath tid) sx sy TILE TILE))
+              (if (not (draw_tile tid sx sy TILE TILE))
                   {
                     ;; 贴图缺失兜底：墙深灰、其余深蓝
                     (if (== tid 1)
@@ -2432,10 +2471,9 @@
         })
       (if (> (length walk_path) 0) (draw_walk_path) #f)
       ;; 玩家：贴图已在离线生成时就叠在地面贴图上（见 tools/gen_mtower_assets.py），
-      ;; 因此和图块一样用 draw_image 缩放到整格——sprite 接口只能按原始 20px 尺寸画，
+      ;; 因此和图块一样从玩家图集裁剪并缩放到整格——sprite 接口只能按原始 20px 尺寸画，
       ;; 无法跟随格边长缩放（大屏上会变成一个“小人站在大格子里”）。
-      (Gfx.draw_image (get_item PSPR facing) (+ MX (* pcol TILE)) (+ MY (* prow TILE))
-                      TILE TILE)
+      (draw_player facing (+ MX (* pcol TILE)) (+ MY (* prow TILE)) TILE TILE)
       (if (and (> toast_until 0) (< (System.timestamp) toast_until))
           (draw_toast)
           #f)
@@ -2468,7 +2506,7 @@
     {
       (Gfx.fill_rect x SLOTY SLOTSZ SLOTSZ 26 29 38)
       (if (== have 1)
-          (Gfx.draw_image (tpath icon_id) x SLOTY SLOTSZ SLOTSZ)
+          (draw_tile icon_id x SLOTY SLOTSZ SLOTSZ)
           #f)
       (Gfx.draw_rect x SLOTY SLOTSZ SLOTSZ C_LINE_R C_LINE_G C_LINE_B)
     }))
@@ -2506,9 +2544,9 @@
       (set! i 0)
       (while (< i 3)
         {
-          (Gfx.draw_image (tpath (+ 6 i)) kx
-                          (+ (+ KEYY (* i KEYSTEP)) (Math.floor (/ (- ULH KICON) 2.0)))
-                          KICON KICON)
+          (draw_tile (+ 6 i) kx
+                     (+ (+ KEYY (* i KEYSTEP)) (Math.floor (/ (- ULH KICON) 2.0)))
+                     KICON KICON)
           (set! i (+ i 1))
         })
       (draw_int_r ykey vr KEYY C_VAL_R C_VAL_G C_VAL_B)
@@ -2669,7 +2707,7 @@
       (define vr 0)
       (set! vr (- (+ MDX MDW) (u 10)))
       (draw_mdl_frame)
-      (Gfx.draw_image (tpath bm_id) BIYX BIYY BICON BICON)
+      (draw_tile bm_id BIYX BIYY BICON BICON)
       (Gfx.draw_rect (- BIYX (u 1)) (- BIYY (u 1)) (+ BICON (* 2 (u 1))) (+ BICON (* 2 (u 1)))
                      C_LINE_R C_LINE_G C_LINE_B)
       (draw_text_clip bm_name BIX BIYY (- vr BIX) C_GOLD_R C_GOLD_G C_GOLD_B)
@@ -2935,7 +2973,7 @@
       (define id 0)
       (define miss "")
       (define n 0)
-      (define p "")
+      (define sz '())
       (set! i 0)
       (while (< i (* M.N_FLOORS 121))
         {
@@ -2945,21 +2983,20 @@
               {
                 (Table.set seen id 1)
                 (set! n (+ n 1))
-                (set! p (String.concat PFX0 (String.concat (String.atom_to_string id) ".png")))
-                (if (null? (Gfx.image_size p))
-                    (set! miss (String.concat miss (String.concat (String.atom_to_string id) " ")))
-                    #f)
+                (if (number? (Table.get TCELL id))
+                    #f
+                    (set! miss (String.concat miss (String.concat (String.atom_to_string id) " "))))
               })
           (set! i (+ i 1))
         })
-      (set! i 0)
-      (while (< i 4)
-        {
-          (if (null? (Gfx.image_size (get_item PSPR i)))
-              (set! miss (String.concat miss "p"))
-              #f)
-          (set! i (+ i 1))
-        })
+      (set! sz (Gfx.image_size MT.SHEET))
+      (if (null? sz)
+          (set! miss (String.concat miss "tiles "))
+          #f)
+      (set! sz (Gfx.image_size MT.PLAYER_SHEET))
+      (if (null? sz)
+          (set! miss (String.concat miss "player "))
+          #f)
       (display "MTASSETS ids=") (display n) (display " missing=[") (display miss) (display "]") (newline)
     }))
 

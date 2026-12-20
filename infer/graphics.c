@@ -3489,6 +3489,187 @@ int32_t gfx_draw_image(Nano_GFX *gfx, char *img_path, uint32_t x0, uint32_t y0, 
     return 0;
 }
 
+// ===========================================================================
+// 图集区域绘制（gfx_draw_image_region）
+//
+// 与 gfx_draw_image 的分工：后者缓存「路径 + 目标尺寸」缩放后的整图；本组接口把
+// 整张图集按路径解码为原始 RGBA 常驻缓存，再按源矩形裁剪、缩放到目标矩形。
+// 用途：把几十上百张小图拼成少量图集，一次性读取、反复裁剪绘制（魔塔等图块 App）。
+// 解码失败也占槽（避免每帧反复读盘/解码），LRU 按 stamp 淘汰最久未用槽位。
+// ===========================================================================
+
+#ifndef GFX_REGION_CACHE_SIZE
+#define GFX_REGION_CACHE_SIZE 4
+#endif
+#define GFX_REGION_PATH_MAX (256)
+
+typedef struct {
+    char path[GFX_REGION_PATH_MAX];
+    uint8_t *rgba;      // 解码后的原始 RGBA 像素；NULL 表示读取/解码失败
+    int32_t width;
+    int32_t height;
+    uint32_t stamp;
+    uint8_t valid;
+} GfxRegionCacheEntry;
+
+static GfxRegionCacheEntry s_region_cache[GFX_REGION_CACHE_SIZE];
+static uint32_t s_region_stamp = 0;
+
+static GfxRegionCacheEntry *region_cache_get(const char *img_path) {
+    if (img_path == NULL || img_path[0] == '\0') return NULL;
+
+    GfxRegionCacheEntry *empty = NULL;
+    for (int32_t i = 0; i < GFX_REGION_CACHE_SIZE; i++) {
+        if (!s_region_cache[i].valid) {
+            if (empty == NULL) empty = &s_region_cache[i];
+            continue;
+        }
+        if (strncmp(s_region_cache[i].path, img_path, GFX_REGION_PATH_MAX) == 0) {
+            s_region_cache[i].stamp = ++s_region_stamp;
+            return &s_region_cache[i];
+        }
+    }
+
+    GfxRegionCacheEntry *slot = empty;
+    if (slot == NULL) {
+        slot = &s_region_cache[0];
+        for (int32_t i = 1; i < GFX_REGION_CACHE_SIZE; i++) {
+            if (s_region_cache[i].stamp < slot->stamp) slot = &s_region_cache[i];
+        }
+        if (slot->rgba != NULL) free(slot->rgba);
+        memset(slot, 0, sizeof *slot);
+    }
+
+    strncpy(slot->path, img_path, GFX_REGION_PATH_MAX - 1);
+    slot->path[GFX_REGION_PATH_MAX - 1] = '\0';
+    slot->stamp = ++s_region_stamp;
+    slot->valid = 1;
+
+    uint8_t *file_buffer = NULL;
+    size_t file_size = 0;
+    if (platform_read_file_to_buffer(img_path, &file_buffer, &file_size) == 0 &&
+        file_size > 0 && file_size <= UINT32_MAX) {
+        int32_t img_w = 0, img_h = 0;
+        uint8_t *img_data = gfx_decode_image_rgba(file_buffer, (uint32_t)file_size, &img_w, &img_h);
+        if (img_data != NULL && img_w > 0 && img_h > 0) {
+            slot->rgba = img_data;
+            slot->width = img_w;
+            slot->height = img_h;
+        } else if (img_data != NULL) {
+            stbi_image_free(img_data);
+        }
+    }
+    if (file_buffer != NULL) free(file_buffer);
+    return slot;
+}
+
+// 从 RGBA 图集按双线性采样取 RGB（结果按不透明直写使用，忽略 alpha）。
+static inline void region_sample_bilinear(const uint8_t *rgba, int32_t aw, int32_t ah,
+                                          int32_t sx_lo, int32_t sy_lo,
+                                          int32_t sx_hi, int32_t sy_hi,
+                                          float fx, float fy,
+                                          uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    int32_t x0 = (int32_t)floorf(fx);
+    int32_t y0 = (int32_t)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    int32_t x1 = x0 + 1;
+    int32_t y1 = y0 + 1;
+    if (x0 < sx_lo) x0 = sx_lo; else if (x0 > sx_hi) x0 = sx_hi;
+    if (x1 < sx_lo) x1 = sx_lo; else if (x1 > sx_hi) x1 = sx_hi;
+    if (y0 < sy_lo) y0 = sy_lo; else if (y0 > sy_hi) y0 = sy_hi;
+    if (y1 < sy_lo) y1 = sy_lo; else if (y1 > sy_hi) y1 = sy_hi;
+    const uint8_t *p00 = rgba + ((size_t)y0 * (size_t)aw + (size_t)x0) * 4;
+    const uint8_t *p10 = rgba + ((size_t)y0 * (size_t)aw + (size_t)x1) * 4;
+    const uint8_t *p01 = rgba + ((size_t)y1 * (size_t)aw + (size_t)x0) * 4;
+    const uint8_t *p11 = rgba + ((size_t)y1 * (size_t)aw + (size_t)x1) * 4;
+    for (int32_t ch = 0; ch < 3; ch++) {
+        float top = (float)p00[ch] + ((float)p10[ch] - (float)p00[ch]) * tx;
+        float bot = (float)p01[ch] + ((float)p11[ch] - (float)p01[ch]) * tx;
+        float v = top + (bot - top) * ty;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 255.0f) v = 255.0f;
+        uint8_t b = (uint8_t)(v + 0.5f);
+        if (ch == 0) *out_r = b;
+        else if (ch == 1) *out_g = b;
+        else *out_b = b;
+    }
+    (void)ah;
+}
+
+int32_t gfx_draw_image_region(Nano_GFX *gfx, const char *img_path,
+                              int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+                              int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h) {
+    if (gfx == NULL || img_path == NULL) return -1;
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return -1;
+
+    GfxRegionCacheEntry *e = region_cache_get(img_path);
+    if (e == NULL || e->rgba == NULL || e->width <= 0 || e->height <= 0) return -1;
+
+    // 源矩形裁剪到图集边界
+    int64_t sx0 = src_x, sy0 = src_y;
+    int64_t sx1 = (int64_t)src_x + (int64_t)src_w;
+    int64_t sy1 = (int64_t)src_y + (int64_t)src_h;
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 > e->width) sx1 = e->width;
+    if (sy1 > e->height) sy1 = e->height;
+    if (sx0 >= sx1 || sy0 >= sy1) return -1;
+
+    // 目标矩形裁剪到屏幕边界
+    int64_t dx0 = dst_x, dy0 = dst_y;
+    int64_t dx1 = (int64_t)dst_x + (int64_t)dst_w;
+    int64_t dy1 = (int64_t)dst_y + (int64_t)dst_h;
+    if (dx0 < 0) dx0 = 0;
+    if (dy0 < 0) dy0 = 0;
+    if (dx1 > (int64_t)gfx->width) dx1 = (int64_t)gfx->width;
+    if (dy1 > (int64_t)gfx->height) dy1 = (int64_t)gfx->height;
+    if (dx0 >= dx1 || dy0 >= dy1) return 0;
+
+    const int32_t x_start = (int32_t)dx0;
+    const int32_t y_start = (int32_t)dy0;
+    const int32_t x_end = (int32_t)dx1;
+    const int32_t y_end = (int32_t)dy1;
+    gfx_dirty_expand(gfx, x_start, y_start, x_end, y_end);
+
+    const int32_t sx_lo = (int32_t)sx0, sy_lo = (int32_t)sy0;
+    const int32_t sx_hi = (int32_t)sx1 - 1, sy_hi = (int32_t)sy1 - 1;
+    const bool exact_copy = (src_w == dst_w && src_h == dst_h &&
+                             src_x >= 0 && src_y >= 0 &&
+                             src_x + src_w <= e->width && src_y + src_h <= e->height);
+    const bool rgb565 = (gfx->color_mode == GFX_COLOR_MODE_RGB565);
+    const float fx_step = (float)src_w / (float)dst_w;
+    const float fy_step = (float)src_h / (float)dst_h;
+    const float fx_base = (float)src_x + (fx_step - 1.0f) * 0.5f;
+    const float fy_base = (float)src_y + (fy_step - 1.0f) * 0.5f;
+
+    for (int32_t y = y_start; y < y_end; y++) {
+        uint16_t *fb565 = NULL;
+        uint32_t off565 = 0;
+        if (rgb565) fb565 = gfx->rgb565_access(gfx, (uint32_t)x_start, (uint32_t)y, &off565);
+        const float fy = fy_base + ((float)(y - dst_y) + 0.5f) * fy_step;
+        for (int32_t x = x_start; x < x_end; x++) {
+            uint8_t r8 = 0, g8 = 0, b8 = 0;
+            if (exact_copy) {
+                const uint8_t *p = e->rgba + (((size_t)(src_y + (y - dst_y)) * (size_t)e->width) +
+                                              (size_t)(src_x + (x - dst_x))) * 4;
+                r8 = p[0]; g8 = p[1]; b8 = p[2];
+            } else {
+                const float fx = fx_base + ((float)(x - dst_x) + 0.5f) * fx_step;
+                region_sample_bilinear(e->rgba, e->width, e->height,
+                                       sx_lo, sy_lo, sx_hi, sy_hi, fx, fy,
+                                       &r8, &g8, &b8);
+            }
+            if (rgb565) {
+                fb565[off565++] = rgb888_to_rgb565(r8, g8, b8);
+            } else {
+                gfx_set_pixel(gfx, (uint32_t)x, (uint32_t)y, r8, g8, b8);
+            }
+        }
+    }
+    return 0;
+}
+
 // 双线性过滤一个颜色通道：p** 为四个角像素，ax/ay 为 [0,1) 的插值权重。
 static inline float gfx_bilinear_channel(const uint8_t *p00, const uint8_t *p10,
                                          const uint8_t *p01, const uint8_t *p11,

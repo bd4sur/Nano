@@ -3,19 +3,19 @@
 """gen_mtower_assets.py —— 生成「魔塔 v1.12」灵机 App 的素材与关卡数据
 
 素材与关卡数据的来源是开源项目 https://github.com/gdut-yy/MagicTower （Java 仿制版
-魔塔 v1.12）。本脚本**离线**做三件事，产物全部落在仓库里（运行时不依赖上游仓库）：
+魔塔 v1.12）。本脚本**离线**做四件事，产物全部落在仓库里（运行时不依赖上游仓库）：
 
-  1) 贴图：把上游 res/map0/*.png、res/map1/*.png（72x72，两帧动画）缩放为
-     TILE x TILE（默认 20）的 RGB PNG，按**地图里的图块 id** 命名，
-     输出 infer/app/mt/t0/<id>.png、t1/<id>.png。
-     两帧都留：上游的火焰/星光/怪物都有两帧摆动（见 map0/map1 的差集），
-     App 以 500ms 交替引用 t0/t1（与原版 Swing 的 Timer 同节奏）。
+  1) 贴图图集：把上游 res/map0/*.png、res/map1/*.png（72x72，两帧动画）缩放为
+     TILE x TILE（默认 20）的 RGB 图块，拼进**一张**图集 infer/app/mt/tiles.png：
+     上半区为 frame 0（map0），下半区为 frame 1（map1），每格按图块 id 排成网格。
+     App 以 500ms 交替切帧（与原版 Swing 的 Timer 同节奏）。
      ImageData.java 里的别名 id（115→15、119/129→0、301/302→13、303/304→14、
-     305→5）在这里**落成真实文件**，于是 Scheme 侧不需要任何别名表。
-  2) 玩家：res/player/{down,left,right,up}.png（72x72 RGBA）→ app/mt/p{0..3}.png
-     （20x20 RGBA，保留透明通道；**RGB 已预先叠在地面贴图 t0/0.png 上**，见 gen_player 的
-     说明。App 用 (Gfx.draw_image) 把它和图块一样缩放到整格——任意分辨率下玩家都填满
-     一格；draw_sprite（按原始尺寸画）同样可用）。
+     305→5）也各占一格（内容与别名目标相同），于是 Scheme 侧按地图 id 直接查表。
+     同时生成 infer/app/lib/mtower_tiles.scm（图集路径/网格参数/id→格子槽位映射）。
+  2) 玩家：res/player/{down,left,right,up}.png（72x72 RGBA）→ app/mt/player.png
+     （一张 4 格横排 RGBA 图集，每格 TILE x TILE；保留透明通道，**RGB 已预先叠在
+     地面贴图 map0/0.png 上**，见 gen_player 的说明。App 用
+     (Gfx.draw_image_region) 裁剪并缩放到整格——任意分辨率下玩家都填满一格）。
   3) 关卡数据：解析上游 src/com/mymt/data/MapData.java 的 LvMap / initPos / finPos，
      生成 infer/app/lib/mtower_maps.scm（27 层 × 121 格，行优先展平）。
      只做数据搬运与展平，不做任何取舍：楼层编号、上下楼梯落点与上游一致。
@@ -145,57 +145,88 @@ def emit_maps_scm(floors, init_pos, fin_pos, out_path):
 
 
 def gen_tiles(src_res, out_root, tile):
+    """生成图块图集 tiles.png（两帧合并）并返回 (ids, cols, rows_per_frame, n, 路径)。
+
+    布局：每格 tile x tile；每帧占 cols 列、rows_per_frame 行；
+    上半区 frame 0（map0），下半区 frame 1（map1）。
+    """
     from PIL import Image
-    out0 = os.path.join(out_root, "t0")
-    out1 = os.path.join(out_root, "t1")
-    os.makedirs(out0, exist_ok=True)
-    os.makedirs(out1, exist_ok=True)
     ids = sorted(os.listdir(os.path.join(src_res, "map0")))
     ids = [int(f[:-4]) for f in ids if f.endswith(".png") and f[:-4].isdigit()]
-    # 别名 id（ImageData.java 里复用同一张图的编号，例如 115→15、301→13）也要落成
-    # 独立文件：Scheme 侧按地图里的 id 直接取路径，就不需要任何别名表。
+    # 别名 id（ImageData.java 里复用同一张图的编号，例如 115→15、301→13）也各占一格：
+    # Scheme 侧按地图里的 id 直接查表，就不需要任何别名表。
     ids = sorted(set(ids) | set(ALIAS.keys()))
-    n = 0
-    for tid in ids:
+    cols = 10
+    rows_per_frame = (len(ids) + cols - 1) // cols
+    atlas = Image.new("RGB", (cols * tile, rows_per_frame * 2 * tile), (0, 0, 0))
+    for slot, tid in enumerate(ids):
         alias = ALIAS.get(tid, tid)
-        for sub, out in (("map0", out0), ("map1", out1)):
+        col = slot % cols
+        row = slot // cols
+        for sub, frame in (("map0", 0), ("map1", 1)):
             sp = os.path.join(src_res, sub, "%d.png" % alias)
             if not os.path.exists(sp):
                 print("  跳过缺失的贴图：%s" % sp)
                 continue
             im = Image.open(sp).convert("RGB").resize((tile, tile), Image.LANCZOS)
-            im.save(os.path.join(out, "%d.png" % tid), optimize=True)
-        n += 1
-    return n
+            atlas.paste(im, (col * tile, (frame * rows_per_frame + row) * tile))
+    out = os.path.join(out_root, "tiles.png")
+    atlas.save(out, optimize=True)
+    return ids, cols, rows_per_frame, len(ids), out
 
 
 def gen_player(src_res, out_root, tile):
-    """玩家四向精灵：
+    """玩家四向精灵图集（一张横排 4 格 RGBA）：app/mt/player.png。
 
-    产物是**已经叠在地面贴图上**的 20x20 RGBA（保留原来的 alpha 通道）。
+    每格是**已经叠在地面贴图上**的 tile x tile RGBA（保留原来的 alpha 通道）。
     为什么这么干：灵机 App 要适配任意分辨率，玩家精灵必须跟图块一起缩放到
-    「每格 TILE 像素」，而 (Gfx.draw_sprite) 只能按**原始尺寸**画（没有缩放版接口）。
-    走 (Gfx.draw_image)（缩放到目标矩形，但丢弃 alpha）时，alpha=0 的像素会按
-    它们存的 RGB 画出来（导出的 PNG 里是黑）。所以这里把「透明像素」预先填成
-    它脚下的地面贴图（t0/0.png，也是 App 里玩家实际站的那几格 0/119/129 的图），
-    这样：
-      · draw_image 缩放到整格 → 与图块同尺度、透明边界不显黑；
-      · 保留的 alpha 通道还能让 draw_sprite 按原尺寸混合绘制（两种用法都对）。
+    「每格 TILE 像素」；走 (Gfx.draw_image_region)（缩放到目标矩形，RGB 直写）
+    时，alpha=0 的像素会按它们存的 RGB 画出来（导出的 PNG 里是黑）。所以这里把
+    「透明像素」预先填成它脚下的地面贴图（map0/0.png，也是 App 里玩家实际站的
+    那几格 0/119/129 的图），这样缩放到整格时透明边界不显黑。
     """
     from PIL import Image
-    ground = Image.open(os.path.join(out_root, "t0", "0.png")).convert("RGBA")
+    ground = Image.open(os.path.join(src_res, "map0", "0.png")).convert("RGB")
     if ground.size != (tile, tile):
         ground = ground.resize((tile, tile), Image.LANCZOS)
-    n = 0
+    ground = ground.convert("RGBA")
+    atlas = Image.new("RGBA", (tile * len(PLAYER_SRC), tile), (0, 0, 0, 0))
     for i, fn in enumerate(PLAYER_SRC):
         sp = os.path.join(src_res, "player", fn)
         im = Image.open(sp).convert("RGBA").resize((tile, tile), Image.LANCZOS)
         comp = Image.alpha_composite(ground, im).convert("RGB")
         out = Image.merge("RGBA", (comp.getchannel("R"), comp.getchannel("G"),
                                   comp.getchannel("B"), im.getchannel("A")))
-        out.save(os.path.join(out_root, "p%d.png" % i), optimize=True)
-        n += 1
-    return n
+        atlas.paste(out, (i * tile, 0))
+    out_path = os.path.join(out_root, "player.png")
+    atlas.save(out_path, optimize=True)
+    return len(PLAYER_SRC), out_path
+
+
+def emit_tiles_scm(out_path, ids, cols, rows_per_frame, tile):
+    lines = []
+    lines.append("; 由 tools/gen_mtower_assets.py 从 MagicTower 素材生成，请勿手工编辑。")
+    lines.append("; 图块图集：frame 0 在上半区、frame 1 在下半区；每格 TILE x TILE。")
+    lines.append("(define SHEET \"app/mt/tiles.png\")")
+    lines.append("(define SHEET_COLS %d)" % cols)
+    lines.append("(define SHEET_ROWS %d)" % rows_per_frame)
+    lines.append("(define SHEET_FRAMES 2)")
+    lines.append("(define SHEET_PX %d)" % tile)
+    lines.append("")
+    lines.append(";; 图块 id -> 槽位号（槽位 -> 图集列/行）")
+    pairs = ["(%d %d)" % (tid, slot) for slot, tid in enumerate(ids)]
+    lines.append("(define CELLS")
+    lines.append("  '(")
+    for i in range(0, len(pairs), 8):
+        lines.append("    " + " ".join(pairs[i:i + 8]))
+    lines.append("  ))")
+    lines.append("")
+    lines.append(";; 玩家四向精灵图集（横排 4 格，每格 SHEET_PX x SHEET_PX）")
+    lines.append("(define PLAYER_SHEET \"app/mt/player.png\")")
+    lines.append("(define PLAYER_PX %d)" % tile)
+    lines.append("(define PLAYER_COUNT %d)" % len(PLAYER_SRC))
+    lines.append("")
+    open(out_path, "w", encoding="utf-8").write("\n".join(lines))
 
 
 def gen_icon(src_res, out_root):
@@ -235,14 +266,30 @@ def main():
     paint_ids = sorted({v for fl in floors for row in fl for v in row})
     print("地图用到的图块 id：%d 种" % len(paint_ids))
 
-    n = gen_tiles(res, out_root, args.tile)
-    print("贴图：%d 个 id × 2 帧 → %s/t{0,1}/" % (n, out_root))
-    print("玩家：%d 张 → %s/p{0..3}.png" % (gen_player(res, out_root, args.tile), out_root))
+    ids, cols, rows_per_frame, n, tiles_png = gen_tiles(res, out_root, args.tile)
+    print("贴图图集：%d 个 id × 2 帧（%d 列 × %d 行/帧，%dx%d）→ %s" % (
+        n, cols, rows_per_frame, cols * args.tile, rows_per_frame * 2 * args.tile, tiles_png))
+    pn, player_png = gen_player(res, out_root, args.tile)
+    print("玩家图集：%d 格（%dx%d）→ %s" % (pn, pn * args.tile, args.tile, player_png))
+
+    import shutil
+    for old_dir in ("t0", "t1"):
+        p = os.path.join(out_root, old_dir)
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+    for old_p in ("p0.png", "p1.png", "p2.png", "p3.png"):
+        p = os.path.join(out_root, old_p)
+        if os.path.isfile(p):
+            os.remove(p)
 
     scm = os.path.join(args.app, "lib", "mtower_maps.scm")
     os.makedirs(os.path.dirname(scm), exist_ok=True)
     emit_maps_scm(floors, init_pos, fin_pos, scm)
     print("关卡数据：%s" % scm)
+
+    tiles_scm = os.path.join(args.app, "lib", "mtower_tiles.scm")
+    emit_tiles_scm(tiles_scm, ids, cols, rows_per_frame, args.tile)
+    print("图集元数据：%s" % tiles_scm)
 
     icon = gen_icon(res, out_root)
     print("图标源：%s" % icon)

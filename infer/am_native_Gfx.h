@@ -195,6 +195,14 @@ int32_t am_native_Gfx_image_size(am_runtime_t *rt, am_process_t *proc);
 //    请用下面的 sprite 系列。
 int32_t am_native_Gfx_draw_image(am_runtime_t *rt, am_process_t *proc);
 
+// (Gfx.draw_image_region path:String sx:Number sy:Number sw:Number sh:Number
+//                        dx:Number dy:Number dw:Number dh:Number) : Boolean
+// —— 从图集文件的源矩形 (sx,sy,sw,sh) 裁剪并缩放到屏幕矩形 (dx,dy,dw,dh)。
+//    整张图集解码一次常驻宿主侧缓存（按路径 LRU，与 draw_image 的缩放结果缓存独立）；
+//    RGB 直写语义同 draw_image（忽略 alpha，适合不透明图块/预叠底色的精灵）。
+//    源矩形越界/目标越界自动裁剪；失败（路径非法/文件缺失/解码失败/尺寸非法）返回 #f。
+int32_t am_native_Gfx_draw_image_region(am_runtime_t *rt, am_process_t *proc);
+
 // (Gfx.draw_image_refract path:String x:Number y:Number w:Number h:Number
 //                         grid_w:Number grid_h:Number height:List strength:Number) : Boolean
 // —— **高度场折射**（水波/水面波纹）：图像缩放到 (w,h) 后，按 grid_w×grid_h 的

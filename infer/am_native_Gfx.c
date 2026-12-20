@@ -1208,6 +1208,50 @@ int32_t am_native_Gfx_draw_image(am_runtime_t *rt, am_process_t *proc) {
     return 0;
 }
 
+// (Gfx.draw_image_region path:String sx:Number sy:Number sw:Number sh:Number
+//                        dx:Number dy:Number dw:Number dh:Number) : Boolean
+// —— 从图集文件的源矩形 (sx,sy,sw,sh) 裁剪并缩放到屏幕矩形 (dx,dy,dw,dh)。
+//    整张图集解码一次常驻宿主侧缓存（按路径 LRU，与 draw_image 的缩放结果缓存独立），
+//    之后只做裁剪与缩放，不再读盘/解码。RGB 直写语义同 draw_image（忽略 alpha，
+//    适合不透明图块与已预叠底色的玩家精灵）。失败返回 #f。
+int32_t am_native_Gfx_draw_image_region(am_runtime_t *rt, am_process_t *proc) {
+    Nano_GFX *g = native_gfx(rt);
+    am_wstring_t *ws = NULL;
+    char path[256];
+    int32_t dh = 0, dw = 0, dy = 0, dx = 0;
+    int32_t sh = 0, sw = 0, sy = 0, sx = 0;
+    if (g == NULL) return -1;
+
+    if (!native_pop_int(proc, &dh)) return -1;
+    if (!native_pop_int(proc, &dw)) return -1;
+    if (!native_pop_int(proc, &dy)) return -1;
+    if (!native_pop_int(proc, &dx)) return -1;
+    if (!native_pop_int(proc, &sh)) return -1;
+    if (!native_pop_int(proc, &sw)) return -1;
+    if (!native_pop_int(proc, &sy)) return -1;
+    if (!native_pop_int(proc, &sx)) return -1;
+    if (!native_pop_wstring(proc, &ws)) return -1;
+
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+        if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
+        am_process_step(proc);
+        return 0;
+    }
+    if (!native_resolve_path(ws, path, sizeof path)) {
+        if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
+        am_process_step(proc);
+        return 0;
+    }
+    if (gfx_draw_image_region(g, path, sx, sy, sw, sh, dx, dy, dw, dh) != 0) {
+        if (am_process_push_operand(proc, AM_VALUE_FALSE) != 0) return -1;
+        am_process_step(proc);
+        return 0;
+    }
+    if (am_process_push_operand(proc, AM_VALUE_TRUE) != 0) return -1;
+    am_process_step(proc);
+    return 0;
+}
+
 // (Gfx.draw_image_refract path:String x:Number y:Number w:Number h:Number
 //                         grid_w:Number grid_h:Number height:List strength:Number) : Boolean
 // —— **高度场折射**：把图像缩放到 (w,h) 后，按 grid_w×grid_h 的**高度场**（水位/振幅
@@ -1523,6 +1567,7 @@ static const am_native_func_entry_t am_native_Gfx_funcs[] = {
     { L"read_row",    am_native_Gfx_read_row },
     { L"image_size",  am_native_Gfx_image_size },
     { L"draw_image",  am_native_Gfx_draw_image },
+    { L"draw_image_region", am_native_Gfx_draw_image_region },
     { L"draw_image_refract", am_native_Gfx_draw_image_refract },
     { L"sprite_info", am_native_Gfx_sprite_info },
     { L"draw_sprite", am_native_Gfx_draw_sprite },

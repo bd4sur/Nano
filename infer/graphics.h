@@ -395,6 +395,16 @@ int32_t gfx_read_row(Nano_GFX *gfx, uint32_t y, uint8_t *out);
 // 返回 0 成功、-1 失败（读文件/解码/分配失败）。
 int32_t gfx_draw_image(Nano_GFX *gfx, char *img_path, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, uint8_t is_force_fetch);
 
+// 从图像文件的**源矩形**裁剪并缩放到目标矩形绘制（RGB 直写，语义同 gfx_draw_image：
+// 保留 alpha 通道但按 RGB 落屏，适合不透明图块/预叠底色的精灵）。
+// 整张图解码一次常驻图集缓存（按路径 LRU，与 gfx_draw_image 的缩放结果缓存独立），
+// 之后每次调用只做源矩形裁剪与缩放，不再读文件/解码。
+// 源矩形越界自动裁剪到原图边界；目标矩形越界自动裁剪到屏幕边界。
+// 返回 0 成功、-1 失败（参数非法/读文件/解码失败/源矩形为空）。
+int32_t gfx_draw_image_region(Nano_GFX *gfx, const char *img_path,
+                              int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+                              int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h);
+
 // 高度场折射绘制（水波/水面波纹）：图像先缩放到 (width,height)，再按 gw×gh 的**高度场**
 // （水位/振幅栅格，行优先，0 = 平静；数值为 0 时原样输出）对每个目标像素做折射位移：
 //     src = dst - strength · ∇h       （∇h 为逐格中心差分，双线性插值到像素）
