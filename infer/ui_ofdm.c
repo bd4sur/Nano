@@ -27,6 +27,7 @@
 #include "hal_key.h"
 #include "ui_button.h"
 #include "ui_color.h"
+#include "font_scale.h"
 
 // 发射音量：跟随全局主音量（global_state->volume，系统设置中调节）。
 // 注意：NS4168 功放带防破音（NCN/AGC）功能，过高音量会触发增益压缩，
@@ -103,14 +104,93 @@ static void ofdm_palette(Global_State *gs, OFDM_Palette *p) {
     }
 }
 
-// 本模块统一使用的字体：标题/正文用 12px 抗锯齿（行高15），状态大字用 16px（行高18）。
-// 刻意不跟随 global_state->ui_font：布局按固定行高设计，换字号会溢出。
-#define OFDM_F_TITLE (GFX_FONT_ALPHA_12) // 页眉/卡片标题/说明（行高 15）
-#define OFDM_F_BIG   (GFX_FONT_ALPHA_16) // 状态大字（行高 18）
+// ============================================================================
+// 相对尺寸基准（任意分辨率 / 任意字号适配）
+// ----------------------------------------------------------------------------
+// 设计基准 = 320x240 + 中号 12px / 大号 16px。本文件所有几何常量都按该基准书写
+// （数值保持原 320x240 版面不变），运行时按基准单位 a 等比换算：
+//
+//     像素 = round(设计值 × a / 12)
+//
+// a 取三者最大（与 ui_settings.c / ui_confirm_modal 同一口径）：
+//   1) 分辨率基准 min(W/320, H/240) × 12（默认字体下 320→12、480x360→18、
+//      480x480→18、640x480→24、960x720→36）；
+//   2) 当前中号字实际 px（标题/正文需要放得下）；
+//   3) 当前大号字的 3/4（状态大字设计基准为 16px = 4a/3）。
+// 这样默认字体下版面恰好随分辨率等比放大；用户在设置里改字号时，控件、间距、
+// 圆角、行距都会跟着文字一起缩放；切换「预置字库」时高分辨率下仍按屏幕放大。
+// 文字一律走语义字号（GFX_FONT_MEDIUM / GFX_FONT_LARGE），纵向居中按字体实际
+// 行高（gfx_font_line_height）计算，不再写死 15/18px 行高。
+// ============================================================================
+#define OFDM_BASE_PX (12)
+#define OFDM_F_TITLE (GFX_FONT_MEDIUM) // 页眉/卡片标题/说明
+#define OFDM_F_BIG   (GFX_FONT_LARGE)  // 状态大字
 
-// 布局常量（像素）
-#define OFDM_HDR_H   (26) // 自绘页眉高度
-#define OFDM_FTR_H   (18) // 自绘页脚高度
+typedef struct {
+    int32_t w, h;           // 帧缓冲尺寸
+    int32_t a;              // 基准单位（320x240 默认字体下 = 12）
+    uint32_t font_title;    // 语义中号（旧 12px）
+    uint32_t font_big;      // 语义大号（旧 16px）
+    int32_t lh_title;       // 中号实际行高
+    int32_t lh_big;         // 大号实际行高
+} OFDM_Metrics;
+
+// 设计值 → 当前基准下的像素值（四舍五入；负值对称处理）
+static inline int32_t ofdm_da(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + OFDM_BASE_PX / 2) / OFDM_BASE_PX;
+    return -(((-design) * a + OFDM_BASE_PX / 2) / OFDM_BASE_PX);
+}
+
+// 至少 1px（线宽/圆角/小间距用，避免高分辨率下取整成 0）
+static inline int32_t ofdm_da_min1(int32_t design, int32_t a) {
+    int32_t v = ofdm_da(design, a);
+    return (v < 1) ? 1 : v;
+}
+
+// 分辨率基准字号：与 font_scale.c 的 screen_k2 / 预置表同一口径（非 4:3 取短边）
+static int32_t ofdm_screen_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (OFDM_BASE_PX * k2 + 1) / 2;
+    return (a < 1) ? 1 : a;
+}
+
+static void ofdm_metrics(Global_State *gs, OFDM_Metrics *m) {
+    Nano_GFX *gfx = (gs != NULL) ? gs->gfx : NULL;
+    memset(m, 0, sizeof(*m));
+    m->w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    m->h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (m->w < 1) m->w = 320;
+    if (m->h < 1) m->h = 240;
+    m->font_title = OFDM_F_TITLE;
+    m->font_big = OFDM_F_BIG;
+    m->lh_title = gfx_font_line_height(m->font_title);
+    m->lh_big = gfx_font_line_height(m->font_big);
+
+    int32_t a = ofdm_screen_unit(gfx);
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    int32_t large_a = (large * 3 + 2) / 4; // 大号 16px = 4a/3 → a = 3/4 大号字
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    m->a = a;
+}
+
+static int32_t ofdm_hdr_h(const OFDM_Metrics *m) { return ofdm_da(26, m->a); }
+static int32_t ofdm_ftr_h(const OFDM_Metrics *m) { return ofdm_da(18, m->a); }
+
+// 行框在给定高度内垂直居中的顶边（四舍五入；不低于 0）
+static int32_t ofdm_line_top(int32_t band_h, int32_t line_h) {
+    int32_t y = (band_h - line_h + 1) / 2;
+    return (y < 0) ? 0 : y;
+}
 
 static void ofdm_fill(Global_State *gs, int32_t x, int32_t y, int32_t w, int32_t h, OFDM_RGB c) {
     if (w <= 0 || h <= 0) return;
@@ -122,15 +202,25 @@ static void ofdm_round(Global_State *gs, int32_t x, int32_t y, int32_t w, int32_
     gfx_draw_rounded_rectangle(gs->gfx, x, y, w, h, radius, radius, radius, radius, c.r, c.g, c.b, 1);
 }
 
-// 圆角卡片：外圈描边色 + 内缩 1px 的填充色（等效 1px 描边）
-static void ofdm_card(Global_State *gs, int32_t x, int32_t y, int32_t w, int32_t h,
+// 圆角卡片：外圈描边色 + 内缩描边宽度的填充色（描边宽度随基准等比）
+static void ofdm_card(Global_State *gs, const OFDM_Metrics *m, int32_t x, int32_t y, int32_t w, int32_t h,
                       int32_t radius, OFDM_RGB fill, OFDM_RGB edge) {
+    int32_t bw = ofdm_da_min1(1, m->a);
+    if (w <= 0 || h <= 0) return;
+    if (bw > w / 2) bw = w / 2;
+    if (bw > h / 2) bw = h / 2;
+    if (bw < 1) bw = 1;
     ofdm_round(gs, x, y, w, h, radius, edge);
-    ofdm_round(gs, x + 1, y + 1, w - 2, h - 2, radius - 1, fill);
+    int32_t r = (radius > bw) ? (radius - bw) : 0;
+    ofdm_round(gs, x + bw, y + bw, w - 2 * bw, h - 2 * bw, r, fill);
 }
 
-static void ofdm_line(Global_State *gs, int32_t x0, int32_t y0, int32_t x1, int32_t y1, OFDM_RGB c) {
-    gfx_draw_line(gs->gfx, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, c.r, c.g, c.b, 1);
+// 轴对齐细线（粗细随基准等比；用于分隔线/刻度/播放头/星座十字）
+static void ofdm_hline(Global_State *gs, int32_t x, int32_t y, int32_t w, int32_t t, OFDM_RGB c) {
+    ofdm_fill(gs, x, y, w, t, c);
+}
+static void ofdm_vline(Global_State *gs, int32_t x, int32_t y, int32_t h, int32_t t, OFDM_RGB c) {
+    ofdm_fill(gs, x, y, t, h, c);
 }
 
 static int32_t ofdm_text_w(uint32_t font, wchar_t *s) {
@@ -152,9 +242,11 @@ static void ofdm_text_center(Global_State *gs, uint32_t font, wchar_t *s, int32_
     gfx_font_draw_text_centered(gs->gfx, font, s, cx, cy, c.r, c.g, c.b, 1);
 }
 
-// 状态圆点（可选外圈呼吸环）
-static void ofdm_dot(Global_State *gs, int32_t cx, int32_t cy, int32_t r, OFDM_RGB c, int32_t ring) {
-    if (ring) gfx_draw_circle(gs->gfx, (uint32_t)cx, (uint32_t)cy, (uint32_t)(r + 2), c.r, c.g, c.b, 1);
+// 状态圆点（可选外圈呼吸环）；半径与环间距由设计值等比缩放
+static void ofdm_dot(Global_State *gs, int32_t a, int32_t cx, int32_t cy, int32_t r, OFDM_RGB c, int32_t ring) {
+    if (r < 1) r = 1;
+    if (ring) gfx_draw_circle(gs->gfx, (uint32_t)cx, (uint32_t)cy,
+                              (uint32_t)(r + ofdm_da(2, a)), c.r, c.g, c.b, 1);
     gfx_draw_circle_fill(gs->gfx, (uint32_t)cx, (uint32_t)cy, (uint32_t)r, c.r, c.g, c.b, 1);
 }
 
@@ -173,17 +265,27 @@ static void ofdm_bar(Global_State *gs, int32_t x, int32_t y, int32_t w, int32_t 
 
 // 页眉：底色带 + 左强调条 + 标题 + 右上角“返回”（触屏热点：页眉右 1/4）+ 底部分隔线
 static void ofdm_chrome_header(Global_State *gs, const OFDM_Palette *p, wchar_t *title) {
-    int32_t W = (int32_t)gs->gfx->width;
-    ofdm_fill(gs, 0, 0, W, OFDM_HDR_H, p->panel);
-    ofdm_round(gs, 10, 7, 4, 12, 2, p->accent);
-    ofdm_text(gs, OFDM_F_TITLE, title, 20, (OFDM_HDR_H - 15) / 2, p->text);
-    ofdm_text_right(gs, OFDM_F_TITLE, (wchar_t *)L"返回", W - 10, (OFDM_HDR_H - 15) / 2, p->dim);
-    ofdm_fill(gs, 0, OFDM_HDR_H - 1, W, 1, p->hairline);
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t W = m.w;
+    int32_t hh = ofdm_hdr_h(&m);
+    int32_t a = m.a;
+    int32_t line_w = ofdm_da_min1(1, a);
+    ofdm_fill(gs, 0, 0, W, hh, p->panel);
+    int32_t bar_h = ofdm_da(12, a);
+    ofdm_round(gs, ofdm_da(10, a), (hh - bar_h) / 2, ofdm_da_min1(4, a), bar_h,
+               ofdm_da_min1(2, a), p->accent);
+    int32_t ty = ofdm_line_top(hh, m.lh_title);
+    ofdm_text(gs, m.font_title, title, ofdm_da(20, a), ty, p->text);
+    ofdm_text_right(gs, m.font_title, (wchar_t *)L"返回", W - ofdm_da(10, a), ty, p->dim);
+    ofdm_fill(gs, 0, hh - line_w, W, line_w, p->hairline);
 }
 
 // 页眉“返回”热区命中（页眉带右 1/4，与菜单控件/输入控件约定一致）
 static int32_t ofdm_back_hit(Global_State *gs, int32_t x, int32_t y) {
-    return (y >= 0 && y < OFDM_HDR_H && x >= (int32_t)gs->gfx->width * 3 / 4);
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    return (y >= 0 && y < ofdm_hdr_h(&m) && x >= m.w * 3 / 4);
 }
 
 // 简易点按判定器：按下锚定，位移超阈值即视为拖动，松手未拖动则报告点按坐标
@@ -194,8 +296,11 @@ typedef struct {
     int32_t y;
 } OFDM_Tap;
 
-static int32_t ofdm_tap_feed(OFDM_Tap *t, Key_Event *ke, int32_t *x, int32_t *y) {
+static int32_t ofdm_tap_feed(OFDM_Tap *t, Key_Event *ke, Global_State *gs, int32_t *x, int32_t *y) {
     int32_t tapped = 0;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t th = ofdm_da_min1(10, m.a);
     if ((ke->touch_edge & TOUCH_EDGE_DOWN) && !t->active) {
         t->active = 1;
         t->dragging = 0;
@@ -205,7 +310,7 @@ static int32_t ofdm_tap_feed(OFDM_Tap *t, Key_Event *ke, int32_t *x, int32_t *y)
     else if (ke->is_touching && t->active) {
         int32_t dx = ke->touch_x - t->x;
         int32_t dy = ke->touch_y - t->y;
-        if (dx > 10 || dx < -10 || dy > 10 || dy < -10) t->dragging = 1;
+        if (dx > th || dx < -th || dy > th || dy < -th) t->dragging = 1;
     }
     else if ((ke->touch_edge & TOUCH_EDGE_UP) && t->active) {
         t->active = 0;
@@ -220,38 +325,52 @@ static int32_t ofdm_tap_feed(OFDM_Tap *t, Key_Event *ke, int32_t *x, int32_t *y)
 
 // 页脚：底部提示带（左提示 + 右操作）
 static void ofdm_chrome_footer(Global_State *gs, const OFDM_Palette *p, wchar_t *left, wchar_t *right) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
-    int32_t y = H - OFDM_FTR_H;
-    ofdm_fill(gs, 0, y, W, OFDM_FTR_H, p->panel);
-    ofdm_fill(gs, 0, y, W, 1, p->hairline);
-    ofdm_text(gs, OFDM_F_TITLE, left, 10, y + 2, p->dim);
-    if (right) ofdm_text_right(gs, OFDM_F_TITLE, right, W - 10, y + 2, p->accent);
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t W = m.w;
+    int32_t H = m.h;
+    int32_t fh = ofdm_ftr_h(&m);
+    int32_t a = m.a;
+    int32_t line_w = ofdm_da_min1(1, a);
+    int32_t y = H - fh;
+    ofdm_fill(gs, 0, y, W, fh, p->panel);
+    ofdm_fill(gs, 0, y, W, line_w, p->hairline);
+    int32_t ty = y + ofdm_line_top(fh, m.lh_title);
+    ofdm_text(gs, m.font_title, left, ofdm_da(10, a), ty, p->dim);
+    if (right) ofdm_text_right(gs, m.font_title, right, W - ofdm_da(10, a), ty, p->accent);
 }
 
 // 键值对（参数网格单元）：标签为次要色、数值为主色
 static void ofdm_kv(Global_State *gs, const OFDM_Palette *p, int32_t x, int32_t y,
                     int32_t label_w, wchar_t *label, wchar_t *value) {
-    ofdm_text(gs, OFDM_F_TITLE, label, x, y, p->dim);
-    ofdm_text(gs, OFDM_F_TITLE, value, x + label_w, y, p->text);
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    ofdm_text(gs, m.font_title, label, x, y, p->dim);
+    ofdm_text(gs, m.font_title, value, x + label_w, y, p->text);
 }
 
-// 文本区（接收内容/自测结果）的几何：卡片 + 标题行（22px）+ 嵌入文本框。
+// 文本区（接收内容/自测结果）的几何：卡片 + 标题行 + 嵌入文本框。
 // 卡片下沿锚定在 y_bottom，高度按正文行高取整行，避免底部出现半行截断的空隙。
-#define OFDM_TEXT_CARD_RADIUS (10)
-
+// 设计值：边距 10/16、卡片头 24、底留白 6、圆角 10。
 static void ofdm_text_card_setup(Global_State *gs, Widget_Textarea_State *ts,
                                  int32_t y_top_limit, int32_t y_bottom) {
-    int32_t W = (int32_t)gs->gfx->width;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
     int32_t line_h = gfx_font_line_height(gs->ui_font);
-    int32_t avail = (y_bottom - 6) - (y_top_limit + 24);
+    if (line_h < 1) line_h = 1;
+    int32_t head_h = ofdm_da(24, a);
+    int32_t pad_b = ofdm_da(6, a);
+    int32_t avail = (y_bottom - pad_b) - (y_top_limit + head_h);
     int32_t lines = avail / line_h;
     if (lines < 1) lines = 1;
     int32_t ta_h = lines * line_h;
-    int32_t card_h = 24 + ta_h + 6;
-    ts->x = 16;
-    ts->y = (y_bottom - card_h) + 24;
-    ts->width = W - 32;
+    int32_t card_h = head_h + ta_h + pad_b;
+    ts->x = ofdm_da(16, a);
+    ts->y = (y_bottom - card_h) + head_h;
+    ts->width = W - ofdm_da(32, a);
+    if (ts->width < 1) ts->width = 1;
     ts->height = ta_h;
     ts->is_bare = 1;
     ts->is_show_scroll_bar = 1;
@@ -261,16 +380,24 @@ static void ofdm_text_card_setup(Global_State *gs, Widget_Textarea_State *ts,
 
 static void ofdm_text_card_draw(Global_State *gs, const OFDM_Palette *p,
                                 Widget_Textarea_State *ts, wchar_t *title, wchar_t *right) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t cx = 10;
-    int32_t cw = W - 20;
-    int32_t cy = ts->y - 24;
-    int32_t ch = 24 + ts->height + 6;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t cx = ofdm_da(10, a);
+    int32_t cw = W - ofdm_da(20, a);
+    int32_t head_h = ofdm_da(24, a);
+    int32_t cy = ts->y - head_h;
+    int32_t ch = head_h + ts->height + ofdm_da(6, a);
+    int32_t line_w = ofdm_da_min1(1, a);
+    int32_t bw = ofdm_da_min1(1, a);
     // 卡片（文本区底色与文本控件清屏色一致，视觉上浑然一体）
-    ofdm_card(gs, cx, cy, cw, ch, OFDM_TEXT_CARD_RADIUS, p->surface, p->edge);
-    ofdm_text(gs, OFDM_F_TITLE, title, cx + 10, cy + 3, p->dim);
-    if (right) ofdm_text_right(gs, OFDM_F_TITLE, right, cx + cw - 10, cy + 3, p->dim);
-    ofdm_fill(gs, cx + 1, cy + 21, cw - 2, 1, p->hairline);
+    ofdm_card(gs, &m, cx, cy, cw, ch, ofdm_da(10, a), p->surface, p->edge);
+    int32_t sep_y = cy + head_h - ofdm_da(3, a);
+    int32_t ty = cy + ofdm_line_top((sep_y - cy), m.lh_title);
+    ofdm_text(gs, m.font_title, title, cx + ofdm_da(10, a), ty, p->dim);
+    if (right) ofdm_text_right(gs, m.font_title, right, cx + cw - ofdm_da(10, a), ty, p->dim);
+    ofdm_fill(gs, cx + bw, sep_y, cw - 2 * bw, line_w, p->hairline);
 }
 
 // 退出嵌入模式时复位文本框为标准全屏几何（避免影响其它界面的文本控件）
@@ -284,10 +411,15 @@ static void ofdm_text_card_restore(Global_State *gs, Widget_Textarea_State *ts) 
 static void ofdm_text_card_placeholder(Global_State *gs, const OFDM_Palette *p,
                                        Widget_Textarea_State *ts, wchar_t *line1, wchar_t *line2) {
     (void)p;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
     OFDM_Palette pal;
     ofdm_palette(gs, &pal);
-    ofdm_text_center(gs, OFDM_F_BIG, line1, ts->x + ts->width / 2, ts->y + ts->height / 2 - 10, pal.dim);
-    ofdm_text_center(gs, OFDM_F_TITLE, line2, ts->x + ts->width / 2, ts->y + ts->height / 2 + 12, pal.dim);
+    int32_t a = m.a;
+    int32_t cx = ts->x + ts->width / 2;
+    int32_t cy = ts->y + ts->height / 2;
+    ofdm_text_center(gs, m.font_big, line1, cx, cy - ofdm_da(10, a), pal.dim);
+    ofdm_text_center(gs, m.font_title, line2, cx, cy + ofdm_da(12, a), pal.dim);
 }
 
 // 通用错误页（内存不足/硬件不可用等）：页眉 + 居中提示 + 页脚
@@ -295,14 +427,21 @@ static void ofdm_error_page(Key_Event *ke, Global_State *gs, wchar_t *title, wch
     (void)ke;
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t H = m.h;
+    int32_t hdr_h = ofdm_hdr_h(&m);
+    int32_t card_y = hdr_h + ofdm_da(30, a);
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, title);
-    ofdm_card(gs, 10, OFDM_HDR_H + 30, W - 20, 92, 12, p.panel, p.edge);
-    ofdm_dot(gs, 30, OFDM_HDR_H + 56, 5, p.err, 1);
-    ofdm_text(gs, OFDM_F_BIG, headline, 46, OFDM_HDR_H + 46, p.err);
-    ofdm_text(gs, OFDM_F_TITLE, hint, 22, OFDM_HDR_H + 82, p.dim);
+    ofdm_card(gs, &m, ofdm_da(10, a), card_y, W - ofdm_da(20, a), ofdm_da(92, a),
+              ofdm_da(12, a), p.panel, p.edge);
+    int32_t dot_cy = card_y + ofdm_da(26, a);
+    ofdm_dot(gs, a, ofdm_da(30, a), dot_cy, ofdm_da(5, a), p.err, 1);
+    ofdm_text(gs, m.font_big, headline, ofdm_da(46, a), dot_cy - m.lh_big / 2, p.err);
+    ofdm_text(gs, m.font_title, hint, ofdm_da(22, a), card_y + ofdm_da(52, a), p.dim);
     ofdm_chrome_footer(gs, &p, (wchar_t *)L"寻呼机", (wchar_t *)L"A 返回");
     gfx_refresh(gs->gfx);
 }
@@ -564,19 +703,28 @@ static void ofdm_hub_accent(Global_State *gs, int32_t idx, OFDM_RGB *accent, OFD
     }
 }
 
-// 2×2 宫格：每卡 146×88，间距 8，内容区自页眉下 4px 起
-static void ofdm_hub_card_rect(Global_State *gs, int32_t idx, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t gap = 8;
-    *w = (W - 20 - gap) / 2;
-    *h = 88;
-    *x = 10 + (idx % 2) * (*w + gap);
-    *y = OFDM_HDR_H + 4 + (idx / 2) * (*h + gap);
+// 2×2 宫格：设计基准每卡 146×88、间距 8、左右边距 10、页眉下 4、页脚上 8。
+// 高度按可用内容区（页眉下到页脚上）均分，因此 4:3 分辨率下恰为 88 的等比版，
+// 4:1 等偏高屏幕（如 480x480）下卡片向下伸展吃满高度，不留大片空白。
+static void ofdm_hub_card_rect(const OFDM_Metrics *m, int32_t idx,
+                               int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    int32_t a = m->a;
+    int32_t margin = ofdm_da(10, a);
+    int32_t gap = ofdm_da(8, a);
+    int32_t top = ofdm_hdr_h(m) + ofdm_da(4, a);
+    int32_t bottom = m->h - ofdm_ftr_h(m) - ofdm_da(8, a);
+    *w = (m->w - 2 * margin - gap) / 2;
+    if (*w < 1) *w = 1;
+    *h = (bottom - top - gap) / 2;
+    if (*h < 1) *h = 1;
+    *x = margin + (idx % 2) * (*w + gap);
+    *y = top + (idx / 2) * (*h + gap);
 }
 
 typedef struct {
     Global_State *gs;
     const OFDM_Palette *p;
+    OFDM_Metrics m;
     OFDM_RGB accent;
     OFDM_RGB soft;
     int32_t idx;
@@ -617,38 +765,49 @@ static void ofdm_hub_content(Nano_GFX *g, const Ui_Button *b,
     const OFDM_Hub_Content *c = (const OFDM_Hub_Content *)user;
     Global_State *gs = c->gs;
     const OFDM_Palette *p = c->p;
+    const OFDM_Metrics *m = &c->m;
+    int32_t a = m->a;
     int32_t i = c->idx;
     int32_t x = b->x, y = b->y, w = b->w, h = b->h;
     int32_t selected = (vis == UI_BTN_VIS_SELECTED || vis == UI_BTN_VIS_SELECTED_PRESSED);
-    int32_t press_dy = (vis == UI_BTN_VIS_PRESSED || vis == UI_BTN_VIS_SELECTED_PRESSED) ? 1 : 0;
+    int32_t press_dy = (vis == UI_BTN_VIS_PRESSED || vis == UI_BTN_VIS_SELECTED_PRESSED)
+                       ? ofdm_da_min1(1, a) : 0;
 
     // 徽标：功能缩写（TX/RX/LP/MS）
-    ofdm_round(gs, x + 10, y + 10, 30, 30, 9, c->soft);
-    ofdm_text_center(gs, OFDM_F_TITLE, ofdm_hub_code(i), x + 25, y + 25, c->accent);
+    int32_t badge = ofdm_da(30, a);
+    ofdm_round(gs, x + ofdm_da(10, a), y + ofdm_da(10, a), badge, badge,
+               ofdm_da(9, a), c->soft);
+    ofdm_text_center(gs, m->font_title, ofdm_hub_code(i),
+                     x + ofdm_da(25, a), y + ofdm_da(25, a), c->accent);
 
     // 标题 + 一行说明；选中只换文字色，不画边框/竖线
-    ofdm_text(gs, OFDM_F_TITLE, ofdm_hub_title(i), x + 48, y + 8 + press_dy,
-              selected ? c->accent : p->text);
-    ofdm_text(gs, OFDM_F_TITLE, ofdm_hub_desc(i), x + 48, y + 26 + press_dy, p->dim);
+    ofdm_text(gs, m->font_title, ofdm_hub_title(i), x + ofdm_da(48, a),
+              y + ofdm_da(8, a) + press_dy, selected ? c->accent : p->text);
+    ofdm_text(gs, m->font_title, ofdm_hub_desc(i), x + ofdm_da(48, a),
+              y + ofdm_da(26, a) + press_dy, p->dim);
 
     // 右下角快捷键序号（1~4）
     wchar_t key[2] = {(wchar_t)(L'1' + i), L'\0'};
-    ofdm_round(gs, x + w - 24, y + h - 22, 16, 16, 8,
-               selected ? c->accent : p->track);
-    ofdm_text_center(gs, OFDM_F_TITLE, key, x + w - 16, y + h - 14 + press_dy,
+    int32_t key_box = ofdm_da(16, a);
+    ofdm_round(gs, x + w - ofdm_da(24, a), y + h - ofdm_da(22, a), key_box, key_box,
+               ofdm_da_min1(8, a), selected ? c->accent : p->track);
+    ofdm_text_center(gs, m->font_title, key, x + w - ofdm_da(16, a),
+                     y + h - ofdm_da(14, a) + press_dy,
                      selected ? p->on_accent : p->dim);
 }
 
 static void ofdm_hub_build_buttons(Global_State *gs, Ui_Button out[OFDM_HUB_ITEMS],
                                    Ui_Button_Group *group) {
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
     for (int32_t i = 0; i < OFDM_HUB_ITEMS; i++) {
         int32_t x, y, w, h;
-        ofdm_hub_card_rect(gs, i, &x, &y, &w, &h);
+        ofdm_hub_card_rect(&m, i, &x, &y, &w, &h);
         ui_button_init(&out[i], i, x, y, w, h);
         out[i].style = UI_BTN_STYLE_CARD;
-        out[i].radius = 12;
+        out[i].radius = (int16_t)ofdm_da(12, m.a);
         out[i].flags = UI_BTN_FLAG_DRAW_BG | UI_BTN_FLAG_DRAW_BORDER;
-        out[i].font_id = OFDM_F_TITLE;
+        out[i].font_id = m.font_title;
         out[i].selected = (i == s_hub_sel) ? 1 : 0;
         ui_button_set_text(&out[i], ofdm_hub_title(i), NULL);
     }
@@ -665,8 +824,10 @@ static void ofdm_hub_draw(Key_Event *ke, Global_State *gs) {
     (void)ke;
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t W = m.w;
+    int32_t H = m.h;
 
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, (wchar_t *)L"寻呼机");
@@ -685,6 +846,7 @@ static void ofdm_hub_draw(Key_Event *ke, Global_State *gs) {
         OFDM_Hub_Content content;
         content.gs = gs;
         content.p = &p;
+        content.m = m;
         content.accent = accent;
         content.soft = soft;
         content.idx = i;
@@ -737,7 +899,11 @@ void ui_ofdm_menu_init(Key_Event *key_event, Global_State *global_state) {
     s_hub_sel = 0;
     memset(&s_hub_tap, 0, sizeof(s_hub_tap));
     ui_button_tracker_reset(&s_hub_btn_tracker);
-    s_hub_btn_tracker.drag_threshold = 10;
+    {
+        OFDM_Metrics m;
+        ofdm_metrics(global_state, &m);
+        s_hub_btn_tracker.drag_threshold = ofdm_da_min1(10, m.a);
+    }
     s_hub_btn_tracker.follow_press = 1;
     ofdm_hub_draw(key_event, global_state);
 }
@@ -753,7 +919,7 @@ int32_t ui_ofdm_menu_event(Key_Event *key_event, Global_State *global_state) {
     // 触屏：页眉右 1/4 “返回”仍用轻量 tap 判定；4 张卡片走通用按钮 tracker。
     {
         int32_t tx = 0, ty = 0;
-        if (ofdm_tap_feed(&s_hub_tap, ke, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) {
+        if (ofdm_tap_feed(&s_hub_tap, ke, global_state, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) {
             return STATE_MAIN_MENU; // 码表由 ui_app.c 在回主菜单时统一释放
         }
 
@@ -935,22 +1101,30 @@ static void ui_ofdm_tx_fill_and_play(void) {
 static void ofdm_txing_draw(Global_State *gs) {
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
-    int32_t cw = W - 20;
-    int32_t x0 = 10;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t H = m.h;
+    int32_t cw = W - ofdm_da(20, a);
+    int32_t x0 = ofdm_da(10, a);
+    int32_t line_w = ofdm_da_min1(1, a);
+    int32_t hdr_h = ofdm_hdr_h(&m);
 
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, (wchar_t *)L"发射中");
 
-    // ---------------- 状态卡 ----------------
-    int32_t cy = OFDM_HDR_H + 6; // 32
-    int32_t ch = 64;             // 32..96
-    ofdm_card(gs, x0, cy, cw, ch, 12, p.panel, p.edge);
+    // ---------------- 状态卡（设计 64 高，页眉下 6） ----------------
+    int32_t cy = hdr_h + ofdm_da(6, a);
+    int32_t ch = ofdm_da(64, a);
+    ofdm_card(gs, &m, x0, cy, cw, ch, ofdm_da(12, a), p.panel, p.edge);
 
     int32_t pulse = (int32_t)((gs->timestamp / 450) % 2); // 呼吸指示灯（约 0.45s 一拍）
-    ofdm_dot(gs, x0 + 16, cy + 18, pulse ? 5 : 4, s_tx_audio_ok ? p.err : p.warn, pulse ? 0 : 1);
-    ofdm_text(gs, OFDM_F_BIG, (wchar_t *)L"正在发射", x0 + 30, cy + 7, p.text);
+    int32_t dr = ofdm_da(pulse ? 5 : 4, a);
+    ofdm_dot(gs, a, x0 + ofdm_da(16, a), cy + ofdm_da(18, a), dr,
+             s_tx_audio_ok ? p.err : p.warn, pulse ? 0 : 1);
+    ofdm_text(gs, m.font_big, (wchar_t *)L"正在发射",
+              x0 + ofdm_da(30, a), cy + ofdm_da(7, a), p.text);
 
     // 右侧：本轮第几帧 / 共几帧（时间驱动，播放头与进度连续）
     wchar_t buf[128];
@@ -971,62 +1145,72 @@ static void ofdm_txing_draw(Global_State *gs) {
     else {
         swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"音频不可用");
     }
-    ofdm_text_right(gs, OFDM_F_TITLE, buf, x0 + cw - 14, cy + 12,
+    ofdm_text_right(gs, m.font_title, buf, x0 + cw - ofdm_da(14, a), cy + ofdm_da(12, a),
                     s_tx_audio_ok ? p.accent : p.err);
 
     swprintf(buf, sizeof(buf) / sizeof(wchar_t),
              L"已发 %d 帧 · 一轮 %d 帧 · 每轮 %.1f 秒",
              (int)s_tx_frames_played, (int)total, cycle_ms / 1000.0);
-    ofdm_text(gs, OFDM_F_TITLE, buf, x0 + 30, cy + 29, p.dim);
+    ofdm_text(gs, m.font_title, buf, x0 + ofdm_da(30, a), cy + ofdm_da(29, a), p.dim);
 
     // 周期进度条
-    ofdm_bar(gs, x0 + 14, cy + 48, cw - 28, 8, (float)frac, p.track, p.accent);
+    ofdm_bar(gs, x0 + ofdm_da(14, a), cy + ofdm_da(48, a), cw - ofdm_da(28, a),
+             ofdm_da(8, a), (float)frac, p.track, p.accent);
 
-    // ---------------- 帧波形卡 ----------------
-    int32_t wy = cy + ch + 6;  // 102
-    int32_t wh = 66;           // 102..168
-    ofdm_card(gs, x0, wy, cw, wh, 12, p.panel, p.edge);
-    ofdm_text(gs, OFDM_F_TITLE, (wchar_t *)L"帧波形", x0 + 12, wy + 5, p.dim);
-    ofdm_text_right(gs, OFDM_F_TITLE, (wchar_t *)L"2.5 – 5.5 kHz", x0 + cw - 12, wy + 5, p.dim);
+    // ---------------- 帧波形卡（设计 66 高，间距 6） ----------------
+    int32_t wy = cy + ch + ofdm_da(6, a);
+    int32_t wh = ofdm_da(66, a);
+    ofdm_card(gs, &m, x0, wy, cw, wh, ofdm_da(12, a), p.panel, p.edge);
+    ofdm_text(gs, m.font_title, (wchar_t *)L"帧波形", x0 + ofdm_da(12, a), wy + ofdm_da(5, a), p.dim);
+    ofdm_text_right(gs, m.font_title, (wchar_t *)L"2.5 – 5.5 kHz",
+                    x0 + cw - ofdm_da(12, a), wy + ofdm_da(5, a), p.dim);
 
-    int32_t bx0 = x0 + 12;
-    int32_t bx1 = x0 + cw - 12;
-    int32_t bbase = wy + wh - 10;     // 基线
-    int32_t bmaxh = 30;               // 最大柱高
-    ofdm_fill(gs, bx0, bbase + 1, bx1 - bx0, 1, p.hairline); // 基线
+    int32_t bx0 = x0 + ofdm_da(12, a);
+    int32_t bx1 = x0 + cw - ofdm_da(12, a);
+    int32_t bbase = wy + wh - ofdm_da(10, a);     // 基线
+    int32_t bmaxh = ofdm_da(30, a);               // 最大柱高
+    int32_t bw = ofdm_da_min1(3, a);              // 单根柱宽
+    ofdm_fill(gs, bx0, bbase + line_w, bx1 - bx0, line_w, p.hairline); // 基线
     int32_t span = bx1 - bx0;
     for (int32_t b = 0; b < OFDM_TX_BARS; b++) {
         int32_t bx = bx0 + (int32_t)((float)b / (float)OFDM_TX_BARS * (float)span);
         int32_t bh = (int32_t)(s_tx_bars[b] * (float)bmaxh + 0.5f);
         if (bh < 1) bh = 1;
-        ofdm_fill(gs, bx, bbase - bh, 3, bh, p.accent);
+        ofdm_fill(gs, bx, bbase - bh, bw, bh, p.accent);
     }
     // 播放头（本帧内的相对位置）
     {
         double in_frame = 0.0;
         if (cycle_ms > 1.0 && total > 0) in_frame = frac * (double)total - (double)(cur_frame - 1);
         int32_t px = bx0 + (int32_t)((float)((cur_frame - 1) + in_frame) / (float)total * (float)span);
-        if (px > bx1 - 1) px = bx1 - 1;
-        ofdm_line(gs, px, wy + 22, px, bbase + 2, p.text);
+        if (px > bx1 - line_w) px = bx1 - line_w;
+        ofdm_vline(gs, px, wy + ofdm_da(22, a),
+                   bbase + ofdm_da(2, a) - (wy + ofdm_da(22, a)), line_w, p.text);
     }
 
     // ---------------- 参数网格 ----------------
-    int32_t gy = wy + wh + 6; // 174
+    int32_t gy = wy + wh + ofdm_da(6, a);
+    int32_t col1 = ofdm_da(16, a);
+    int32_t col2 = W / 2 + ofdm_da(8, a);
+    int32_t lw1 = ofdm_da(40, a);
+    int32_t lw2 = ofdm_da(44, a);
+    int32_t row_step = ofdm_da(15, a);
+    if (row_step < m.lh_title) row_step = m.lh_title;
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d B", (int)s_tx_payload_bytes);
-    ofdm_kv(gs, &p, 16, gy, 40, (wchar_t *)L"净荷", buf);
+    ofdm_kv(gs, &p, col1, gy, lw1, (wchar_t *)L"净荷", buf);
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d", (int)s_tx_total_frames);
-    ofdm_kv(gs, &p, 168, gy, 44, (wchar_t *)L"物理帧", buf);
+    ofdm_kv(gs, &p, col2, gy, lw2, (wchar_t *)L"物理帧", buf);
 
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d ms",
              (int)((double)OFDM_FRAME_LENGTH / (double)OFDM_SAMPLE_RATE * 1000.0));
-    ofdm_kv(gs, &p, 16, gy + 15, 40, (wchar_t *)L"帧长", buf);
+    ofdm_kv(gs, &p, col1, gy + row_step, lw1, (wchar_t *)L"帧长", buf);
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d Hz", (int)(OFDM_CARRIER_NUMBER * OFDM_BASE_FREQ));
-    ofdm_kv(gs, &p, 168, gy + 15, 44, (wchar_t *)L"带宽", buf);
+    ofdm_kv(gs, &p, col2, gy + row_step, lw2, (wchar_t *)L"带宽", buf);
 
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"RS(%d,%d)×%d", 32, 16, OFDM_PKT_RS_BLOCKS);
-    ofdm_kv(gs, &p, 16, gy + 30, 40, (wchar_t *)L"编码", buf);
+    ofdm_kv(gs, &p, col1, gy + 2 * row_step, lw1, (wchar_t *)L"编码", buf);
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d Hz", OFDM_CARRIER_FREQ);
-    ofdm_kv(gs, &p, 168, gy + 30, 44, (wchar_t *)L"载波", buf);
+    ofdm_kv(gs, &p, col2, gy + 2 * row_step, lw2, (wchar_t *)L"载波", buf);
 
     ofdm_chrome_footer(gs, &p,
                        s_tx_audio_ok ? (wchar_t *)L"请保持扬声器开启" : (wchar_t *)L"音频设备不可用 · 仅界面演示",
@@ -1068,7 +1252,7 @@ int32_t ui_ofdm_txing_event(Key_Event *key_event, Global_State *global_state) {
     }
     else {
         int32_t tx = 0, ty = 0;
-        if (ofdm_tap_feed(&s_tx_tap, key_event, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) stop = 1;
+        if (ofdm_tap_feed(&s_tx_tap, key_event, global_state, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) stop = 1;
     }
     if (stop) {
         ofdm_tx_stop();
@@ -1387,9 +1571,15 @@ static void ui_ofdm_rx_stop_session(void) {
 static void ofdm_rx_draw(Key_Event *ke, Global_State *gs) {
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
-    int32_t x0 = 10, cw = W - 20;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t H = m.h;
+    int32_t x0 = ofdm_da(10, a);
+    int32_t cw = W - ofdm_da(20, a);
+    int32_t line_w = ofdm_da_min1(1, a);
+    int32_t hdr_h = ofdm_hdr_h(&m);
 
     OFDM_RX_Stat st;
     memset(&st, 0, sizeof(st));
@@ -1398,32 +1588,36 @@ static void ofdm_rx_draw(Key_Event *ke, Global_State *gs) {
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, (wchar_t *)L"接收");
 
-    // ---------------- 状态卡 ----------------
-    int32_t cy = OFDM_HDR_H + 6; // 32
-    int32_t ch = 64;             // 32..96
-    ofdm_card(gs, x0, cy, cw, ch, 12, p.panel, p.edge);
+    // ---------------- 状态卡（设计 64 高，页眉下 6） ----------------
+    int32_t cy = hdr_h + ofdm_da(6, a);
+    int32_t ch = ofdm_da(64, a);
+    ofdm_card(gs, &m, x0, cy, cw, ch, ofdm_da(12, a), p.panel, p.edge);
 
-    // 星座图（右上）：均衡后 IQ 散点，锁定时可见 4-QAM 四点簇
-    int32_t box = 48;
-    int32_t bx = x0 + cw - box - 10;
-    int32_t by = cy + 8;
-    ofdm_round(gs, bx, by, box, box, 6, p.bg);
-    ofdm_line(gs, bx + box / 2, by + 3, bx + box / 2, by + box - 4, p.hairline);
-    ofdm_line(gs, bx + 3, by + box / 2, bx + box - 4, by + box / 2, p.hairline);
+    // 星座图（右上）：均衡后 IQ 散点，锁定时可见 4-QAM 四点簇（设计 48x48）
+    int32_t box = ofdm_da(48, a);
+    int32_t bx = x0 + cw - box - ofdm_da(10, a);
+    int32_t by = cy + ofdm_da(8, a);
+    ofdm_round(gs, bx, by, box, box, ofdm_da(6, a), p.bg);
+    int32_t inset = ofdm_da(3, a);
+    int32_t cross_len = box - ofdm_da(7, a);
+    if (cross_len < 1) cross_len = 1;
+    ofdm_vline(gs, bx + box / 2, by + inset, cross_len, line_w, p.hairline);
+    ofdm_hline(gs, bx + inset, by + box / 2, cross_len, line_w, p.hairline);
 
     const float *wave = NULL, *viz_i = NULL, *viz_q = NULL;
     uint32_t viz_seq = 0;
     if (s_rx && ofdm_rx_get_viz(s_rx, &wave, &viz_i, &viz_q, &viz_seq) == 0 &&
         viz_i && viz_q) {
-        const float scale = (float)(box / 2 - 4) / 1.35f;
+        const float scale = (float)(box / 2 - ofdm_da(4, a)) / 1.35f;
         int32_t hx = bx + box / 2, hy = by + box / 2;
+        int32_t dot_sz = ofdm_da_min1(2, a);
         for (int32_t i = 0; i < OFDM_CARRIER_NUMBER; i++) {
             float ii = viz_i[i], qq = viz_q[i];
             if (ii > 1.35f) ii = 1.35f; else if (ii < -1.35f) ii = -1.35f;
             if (qq > 1.35f) qq = 1.35f; else if (qq < -1.35f) qq = -1.35f;
             int32_t dx = hx + (int32_t)(ii * scale);
             int32_t dy = hy - (int32_t)(qq * scale);
-            ofdm_fill(gs, dx, dy, 2, 2, st.locked ? p.ok : p.dim);
+            ofdm_fill(gs, dx, dy, dot_sz, dot_sz, st.locked ? p.ok : p.dim);
         }
     }
 
@@ -1440,21 +1634,23 @@ static void ofdm_rx_draw(Key_Event *ke, Global_State *gs) {
         state_text = (wchar_t *)L"已锁定";
     }
     int32_t pulse = (int32_t)((gs->timestamp / 450) % 2);
-    ofdm_dot(gs, x0 + 16, cy + 18, (st.locked || !s_mic_ok) ? 4 : (pulse ? 5 : 4), state_color,
+    int32_t dr = ofdm_da((st.locked || !s_mic_ok) ? 4 : (pulse ? 5 : 4), a);
+    ofdm_dot(gs, a, x0 + ofdm_da(16, a), cy + ofdm_da(18, a), dr, state_color,
              (!st.locked && s_mic_ok && !pulse) ? 1 : 0);
-    ofdm_text(gs, OFDM_F_BIG, state_text, x0 + 30, cy + 7, state_color);
+    ofdm_text(gs, m.font_big, state_text, x0 + ofdm_da(30, a), cy + ofdm_da(7, a), state_color);
 
     // 右侧：电平 dB
     wchar_t buf[160];
     if (rms_db <= -90.0f) swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"— dB");
     else swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%.0f dB", (double)rms_db);
-    ofdm_text_right(gs, OFDM_F_TITLE, buf, bx - 10, cy + 9, (rms_db > -45.0f) ? state_color : p.dim);
+    ofdm_text_right(gs, m.font_title, buf, bx - ofdm_da(10, a), cy + ofdm_da(9, a),
+                    (rms_db > -45.0f) ? state_color : p.dim);
 
     // 副行：帧统计
     swprintf(buf, sizeof(buf) / sizeof(wchar_t),
              L"帧 %d · 坏帧 %d · RS 纠错 %d",
              (int)st.frames_ok, (int)st.frames_bad, (int)st.rs_corrected);
-    ofdm_text(gs, OFDM_F_TITLE, buf, x0 + 30, cy + 29, p.dim);
+    ofdm_text(gs, m.font_title, buf, x0 + ofdm_da(30, a), cy + ofdm_da(29, a), p.dim);
 
     // 电平条（-60dBFS ~ 0dBFS）；颜色随电平分档
     float level = (rms_db + 60.0f) / 60.0f;
@@ -1464,12 +1660,14 @@ static void ofdm_rx_draw(Key_Event *ke, Global_State *gs) {
     if (!s_mic_ok) level_color = p.err;
     else if (st.locked) level_color = p.ok;                                  // 已锁定：信号可用
     else level_color = (rms_db > -45.0f) ? p.warn : p.dim;                    // 搜索中：按电平提示
-    int32_t mw = (bx - 10) - (x0 + 14);
-    ofdm_bar(gs, x0 + 14, cy + 48, mw, 8, level, p.track, level_color);
+    int32_t mw = (bx - ofdm_da(10, a)) - (x0 + ofdm_da(14, a));
+    ofdm_bar(gs, x0 + ofdm_da(14, a), cy + ofdm_da(48, a), mw, ofdm_da(8, a),
+             level, p.track, level_color);
     // 刻度：-45 / -30 / -15 dBFS（-60 与 0 dBFS 为条两端）
+    int32_t tick_h = ofdm_da(3, a);
     for (int32_t t = 1; t < 4; t++) {
-        int32_t tx = x0 + 14 + mw * t / 4;
-        ofdm_line(gs, tx, cy + 58, tx, cy + 60, p.hairline);
+        int32_t tx = x0 + ofdm_da(14, a) + mw * t / 4;
+        ofdm_fill(gs, tx, cy + ofdm_da(58, a), line_w, tick_h, p.hairline);
     }
 
     // ---------------- 接收内容 ----------------
@@ -1512,8 +1710,13 @@ void ui_ofdm_rx_on_enter(Key_Event *key_event, Global_State *global_state) {
     memset(&s_rx_tap, 0, sizeof(s_rx_tap));
 
     // 文本区改为嵌入状态页下方的卡片内（裸模式：不触碰页眉、不自行推帧）
-    ofdm_text_card_setup(global_state, global_state->w_textarea_main,
-                         102, (int32_t)global_state->gfx->height - OFDM_FTR_H - 12);
+    {
+        OFDM_Metrics m;
+        ofdm_metrics(global_state, &m);
+        ofdm_text_card_setup(global_state, global_state->w_textarea_main,
+                             ofdm_hdr_h(&m) + ofdm_da(76, m.a),
+                             m.h - ofdm_ftr_h(&m) - ofdm_da(12, m.a));
+    }
     s_rx_ui_init = 1;
     ui_widget_textarea_set(key_event, global_state, global_state->w_textarea_main, (wchar_t *)L"", -1, 1);
 
@@ -1535,7 +1738,7 @@ int32_t ui_ofdm_rx_event(Key_Event *key_event, Global_State *global_state) {
     if (key_event->key_edge < 0 && key_event->key_code == NANO_KEY_esc) quit = 1;
     else {
         int32_t tx = 0, ty = 0;
-        if (ofdm_tap_feed(&s_rx_tap, key_event, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) quit = 1;
+        if (ofdm_tap_feed(&s_rx_tap, key_event, global_state, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) quit = 1;
     }
     if (quit) {
         ui_ofdm_rx_stop_session();
@@ -1632,19 +1835,47 @@ int32_t ui_ofdm_rx_event(Key_Event *key_event, Global_State *global_state) {
 #define OFDM_MSG_CHAR_CAP   (768)    // 每条记录字符上限
 #define OFDM_MSG_RAWCAP     (OFDM_RX_BYTES_CAP) // 一次接收会话的原始字节上限
 #define OFDM_MSG_LOGLINES   (1024)   // 折行缓存容量
-#define OFDM_MSG_LINE_ADV   (14)     // 记录区行距（px）
-#define OFDM_MSG_PAD_X      (10)     // 记录区左右留白
-#define OFDM_MSG_SB_W       (4)      // 记录区滚动条宽度
-#define OFDM_MSG_LOG_TOP    (OFDM_HDR_H + 4)      // 记录区上沿
-#define OFDM_MSG_BTN_H      (28)                  // 按钮高度
-#define OFDM_MSG_BTN_Y      (184)                 // 按钮上沿
-#define OFDM_MSG_STATUS_H   (18)                  // 状态栏高度
-#define OFDM_MSG_STATUS_Y   (218)                 // 状态栏上沿
-#define OFDM_MSG_PROG_H     (4)                   // 发射进度条高度（屏幕最底部）
-#define OFDM_MSG_PROG_Y     (236)                 // 进度条上沿
-#define OFDM_MSG_LOG_BOT    (OFDM_MSG_BTN_Y - 6)  // 记录区下沿
 #define OFDM_MSG_TX_PASSES  (3)                   // 发射遍数（需求：发射三遍）
 #define OFDM_MSG_RX_END_MS  (2000)                // 静默该时长视为一条消息收完
+
+// 消息页几何（全部由 320x240 设计值按基准单位 a 换算；底部控件锚定屏幕底边，
+// 使 480x480 等偏高屏幕下记录区自然伸展、按钮/状态栏/进度条仍贴底）。
+typedef struct {
+    int32_t pad_x;      // 记录区左右留白（设计 10）
+    int32_t sb_w;       // 滚动条宽度（设计 4）
+    int32_t line_adv;   // 记录行距（设计 14，且不小于实际行高）
+    int32_t log_top;    // 记录区上沿 = 页眉 + 4
+    int32_t log_bot;    // 记录区下沿 = 按钮上沿 - 6
+    int32_t btn_y;      // 按钮上沿
+    int32_t btn_h;      // 按钮高度（设计 28）
+    int32_t btn_gap;    // 两按钮间距（设计 8）
+    int32_t status_y;   // 状态栏上沿（设计 18 高，贴进度条上方）
+    int32_t status_h;
+    int32_t prog_y;     // 屏幕最底部发射进度条上沿
+    int32_t prog_h;     // 进度条高度（设计 4）
+} OFDM_Msg_Geom;
+
+static void ofdm_msg_geom(const OFDM_Metrics *m, OFDM_Msg_Geom *g) {
+    int32_t a = m->a;
+    memset(g, 0, sizeof(*g));
+    g->pad_x = ofdm_da(10, a);
+    g->sb_w = ofdm_da_min1(4, a);
+    g->line_adv = ofdm_da(14, a);
+    if (g->line_adv < 1) g->line_adv = 1;
+    int32_t min_adv = m->lh_title - ofdm_da_min1(1, a);
+    if (g->line_adv < min_adv) g->line_adv = min_adv;
+
+    g->prog_h = ofdm_da_min1(4, a);
+    g->prog_y = m->h - g->prog_h;
+    g->status_h = ofdm_da(18, a);
+    g->status_y = g->prog_y - g->status_h;
+    g->btn_h = ofdm_da(28, a);
+    g->btn_gap = ofdm_da(8, a);
+    g->btn_y = g->status_y - ofdm_da(6, a) - g->btn_h;
+    g->log_top = ofdm_hdr_h(m) + ofdm_da(4, a);
+    g->log_bot = g->btn_y - ofdm_da(6, a);
+    if (g->log_bot < g->log_top) g->log_bot = g->log_top;
+}
 
 // 记录方向与状态
 #define OFDM_MSG_RX   (0)
@@ -1811,8 +2042,12 @@ static void ofdm_msg_set_text_from_raw(int32_t slot, const uint8_t *raw, uint32_
 // ---------------- 折行缓存 ----------------
 
 static void ofdm_msg_log_rebuild(Global_State *gs) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t wrap = W - 2 * OFDM_MSG_PAD_X - OFDM_MSG_SB_W - 6;
+    OFDM_Metrics mm;
+    OFDM_Msg_Geom g;
+    ofdm_metrics(gs, &mm);
+    ofdm_msg_geom(&mm, &g);
+    int32_t wrap = mm.w - 2 * g.pad_x - g.sb_w - ofdm_da(6, mm.a);
+    if (wrap < 1) wrap = 1;
     int32_t i;
     s_logline_num = 0;
     if (!s_loglines) { s_log_dirty = 0; return; }
@@ -1835,7 +2070,7 @@ static void ofdm_msg_log_rebuild(Global_State *gs) {
             while (p < (int32_t)m->len) {
                 wchar_t ch = m->text[p];
                 if (ch == L'\n') { p++; break; }
-                int32_t cw = gfx_font_char_advance(OFDM_F_TITLE, (uint32_t)ch);
+                int32_t cw = gfx_font_char_advance(mm.font_title, (uint32_t)ch);
                 if (wpx + cw > wrap) break;
                 wpx += cw;
                 p++;
@@ -1850,18 +2085,20 @@ static void ofdm_msg_log_rebuild(Global_State *gs) {
 
 // ---------------- 绘制 ----------------
 
-static void ofdm_msg_buttons_rect(Global_State *gs, int32_t idx, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t gap = 8;
-    *w = (W - 20 - gap) / 2;
-    *h = OFDM_MSG_BTN_H;
-    *x = 10 + idx * (*w + gap);
-    *y = OFDM_MSG_BTN_Y;
+static void ofdm_msg_buttons_rect(const OFDM_Metrics *m, const OFDM_Msg_Geom *g,
+                                  int32_t idx, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    int32_t margin = ofdm_da(10, m->a);
+    *w = (m->w - 2 * margin - g->btn_gap) / 2;
+    if (*w < 1) *w = 1;
+    *h = g->btn_h;
+    *x = margin + idx * (*w + g->btn_gap);
+    *y = g->btn_y;
 }
 
 typedef struct {
     Global_State *gs;
     const OFDM_Palette *p;
+    OFDM_Metrics m;
     int32_t idx;
 } OFDM_Msg_Content;
 
@@ -1873,24 +2110,27 @@ static void ofdm_msg_button_content(Nano_GFX *g, const Ui_Button *b,
     const OFDM_Msg_Content *c = (const OFDM_Msg_Content *)user;
     Global_State *gs = c->gs;
     const OFDM_Palette *p = c->p;
+    const OFDM_Metrics *m = &c->m;
     int32_t idx = c->idx;
+    int32_t a = m->a;
     int32_t cy = ui_button_label_cy(b, vis);
 
     if (idx == 0) {
         if (s_msg_rx_on) {
-            ofdm_text_center(gs, OFDM_F_BIG, (wchar_t *)L"停止接收", b->x + b->w / 2, cy, p->on_accent);
+            ofdm_text_center(gs, m->font_big, (wchar_t *)L"停止接收", b->x + b->w / 2, cy, p->on_accent);
         }
         else {
-            ofdm_dot(gs, b->x + 18, cy, 3, p->ok, 0);
-            ofdm_text_center(gs, OFDM_F_BIG, (wchar_t *)L"接收", b->x + b->w / 2 + 6, cy, p->ok);
+            ofdm_dot(gs, a, b->x + ofdm_da(18, a), cy, ofdm_da(3, a), p->ok, 0);
+            ofdm_text_center(gs, m->font_big, (wchar_t *)L"接收",
+                             b->x + b->w / 2 + ofdm_da(6, a), cy, p->ok);
         }
     }
     else {
         if (s_msg_tx_on) {
-            ofdm_text_center(gs, OFDM_F_BIG, (wchar_t *)L"发射中…", b->x + b->w / 2, cy, p->dim);
+            ofdm_text_center(gs, m->font_big, (wchar_t *)L"发射中…", b->x + b->w / 2, cy, p->dim);
         }
         else {
-            ofdm_text_center(gs, OFDM_F_BIG, (wchar_t *)L"发射", b->x + b->w / 2, cy, p->on_accent);
+            ofdm_text_center(gs, m->font_big, (wchar_t *)L"发射", b->x + b->w / 2, cy, p->on_accent);
         }
     }
 }
@@ -1940,14 +2180,18 @@ static void ofdm_msg_button_theme(Ui_Button_Theme *t, const OFDM_Palette *p, int
 }
 
 static void ofdm_msg_build_buttons(Global_State *gs, Ui_Button out[2], Ui_Button_Group *group) {
+    OFDM_Metrics m;
+    OFDM_Msg_Geom g;
+    ofdm_metrics(gs, &m);
+    ofdm_msg_geom(&m, &g);
     for (int32_t i = 0; i < 2; i++) {
         int32_t x, y, w, h;
-        ofdm_msg_buttons_rect(gs, i, &x, &y, &w, &h);
+        ofdm_msg_buttons_rect(&m, &g, i, &x, &y, &w, &h);
         ui_button_init(&out[i], i, x, y, w, h);
         out[i].style = UI_BTN_STYLE_PILL;
         out[i].radius = (int16_t)(h / 2);
         out[i].flags = UI_BTN_FLAG_DRAW_BG | UI_BTN_FLAG_DRAW_BORDER;
-        out[i].font_id = OFDM_F_BIG;
+        out[i].font_id = m.font_big;
         out[i].content_draw = ofdm_msg_button_content;
     }
     group->items = out;
@@ -1967,8 +2211,11 @@ static void ofdm_msg_buttons_draw(Global_State *gs, const OFDM_Palette *p) {
         Ui_Button_Theme theme;
         ofdm_msg_button_theme(&theme, p, i);
         OFDM_Msg_Content content;
+        OFDM_Metrics m;
+        ofdm_metrics(gs, &m);
         content.gs = gs;
         content.p = p;
+        content.m = m;
         content.idx = i;
         buttons[i].content_user = &content;
         ui_button_draw(gs->gfx, &buttons[i], &theme,
@@ -1998,15 +2245,21 @@ static float ofdm_msg_tx_progress(Global_State *gs) {
 }
 
 static void ofdm_msg_status_draw(Global_State *gs, const OFDM_Palette *p) {
-    int32_t W = (int32_t)gs->gfx->width;
+    OFDM_Metrics m;
+    OFDM_Msg_Geom g;
+    ofdm_metrics(gs, &m);
+    ofdm_msg_geom(&m, &g);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t line_w = ofdm_da_min1(1, a);
     wchar_t left[160];
     wchar_t right[64];
     OFDM_RGB lc = p->dim;
     left[0] = L'\0';
     right[0] = L'\0';
 
-    ofdm_fill(gs, 0, OFDM_MSG_STATUS_Y, W, OFDM_MSG_STATUS_H, p->panel);
-    ofdm_fill(gs, 0, OFDM_MSG_STATUS_Y, W, 1, p->hairline);
+    ofdm_fill(gs, 0, g.status_y, W, g.status_h, p->panel);
+    ofdm_fill(gs, 0, g.status_y, W, line_w, p->hairline);
 
     if (s_msg_tx_on) {
         uint32_t n = (s_tx_total_frames > 0) ? s_tx_total_frames : 1;
@@ -2044,72 +2297,81 @@ static void ofdm_msg_status_draw(Global_State *gs, const OFDM_Palette *p) {
         swprintf(left, sizeof(left) / sizeof(wchar_t), L"就绪 · 点「接收」或「发射」");
         lc = p->dim;
     }
-    ofdm_text(gs, OFDM_F_TITLE, left, 10, OFDM_MSG_STATUS_Y + 2, lc);
-    if (right[0]) ofdm_text_right(gs, OFDM_F_TITLE, right, W - 10, OFDM_MSG_STATUS_Y + 2, p->dim);
+    int32_t ty = g.status_y + ofdm_line_top(g.status_h, m.lh_title);
+    ofdm_text(gs, m.font_title, left, ofdm_da(10, a), ty, lc);
+    if (right[0]) ofdm_text_right(gs, m.font_title, right, W - ofdm_da(10, a), ty, p->dim);
 
     // 最底部：发射进度条
-    ofdm_fill(gs, 0, OFDM_MSG_PROG_Y, W, OFDM_MSG_PROG_H, p->track);
+    ofdm_fill(gs, 0, g.prog_y, W, g.prog_h, p->track);
     if (s_msg_tx_on) {
         int32_t fw = (int32_t)(ofdm_msg_tx_progress(gs) * (float)W + 0.5f);
-        if (fw > 0) ofdm_fill(gs, 0, OFDM_MSG_PROG_Y, fw, OFDM_MSG_PROG_H, p->accent);
+        if (fw > 0) ofdm_fill(gs, 0, g.prog_y, fw, g.prog_h, p->accent);
     }
 }
 
 static void ofdm_msg_log_draw(Global_State *gs, const OFDM_Palette *p) {
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t view_h = OFDM_MSG_LOG_BOT - OFDM_MSG_LOG_TOP;
+    OFDM_Metrics m;
+    OFDM_Msg_Geom g;
+    ofdm_metrics(gs, &m);
+    ofdm_msg_geom(&m, &g);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t view_h = g.log_bot - g.log_top;
+    if (view_h < 1) view_h = 1;
     int32_t placeholder = (s_msg_rx_on && s_msg_cur < 0) ? 3 : 0; // 空行+标签+正文
     int32_t total_lines, total_px, max_scroll, scroll, y0, i;
 
     if (s_log_dirty) ofdm_msg_log_rebuild(gs);
     total_lines = s_logline_num + placeholder;
-    total_px = total_lines * OFDM_MSG_LINE_ADV;
+    total_px = total_lines * g.line_adv;
     max_scroll = (total_px > view_h) ? (total_px - view_h) : 0;
     if (s_msg_scroll > max_scroll) s_msg_scroll = max_scroll;
     if (s_msg_scroll < 0) s_msg_scroll = 0;
     if (s_msg_auto) s_msg_scroll = 0;
     scroll = s_msg_scroll;
-    y0 = OFDM_MSG_LOG_BOT - total_px + scroll;
+    y0 = g.log_bot - total_px + scroll;
 
     // 空记录：居中提示（避免大片留白）
     if (s_msg_count == 0 && placeholder == 0 && !s_msg_tx_on) {
-        int32_t cy = (OFDM_MSG_LOG_TOP + OFDM_MSG_LOG_BOT) / 2;
-        ofdm_text_center(gs, OFDM_F_BIG, (wchar_t *)L"暂无消息记录", W / 2, cy - 10, p->dim);
-        ofdm_text_center(gs, OFDM_F_TITLE, (wchar_t *)L"点下方「接收」或「发射」开始", W / 2, cy + 12, p->dim);
+        int32_t cy = (g.log_top + g.log_bot) / 2;
+        ofdm_text_center(gs, m.font_big, (wchar_t *)L"暂无消息记录", W / 2,
+                         cy - ofdm_da(10, a), p->dim);
+        ofdm_text_center(gs, m.font_title, (wchar_t *)L"点下方「接收」或「发射」开始", W / 2,
+                         cy + ofdm_da(12, a), p->dim);
     }
 
-    gfx_set_clip(gs->gfx, 0, OFDM_MSG_LOG_TOP, W, view_h);
+    gfx_set_clip(gs->gfx, 0, g.log_top, W, view_h);
 
     for (i = 0; i < s_logline_num; i++) {
         OFDM_LogLine *ln = &s_loglines[i];
-        int32_t y = y0 + i * OFDM_MSG_LINE_ADV;
-        if (y + OFDM_MSG_LINE_ADV <= OFDM_MSG_LOG_TOP) continue;
-        if (y >= OFDM_MSG_LOG_BOT) break;
+        int32_t y = y0 + i * g.line_adv;
+        if (y + g.line_adv <= g.log_top) continue;
+        if (y >= g.log_bot) break;
         if (ln->kind == 2) continue;
         if (ln->msg < 0 || ln->msg >= s_msg_count) continue;
         {
-            OFDM_Msg *m = ofdm_msg_slot(ln->msg);
+            OFDM_Msg *msg = ofdm_msg_slot(ln->msg);
             if (ln->kind == 0) {
                 // 身份标签 + 右侧进行中提示
-                OFDM_RGB lc = (m->dir == OFDM_MSG_TX) ? p->accent : p->ok;
-                ofdm_text(gs, OFDM_F_TITLE, (wchar_t *)((m->dir == OFDM_MSG_TX) ? L"发出" : L"收到"),
-                          OFDM_MSG_PAD_X, y, lc);
-                if (m->state == OFDM_MSG_LIVE) {
-                    ofdm_text_right(gs, OFDM_F_TITLE,
-                                    (wchar_t *)((m->dir == OFDM_MSG_TX) ? L"发射中 · 3 遍" : L"接收中"),
-                                    W - OFDM_MSG_SB_W - 8, y, p->dim);
+                OFDM_RGB lc = (msg->dir == OFDM_MSG_TX) ? p->accent : p->ok;
+                ofdm_text(gs, m.font_title, (wchar_t *)((msg->dir == OFDM_MSG_TX) ? L"发出" : L"收到"),
+                          g.pad_x, y, lc);
+                if (msg->state == OFDM_MSG_LIVE) {
+                    ofdm_text_right(gs, m.font_title,
+                                    (wchar_t *)((msg->dir == OFDM_MSG_TX) ? L"发射中 · 3 遍" : L"接收中"),
+                                    W - g.sb_w - ofdm_da(8, a), y, p->dim);
                 }
             }
             else {
                 // 正文：进行中为暗色，完成为主文字色
                 wchar_t line[128];
                 int32_t n = ln->len;
-                OFDM_RGB tc = (m->state == OFDM_MSG_LIVE) ? p->dim : p->text;
+                OFDM_RGB tc = (msg->state == OFDM_MSG_LIVE) ? p->dim : p->text;
                 if (n > 127) n = 127;
-                if (n > 0) memcpy(line, m->text + ln->off, (size_t)n * sizeof(wchar_t));
+                if (n > 0) memcpy(line, msg->text + ln->off, (size_t)n * sizeof(wchar_t));
                 line[n] = L'\0';
                 if (n == 0) { line[0] = L'…'; line[1] = L'\0'; } // 空正文占位
-                ofdm_text(gs, OFDM_F_TITLE, line, OFDM_MSG_PAD_X, y, tc);
+                ofdm_text(gs, m.font_title, line, g.pad_x, y, tc);
             }
         }
     }
@@ -2117,16 +2379,16 @@ static void ofdm_msg_log_draw(Global_State *gs, const OFDM_Palette *p) {
     // 尚未收到任何内容时的安抚性占位
     if (placeholder) {
         int32_t base = s_logline_num;
-        int32_t y_label = y0 + (base + 1) * OFDM_MSG_LINE_ADV;
-        int32_t y_body = y0 + (base + 2) * OFDM_MSG_LINE_ADV;
+        int32_t y_label = y0 + (base + 1) * g.line_adv;
+        int32_t y_body = y0 + (base + 2) * g.line_adv;
         wchar_t dots[24];
         int32_t d = (int32_t)((gs->timestamp / 380) % 4);
         swprintf(dots, sizeof(dots) / sizeof(wchar_t), L"正在接收%s", d == 0 ? L"" : (d == 1 ? L"." : (d == 2 ? L".." : L"...")));
-        if (y_label + OFDM_MSG_LINE_ADV > OFDM_MSG_LOG_TOP && y_label < OFDM_MSG_LOG_BOT) {
-            ofdm_text(gs, OFDM_F_TITLE, (wchar_t *)L"收到", OFDM_MSG_PAD_X, y_label, p->ok);
+        if (y_label + g.line_adv > g.log_top && y_label < g.log_bot) {
+            ofdm_text(gs, m.font_title, (wchar_t *)L"收到", g.pad_x, y_label, p->ok);
         }
-        if (y_body + OFDM_MSG_LINE_ADV > OFDM_MSG_LOG_TOP && y_body < OFDM_MSG_LOG_BOT) {
-            ofdm_text(gs, OFDM_F_TITLE, dots, OFDM_MSG_PAD_X, y_body, p->dim);
+        if (y_body + g.line_adv > g.log_top && y_body < g.log_bot) {
+            ofdm_text(gs, m.font_title, dots, g.pad_x, y_body, p->dim);
         }
     }
 
@@ -2137,20 +2399,23 @@ static void ofdm_msg_log_draw(Global_State *gs, const OFDM_Palette *p) {
         int32_t track_h = view_h;
         int32_t th = track_h * view_h / total_px;
         int32_t frac;
-        if (th < 10) th = 10;
+        int32_t min_th = ofdm_da(10, a);
+        if (th < min_th) th = min_th;
         if (th > track_h) th = track_h;
         frac = (max_scroll > 0) ? (scroll * (track_h - th) / max_scroll) : 0;
-        ofdm_fill(gs, W - OFDM_MSG_SB_W, OFDM_MSG_LOG_TOP, OFDM_MSG_SB_W, track_h, p->track);
-        ofdm_fill(gs, W - OFDM_MSG_SB_W, OFDM_MSG_LOG_TOP + (track_h - th) - frac,
-                  OFDM_MSG_SB_W, th, p->dim);
+        ofdm_fill(gs, W - g.sb_w, g.log_top, g.sb_w, track_h, p->track);
+        ofdm_fill(gs, W - g.sb_w, g.log_top + (track_h - th) - frac,
+                  g.sb_w, th, p->dim);
     }
 }
 
 static void ofdm_msg_render(Global_State *gs) {
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t W = m.w;
+    int32_t H = m.h;
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, (wchar_t *)L"消息收发");
     ofdm_msg_log_draw(gs, &p);
@@ -2336,7 +2601,11 @@ void ui_ofdm_msg_on_enter(Key_Event *key_event, Global_State *global_state) {
     s_msg_gs = global_state;
     memset(&s_msg_tap, 0, sizeof(s_msg_tap));
     ui_button_tracker_reset(&s_msg_btn_tracker);
-    s_msg_btn_tracker.drag_threshold = 10;
+    {
+        OFDM_Metrics m;
+        ofdm_metrics(global_state, &m);
+        s_msg_btn_tracker.drag_threshold = ofdm_da_min1(10, m.a);
+    }
     s_msg_btn_tracker.follow_press = 1;
     s_msg_drag = 0;
 
@@ -2381,9 +2650,13 @@ static int32_t ofdm_msg_button_action(Key_Event *ke, Global_State *gs, int32_t i
 int32_t ui_ofdm_msg_event(Key_Event *key_event, Global_State *global_state) {
     Key_Event *ke = key_event;
     int32_t tx = 0, ty = 0;
-    int32_t tapped = ofdm_tap_feed(&s_msg_tap, ke, &tx, &ty);
+    int32_t tapped = ofdm_tap_feed(&s_msg_tap, ke, global_state, &tx, &ty);
     // 硬按键仅作兼容兜底；触屏不派生任何键码，全部交互走本页自绘控件
     int32_t hard = !(ke->key_code != NANO_KEY_IDLE && ke->is_soft_key && !ke->is_softkbd);
+    OFDM_Metrics gm;
+    OFDM_Msg_Geom gg;
+    ofdm_metrics(global_state, &gm);
+    ofdm_msg_geom(&gm, &gg);
 
     // A / 页眉“返回”：结束会话并回模式菜单
     if (hard && ke->key_edge < 0 && ke->key_code == NANO_KEY_esc) {
@@ -2416,7 +2689,7 @@ int32_t ui_ofdm_msg_event(Key_Event *key_event, Global_State *global_state) {
 
     // 记录区拖动滚动（触屏；硬按键 ←→ 兜底）
     if (ke->touch_edge & TOUCH_EDGE_DOWN) {
-        if (ke->touch_down_y >= OFDM_MSG_LOG_TOP && ke->touch_down_y < OFDM_MSG_LOG_BOT) {
+        if (ke->touch_down_y >= gg.log_top && ke->touch_down_y < gg.log_bot) {
             s_msg_drag = 1;
             s_msg_drag_y0 = ke->touch_down_y;
             s_msg_drag_scroll0 = s_msg_auto ? 0 : s_msg_scroll;
@@ -2429,7 +2702,7 @@ int32_t ui_ofdm_msg_event(Key_Event *key_event, Global_State *global_state) {
     }
     else if ((ke->touch_edge & TOUCH_EDGE_UP) && s_msg_drag) {
         s_msg_drag = 0;
-        if (s_msg_scroll <= 2) { s_msg_scroll = 0; s_msg_auto = 1; }
+        if (s_msg_scroll <= ofdm_da_min1(2, gm.a)) { s_msg_scroll = 0; s_msg_auto = 1; }
     }
     if (hard && (ke->key_edge == -1 || ke->key_edge == -2)) {
         if (ke->key_code == NANO_KEY_1) {
@@ -2444,7 +2717,7 @@ int32_t ui_ofdm_msg_event(Key_Event *key_event, Global_State *global_state) {
         }
         else if (ke->key_code == NANO_KEY_left || ke->key_code == NANO_KEY_right) {
             s_msg_auto = 0;
-            s_msg_scroll += (ke->key_code == NANO_KEY_left) ? OFDM_MSG_LINE_ADV * 3 : -OFDM_MSG_LINE_ADV * 3;
+            s_msg_scroll += (ke->key_code == NANO_KEY_left) ? gg.line_adv * 3 : -gg.line_adv * 3;
             if (s_msg_scroll < 0) { s_msg_scroll = 0; s_msg_auto = 1; }
         }
     }
@@ -2586,9 +2859,14 @@ static void ui_ofdm_looping_cleanup(void) {
 static void ofdm_loop_draw(Key_Event *ke, Global_State *gs) {
     OFDM_Palette p;
     ofdm_palette(gs, &p);
-    int32_t W = (int32_t)gs->gfx->width;
-    int32_t H = (int32_t)gs->gfx->height;
-    int32_t x0 = 10, cw = W - 20;
+    OFDM_Metrics m;
+    ofdm_metrics(gs, &m);
+    int32_t a = m.a;
+    int32_t W = m.w;
+    int32_t H = m.h;
+    int32_t x0 = ofdm_da(10, a);
+    int32_t cw = W - ofdm_da(20, a);
+    int32_t hdr_h = ofdm_hdr_h(&m);
 
     ofdm_fill(gs, 0, 0, W, H, p.bg);
     ofdm_chrome_header(gs, &p, (wchar_t *)L"环路自测");
@@ -2597,10 +2875,10 @@ static void ofdm_loop_draw(Key_Event *ke, Global_State *gs) {
     memset(&st, 0, sizeof(st));
     if (s_loop_rx) ofdm_rx_get_stat(s_loop_rx, &st);
 
-    // ---------------- 进度卡 ----------------
-    int32_t cy = OFDM_HDR_H + 6; // 32
-    int32_t ch = 72;             // 32..104
-    ofdm_card(gs, x0, cy, cw, ch, 12, p.panel, p.edge);
+    // ---------------- 进度卡（设计 72 高，页眉下 6） ----------------
+    int32_t cy = hdr_h + ofdm_da(6, a);
+    int32_t ch = ofdm_da(72, a);
+    ofdm_card(gs, &m, x0, cy, cw, ch, ofdm_da(12, a), p.panel, p.edge);
 
     OFDM_RGB state_color = p.accent;
     wchar_t *state_text = (wchar_t *)L"环回处理中";
@@ -2609,23 +2887,26 @@ static void ofdm_loop_draw(Key_Event *ke, Global_State *gs) {
         state_text = s_loop_match ? (wchar_t *)L"校验通过" : (wchar_t *)L"校验失败";
     }
     int32_t pulse = (int32_t)((gs->timestamp / 450) % 2);
-    ofdm_dot(gs, x0 + 16, cy + 18, s_loop_done ? 4 : (pulse ? 5 : 4), state_color,
+    int32_t dr = ofdm_da(s_loop_done ? 4 : (pulse ? 5 : 4), a);
+    ofdm_dot(gs, a, x0 + ofdm_da(16, a), cy + ofdm_da(18, a), dr, state_color,
              (!s_loop_done && !pulse) ? 1 : 0);
-    ofdm_text(gs, OFDM_F_BIG, state_text, x0 + 30, cy + 7, state_color);
+    ofdm_text(gs, m.font_big, state_text, x0 + ofdm_da(30, a), cy + ofdm_da(7, a), state_color);
 
     wchar_t buf[160];
     swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d / %d 帧",
              (int)s_loop_idx, (int)s_loop_total);
-    ofdm_text_right(gs, OFDM_F_TITLE, buf, x0 + cw - 14, cy + 10, p.dim);
+    ofdm_text_right(gs, m.font_title, buf, x0 + cw - ofdm_da(14, a),
+                    cy + ofdm_da(10, a), p.dim);
 
     float frac = (s_loop_total > 0) ? (float)s_loop_idx / (float)s_loop_total : 0.0f;
     if (s_loop_done) frac = 1.0f;
-    ofdm_bar(gs, x0 + 14, cy + 38, cw - 28, 10, frac, p.track, state_color);
+    ofdm_bar(gs, x0 + ofdm_da(14, a), cy + ofdm_da(38, a), cw - ofdm_da(28, a),
+             ofdm_da(10, a), frac, p.track, state_color);
 
     swprintf(buf, sizeof(buf) / sizeof(wchar_t),
              L"已解出 %d 帧 · 坏帧 %d · RS 纠错 %d",
              (int)st.frames_ok, (int)st.frames_bad, (int)st.rs_corrected);
-    ofdm_text(gs, OFDM_F_TITLE, buf, x0 + 14, cy + 52, p.dim);
+    ofdm_text(gs, m.font_title, buf, x0 + ofdm_da(14, a), cy + ofdm_da(52, a), p.dim);
 
     // ---------------- 结果/日志 ----------------
     ofdm_text_card_draw(gs, &p, gs->w_textarea_main, (wchar_t *)L"结果与日志", (wchar_t *)L"不出声自测");
@@ -2694,9 +2975,14 @@ void ui_ofdm_looping_on_enter(Key_Event *key_event, Global_State *global_state) 
         return;
     }
 
-    // 文本区嵌入进度卡下方的卡片内
-    ofdm_text_card_setup(global_state, global_state->w_textarea_main,
-                         106, (int32_t)global_state->gfx->height - OFDM_FTR_H - 10);
+    // 文本区嵌入进度卡下方的卡片内（页眉下 80 起，页脚上 10 止）
+    {
+        OFDM_Metrics m;
+        ofdm_metrics(global_state, &m);
+        ofdm_text_card_setup(global_state, global_state->w_textarea_main,
+                             ofdm_hdr_h(&m) + ofdm_da(80, m.a),
+                             m.h - ofdm_ftr_h(&m) - ofdm_da(10, m.a));
+    }
     s_loop_ui_init = 1;
     swprintf(s_loop_view, UI_STR_BUF_MAX_LENGTH,
              L"发送 %d 字节 → %d 个物理帧\n\n正在环回处理（不出声）……\n"
@@ -2789,7 +3075,7 @@ int32_t ui_ofdm_looping_event(Key_Event *key_event, Global_State *global_state) 
     if (key_event->key_edge < 0 && key_event->key_code == NANO_KEY_esc) abort = 1;
     else {
         int32_t tx = 0, ty = 0;
-        if (ofdm_tap_feed(&s_loop_tap, key_event, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) abort = 1;
+        if (ofdm_tap_feed(&s_loop_tap, key_event, global_state, &tx, &ty) && ofdm_back_hit(global_state, tx, ty)) abort = 1;
     }
     if (abort) {
         ui_ofdm_looping_cleanup();
@@ -2822,10 +3108,11 @@ int32_t ui_ofdm_looping_event(Key_Event *key_event, Global_State *global_state) 
         int32_t retry = 0;
         if (key_event->key_edge < 0 && key_event->key_code == NANO_KEY_enter) retry = 1;
         if (key_event->touch_edge & TOUCH_EDGE_UP) {
-            int32_t W = (int32_t)global_state->gfx->width;
-            int32_t H = (int32_t)global_state->gfx->height;
-            if (key_event->touch_down_y >= H - OFDM_FTR_H && key_event->touch_down_y < H &&
-                key_event->touch_down_x >= W / 2) {
+            OFDM_Metrics m;
+            ofdm_metrics(global_state, &m);
+            int32_t fh = ofdm_ftr_h(&m);
+            if (key_event->touch_down_y >= m.h - fh && key_event->touch_down_y < m.h &&
+                key_event->touch_down_x >= m.w / 2) {
                 retry = 1;
             }
         }
