@@ -11,13 +11,13 @@
      App 以 500ms 交替切帧（与原版 Swing 的 Timer 同节奏）。
      ImageData.java 里的别名 id（115→15、119/129→0、301/302→13、303/304→14、
      305→5）也各占一格（内容与别名目标相同），于是 Scheme 侧按地图 id 直接查表。
-     同时生成 infer/app/lib/mtower_tiles.scm（图集路径/网格参数/id→格子槽位映射）。
+     并把图集路径/网格参数/id→格子槽位映射写入 infer/app/mtower.scm 的生成区块。
   2) 玩家：res/player/{down,left,right,up}.png（72x72 RGBA）→ app/mt/player.png
      （一张 4 格横排 RGBA 图集，每格 TILE x TILE；保留透明通道，**RGB 已预先叠在
      地面贴图 map0/0.png 上**，见 gen_player 的说明。App 用
      (Gfx.draw_image_region) 裁剪并缩放到整格——任意分辨率下玩家都填满一格）。
   3) 关卡数据：解析上游 src/com/mymt/data/MapData.java 的 LvMap / initPos / finPos，
-     生成 infer/app/lib/mtower_maps.scm（27 层 × 121 格，行优先展平）。
+     写入 infer/app/mtower.scm 的生成区块（27 层 × 121 格，行优先展平）。
      只做数据搬运与展平，不做任何取舍：楼层编号、上下楼梯落点与上游一致。
   4) 应用图标：玩家立绘 res/player/down.png → app/mt/icon36.png（36x36 RGBA，
      主菜单格子的图标尺寸），并可直接安装到业务资源根 icon/mtower.png。
@@ -112,7 +112,7 @@ def parse_mapdata(path):
     return floors, init_pos, fin_pos
 
 
-def emit_maps_scm(floors, init_pos, fin_pos, out_path):
+def render_maps_scm(floors, init_pos, fin_pos):
     lines = []
     lines.append("; 由 tools/gen_mtower_assets.py 从 MagicTower（gdut-yy/MagicTower）"
                  "的 MapData.java 生成，请勿手工编辑。")
@@ -139,9 +139,7 @@ def emit_maps_scm(floors, init_pos, fin_pos, out_path):
         ("(%d %d)" % p) if p else "()" for p in fin_pos) + "))")
     lines.append("")
     lines.append("(define N_FLOORS %d)" % len(floors))
-    lines.append("")
-    open(out_path, "w", encoding="utf-8").write("\n".join(lines))
-    return len(floors)
+    return "\n".join(lines)
 
 
 def gen_tiles(src_res, out_root, tile):
@@ -203,7 +201,7 @@ def gen_player(src_res, out_root, tile):
     return len(PLAYER_SRC), out_path
 
 
-def emit_tiles_scm(out_path, ids, cols, rows_per_frame, tile):
+def render_tiles_scm(ids, cols, rows_per_frame, tile):
     lines = []
     lines.append("; 由 tools/gen_mtower_assets.py 从 MagicTower 素材生成，请勿手工编辑。")
     lines.append("; 图块图集：frame 0 在上半区、frame 1 在下半区；每格 TILE x TILE。")
@@ -225,8 +223,21 @@ def emit_tiles_scm(out_path, ids, cols, rows_per_frame, tile):
     lines.append("(define PLAYER_SHEET \"app/mt/player.png\")")
     lines.append("(define PLAYER_PX %d)" % tile)
     lines.append("(define PLAYER_COUNT %d)" % len(PLAYER_SRC))
-    lines.append("")
-    open(out_path, "w", encoding="utf-8").write("\n".join(lines))
+    return "\n".join(lines)
+
+
+def replace_mtower_block(mtower_path, tag, body):
+    """把 mtower.scm 中 ;; >>> tag >>> 与 ;; <<< tag <<< 之间的内容替换为 body。"""
+    text = open(mtower_path, encoding="utf-8").read()
+    start_marker = ";; >>> %s >>>" % tag
+    end_marker = ";; <<< %s <<<" % tag
+    i = text.find(start_marker)
+    j = text.find(end_marker)
+    if i < 0 or j < 0 or j <= i:
+        sys.exit("在 %s 中找不到生成区块标记 %s / %s" % (mtower_path, start_marker, end_marker))
+    head = text[:i + len(start_marker)]
+    tail = text[j:]
+    open(mtower_path, "w", encoding="utf-8").write(head + "\n" + body.rstrip("\n") + "\n" + tail)
 
 
 def gen_icon(src_res, out_root):
@@ -282,14 +293,12 @@ def main():
         if os.path.isfile(p):
             os.remove(p)
 
-    scm = os.path.join(args.app, "lib", "mtower_maps.scm")
-    os.makedirs(os.path.dirname(scm), exist_ok=True)
-    emit_maps_scm(floors, init_pos, fin_pos, scm)
-    print("关卡数据：%s" % scm)
-
-    tiles_scm = os.path.join(args.app, "lib", "mtower_tiles.scm")
-    emit_tiles_scm(tiles_scm, ids, cols, rows_per_frame, args.tile)
-    print("图集元数据：%s" % tiles_scm)
+    mtower_scm = os.path.join(args.app, "mtower.scm")
+    replace_mtower_block(mtower_scm, "MT_GENERATED_TILES",
+                         render_tiles_scm(ids, cols, rows_per_frame, args.tile))
+    replace_mtower_block(mtower_scm, "MT_GENERATED_MAPS",
+                         render_maps_scm(floors, init_pos, fin_pos))
+    print("关卡数据与图集元数据已内联：%s" % mtower_scm)
 
     icon = gen_icon(res, out_root)
     print("图标源：%s" % icon)
