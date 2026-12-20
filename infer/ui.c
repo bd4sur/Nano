@@ -2199,13 +2199,45 @@ int32_t ui_widget_input_event_handler(
 // 松手后才真正选中并触发动作（与既有“非拖动才触发”的行为一致）。
 static int32_t s_menu_touch_pressed_index = -1;
 
+// 与 ui_settings.c 相同的基准单位：分辨率基准 + 当前中/大号字取最大，保证换字号时同步缩放
+static int32_t ui_menu_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (12 * k2 + 1) / 2;
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    int32_t large_a = (large * 3 + 2) / 4;
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    return a;
+}
+
+static inline int32_t ui_menu_sc(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + 6) / 12;
+    return -(((-design) * a + 6) / 12);
+}
+
+static inline int32_t ui_menu_sc_min1(int32_t design, int32_t a) {
+    int32_t v = ui_menu_sc(design, a);
+    return (v < 1) ? 1 : v;
+}
+
 void ui_widget_menu_init(Key_Event *key_event, Global_State *global_state, Widget_Menu_State *menu_state) {
     // 菜单位于页眉与屏幕底边之间（页脚底栏已取消，菜单有效高度填满原页脚区域）。
-    // 页眉高度与条目行高与所使用字体行高成倍数关系（文字在页眉/条目内纵向居中）。
+    // 页眉高度与设置页一致（按基准单位等比缩放，便于返回按钮尺寸/垂直居中统一）；
+    // 条目行高仍按字体行高倍数计算，文字在条目内纵向居中。
     // 密集列表界面（如电子词典候选）可在本函数返回后覆写 header_height/item_height
     // 并自行修正 y/height（见 ui_dict.c）。
     int32_t line_height = gfx_font_line_height(global_state->ui_font);
-    menu_state->header_height = line_height * 3 / 2;
+    // 顶栏高度与设置页一致（32 设计 px 等比缩放），使返回按钮 58x24 设计尺寸可垂直居中对齐
+    menu_state->header_height = ui_menu_sc(32, ui_menu_unit(global_state->gfx));
     menu_state->x = 0;
     menu_state->y = menu_state->header_height;
     menu_state->zindex = 0;
@@ -2264,6 +2296,7 @@ typedef struct {
     uint8_t card[3];
     uint8_t card_edge[3];
     uint8_t surface[3];
+    uint8_t pill_bg[3];     // 页眉返回胶囊底色
     uint8_t text[3];
     uint8_t dim[3];
     uint8_t accent[3];
@@ -2282,6 +2315,7 @@ static void ui_menu_palette(Global_State *gs, UiMenuPalette *p) {
         .card          = {27, 33, 44},
         .card_edge     = {42, 52, 68},
         .surface       = {37, 46, 60},
+        .pill_bg       = {37, 46, 60},
         .text          = {237, 242, 249},
         .dim           = {138, 150, 168},
         .accent        = {102, 204, 255},
@@ -2298,6 +2332,7 @@ static void ui_menu_palette(Global_State *gs, UiMenuPalette *p) {
         .card          = {255, 255, 255},
         .card_edge     = {218, 226, 238},
         .surface       = {238, 243, 250},
+        .pill_bg       = {255, 255, 255},
         .text          = {24, 32, 46},
         .dim           = {104, 118, 136},
         .accent        = {102, 204, 255},
@@ -2307,36 +2342,6 @@ static void ui_menu_palette(Global_State *gs, UiMenuPalette *p) {
         .track         = {223, 230, 240},
     };
     *p = (gs->ui_color_style == UI_COLOR_LIGHT) ? light : dark;
-}
-
-// 与 ui_settings.c 相同的基准单位：分辨率基准 + 当前中/大号字取最大，保证换字号时同步缩放
-static int32_t ui_menu_unit(Nano_GFX *gfx) {
-    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
-    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
-    if (w < 1) w = 320;
-    if (h < 1) h = 240;
-    int32_t k2w = (w * 2 + 160) / 320;
-    int32_t k2h = (h * 2 + 120) / 240;
-    int32_t k2 = (k2w < k2h) ? k2w : k2h;
-    if (k2 < 1) k2 = 1;
-    int32_t a = (12 * k2 + 1) / 2;
-    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
-    int32_t large = font_scale_px(FONT_ROLE_LARGE);
-    int32_t large_a = (large * 3 + 2) / 4;
-    if (medium > a) a = medium;
-    if (large_a > a) a = large_a;
-    if (a < 1) a = 1;
-    return a;
-}
-
-static inline int32_t ui_menu_sc(int32_t design, int32_t a) {
-    if (design >= 0) return (design * a + 6) / 12;
-    return -(((-design) * a + 6) / 12);
-}
-
-static inline int32_t ui_menu_sc_min1(int32_t design, int32_t a) {
-    int32_t v = ui_menu_sc(design, a);
-    return (v < 1) ? 1 : v;
 }
 
 // 纵向渐变填充：按目标矩形高度做整段线性插值（顶栏与菜单主体各自独立成段）
@@ -2416,6 +2421,19 @@ static int32_t ui_menu_row_index_at(const Widget_Menu_State *ms, int32_t y) {
     return idx;
 }
 
+// 单色胶囊主题（与设置页返回按钮同一套常态配色，无描边无阴影）
+static void ui_menu_pill_theme(Ui_Button_Theme *t, const uint8_t bg[3], const uint8_t fg[3]) {
+    memset(t, 0, sizeof(*t));
+    Ui_RGB cbg = { bg[0], bg[1], bg[2] };
+    Ui_RGB cfg = { fg[0], fg[1], fg[2] };
+    for (int32_t i = 0; i < UI_BTN_VIS_COUNT; i++) {
+        t->bg[i] = cbg;
+        t->fg[i] = cfg;
+        t->bg_alpha[i] = 1;
+        t->border_alpha[i] = 0;
+    }
+}
+
 // 菜单页眉：与设置页同风格的「强调竖条 + 粗体标题 + 右侧胶囊返回」，底色渐变与菜单体连续。
 // 交互热区不变（仍由事件处理器判定顶栏最右侧 1/4）。
 static void ui_menu_draw_header(Global_State *global_state, Widget_Menu_State *menu_state) {
@@ -2434,26 +2452,25 @@ static void ui_menu_draw_header(Global_State *global_state, Widget_Menu_State *m
     gfx_draw_rectangle(gfx, 0, (uint32_t)(header_h - 1), (uint32_t)W, 1,
                        p.card_edge[0], p.card_edge[1], p.card_edge[2], 1);
 
-    // 右侧「返回」胶囊
-    const wchar_t *back = L"返回";
-    int32_t pill_h = header_h - ui_menu_sc(4, a);
-    if (pill_h > ui_menu_sc(22, a)) pill_h = ui_menu_sc(22, a);
-    if (pill_h < 1) pill_h = 1;
-    uint32_t pill_font = ui_menu_fit_font(pill_h, 2, font_scale_px(FONT_ROLE_MEDIUM), 0, NULL);
-    int32_t back_w = gfx_font_measure_text(pill_font, (wchar_t *)back);
-    int32_t pill_hpad = ui_menu_sc_min1(9, a);
-    int32_t pill_w = back_w + pill_hpad * 2;
+    // 右侧「返回」胶囊：几何/字号/居中口径与 ui_settings.c 的页眉动作胶囊完全一致
+    int32_t pill_w = ui_menu_sc(58, a);
+    int32_t pill_h = ui_menu_sc(24, a);
     int32_t pill_x = W - ui_menu_sc(10, a) - pill_w;
-    if (pill_x < 0) pill_x = 0;
     int32_t pill_y = (header_h - pill_h) / 2;
+    if (pill_x < 0) pill_x = 0;
     if (pill_y < 0) pill_y = 0;
-    int32_t pill_r = pill_h / 2;
-    gfx_draw_rounded_rectangle(gfx, pill_x, pill_y, pill_w, pill_h,
-                                pill_r, pill_r, pill_r, pill_r,
-                                p.surface[0], p.surface[1], p.surface[2], 1);
-    gfx_font_draw_text_centered(gfx, pill_font, (wchar_t *)back,
-                                pill_x + pill_w / 2, pill_y + pill_h / 2,
-                                p.text[0], p.text[1], p.text[2], 1);
+    Ui_Button pill;
+    ui_button_init(&pill, 0, pill_x, pill_y, pill_w, pill_h);
+    pill.style = UI_BTN_STYLE_PILL;
+    pill.radius = (int16_t)(pill_h / 2);
+    pill.flags = UI_BTN_FLAG_DRAW_BG;
+    pill.font_id = ui_menu_fit_font(pill_h, ui_menu_sc(2, a),
+                                    font_scale_px(FONT_ROLE_MEDIUM), 0, NULL);
+    pill.bold = 0;
+    ui_button_set_text(&pill, L"返回", NULL);
+    Ui_Button_Theme pill_theme;
+    ui_menu_pill_theme(&pill_theme, p.pill_bg, p.text);
+    ui_button_draw(gfx, &pill, &pill_theme, UI_BTN_VIS_NORMAL);
 
     // 左侧强调竖条 + 标题
     int32_t bar_w = ui_menu_sc_min1(3, a);

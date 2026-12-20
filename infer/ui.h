@@ -301,7 +301,7 @@ typedef struct Widget_Menu_State {
     int32_t zindex;
     int32_t width;
     int32_t height;
-    int32_t header_height; // 页眉高度（ui_widget_menu_init 默认为字体行高的若干倍；密集列表界面如词典可覆写）
+    int32_t header_height; // 页眉高度（ui_widget_menu_init 默认与设置页顶栏同高；密集列表界面如词典可覆写）
     int32_t item_height;   // 条目行高（同上，默认字体行高的若干倍，文字在行内纵向居中）
     int32_t current_item_index; // 当前选中（高亮）的条目的标号（注意：选中条目不一定在显示的页面范围内）
     int32_t first_item_intex; // 当前页面显示的第一个条目的标号

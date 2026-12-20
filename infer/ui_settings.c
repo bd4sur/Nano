@@ -51,6 +51,7 @@ typedef struct {
     uint8_t off_soft[3];
     uint8_t track[3];
     uint8_t knob[3];
+    uint8_t header_pill_bg[3]; // 页眉返回按钮底色（亮色纯白 / 暗色深灰，与原生菜单一致）
 } UiSettingsPalette;
 
 static void settings_palette(Global_State *gs, UiSettingsPalette *p) {
@@ -73,6 +74,7 @@ static void settings_palette(Global_State *gs, UiSettingsPalette *p) {
         .off_soft      = {74, 32, 36},
         .track         = {52, 63, 79},
         .knob          = {248, 250, 252},
+        .header_pill_bg = {37, 46, 60},
     };
     static const UiSettingsPalette light = {
         .bg_top        = {246, 248, 252},
@@ -93,6 +95,7 @@ static void settings_palette(Global_State *gs, UiSettingsPalette *p) {
         .off_soft      = {253, 228, 228},
         .track         = {223, 230, 240},
         .knob          = {255, 255, 255},
+        .header_pill_bg = {255, 255, 255},
     };
     *p = (gs->ui_color_style == UI_COLOR_LIGHT) ? light : dark;
 }
@@ -888,7 +891,7 @@ static void settings_draw_header(Global_State *gs, const SettingsMetrics *m,
     // 右侧动作胶囊（设置=返回；编辑器=取消/保存，由调用方用 action_kind 区分配色）
     int32_t bw, bh, bx, by;
     settings_header_action_rect(m, &bx, &by, &bw, &bh);
-    const uint8_t *bg = p->surface;
+    const uint8_t *bg = (action_kind == 0) ? p->header_pill_bg : p->surface;
     const uint8_t *fg = p->text;
     if (action_kind == 1) { bg = p->accent; fg = p->on_accent; }
     else if (action_kind == 2) { bg = p->off_soft; fg = p->off; }
