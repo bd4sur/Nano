@@ -238,7 +238,11 @@ typedef struct Widget_Textarea_State {
     // 非裸模式下自绘菜单风格顶栏的标题（NULL=沿用旧式自定义页眉，由宿主自行绘制）。
     // 生命周期由调用方保证；ui_widget_textarea_set 会清空它，需在 set 之后绑定。
     const wchar_t *header_title;
+    const wchar_t *header_badge; // 页眉右侧附加字段（如电子书页码；NULL=不显示）
+    uint8_t header_badge_bg[3];
+    uint8_t header_badge_fg[3];
     int32_t header_padded; // 1=当前已按菜单风格顶栏应用左右水平 padding（几何复位用）
+    int32_t custom_footer_h; // >0 时覆盖标准页脚高度（如电子书自定义底栏；0=默认行高+1）
 
     // 像素级连续滚动（见 AGENTS.md 第九节）：
     // 不变量 scroll_px = current_line * line_height + scroll_sub_offset（行高恒定）。
@@ -346,6 +350,16 @@ typedef struct Widget_Menu_State {
 void ui_draw_header(Key_Event *key_event, Global_State *global_state, wchar_t *text, int32_t is_center);
 // 指定高度的页眉绘制（标准页眉为字体行高+1；菜单控件页眉为字体行高的若干倍，见 ui_widget_menu_init）
 void ui_draw_header_ex(Key_Event *key_event, Global_State *global_state, wchar_t *text, int32_t is_center, int32_t header_height);
+// 菜单风格通用顶栏（与原生菜单/设置页同一套尺寸、配色与返回胶囊；badge 非空时
+// 在“返回”胶囊左侧显示附加字段，如电子书页码）
+int32_t ui_theme_header_height(Global_State *global_state);
+int32_t ui_theme_side_pad(Global_State *global_state);
+void ui_theme_draw_header(Global_State *global_state, const wchar_t *title, const wchar_t *badge,
+                          const uint8_t *badge_bg, const uint8_t *badge_fg, int32_t header_height);
+// 菜单风格滚动条（右侧 padding 区内的圆角轨道 + accent 滑块）
+void ui_theme_draw_scrollbar(Global_State *global_state, int32_t right_x, int32_t y, int32_t h,
+                             int32_t content_px, int32_t view_px, int32_t scroll_px);
+
 // 页眉完整绘制：底色 + 标题 + 可选左/右侧文本（“返回”等标签作为页眉固有部分，随页眉同时机绘制）。
 // 左右侧文本为 12px 抗锯齿、页眉带内垂直居中、页眉文字同色；左侧自 x=0 左对齐，右侧自右缘右对齐
 //（尾随空格可作右边距）；传 NULL 或空串表示该侧不绘制。
@@ -378,6 +392,9 @@ void ui_widget_textarea_set(Key_Event *key_event, Global_State *global_state, Wi
     wchar_t *text, int32_t current_line, int32_t is_show_scroll_bar);
 // 绑定菜单风格顶栏标题（在 ui_widget_textarea_set 之后调用；NULL 恢复旧式宿主自绘页眉）
 void ui_widget_textarea_set_header_title(Widget_Textarea_State *textarea_state, const wchar_t *title);
+// 绑定菜单风格顶栏右侧附加字段（显示在“返回”胶囊左侧；bg/fg 为两套主题的像素颜色）
+void ui_widget_textarea_set_header_badge(Widget_Textarea_State *textarea_state, const wchar_t *badge,
+                                         const uint8_t bg[3], const uint8_t fg[3]);
 // 复位文本框为标准布局几何（页眉与页脚之间的完整文本区，公式同 ui_widget_textarea_init）
 // 与滚动位置清零：供改造过几何的宿主（如电子核桃控制台的日志区）退出时善后。
 void ui_widget_textarea_reset_geometry(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state);

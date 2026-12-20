@@ -43,6 +43,7 @@ static int32_t   s_goto_len = 0;
 static uint8_t   s_rbuf[EBOOK_READ_CHUNK];
 
 static int32_t   s_scroll_last_page = -1; // 滚动帧轻量渲染的页码跟踪（-1=首次强制更新）
+static wchar_t   s_page_info_buf[24];   // 页眉页码字段文本（供顶栏 badge 指针长期持有）
 
 // 惯性滚动（fling）状态——窗内惯性：滚动范围钳制在当前滑动窗口内，动画全程零 SD 访问；
 // 物理参数（减速 2000px/s²、初速上限 4000px/s、起动阈值 50px/s、停顿 100ms 作废）
@@ -197,6 +198,10 @@ void ui_ebook_close(void) {
 // 预扫描全文：按与 typeset_line_breaks 一致的折行规则，计算每页（view_lines 行）的起始字节偏移
 // 前向声明（定义见下文）
 static void ebook_load_window(Key_Event *key_event, Global_State *global_state, int32_t start_line);
+static int32_t ui_ebook_footer_height(Global_State *global_state);
+static void ui_ebook_footer_colors(Global_State *gs, Ui_RGB *bg, Ui_RGB *press,
+                                   Ui_RGB *text, Ui_RGB *on);
+static void ui_ebook_redraw_header(Global_State *global_state);
 
 static int32_t ebook_scan_pages(Key_Event *key_event, Global_State *global_state) {
     s_page_cap = 256;
@@ -283,15 +288,27 @@ static int32_t ebook_scan_pages(Key_Event *key_event, Global_State *global_state
 int32_t ui_ebook_open(Key_Event *key_event, Global_State *global_state, const char *path_mb) {
     ui_ebook_close(); // 防御：关闭上一本
 
-    // 重置文本控件几何（LLM观测模式会修改 x/width；阅读恢复页眉页脚间全宽布局；
-    // 页眉 1.5 倍行高 + 页脚行高+1，与 ui_widget_textarea_init 的标准布局一致）
+    // 重置文本控件几何（与通用文本显示控件一致：菜单风格顶栏 + 左右 padding + 右侧滚动条区；
+    // 页脚使用电子书底栏高度（1.6×中号字体行高））
     Widget_Textarea_State *ta = global_state->w_textarea_main;
     int32_t line_height = gfx_font_line_height(global_state->ui_font);
-    int32_t header_height = ui_std_header_height(global_state->ui_font);
-    ta->x = 0;
+    int32_t header_height = ui_theme_header_height(global_state);
+    int32_t pad = ui_theme_side_pad(global_state);
+    int32_t W = (int32_t)global_state->gfx->width;
+    if (pad * 2 >= W) pad = 0;
+    ta->header_title = s_book_title;
+    ta->header_badge = s_page_info_buf;
+    Ui_RGB bg_c, press_c, text_c, on_c;
+    ui_ebook_footer_colors(global_state, &bg_c, &press_c, &text_c, &on_c);
+    ta->header_badge_bg[0] = bg_c.r; ta->header_badge_bg[1] = bg_c.g; ta->header_badge_bg[2] = bg_c.b;
+    ta->header_badge_fg[0] = text_c.r; ta->header_badge_fg[1] = text_c.g; ta->header_badge_fg[2] = text_c.b;
+    ta->header_padded = 1;
+    ta->x = pad;
     ta->y = header_height;
-    ta->width = global_state->gfx->width;
-    ta->height = global_state->gfx->height - ui_softkbd_height() - header_height - (line_height + 1);
+    ta->width = W - pad * 2;
+    ta->custom_footer_h = ui_ebook_footer_height(global_state);
+    ta->height = global_state->gfx->height - ui_softkbd_height() - header_height
+               - ta->custom_footer_h;
     ta->is_show_scroll_bar = 0; // 关闭控件自带滚动条（缓冲区内行位置），改由本模块绘制总进度条
     s_ta_width = ta->width;
     s_view_lines = ta->height / line_height; // 排版语义页容量（下取整），底部不完整行由 typeset 扩展在绘制端覆盖
@@ -400,14 +417,15 @@ static void ebook_load_window(Key_Event *key_event, Global_State *global_state, 
 // ===============================================================================
 
 // 总进度滚动条：显示当前页在全部页中的位置（替代文本控件自带的“缓冲区内行位置”滚动条）。
-// 显示风格复用 ui.c 的 ui_draw_scroll_bar（配色/2px轨道+2px滑块/横向偏移/最小高度与限位均一致）：
-// 将“页”映射为其“行”语义——全部页视为 line_num 行、视口视为 1 行、当前页视为 current_line。
+// 样式与通用文本控件/菜单控件的滚动条一致（右侧 padding 区圆角轨道 + accent 滑块）。
 static void ui_ebook_draw_progress_bar(Key_Event *key_event, Global_State *global_state) {
+    (void)key_event;
     Widget_Textarea_State *ta = global_state->w_textarea_main;
     int32_t pages = (s_page_count <= 0) ? 1 : s_page_count;
     // 以视口首行所在页表示总进度
     int32_t cur_page = (s_buf_start_line + ta->current_line) / ((s_view_lines > 0) ? s_view_lines : 1);
-    ui_draw_scroll_bar(key_event, global_state, cur_page, pages, 1, ta->x, ta->y, ta->width, ta->height);
+    ui_theme_draw_scrollbar(global_state, (int32_t)global_state->gfx->width,
+                            ta->y, ta->height, pages, 1, cur_page);
 }
 
 // ===============================================================================
@@ -539,13 +557,32 @@ static void ui_ebook_goto_render_full(Key_Event *key_event, Global_State *global
 // 阅读页页脚按钮（4 等分：上页/下页/跳页/书签）
 // ===============================================================================
 
+// 底栏高度：当前中号字体行高的 1.6 倍（底栏带与其中的控制按钮同高）
+static int32_t ui_ebook_footer_height(Global_State *global_state) {
+    int32_t lh = gfx_font_line_height(GFX_FONT_MEDIUM);
+    if (lh < 1) lh = 1;
+    return (lh * 16 + 5) / 10;
+}
+
+static int32_t ui_ebook_footer_top(Global_State *global_state) {
+    return (int32_t)global_state->gfx->height - (int32_t)ui_softkbd_height()
+         - ui_ebook_footer_height(global_state);
+}
+
+// 底栏/页码胶囊共用配色（页码背景色与底栏一致）
+static void ui_ebook_footer_colors(Global_State *gs, Ui_RGB *bg, Ui_RGB *press,
+                                   Ui_RGB *text, Ui_RGB *on) {
+    int32_t light = (gs->ui_color_style == UI_COLOR_LIGHT) ? 1 : 0;
+    if (bg)    *bg    = light ? (Ui_RGB){236, 240, 244} : (Ui_RGB){38, 42, 48};
+    if (press) *press = light ? (Ui_RGB){17, 85, 238}   : (Ui_RGB){16, 72, 176};
+    if (text)  *text  = light ? (Ui_RGB){60, 68, 76}    : (Ui_RGB){210, 216, 224};
+    if (on)    *on    = (Ui_RGB){255, 255, 255};
+}
+
 static void ui_ebook_footer_theme(Ui_Button_Theme *t, Global_State *gs) {
     memset(t, 0, sizeof(*t));
-    int32_t light = (gs->ui_color_style == UI_COLOR_LIGHT) ? 1 : 0;
-    Ui_RGB normal = light ? (Ui_RGB){236, 240, 244} : (Ui_RGB){38, 42, 48};
-    Ui_RGB press  = light ? (Ui_RGB){17, 85, 238}   : (Ui_RGB){16, 72, 176};
-    Ui_RGB text   = light ? (Ui_RGB){60, 68, 76}    : (Ui_RGB){210, 216, 224};
-    Ui_RGB on     = (Ui_RGB){255, 255, 255};
+    Ui_RGB normal, press, text, on;
+    ui_ebook_footer_colors(gs, &normal, &press, &text, &on);
     for (int32_t i = 0; i < UI_BTN_VIS_COUNT; i++) {
         t->bg[i] = normal;
         t->fg[i] = text;
@@ -559,9 +596,8 @@ static void ui_ebook_footer_theme(Ui_Button_Theme *t, Global_State *gs) {
 static void ui_ebook_footer_build(Global_State *gs, Ui_Button out[4], Ui_Button_Group *group) {
     static const wchar_t *labels[4] = { L"上页", L"下页", L"跳页", L"书签" };
     int32_t W = (int32_t)gs->gfx->width;
-    int32_t band_h = gfx_font_line_height(gs->ui_font) + 1;
-    int32_t footer_bottom = (int32_t)gs->gfx->height - (int32_t)ui_softkbd_height();
-    int32_t footer_top = footer_bottom - band_h;
+    int32_t band_h = ui_ebook_footer_height(gs);
+    int32_t footer_top = ui_ebook_footer_top(gs);
     int32_t cell_w = W / 4;
 
     for (int32_t i = 0; i < 4; i++) {
@@ -572,7 +608,7 @@ static void ui_ebook_footer_build(Global_State *gs, Ui_Button out[4], Ui_Button_
         out[i].style = UI_BTN_STYLE_ROUNDED;
         out[i].radius = 4;
         out[i].flags = UI_BTN_FLAG_DRAW_BG;
-        out[i].font_id = gs->ui_font;
+        out[i].font_id = GFX_FONT_MEDIUM;
         out[i].press_text_dy = 0; // 页脚带高度紧，文字不做下沉
         ui_button_set_text(&out[i], labels[i], NULL);
     }
@@ -599,6 +635,12 @@ static void ui_ebook_draw_footer_buttons(Key_Event *key_event, Global_State *gs)
     Ui_Button buttons[4];
     Ui_Button_Group group;
     Ui_Button_Theme theme;
+    Ui_RGB bar_bg, press, text, on;
+    ui_ebook_footer_colors(gs, &bar_bg, &press, &text, &on);
+    // 底栏整条背景（高度=1.6×中号字体行高，按钮同高铺满，内容垂直居中）
+    gfx_draw_rectangle(gs->gfx, 0, (uint32_t)ui_ebook_footer_top(gs),
+                       (uint32_t)gs->gfx->width, (uint32_t)ui_ebook_footer_height(gs),
+                       bar_bg.r, bar_bg.g, bar_bg.b, 1);
     ui_ebook_footer_build(gs, buttons, &group);
     ui_ebook_footer_theme(&theme, gs);
     for (int32_t i = 0; i < 4; i++) {
@@ -606,22 +648,40 @@ static void ui_ebook_draw_footer_buttons(Key_Event *key_event, Global_State *gs)
     }
 }
 
+// 更新页眉页码字段文本（供顶栏 badge 使用），返回当前 1-based 页码
+static int32_t ui_ebook_update_page_info(Global_State *global_state) {
+    Widget_Textarea_State *ta = global_state->w_textarea_main;
+    int32_t cur_page = (s_buf_start_line + ta->current_line)
+        / ((s_view_lines > 0) ? s_view_lines : 1) + 1;
+    int32_t total = (s_page_count > 0) ? s_page_count : 1;
+    swprintf(s_page_info_buf, 24, L"%d/%d", cur_page, total);
+    return cur_page;
+}
+
+// 单独重绘顶栏（滚动跨页时更新页码用，不触碰文本区/底栏）
+static void ui_ebook_redraw_header(Global_State *global_state) {
+    Ui_RGB bg_c, press_c, text_c, on_c;
+    ui_ebook_footer_colors(global_state, &bg_c, &press_c, &text_c, &on_c);
+    uint8_t bg3[3] = { bg_c.r, bg_c.g, bg_c.b };
+    uint8_t fg3[3] = { text_c.r, text_c.g, text_c.b };
+    ui_theme_draw_header(global_state, s_book_title, s_page_info_buf, bg3, fg3,
+                         ui_theme_header_height(global_state));
+}
+
 int32_t ui_ebook_reading_render(Key_Event *key_event, Global_State *global_state) {
-    // 页眉：标题居中、页码为左侧文本（随页更新）、“返回”为右侧文本——全部作为页眉固有部分绘制
-    wchar_t page_info[24];
-    {
-        int32_t cur_page = (s_buf_start_line + global_state->w_textarea_main->current_line)
-            / ((s_view_lines > 0) ? s_view_lines : 1) + 1;
-        swprintf(page_info, 24, L"%d/%d", cur_page, s_page_count);
-        s_scroll_last_page = cur_page; // 与滚动帧轻量渲染的页码跟踪同步（避免重复局部更新）
-    }
-    ui_draw_header_full(key_event, global_state, s_book_title, 1,
-        ui_std_header_height(global_state->ui_font), page_info, L"返回 ");
+    Widget_Textarea_State *ta = global_state->w_textarea_main;
+    ui_ebook_update_page_info(global_state);
+    s_scroll_last_page = (s_buf_start_line + ta->current_line)
+        / ((s_view_lines > 0) ? s_view_lines : 1) + 1;
+    // 顶栏由通用文本控件以菜单风格自绘（标题 + 页码 badge + 返回胶囊）
+    ta->header_title = s_book_title;
+    ta->header_badge = s_page_info_buf;
+    ta->is_modified = 1;
 
     // 页脚 4 等分按钮：上页/下页/跳页/书签（书签为占位符，暂不实现）
     ui_ebook_draw_footer_buttons(key_event, global_state);
 
-    ui_widget_textarea_draw(key_event, global_state, global_state->w_textarea_main);
+    ui_widget_textarea_draw(key_event, global_state, ta);
 
     // 总进度滚动条（绘制于文本控件之后，避免被其背景清除覆盖）
     ui_ebook_draw_progress_bar(key_event, global_state);
@@ -630,8 +690,8 @@ int32_t ui_ebook_reading_render(Key_Event *key_event, Global_State *global_state
 }
 
 // 轻量滚动渲染（拖动/滚行帧专用，性能专题修复 2026-08）：滚动中页眉标题/页脚软按键/
-// 缓冲区排版均不变，只重绘文本区本体与总进度条；页码仅跨页变化时经页眉左侧文本
-// 局部自清洁更新。否则每帧全量 typeset_line_breaks（4096 wchar）+ 页眉页脚重绘会把
+// 缓冲区排版均不变，只重绘文本区本体与总进度条；页码仅跨页变化时重绘页眉右侧页码
+// 胶囊（固定宽度自清洁更新）。否则每帧全量 typeset_line_breaks（4096 wchar）+ 页眉页脚重绘会把
 // 脏区扩满全屏、推帧退化为全屏传输——此为拖动不跟手的根因（对齐自述的滚动帧成本）。
 static void ui_ebook_reading_render_scroll(Key_Event *key_event, Global_State *global_state) {
     Widget_Textarea_State *ta = global_state->w_textarea_main;
@@ -641,14 +701,11 @@ static void ui_ebook_reading_render_scroll(Key_Event *key_event, Global_State *g
     ui_widget_textarea_draw(key_event, global_state, ta);
     ta->is_modified = 1;
 
-    // 页码仅跨页变化时经页眉左侧文本局部更新（自清洁回填，不触碰标题与“返回”）
-    int32_t cur_page = (s_buf_start_line + ta->current_line) / ((s_view_lines > 0) ? s_view_lines : 1) + 1;
+    // 页码仅跨页变化时重绘顶栏（标题 + 页码 + 返回胶囊），不触碰文本区与底栏
+    int32_t cur_page = ui_ebook_update_page_info(global_state);
     if (cur_page != s_scroll_last_page) {
         s_scroll_last_page = cur_page;
-        wchar_t page_info[24];
-        swprintf(page_info, 24, L"%d/%d", cur_page, s_page_count);
-        ui_draw_header_side_text(key_event, global_state,
-            ui_std_header_height(global_state->ui_font), page_info, NULL);
+        ui_ebook_redraw_header(global_state);
     }
 
     // 总进度滚动条（绘制于文本控件之后，避免被其背景清除覆盖）
@@ -755,7 +812,7 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
     static uint64_t s_pad_hold_ts = 0;   // 按下时刻（ms）
     static int32_t  s_pad_repeating = 0; // 1-已进入反复触发
 
-    int32_t header_h = ui_std_header_height(global_state->ui_font);   // 页眉带高度（1.5 倍行高）
+    int32_t header_h = ui_theme_header_height(global_state); // 菜单风格页眉高度
 
     // 按下沿：命中上页/下页按钮 → 开始按住跟踪
     if (key_event->touch_edge & TOUCH_EDGE_DOWN) {

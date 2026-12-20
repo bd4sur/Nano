@@ -615,12 +615,6 @@ void ui_draw_footer_softkeys(
 
 
 
-// 菜单风格顶栏（供原生菜单与通用文本显示控件共用；实现见菜单视觉主题节）
-static int32_t ui_menu_header_height(Global_State *global_state);
-static int32_t ui_textarea_side_pad(Global_State *global_state);
-static void ui_menu_draw_standard_header(Global_State *global_state, const wchar_t *title, int32_t header_height);
-static void ui_menu_draw_scrollbar(Global_State *global_state, int32_t right_x, int32_t y, int32_t h,
-                                   int32_t content_px, int32_t view_px, int32_t scroll_px);
 static int32_t ui_widget_textarea_scroll_px(Widget_Textarea_State *ts, int32_t line_height);
 
 // 标准文本区的垂直几何（页眉下沿 → 页脚上沿）：字号/字体/键盘高度变化后必须重算。
@@ -631,14 +625,16 @@ static void ui_widget_textarea_std_vertical_geometry(Global_State *global_state,
     int32_t line_height = gfx_font_line_height(global_state->ui_font);
     // 标准文本显示控件绑定菜单风格标题时，顶栏高度与菜单一致；否则保持旧式标准页眉高度
     int32_t header_height = (textarea_state->header_title != NULL)
-        ? ui_menu_header_height(global_state)
+        ? ui_theme_header_height(global_state)
         : ui_std_header_height(global_state->ui_font);
     textarea_state->y = header_height;
+    int32_t footer_h = (textarea_state->custom_footer_h > 0)
+        ? textarea_state->custom_footer_h : (line_height + 1);
     textarea_state->height = global_state->gfx->height - ui_softkbd_height()
-        - ui_grid16kbd_height() - header_height - (line_height + 1);
+        - ui_grid16kbd_height() - header_height - footer_h;
     // 菜单风格顶栏文本区：左右各留与顶栏强调竖条左边距相同的 padding，右侧 padding 放滚动条
     if (textarea_state->header_title != NULL) {
-        int32_t pad = ui_textarea_side_pad(global_state);
+        int32_t pad = ui_theme_side_pad(global_state);
         int32_t w = (int32_t)global_state->gfx->width;
         if (pad * 2 >= w) pad = 0;
         textarea_state->x = pad;
@@ -670,7 +666,11 @@ void ui_widget_textarea_init(Key_Event *key_event, Global_State *global_state, W
     textarea_state->is_modified = 1;
     textarea_state->is_bare = 0; // 默认独立控件（绘制页眉侧文本并自行推帧）；嵌入模式由宿主显式置1
     textarea_state->header_title = NULL; // 默认旧式宿主自绘页眉；设置标题后自绘菜单风格顶栏
+    textarea_state->header_badge = NULL;
+    memset(textarea_state->header_badge_bg, 0, sizeof(textarea_state->header_badge_bg));
+    memset(textarea_state->header_badge_fg, 0, sizeof(textarea_state->header_badge_fg));
     textarea_state->header_padded = 0;
+    textarea_state->custom_footer_h = 0;
     // 像素级连续滚动与触屏交互状态（见 AGENTS.md 第九节）
     textarea_state->scroll_sub_offset = 0;
     textarea_state->touch_active = 0;
@@ -697,6 +697,8 @@ void ui_widget_textarea_set(Key_Event *key_event, Global_State *global_state, Wi
     wchar_t *text, int32_t current_line, int32_t is_show_scroll_bar) {
     textarea_state->is_modified = 1;
     textarea_state->header_title = NULL; // 防止跨页面残留菜单风格顶栏标题
+    textarea_state->header_badge = NULL;
+    textarea_state->custom_footer_h = 0; // 防止跨页面残留自定义底栏高度
     textarea_state->current_line = current_line;
     textarea_state->scroll_sub_offset = 0; // 整行路径：吸附回整行（像素滚动不变量，见 AGENTS.md 第九节）
     textarea_state->is_show_scroll_bar = is_show_scroll_bar;
@@ -712,11 +714,23 @@ void ui_widget_textarea_set_header_title(Widget_Textarea_State *textarea_state, 
     }
 }
 
+void ui_widget_textarea_set_header_badge(Widget_Textarea_State *textarea_state, const wchar_t *badge,
+                                         const uint8_t bg[3], const uint8_t fg[3]) {
+    if (textarea_state != NULL) {
+        textarea_state->header_badge = badge;
+        if (bg != NULL) memcpy(textarea_state->header_badge_bg, bg, 3);
+        if (fg != NULL) memcpy(textarea_state->header_badge_fg, fg, 3);
+        textarea_state->is_modified = 1;
+    }
+}
+
 // 复位为标准布局几何与滚动位置（公式同 ui_widget_textarea_init；内容缓冲不动）
 void ui_widget_textarea_reset_geometry(Key_Event *key_event, Global_State *global_state, Widget_Textarea_State *textarea_state) {
     (void)key_event;
     textarea_state->header_title = NULL;
+    textarea_state->header_badge = NULL;
     textarea_state->header_padded = 0;
+    textarea_state->custom_footer_h = 0;
     textarea_state->x = 0;
     textarea_state->width = global_state->gfx->width;
     ui_widget_textarea_std_vertical_geometry(global_state, textarea_state);
@@ -783,8 +797,8 @@ void ui_widget_textarea_draw(Key_Event *key_event, Global_State *global_state, W
             int32_t view_px = textarea_state->height;
             if (content_px > view_px && view_px > 0) {
                 int32_t scroll_px = ui_widget_textarea_scroll_px(textarea_state, line_height);
-                int32_t right_x = textarea_state->x + textarea_state->width + ui_textarea_side_pad(global_state);
-                ui_menu_draw_scrollbar(global_state, right_x, textarea_state->y, textarea_state->height,
+                int32_t right_x = textarea_state->x + textarea_state->width + ui_theme_side_pad(global_state);
+                ui_theme_draw_scrollbar(global_state, right_x, textarea_state->y, textarea_state->height,
                                        content_px, view_px, scroll_px);
             }
         }
@@ -804,8 +818,11 @@ void ui_widget_textarea_draw(Key_Event *key_event, Global_State *global_state, W
     // 嵌入（裸）模式不触碰页眉——页眉由宿主控件统一绘制
     if (redraw_chrome && !textarea_state->is_bare) {
         if (textarea_state->header_title != NULL) {
-            ui_menu_draw_standard_header(global_state, textarea_state->header_title,
-                                         ui_menu_header_height(global_state));
+            ui_theme_draw_header(global_state, textarea_state->header_title,
+                                 textarea_state->header_badge,
+                                 textarea_state->header_badge_bg,
+                                 textarea_state->header_badge_fg,
+                                 ui_theme_header_height(global_state));
         }
         else {
             ui_draw_header_side_text(key_event, global_state, ui_std_header_height(global_state->ui_font), NULL, L"返回 ");
@@ -2298,12 +2315,12 @@ static inline int32_t ui_menu_sc_min1(int32_t design, int32_t a) {
 }
 
 // 菜单/通用文本显示控件的统一顶栏高度（与设置页相同：32 设计 px 等比缩放）
-static int32_t ui_menu_header_height(Global_State *global_state) {
+int32_t ui_theme_header_height(Global_State *global_state) {
     return ui_menu_sc(32, ui_menu_unit(global_state->gfx));
 }
 
 // 顶栏左侧强调竖条到屏幕左端的距离（文本区左右 padding 与之相等）
-static int32_t ui_textarea_side_pad(Global_State *global_state) {
+int32_t ui_theme_side_pad(Global_State *global_state) {
     return ui_menu_sc(10, ui_menu_unit(global_state->gfx));
 }
 
@@ -2315,7 +2332,7 @@ void ui_widget_menu_init(Key_Event *key_event, Global_State *global_state, Widge
     // 并自行修正 y/height（见 ui_dict.c）。
     int32_t line_height = gfx_font_line_height(global_state->ui_font);
     // 顶栏高度与设置页一致（32 设计 px 等比缩放），使返回按钮 58x24 设计尺寸可垂直居中对齐
-    menu_state->header_height = ui_menu_header_height(global_state);
+    menu_state->header_height = ui_theme_header_height(global_state);
     menu_state->x = 0;
     menu_state->y = menu_state->header_height;
     menu_state->zindex = 0;
@@ -2423,7 +2440,7 @@ static void ui_menu_palette(Global_State *gs, UiMenuPalette *p) {
 }
 
 // 菜单风格滚动条：右侧圆角轨道 + accent 滑块（菜单与通用文本显示控件共用）
-static void ui_menu_draw_scrollbar(Global_State *global_state, int32_t right_x, int32_t y, int32_t h,
+void ui_theme_draw_scrollbar(Global_State *global_state, int32_t right_x, int32_t y, int32_t h,
                                    int32_t content_px, int32_t view_px, int32_t scroll_px) {
     if (content_px <= view_px || view_px <= 0 || h <= 0) return;
     Nano_GFX *gfx = global_state->gfx;
@@ -2548,7 +2565,8 @@ static void ui_menu_pill_theme(Ui_Button_Theme *t, const uint8_t bg[3], const ui
 
 // 菜单页眉：与设置页同风格的「强调竖条 + 粗体标题 + 右侧胶囊返回」，底色渐变与菜单体连续。
 // 交互热区不变（仍由事件处理器判定顶栏最右侧 1/4）。
-static void ui_menu_draw_standard_header(Global_State *global_state, const wchar_t *title, int32_t header_height) {
+void ui_theme_draw_header(Global_State *global_state, const wchar_t *title, const wchar_t *badge,
+                          const uint8_t *badge_bg, const uint8_t *badge_fg, int32_t header_height) {
     Nano_GFX *gfx = global_state->gfx;
     int32_t W = (int32_t)gfx->width;
     int32_t header_h = header_height;
@@ -2597,8 +2615,35 @@ static void ui_menu_draw_standard_header(Global_State *global_state, const wchar
                                 bar_w / 2, bar_w / 2, bar_w / 2, bar_w / 2,
                                 p.accent[0], p.accent[1], p.accent[2], 1);
 
+    // 右侧附加字段（如电子书页码）：置于“返回”胶囊左侧，垂直居中，背景色由调用方给出
+    int32_t title_right = pill_x;
+    if (badge != NULL && badge[0] != L'\0' && badge_bg != NULL && badge_fg != NULL) {
+        int32_t blh = gfx_font_line_height(GFX_FONT_MEDIUM);
+        int32_t chip_h = blh;
+        int32_t max_chip_h = header_h - ui_menu_sc(4, a);
+        if (chip_h > max_chip_h) chip_h = max_chip_h;
+        if (chip_h < 1) chip_h = 1;
+        int32_t pad_x = (blh * 3) / 4;
+        if (pad_x < 2) pad_x = 2;
+        int32_t gap = ui_menu_sc(6, a);
+        int32_t chip_w = gfx_font_measure_text(GFX_FONT_MEDIUM, (wchar_t *)badge) + pad_x * 2;
+        int32_t chip_x = pill_x - gap - chip_w;
+        if (chip_x < 0) chip_x = 0;
+        int32_t chip_y = (header_h - chip_h) / 2;
+        int32_t chip_r = chip_h / 4;
+        if (chip_r > 4) chip_r = 4;
+        if (chip_r < 1) chip_r = 1;
+        gfx_draw_rounded_rectangle(gfx, chip_x, chip_y, chip_w, chip_h,
+                                    chip_r, chip_r, chip_r, chip_r,
+                                    badge_bg[0], badge_bg[1], badge_bg[2], 1);
+        gfx_font_draw_text_centered(gfx, GFX_FONT_MEDIUM, (wchar_t *)badge,
+                                    chip_x + chip_w / 2, chip_y + chip_h / 2,
+                                    badge_fg[0], badge_fg[1], badge_fg[2], 1);
+        title_right = chip_x;
+    }
+
     int32_t title_x = left + bar_w + ui_menu_sc(6, a);
-    int32_t title_max_w = pill_x - ui_menu_sc(6, a) - title_x;
+    int32_t title_max_w = title_right - ui_menu_sc(6, a) - title_x;
     if (title_max_w < 0) title_max_w = 0;
     int32_t title_lh = 0;
     uint32_t title_font = ui_menu_fit_font(header_h, 2, font_scale_px(FONT_ROLE_LARGE), 1, &title_lh);
@@ -2614,7 +2659,7 @@ static void ui_menu_draw_standard_header(Global_State *global_state, const wchar
 }
 
 static void ui_menu_draw_header(Global_State *global_state, Widget_Menu_State *menu_state) {
-    ui_menu_draw_standard_header(global_state, menu_state->title, menu_state->header_height);
+    ui_theme_draw_header(global_state, menu_state->title, NULL, NULL, NULL, menu_state->header_height);
 }
 
 void ui_widget_menu_refresh(Key_Event *key_event, Global_State *global_state, Widget_Menu_State *menu_state) {
@@ -2721,7 +2766,7 @@ void ui_widget_menu_draw(Key_Event *key_event, Global_State *global_state, Widge
     int32_t view_px = (int32_t)menu_state->height - 1; // 条目自 y+1 起绘，可视高度少 1px
     int32_t scroll_px = (int32_t)menu_state->first_item_intex * item_height
                       + menu_state->scroll_sub_offset;
-    ui_menu_draw_scrollbar(global_state, menu_state->x + menu_state->width,
+    ui_theme_draw_scrollbar(global_state, menu_state->x + menu_state->width,
                            menu_state->y, (int32_t)menu_state->height,
                            content_px, view_px, scroll_px);
 
