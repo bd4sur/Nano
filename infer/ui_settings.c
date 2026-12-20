@@ -1669,8 +1669,8 @@ void ui_settings_menu_event(Key_Event *ke, Global_State *gs) {
         if (!s_menu_touch_active) {
             SettingsMenuLayout L;
             settings_menu_layout(gs, &L);
-            // 滚轮增量是帧缓冲像素，按基准单位换算成版面 px
-            wdy = wdy * L.m.a / ST_BASE_PX;
+            // 滚轮增量到达这里时已由页面按逻辑分辨率（320×240 基准）等比换算成帧缓冲像素，
+            // 版面几何也已按分辨率/字号缩放，直接作用到滚动位置即可（勿再乘 a/12，否则双重缩放）。
             int32_t next = ui_wheel_scroll_clamp(s_menu_scroll, wdy, L.max_scroll);
             if (next != s_menu_scroll) {
                 s_menu_scroll = next;

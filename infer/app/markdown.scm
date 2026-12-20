@@ -1,6 +1,6 @@
 ;@id=markdown
 ;@title=MD阅读器
-;@version=2026-12-10
+;@version=2026-12-20
 ;; ============================================================================
 ;; Markdown 阅读器 —— 灵机应用程序（解析 / 排版 / 渲染全部用 Scheme 实现）
 ;;
@@ -2366,8 +2366,9 @@
 ;; 平滑在这里做（页面只把像素增量原样交过来）——本 App 的拍子会在 16/60ms 之间切，
 ;; 页面替它定平滑节奏只会两层缓动叠在一起。一拍走「剩余量的 WHEEL_GAIN」，
 ;; 剩余 ≤2px 时一次走完（**保证必然归零**：否则永远差最后一点点，节拍就回不到 60ms）。
-;; 注意与滚动位置的关系：轮滚一格 = 28px ≈ 两行，一格 ~90ms 缓动到位（与宿主 GUI
-;; 的滚动控件同手感）。方向：wheel_dy > 0 = 内容上滚 = scroll_by_px 的正方向。
+;; 注意与滚动位置的关系：320×240 基准下轮滚一格 = 28px ≈ 两行（其他分辨率由页面
+;; 按 min(W/320,H/240) 等比放大），一格 ~90ms 缓动到位（与宿主 GUI 的滚动控件同手感）。
+;; 方向：wheel_dy > 0 = 内容上滚 = scroll_by_px 的正方向。
 (define wheel_step_px
   (lambda ()
     (define r wheel_rest)
@@ -2391,9 +2392,9 @@
           (set! wheel_idle WHEEL_IDLE_TICKS) }
         { (if (not (== wheel_total 0))
               { (fling_stop)   ;; 滚轮是主动定位：先刹车，再按像素缓动
-                ;; 滚轮增量是**屏幕像素**（页面按一格 28px 换算），换算成版面像素要乘 SC，
-                ;; 否则 960×720 上一格只走过不到一行
-                (set! wheel_rest (+ wheel_rest (* wheel_total SC)))
+                ;; 页面已按逻辑分辨率把滚轮增量换算成**屏幕像素**（320×240 基准一格 28px，
+                ;; 非基准分辨率按 min(W/320,H/240) 等比放大），这里直接落位即可，勿再乘 SC。
+                (set! wheel_rest (+ wheel_rest wheel_total))
                 (set! wheel_idle 0) }
               (set! wheel_idle (+ wheel_idle 1)))
           (if (not (== wheel_rest 0))

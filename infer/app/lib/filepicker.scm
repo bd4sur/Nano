@@ -1,6 +1,6 @@
 ;@id=filepicker
 ;@title=文件选择器
-;@version=2026-12-10
+;@version=2026-12-20
 ;; ============================================================================
 ;; filepicker.scm —— 可复用的「文件选择器」UI 组件（灵机应用程序层）
 ;;
@@ -467,7 +467,8 @@
   (lambda ()
     (define dy 0)
     (define px 0)
-    (set! dy (+ p_wheel_in (Math.round (/ (Touch.wheel) RS))))
+    ;; 转交来的与通道里剩的增量都是**帧缓冲像素**，先相加再按 RS 统一换算成设计坐标
+    (set! dy (Math.round (/ (+ p_wheel_in (Touch.wheel)) RS)))
     (set! p_wheel_in 0)
     (if (not (== dy 0))
         { (set! p_fling 0)   ;; 滚轮是主动定位：先刹车，不接着甩

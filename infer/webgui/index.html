@@ -1012,7 +1012,9 @@ document.addEventListener("dblclick", (e) => e.preventDefault());
 //      的位移与 DOWN 同一拍，被整段丢掉。走原生通道后，增量经 key_event->wheel_dy →
 //      am_native_Touch_set_wheel → (Touch.wheel)。
 const WHEEL_NOTCH_PX      = 100;  // 一格滚轮在像素模式（deltaMode=0）下的典型 deltaY
-const WHEEL_NOTCH_FB      = 28;   // 一格滚轮折算成多少帧缓冲像素（≈ 两条菜单项）
+const WHEEL_NOTCH_FB      = 28;   // 320×240 基准下一格滚轮折算成多少帧缓冲像素（≈ 两条菜单项）
+const WHEEL_BASE_W        = 320;  // 滚轮距离的设计基准分辨率
+const WHEEL_BASE_H        = 240;
 const WHEEL_SMOOTH_GAIN   = 0.45; // 平滑跟随系数：每帧吃掉剩余量的一部分（0.45 ≈ 90ms 走完）
 const WHEEL_IDLE_END_MS   = 140;  // 合成手势：停止滚动多久后抬起（须 > 100ms，见下方 endWheelSession）
 const WHEEL_MIN_DRAG_PX   = Math.max(12, Math.round(canvas.height / 10)); // 后端起手门槛（见下）
@@ -1020,11 +1022,15 @@ const WASM_STATE_SCHEME_APP_RUN = 80; // ui_scheme_app.h STATE_SCHEME_APP_RUN
 
 // 浏览器滚轮三档 deltaMode（0=像素 1=行 2=页）→ 统一折算成帧缓冲像素。
 // 正 = 内容上滚（看后面的内容），与 key_event->wheel_dy 的符号约定一致。
+// 一格滚轮在 320×240 基准下是 WHEEL_NOTCH_FB px；逻辑分辨率放大后按
+// min(W/320, H/240) 等比换算（与 font_scale.c / 设置页 / 灵机 App 的版面缩放同一口径，
+// 非 4:3 屏取短边），使每次滚轮占画面的比例与 320×240 一致。
 function wheelDeltaToFb(e) {
   let dy = e.deltaY;
   if (e.deltaMode === 1) dy *= WHEEL_NOTCH_PX / 3;      // 3 行 ≈ 一格
   else if (e.deltaMode === 2) dy *= WHEEL_NOTCH_PX * 3; // 一页
-  return dy * (WHEEL_NOTCH_FB / WHEEL_NOTCH_PX);
+  const scale = Math.min(canvas.width / WHEEL_BASE_W, canvas.height / WHEEL_BASE_H);
+  return dy * (WHEEL_NOTCH_FB / WHEEL_NOTCH_PX) * scale;
 }
 
 function nanoGuiState() {

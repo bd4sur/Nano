@@ -30729,3 +30729,27 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
   `check_multi_operand.py` 通过。
 - 同步：`infer/app/fourierink.scm` → `/home/bd4sur/linglong/app/fourierink.scm`，
   更新 `infer/webgui/manifest.json` 对应 size（45826）。
+
+# 2026-12-20 WASM-GUI 鼠标滚轮距离按逻辑分辨率等比缩放
+
+需求：滚轮一格的距离原按 320×240 设计（28 帧缓冲像素），在 480×360 / 480×480 /
+640×480 / 960×720 上仍是绝对 28px，占画面的比例随之变小。改为在页面统一按
+`k = min(W/320, H/240)`（与字号预置表 / 设置页 / 灵机 App 版面同一个基准，非 4:3 取短边）
+换算成帧缓冲像素：五档一格分别为 28 / 42 / 42 / 56 / 84 px，保持与 320×240 相同的距离比例。
+
+- `infer/webgui/index.html`：`wheelDeltaToFb()` 的 28px 基准乘 `min(canvas.width/320,
+  canvas.height/240)`；两条原生通道与合成手指共用该入口。
+- 去除下游已做过的"分辨率补偿"，避免双重缩放：`ui_settings.c` 不再把 `wheel_dy` 乘
+  `a/12`；`app/markdown.scm` 不再把 `wheel_total` 乘 `SC`。
+- `app/lib/filepicker.scm`：转交来的 `p_wheel_in` 与 `(Touch.wheel)` 统一按帧缓冲像素
+  相加后再 ÷`RS` 进设计坐标（原先转交量未除 `RS`，高分辨率下偏大/两条来源口径不一致）。
+- `app/filemgr.scm` 与 `filepicker.scm` 的 `(Touch.wheel) ÷ RS` 无需改动：页面缩放后
+  恰好每格 28 设计 px。
+
+验证（真 WASM + headless Chromium shell，9002 服务全程未启停；已重建五档产物）：
+- 页面侧 `wheelDeltaToFb` 与真实 `page.mouse.wheel` 投递给 `wasm_gui_on_wheel` 的总量：
+  320×240 / 480×360 / 480×480 / 640×480 / 960×720 = 28 / 42 / 42 / 56 / 84，五档全 PASS。
+- `probe_filemgr_res.js` 960×720 **48/48 PASS**：`FMWHEEL dy=56`（测试滚两格，设计坐标
+  每格仍 28）、文件选择器与滚动/点按/退出链路无回归，无 pageerror。
+- 边界关系：设置页 / Markdown 阅读器在默认字体下结果与改前一致（原本已各自补偿到
+  `28×k`），现在由页面统一负责，二者不再重复放大。
