@@ -344,7 +344,9 @@
       (set! g (String.charAt line i))   ; 注意：charAt 是（串 下标），charCodeAt 是（下标 串）
       (set! c (String.charCodeAt i line))
       (set! w (* 1.0 (Gfx.text_width_px BODY_PX g)))
-      (if (and (> (+ u w) maxw) (> i start) (not (is_tail c)))
+      ;; 严格保证行长不超过 maxw：收尾标点超宽时也在标点前断行（旧版为避头点
+      ;; 放行 is_tail 会让该行实际超出版心宽，文字溢出到右侧外面）
+      (if (and (> (+ u w) maxw) (> i start))
           {
             (push out (String.slice line start i))
             (set! start i)

@@ -603,10 +603,18 @@
 (define conv_y0
   (lambda () (if (== viz 1) TXT_Y_VIS CONV_Y)))
 
-;; 对话区可用宽度（**半角单位数**：按实测全角步进折算，右侧让给滚动条；
-;; 折行器 TV.wrap_units 是按半角单位切的，故这里必须用单位数而不是像素）
+;; 对话区可用宽度（像素宽；右侧让给滚动条，折行按实际字形步进计算）
+(define conv_w
+  (lambda () (max2 1 (- (- SB_X (conv_x)) (sx 2)))))
+
+;; 兼容版面诊断输出的半角单位数（不是实际折行宽度）
 (define conv_units
-  (lambda () (max2 4 (Math.floor (/ (- (- SB_X (conv_x)) (sx 2)) UH)))))
+  (lambda () (max2 4 (Math.floor (/ (conv_w) UH)))))
+
+;; 逐字符实际步进（用通用控件带缓存的字宽查询，与 (Gfx.draw_text_px FPX ...) 同源）
+(define conv_measure
+  (lambda (cp)
+    (TV.char_width conv_view cp)))
 
 (define conv_lines
   (lambda () (max2 1 (Math.floor (/ (- CONV_BOT (conv_y0)) LINE_H)))))
@@ -623,14 +631,14 @@
     (TV.set_text_dy conv_view 0)
     (TV.set_scrollbar_geom conv_view SB_X SB_W)
     (TV.set_scrollbar_style conv_view #f 0 (max2 8 (sx 8)))
+    (TV.set_wrap_mode conv_view 0)
     #t))
 
 ;; 折行：把 s 切成若干行追加进 ln_text/ln_kind。
-;; 硬换行（'\n'）与软折行由通用文本控件 TV.wrap_units 完成——模型输出里的换行符
-;; 必须真的换行（12px 字模没有 '\n' 字形，整段直接 draw_text 会"什么也不画"）。
+;; 硬换行（'\n'）与软折行由通用文本控件 TV.wrap_px 完成（按实际字形步进量宽）。
 (define wrap_push
-  (lambda (s kind maxu)
-    (define ls (TV.wrap_units s maxu))
+  (lambda (s kind maxw)
+    (define ls (TV.wrap_px s maxw conv_measure))
     (define n (length ls))
     (define i 0)
     (while (< i n) {
@@ -671,7 +679,7 @@
   (lambda ()
     (define i 0)
     (define n (length c_text))
-    (define mu (conv_units))
+    (define mu (conv_w))
     (sync_conv_view)
     (set! ln_text (cdr '(0)))
     (set! ln_kind (cdr '(0)))

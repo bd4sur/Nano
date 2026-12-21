@@ -88,7 +88,6 @@
 (TV.set_scrollbar_border np_view #f 0 0 0)
 (TV.set_scrollbar_style np_view #f 0 8)
 (TV.set_wrap_mode np_view 0)
-(TV.set_measure np_view (lambda (cp) (FSX.char_w cp)))
 (define layout_dirty 1)
 (define cur_path "")         ;; 当前文件（资源根相对路径；"" = 新建未命名）
 (define dirty 0)             ;; 有未保存修改

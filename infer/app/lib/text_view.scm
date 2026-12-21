@@ -73,6 +73,7 @@
 ;;   (TV.reset v)                                清空触摸/惯性状态（切页时调用）
 ;;   (TV.draw v)                                 绘制文本 + 滚动条
 ;;   (TV.wrap_units s maxu) / (TV.wrap_px s maxw measure)  纯折行函数
+;;   (TV.char_width v cp)                        当前字号下字符实际步进（带缓存）
 ;;
 ;; 解释器约束（manual.md，逐条遵守）：算术/比较恒二参数；无一元取负；无 let/map/
 ;;   apply；define 一律写在 lambda 体顶层；cond 每子句单表达式；空表一律现造；
@@ -84,6 +85,7 @@
 (native Math)
 (native String)
 (native System)
+(native Table)
 
 ;; ---- 描述表字段下标 -------------------------------------------------------
 (define F_LINES 0)      ;; 行记录列表，每条 (文本 r g b)
@@ -126,7 +128,9 @@
 (define F_FLV 37)       ;; 惯性速度 px/s
 (define F_FLPOS 38)     ;; 惯性滚动浮点位置
 (define F_FLTS 39)      ;; 惯性上一帧时间 ms
-(define F_COUNT 40)
+(define F_CACHE 40)     ;; 字形步进缓存（Table: 码点 → 宽度）
+(define F_CACHE_PX 41)  ;; 缓存对应的字号 px
+(define F_COUNT 42)
 
 ;; ---- 小工具 ---------------------------------------------------------------
 (define elist (lambda () (cdr '(0))))
@@ -188,6 +192,8 @@
     (put v F_FLV 0.0)
     (put v F_FLPOS 0.0)
     (put v F_FLTS 0)
+    (put v F_CACHE (Table.make))
+    (put v F_CACHE_PX -1)
     v))
 
 ;; ---- 折行纯函数（与 app/lib/chat_text.scm 同口径 + 像素宽度版）------------
@@ -469,14 +475,33 @@
     (put v F_SCROLL ns)
     #t))
 
+;; 取单字符在当前字号下的实际步进宽度（带缓存；字号变化时自动失效）
+(define char_width
+  (lambda (v cp)
+    (define fpx (get_item v F_FPX))
+    (define cache #f)
+    (define w #f)
+    (if (not (== fpx (get_item v F_CACHE_PX)))
+        {
+          (put v F_CACHE (Table.make))
+          (put v F_CACHE_PX fpx)
+        }
+        #f)
+    (set! cache (get_item v F_CACHE))
+    (set! w (Table.get cache cp))
+    (if (undefined? w)
+        {
+          (set! w (Gfx.text_width_px fpx (String.fromCharCode cp)))
+          (Table.set cache cp w)
+        }
+        #f)
+    w))
+
 ;; 按当前折行模式把纯文本 s 折成行并设置（maxw：像素模式为像素宽，单位模式为单位数）
 (define set_text
   (lambda (v s maxw)
     (define mode (get_item v F_WMODE))
     (define measure (get_item v F_MEASURE))
-    (define fi #f)
-    (define half 7)
-    (define full 12)
     (define dfn #f)
     (define raw (elist))
     (define out (elist))
@@ -492,14 +517,10 @@
           (if measure
               (set! raw (wrap_px s maxw measure))
               {
-                (set! fi (Gfx.font_info_px (get_item v F_FPX)))
-                (if (list? fi)
-                    {
-                      (set! half (max2 1 (Math.round (get_item fi 0))))
-                      (set! full (max2 1 (Math.round (get_item fi 1))))
-                    }
-                    #f)
-                (set! dfn (lambda (cp) (if (is_wide cp) full half)))
+                ;; 默认逐字符向宿主问**实际字形步进**（与 Gfx.draw_text_px 同源），
+                ;; 不能用「半角/全角固定步进」估算——矢量字体各字符宽度不同，估算会
+                ;; 偏小并导致折行后一行实际超出版心宽度。
+                (set! dfn (lambda (cp) (char_width v cp)))
                 (set! raw (wrap_px s maxw dfn))
               })
         })
