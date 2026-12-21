@@ -1,20 +1,21 @@
 ;@id=emergence
 ;@title=人工生命
-;@version=2026-12-13
+;@version=2026-12-21
 ;; ============================================================================
-;; 人工生命（Emergence / ALife）—— 灵机应用程序：四个"简单规则 → 复杂行为"的合集
+;; 人工生命（Emergence / ALife）—— 灵机应用程序：五个"简单规则 → 复杂行为"的合集
 ;;
 ;; 运行环境：灵机（Animac）解释器 + Nano Gfx / Touch / Key / Diag 本地库
 ;;
-;; 本 App 把原先四个独立 App 合并成一页四签（底部页签栏），Tab / ←→ / 数字键 1~4
+;; 本 App 把原先五个独立 App 合并成一页五签（底部页签栏），Tab / ←→ / 数字键 1~5
 ;; 或点页签切换：
-;;     ① 生命游戏   app/lib/alife_gol.scm       （康威，B3/S23，离散二值 CA）
-;;     ② 反应扩散   app/lib/alife_grayscott.scm （Gray-Scott PDE 数值解）
-;;     ③ Lenia      app/lib/alife_lenia.scm     （连续态元胞自动机，环形核卷积）
-;;     ④ 粒子生命   app/lib/alife_particle.scm  （离格多体：距离核力自组织）
+;;     ① 生命游戏   app/lib/alife_gol.scm        （康威，B3/S23，离散二值 CA）
+;;     ② 反应扩散   app/lib/alife_grayscott.scm  （Gray-Scott PDE 数值解）
+;;     ③ Lenia      app/lib/alife_lenia.scm      （连续态元胞自动机，环形核卷积）
+;;     ④ 粒子生命   app/lib/alife_particle.scm   （离格多体：距离核力自组织）
+;;     ⑤ 流沙       app/lib/alife_fallingsand.scm（106×80 颗粒物理沙盒，8 材质）
 ;;
 ;; 分工（这是本文件唯一的架构决定）：
-;;   · 四个模型各自是一个**库**（app/lib/alife_*.scm），内部状态全部是模块级变量；
+;;   · 五个模型各自是一个**库**（app/lib/alife_*.scm），内部状态全部是模块级变量；
 ;;     它们不再自装定时器、不再推屏、不再管退出按钮。对外只有四个入口：
 ;;         init   —— 一次性初始化（撒种/建核/分配表）
 ;;         tick   —— 推进一拍（内部可能被抢占拆到多帧，宿主不关心）
@@ -25,15 +26,16 @@
 ;;
 ;; 为什么切换能"保持状态不变"：状态活在库的模块级变量里，切页只是**不再调它的
 ;; tick**——不销毁、不重置、不重新初始化。切回来时用 draw 补一帧即可。
-;; 反过来说，后台页**不推进**（省 CPU；四个模型都在同一进程里跑会很重）。
+;; 反过来说，后台页**不推进**（省 CPU；五个模型都在同一进程里跑会很重）。
 ;;
 ;; 节拍（为什么不是每拍都 tick）：一个进程只能有一个定时器（上游运行时每轮事件循环
-;; 对同一进程只触发一个定时器回调，见 app/lib/exit.scm 头部），所以四页共用一个 8ms
+;; 对同一进程只触发一个定时器回调，见 app/lib/exit.scm 头部），所以五页共用一个 8ms
 ;; 的定时器（≈每个宿主帧一次回调），每页再按「每几拍走一步」自己的节奏：
 ;;     生命游戏 每拍 1 代（≈60 代/秒，与原 App 一致）
 ;;     反应扩散 每 6 拍 1 步（≈10 步/秒，与原 App 的 wasm 实测 8~12fps 同量级）
 ;;     Lenia    每 3 拍 1 步（≈20 步/秒，原 App 50ms/拍 × 2 步的实测同量级）
 ;;     粒子生命 每拍 1 步（≈60 步/秒，与原 App 一致）
+;;     流沙     每 2 拍 1 步（≈30 步/秒，与原独立 App 的 TICK_MS=33 一致）
 ;; 计时用**回调计数**而不是 (Diag.ms) 的差值：宿主只在本轮有空时才触发回调，错过的
 ;; 周期会被合并，按墙上时间做累加会让慢机上的页跳步；按帧计数则每页的"一步/几帧"
 ;; 在任何帧率下都是同一个观感。
@@ -46,16 +48,16 @@
 ;; 版面（任意逻辑分辨率 / 任意宿主字号，几何全在 app/lib/alife_layout.scm）：
 ;;   y 0..TOP_H-1        当前页的顶栏（各页自己画：一行 HUD = 标题 | 参数 | 右侧计数）
 ;;   y TOP_H..TAB_Y-1    当前页的内容区（各页自己按需切网格 / 世界坐标）
-;;   y TAB_Y..SH-1       页签栏：4 个页签等分「左缘 → 退出按钮前」的宽度 + 右端「退出」
+;;   y TAB_Y..SH-1       页签栏：5 个页签等分「左缘 → 退出按钮前」的宽度 + 右端「退出」
 ;; 顶栏与页签栏的高度都 = round(1.6 × 中号字体行高)，栏内文字与按钮一律垂直居中。
-;; 这两个高度只有一份定义（alife_layout.scm 的 TOP_H / TAB_H，外壳与四个页面库共用）；
+;; 这两个高度只有一份定义（alife_layout.scm 的 TOP_H / TAB_H，外壳与五个页面库共用）；
 ;; 以前每个文件各写一个 18/12/30 的字面量、靠注释“必须一致”的做法已删除。
 ;; 页签栏由本 App **在页的内容画完之后**覆盖绘制，所以各页可以放心整屏重绘
 ;; （包括 Gfx.clear）；各页只需把内容铺到 y<TAB_Y 为止。
 ;;
 ;; 输入：
 ;;   · 触屏：点页签切换（只吞掉落在页签栏里的按下沿，页的内容区照旧收得到触摸）；
-;;   · 键盘：（native Key）Tab / → 下一签，← 上一签，1~4 直跳；
+;;   · 键盘：（native Key）Tab / → 下一签，← 上一签，1~5 直跳；
 ;;   · 硬 A/ESC：与其它 App 一致——(EX.check) 弹全局退出确认框。
 ;;
 ;; 解释器约束（manual.md + doc/AGENTS.md，逐条遵守）：算术恒二参数；无 list/let；
@@ -79,12 +81,13 @@
 (define max2 AL.max2)
 (define min2 AL.min2)
 
-;; 四个模型（原 app/gol.scm / grayscott.scm / lenia.scm / particlelife.scm，
-;; 2026-11 并入本 App 后降格为库；库名不能带点号，别名不能与被导入名冲突）
+;; 五个模型（原 app/gol.scm / grayscott.scm / lenia.scm / particlelife.scm /
+;; fallingsand.scm，2026-11 / 2026-12 并入本 App 后降格为库；别名不能冲突）
 (import GOL "app/lib/alife_gol.scm")
 (import GS  "app/lib/alife_grayscott.scm")
 (import LN  "app/lib/alife_lenia.scm")
 (import PL  "app/lib/alife_particle.scm")
+(import FS  "app/lib/alife_fallingsand.scm")
 
 ;; ---- 版面几何 --------------------------------------------------------------
 ;; 全部来自 alife_layout.scm（K = min(W/320,H/240)，顶栏/底栏 = round(1.6×中号行高)）：
@@ -92,7 +95,7 @@
 
 (define W AL.SW)                  ; 画布宽
 (define H AL.SH)                  ; 画布高
-(define TAB_N 4)                  ; 页签数
+(define TAB_N 5)                  ; 页签数
 (define TB_H AL.TAB_H)            ; 页签栏高度（= 顶栏高 = round(1.6×中号行高)）
 (define TB_Y AL.TAB_Y)            ; 页签栏顶边 = H − TB_H
 (define TB_X AL.MG)               ; 第一个页签的左边
@@ -147,36 +150,41 @@
   (lambda (i)
     (if (== i 0) 1
         (if (== i 1) 6
-            (if (== i 2) 3 1)))))
+            (if (== i 2) 3
+                (if (== i 3) 1 2))))))
 
 ;; 每页的单帧时间片（各库自己声明，这里只做分发）
 (define budget_of
   (lambda (i)
     (if (== i 0) GOL.budget
         (if (== i 1) GS.budget
-            (if (== i 2) LN.budget PL.budget)))))
+            (if (== i 2) LN.budget
+                (if (== i 3) PL.budget FS.budget))))))
 
-;; 页签文案（中号字；320×240 上 4 个全角字 = 48px，页签宽 64px 装得下；
+;; 页签文案（中号字；320×240 上 5 个页签各约 51px，4 个全角字由 fit_px 自动收小；
 ;; 再窄就把该页签的字号收小，见 (draw_tabs)）
 (define label_of
   (lambda (i)
     (if (== i 0) "生命游戏"
         (if (== i 1) "反应扩散"
-            (if (== i 2) "Lenia" "粒子生命")))))
+            (if (== i 2) "Lenia"
+                (if (== i 3) "粒子生命" "流沙"))))))
 
 ;; 页名（诊断行用）
 (define name_of
   (lambda (i)
     (if (== i 0) "gol"
         (if (== i 1) "grayscott"
-            (if (== i 2) "lenia" "particlelife")))))
+            (if (== i 2) "lenia"
+                (if (== i 3) "particlelife" "fallingsand"))))))
 
 ;; 该页已推进的步数（诊断用：切页时打一行，e2e 据此断言"切页不重置状态"）
 (define steps_of
   (lambda (i)
     (if (== i 0) (GOL.steps)
         (if (== i 1) (GS.steps)
-            (if (== i 2) (LN.steps) (PL.steps))))))
+            (if (== i 2) (LN.steps)
+                (if (== i 3) (PL.steps) (FS.steps)))))))
 
 ;; ---- 分发：推进 / 重绘（用平铺 if，不建闭包表）-----------------------------
 
@@ -185,19 +193,21 @@
     (if (== cur 0) (GOL.tick) #f)
     (if (== cur 1) (GS.tick) #f)
     (if (== cur 2) (LN.tick) #f)
-    (if (== cur 3) (PL.tick) #f)))
+    (if (== cur 3) (PL.tick) #f)
+    (if (== cur 4) (FS.tick) #f)))
 
 (define run_draw
   (lambda ()
     (if (== cur 0) (GOL.draw) #f)
     (if (== cur 1) (GS.draw) #f)
     (if (== cur 2) (LN.draw) #f)
-    (if (== cur 3) (PL.draw) #f)))
+    (if (== cur 3) (PL.draw) #f)
+    (if (== cur 4) (FS.draw) #f)))
 
 ;; ---- 页签栏 ----------------------------------------------------------------
 
-;; 页签 i 的左边（步进 = 页签宽 + 间隙；320×240 上是 2, 68, 134, 200，右端 264，
-;; 给右端的「退出」按钮（x=270 起）留 6px）
+;; 页签 i 的左边（步进 = 页签宽 + 间隙；320×240 上 5 枚页签步进 53，右端 265，
+;; 给右端的「退出」按钮（x=270 起）留 5px）
 (define tab_x
   (lambda (i)
     (+ TB_X (* i (+ TB_W TB_GAP)))))
@@ -217,7 +227,7 @@
                     -1))))
   }))
 
-;; 画页签栏：深底 + 顶边细线 + 4 个页签（当前页高亮）+ 不画退出按钮（调用方画）
+;; 画页签栏：深底 + 顶边细线 + 5 个页签（当前页高亮）+ 不画退出按钮（调用方画）
 ;; 页签文字一律走 AL.tbox_px：墨迹盒垂直居中 + 水平居中，放不下就把该页签的字号收小；
 ;; 不再用 (Gfx.set_font) 的进程级单例，也不再写死 12px / 左内衬 8px。
 (define draw_tabs
@@ -287,10 +297,11 @@
                   (display "[emergence] tab=") (display i)
                   (display " ") (display (name_of i))
                   (display " steps=") (display (steps_of i))
-                  ;; 四页各自已推进的步数（gol/grayscott/lenia/particlelife）：
+                  ;; 五页各自已推进的步数（gol/grayscott/lenia/particlelife/fallingsand）：
                   ;; e2e 用它断言"切页保留状态、后台页不推进"（切页那一刻打一行）。
                   (display " all=") (display (GOL.steps)) (display "/") (display (GS.steps))
-                  (display "/") (display (LN.steps)) (display "/") (display (PL.steps)) (newline)
+                  (display "/") (display (LN.steps)) (display "/") (display (PL.steps))
+                  (display "/") (display (FS.steps)) (newline)
                 })))))
 
 (define next_tab
@@ -332,14 +343,14 @@
 ;; ---- 输入：键盘 ------------------------------------------------------------
 
 ;; 一次取完本拍所有按下沿（不取完会在队列里攒着，切页会"连跳好几页"）。
-;; 键码见 manual / hal_key.h：tab=9 left=3 right=4，'1'..'4' = 49..52。
+;; 键码见 manual / hal_key.h：tab=9 left=3 right=4，'1'..'5' = 49..53。
 ;; 27（ESC/A）不在这里处理——它由宿主记成返回请求，交给 (EX.check)。
 (define handle_key
   (lambda (k)
     (if (== k 9) (next_tab) #f)
     (if (== k 3) (prev_tab) #f)
     (if (== k 4) (next_tab) #f)
-    (if (>= k 49) { (if (<= k 52) (switch_to (- k 49)) #f) } #f)))
+    (if (>= k 49) { (if (<= k 53) (switch_to (- k 49)) #f) } #f)))
 
 (define read_key
   (lambda ()
@@ -362,7 +373,7 @@
     {
       (EX.check)                 ; 返回请求 / 右下角「退出」按钮（宿主在触摸边沿判定）
       (read_touch)               ; 点页签切换
-      (read_key)                 ; Tab / ←→ / 1~4
+      (read_key)                 ; Tab / ←→ / 1~5
       (set! acc (+ acc 1))
       (if (>= acc (pace_of cur))
           { (set! acc 0) (set! dirty 1) (run_tick) }
@@ -404,7 +415,7 @@
 
 ;; ---- 启动 ------------------------------------------------------------------
 ;;   顺序：`(AL.ensure)`（import 处已跑）→ `EX.install_with`（exit.scm 按分辨率/字号先算
-;;   自己的按钮几何，本 App 的页签宽要用 EX.btn_w）→ 四个库的 init（各自撒种/建核/
+;;   自己的按钮几何，本 App 的页签宽要用 EX.btn_w）→ 五个库的 init（各自撒种/建核/
 ;;   分配表，并按 alife_layout 的几何切网格）→ 首帧 → 诊断行 → 定时器。
 
 (EX.install_with redraw)
@@ -412,6 +423,7 @@
 (GS.init)
 (LN.init)
 (PL.init)
+(FS.init)
 (App.set_timeslice (budget_of 0))
 (Gfx.clear)
 (GOL.draw)

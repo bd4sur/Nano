@@ -1,73 +1,71 @@
-;@id=fallingsand
-;@title=流沙
-;@version=2026-12-21
-;; =============================================================================
-;; 沙盒颗粒物理（Falling Sand）—— 灵机应用程序（Nano-WASM-GUI）
+;; ============================================================================
+;; 沙盒颗粒物理（Falling Sand）—— 人工生命合集 emergence.scm 的「流沙」页（库）
+;;
+;; 本文件原本是独立 App（app/fallingsand.scm）。2026-12-21 并入 app/emergence.scm
+;; 后**降格为库**：不装定时器、不推屏、不管退出按钮；对外只有
+;;   init（一次性初始化）/ tick（推进一步+输入+重绘）/ draw（整屏重绘）/
+;;   budget（时间片）/ steps（已推进步数，诊断用）。
 ;;
 ;; 106×80 格的颗粒物理沙盒：沙 / 水 / 油 / 火 / 植物 / 酸 / 蒸汽 / 石，八种材质，
-;; 触屏撒料与擦除，重力方向实时取自 (Imu.gravity_x, Imu.gravity_y) —— 把机器
-;; 倒过来，沙就往上流；侧过来，沙就顺着侧壁流。物理内核见 app/lib/sand_core.scm。
+;; 触屏撒料与擦除，重力方向实时取自 (Imu.gravity_x, Imu.gravity_y)。物理内核见
+;; app/lib/sand_core.scm。
 ;;
-;; 本文件只做界面与输入：
-;;   · 把内核的“绘制表”（本步变动过的格子）画出来（稳态零绘制成本）；
-;;   · 顶部细条 HUD：当前材质按钮（点按打开材质面板）/ 重力方位箭头 / 活跃格数
-;;     与单步耗时读数 / 右上角统一的「退出」按钮（app/lib/exit.scm）；
-;;   · 底部材质面板（点按顶部材质按钮弹出）：八种材质 + 擦除 + 清屏。
-;;
-;; 2026-12-21 任意分辨率 / 任意字号适配：以 320×240 + 中号 12px 为设计基准，由
-;; layout_init 按现测画布尺寸与宿主语义中号字号现算全部屏幕几何。顶栏高度 =
-;; round(1.6 × 中号行高)（下限容下墨高与「退出」按钮），栏内文字按墨迹盒、按钮按
-;; 矩形垂直居中；网格按屏幕像素重新分格，底部材质面板高度随字号行高现算。
+;; 版面全部由人工生命合集共用库 alife_layout.scm 约束：
+;;   · 顶栏 = AL.TOP_H（与页签栏同高 = round(1.6 × 中号行高)），本页在顶栏里画
+;;     材质按钮 / 重力方位箭头 / 活跃格数+单步耗时读数（栏内垂直居中）；
+;;   · 内容区 = AL.CONT_Y .. AL.TAB_Y，106×80 网格按像素铺满内容区；
+;;   · 底部材质面板贴内容区底边（TAB_Y 之上，不压页签栏）；
+;;   · 退出按钮统一由外壳画在页签栏右端，本库不再画/不再消费返回键。
 ;;
 ;; 交互：
 ;;   · 在画面上按住拖动 = 撒当前材质；选「擦」时是擦除；
-;;   · 点顶部左侧的材质方块 = 打开材质面板；点面板里的格子 = 选中并收起；
-;;   · 右上角「退出」/ 硬 A = 全局退出确认框（宿主提供）。
+;;   · 点顶栏左侧材质方块 = 打开材质面板；点面板里的格子 = 选中并收起；
+;;   · 点页签栏切换页面属于外壳输入，本库只看内容区/顶栏里的触摸。
 ;;
 ;; 解释器约束（manual.md + doc/AGENTS.md，逐条遵守）：
 ;;   算术恒二参数、没有一元取负、没有 let/list/map、`/` 与 `mod` 恒返回浮点
 ;;   （下标一律 Math.floor）、`'()` 是静态槽（长表只 push 一次）、块内只用 set!
 ;;   且临时量按“谁写谁读”分名（w_/h_/u_/c_/ga_/p_ 前缀）、运行期不造字符串（≤32
 ;;   字符会被驻留且永不释放）—— 数字一律用 10 个字模逐位贴。
-;; =============================================================================
+;; ============================================================================
 
 (native Gfx)
 (native Math)
-(native System)
 (native Touch)
 (native Imu)
 (native Diag)
 (import S "app/lib/sand_core.scm")
-(import EX "app/lib/exit.scm")
+(import AL "app/lib/alife_layout.scm")
+(AL.ensure)
 
-;; ---- 画布 / 设计基准（320x240 + 中号 12px）-------------------------------
+;; ---- 画布 / 设计基准（沿用合集共用版面：320x240 + 中号 12px）--------------
 (define DW 320.0)
 (define DH 240.0)
-(define SW 320)                  ; 屏宽（layout_init 现测）
-(define SH 240)                  ; 屏高
+(define SW AL.SW)                ; 屏宽
+(define SH AL.SH)                ; 屏高
 (define SX 1.0)                  ; SW / 320
 (define SY 1.0)                  ; SH / 240
 (define SC 1.0)                  ; min(SX, SY)
-(define KS 1.0)                  ; PM / 12
-(define K 1.0)                   ; min(max(SC, KS), SY)：边距/厚度比例
-(define PMW 12)                  ; 宿主语义中号字号（诊断用）
-(define PM 12)                   ; 有效中号字号（极端字号下逐 px 收小，下限 8）
-(define LH 16)                   ; 中号行高（现问宿主）
-(define IH 12)                   ; 中号墨高（「中」基线上高 + 下深）
+(define KS 1.0)                  ; PM / 12（诊断用）
+(define K AL.K)                  ; 设计 px → 屏幕 px 的厚度比例
+(define PMW AL.PM)               ; 宿主语义中号字号（诊断用）
+(define PM AL.PM)                ; 有效中号字号（极端字号下逐 px 收小，下限 8）
+(define LH AL.LH)                ; 中号行高（现问宿主）
+(define IH AL.IH)                ; 中号墨高
 
-;; ---- 画布与网格（像素映射；layout_init 现算）------------------------------
+;; ---- 画布内网格（像素映射；init 时按 AL 内容区现算）----------------------
 (define GX0 1)                   ; 网格左边界像素
-(define GY0 0)                   ; 网格上边界像素
+(define GY0 AL.CONT_Y)           ; 网格上边界像素（内容区顶）
 (define GW 318)                  ; 网格像素宽
-(define GH 240)                  ; 网格像素高
+(define GH AL.CONT_H)            ; 网格像素高（内容区高）
 (define BORDER 1)                ; 左右边框像素宽
-(define TICK_MS 33)              ; ≈30 步/秒
+(define TAB_Y AL.TAB_Y)          ; 页签栏上沿；内容/面板不得越过
 
-;; ---- 顶部 HUD（虚拟顶栏；高度 = round(1.6 × 中号行高)）--------------------
-(define BAR_H 26)
-(define HUD_H 26)                ; 顶部 HUD 带高（触屏落在这个带里不当撒料）
+;; ---- 顶部 HUD（外壳顶栏；高度由 AL.TOP_H 统一给）---------------------------
+(define BAR_H AL.CONT_Y)         ; 顶栏高 = AL.TOP_H
+(define HUD_H AL.CONT_Y)         ; 顶部 HUD 带高（触屏落在这个带里不当撒料）
 (define CH_H 16)                 ; 顶栏控件高度
-(define CONT_Y 5)                ; 控件统一顶 y（栏内垂直居中）
+(define CONT_Y 5)                ; 控件统一顶 y（栏内垂直居中；临时量）
 (define MB_X 2)                  ; 材质按钮
 (define MB_Y 5)
 (define MB_W 32)
@@ -92,15 +90,15 @@
 (define SLOT4 28)                ; 4 位数字槽宽
 
 ;; ---- 底部材质面板 -----------------------------------------------------------
-(define PN_Y 196)
+(define PN_Y 170)
 (define PN_H 44)
 (define SLOT_W 32.0)             ; 单槽宽 = SW / 10
 (define PN_PADT 6)               ; 面板上内边距
 (define PN_SWH 16)               ; 色块高度
 (define PN_GAP 4)                ; 色块与标签间距
 (define PN_BOT 2)                ; 面板下内边距
-(define PN_BAND_Y 222)           ; 标签行带顶
-(define PN_TY 224)               ; 标签墨迹顶（行带内垂直居中）
+(define PN_BAND_Y 196)           ; 标签行带顶
+(define PN_TY 198)               ; 标签墨迹顶（行带内垂直居中）
 (define CHARW 12)                ; 单个面板标签字宽（现测）
 
 ;; ---- 材质配色（索引 = 材质编号，见 sand_core.scm） -------------------------
@@ -230,25 +228,24 @@
     (define w_step 12)
     (define w_ms 12)
     (define content 0)
-    (define exit_x 0)
     (define min_slot 1)
     {
       (set! KS (/ (+ 0.0 PM) 12.0))
-      (set! K (min2 (max2 SC KS) SY))
+      (set! K AL.K)
       (if (< K 0.05) (set! K 0.05) #f)
       (metrics)
 
-      ;; 网格铺满屏幕（左右各留边框，纵向铺满）
+      ;; 网格铺满内容区（左右各留边框，上下由 alife_layout 的顶栏/页签栏夹住）
       (set! BORDER (u 1))
       (set! GX0 BORDER)
-      (set! GY0 0)
+      (set! GY0 AL.CONT_Y)
       (set! GW (- SW (* 2 BORDER)))
       (if (< GW 1) (set! GW 1) #f)
-      (set! GH SH)
-
-      ;; 顶栏：高度 = round(1.6 × 中号行高)，下限容下墨高与退出按钮
-      (set! BAR_H (max2 (rnd (* 1.6 LH))
-                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (set! GH AL.CONT_H)
+      (if (< GH 1) (set! GH 1) #f)
+      (set! TAB_Y AL.TAB_Y)
+      ;; 顶栏高度由合集外壳统一给（= round(1.6 × 中号行高)），本页只在其内居中摆控件
+      (set! BAR_H AL.CONT_Y)
       (if (< BAR_H 1) (set! BAR_H 1) #f)
       (set! HUD_H BAR_H)
       (set! CH_H (min2 BAR_H (max2 (u 16) (+ IH (* 2 (u 2))))))
@@ -267,7 +264,7 @@
       (set! IF_Y CONT_Y)
       (set! IF_H CH_H)
 
-      ;; 读数条内部：按现测字宽从做到右排，位置存入全局供每帧绘制
+      ;; 读数条内部：按现测字宽从左到右排，位置存入全局供每帧绘制
       (set! padx (max2 1 (u 1)))
       (set! g1 (max2 1 (u 1)))
       (set! g2 (max2 1 (u 6)))
@@ -287,35 +284,41 @@
       (set! IF_W (max2 (u 110) (- content IF_X)))
       (set! IF_TY (vcen IF_Y IF_H))
 
-      ;; 底部材质面板：高度由内边距 + 色块 + 间距 + 标签行高 + 下内边距现算
+      ;; 底部材质面板：高度由内边距 + 色块 + 间距 + 标签行高 + 下内边距现算；
+      ;; 贴内容区底边（页签栏上沿 TAB_Y 之上，不压页签栏）
       (set! PN_PADT (u 6))
       (set! PN_SWH (max2 1 (u 16)))
       (set! PN_GAP (u 4))
       (set! PN_BOT (u 2))
       (set! PN_H (+ (+ (+ (+ PN_PADT PN_SWH) PN_GAP) LH) PN_BOT))
-      (set! PN_Y (- SH PN_H))
+      (set! PN_Y (- TAB_Y PN_H))
       (set! PN_BAND_Y (+ (+ (+ PN_Y PN_PADT) PN_SWH) PN_GAP))
       (set! PN_TY (vcen PN_BAND_Y LH))
       (set! SLOT_W (/ (+ 0.0 SW) 10.0))
       (set! CHARW (max2 1 (rnd (tw "沙"))))
 
-      ;; 可行性：顶栏控件不碰退出按钮；面板不吞掉整屏；面板标签放得进槽
-      (set! exit_x (rnd (EX.bx)))
-      (if (> (+ IF_X IF_W) (- exit_x (u 4))) (set! ok 0) #f)
-      (if (> (+ BAR_H PN_H) SH) (set! ok 0) #f)
+      ;; 可行性：顶栏控件不出屏；面板放得进内容区；面板标签放得进槽
+      (if (> (+ IF_X IF_W) (- SW (u 2))) (set! ok 0) #f)
+      (if (> (+ BAR_H PN_H) TAB_Y) (set! ok 0) #f)
+      (if (< PN_Y BAR_H) (set! ok 0) #f)
       (set! min_slot (Math.floor (/ (+ 0.0 SW) 10.0)))
       (if (< min_slot 1) (set! min_slot 1) #f)
       (if (> (+ CHARW (* 2 (u 2))) min_slot) (set! ok 0) #f)
-      (if (> (rnd EX.btn_w) SW) (set! ok 0) #f)
       (if (< GW 1) (set! ok 0) #f)
-      (if (< PN_Y 0) (set! ok 0) #f)
+      (if (< GH 1) (set! ok 0) #f)
       ok
     }))
 
 (define diag_layout
   (lambda ()
     {
-      (display "[fallingsand] layout screen=") (display SW) (display "x") (display SH)
+      (display "[fallingsand] grid x=") (display GX0)
+      (display " y=") (display GY0)
+      (display " w=") (display GW)
+      (display " h=") (display GH)
+      (display " border=") (display BORDER)
+      (display " top=") (display BAR_H)
+      (display " tab=") (display TAB_Y)
       (display " sx=") (display (Math.to_fixed SX 3))
       (display " sy=") (display (Math.to_fixed SY 3))
       (display " sc=") (display (Math.to_fixed SC 3))
@@ -323,10 +326,6 @@
       (display " k=") (display (Math.to_fixed K 3))
       (display " pmw=") (display PMW) (display " pm=") (display PM)
       (display " lh=") (display LH) (display " ih=") (display IH)
-      (display " bar=") (display BAR_H)
-      (display " grid=") (display GX0) (display ",") (display GY0)
-      (display ",") (display GW) (display ",") (display GH)
-      (display ",") (display BORDER)
       (display " mb=") (display MB_X) (display ",") (display MB_Y)
       (display ",") (display MB_W) (display ",") (display MB_H)
       (display " ga=") (display GA_X) (display ",") (display GA_Y)
@@ -335,9 +334,6 @@
       (display ",") (display IF_W) (display ",") (display IF_H)
       (display " pn=") (display PN_Y) (display ",") (display PN_H)
       (display ",") (display SLOT_W) (display ",") (display PN_SWH)
-      (display " ex=") (display (rnd (EX.bx))) (display ",")
-      (display (rnd EX.btn_y)) (display ",")
-      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
       (newline)
       #t
     }))
@@ -346,14 +342,14 @@
   (lambda ()
     (define done 0)
     {
-      (set! SW (max2 1 (rnd (Gfx.width))))
-      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SW AL.SW)
+      (set! SH AL.SH)
       (set! SX (/ (+ 0.0 SW) DW))
       (set! SY (/ (+ 0.0 SH) DH))
       (set! SC (max2 0.01 (min2 SX SY)))
-      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! K AL.K)
+      (set! PMW (clampv (rnd AL.PM) 8 48))
       (set! PM PMW)
-      (EX.set_bar_h 0)
       (set! done 0)
       (while (== done 0)
         {
@@ -364,7 +360,6 @@
                   (set! PM (- PM 1))
                   (set! done 1)))
         })
-      (EX.set_bar_h BAR_H)
       (diag_layout)
       #t
     }))
@@ -395,7 +390,7 @@
 ;; 整屏重绘（启动、清屏、面板收起、退出框关闭后）
 (define draw_all
   (lambda ()
-    (Gfx.fill_rect 0 0 SW SH 10 11 18)
+    (Gfx.fill_rect 0 GY0 SW GH 10 11 18)
     (set! w_y2 0)
     (while (< w_y2 S.H) {
       (set! w_x2 0)
@@ -404,9 +399,9 @@
         (if (> (get_item S.g w_k) 0) (draw_cell w_k) #f)
         (set! w_x2 (+ w_x2 1)) })
       (set! w_y2 (+ w_y2 1)) })
-    ;; 世界边框（左右）
-    (Gfx.fill_rect 0 0 BORDER SH 44 46 56)
-    (Gfx.fill_rect (- SW BORDER) 0 BORDER SH 44 46 56)
+    ;; 世界边框（左右，仅内容区高度）
+    (Gfx.fill_rect 0 GY0 BORDER GH 44 46 56)
+    (Gfx.fill_rect (- SW BORDER) GY0 BORDER GH 44 46 56)
     (draw_hud)))
 
 ;; 增量重绘：只画内核标脏的格子
@@ -421,7 +416,7 @@
 ;; 重画底部面板覆盖的那一段（面板收起后擦掉残影）
 (define repaint_panel_area
   (lambda ()
-    (set! w_y2 (Math.floor (/ (* PN_Y S.H) (+ 0.0 GH))))
+    (set! w_y2 (Math.floor (/ (* (- PN_Y GY0) S.H) (+ 0.0 GH))))
     (if (< w_y2 0) (set! w_y2 0) #f)
     (if (> w_y2 (- S.H 1)) (set! w_y2 (- S.H 1)) #f)
     (while (< w_y2 S.H) {
@@ -441,9 +436,9 @@
             })
         (set! w_x2 (+ w_x2 1)) })
       (set! w_y2 (+ w_y2 1)) })
-    ;; 被面板盖住的左右边框也恢复
-    (Gfx.fill_rect 0 PN_Y BORDER (- SH PN_Y) 44 46 56)
-    (Gfx.fill_rect (- SW BORDER) PN_Y BORDER (- SH PN_Y) 44 46 56)))
+    ;; 被面板盖住的左右边框也恢复（只到页签栏上沿）
+    (Gfx.fill_rect 0 PN_Y BORDER (- TAB_Y PN_Y) 44 46 56)
+    (Gfx.fill_rect (- SW BORDER) PN_Y BORDER (- TAB_Y PN_Y) 44 46 56)))
 
 ;; =============================================================================
 ;; HUD
@@ -487,6 +482,8 @@
 
 (define draw_hud
   (lambda ()
+    ;; 顶栏底色（本页顶栏内摆材质按钮 / 重力箭头 / 读数条）
+    (Gfx.fill_rect 0 0 SW BAR_H 10 11 18)
     ;; ① 材质按钮：填当前材质色 + 描边（色块在按钮内垂直居中）
     (Gfx.fill_rect MB_X MB_Y MB_W MB_H 16 18 28)
     (set! h_swx (+ MB_X (u 3)))
@@ -513,9 +510,7 @@
     (draw_num S.st_pending IF_N1X IF_TY 150 220 180)
     (Gfx.draw_text_px PM "步" IF_SX IF_TY 150 156 172)
     (draw_num step_ms IF_N2X IF_TY 220 200 140)
-    (Gfx.draw_text_px PM "ms" IF_MSX IF_TY 130 136 150)
-    ;; ④ 右上角统一「退出」按钮（exit.scm 已按栏高把按钮在栏内居中）
-    (EX.draw_button)))
+    (Gfx.draw_text_px PM "ms" IF_MSX IF_TY 130 136 150)))
 
 ;; 材质面板
 (define draw_palette
@@ -581,7 +576,7 @@
 ;; 点按材质面板：返回 1 表示已处理（不撒料）
 (define palette_tap
   (lambda (px py)
-    (if (and (>= py PN_Y) (< py SH))
+    (if (and (>= py PN_Y) (< py TAB_Y))
         {
           (set! w_i (Math.floor (/ (* px 10) (+ 0.0 SW))))
           (if (< w_i 0) (set! w_i 0) #f)
@@ -629,83 +624,94 @@
     (set! touch_y (Touch.y))
     (if (Touch.is_pressed)
         {
-          (if (== prev_down 0)
+          ;; 页签栏（>= TAB_Y）归外壳处理：这里只保持电平记账，不触发面板/撒料
+          (if (>= touch_y TAB_Y)
+              (set! prev_down 1)
               {
-                ;; ---- 按下沿 ----
-                (set! last_cx -99)
-                (set! last_cy -99)
-                (if (== palette_open 1)
-                    (palette_tap touch_x touch_y)
-                    (if (and (and (>= touch_x MB_X) (< touch_x (+ MB_X MB_W)))
-                             (and (>= touch_y MB_Y) (< touch_y (+ MB_Y MB_H))))
-                        {
-                          (set! palette_open (- 1 palette_open))
-                          (if (== palette_open 1)
-                              (draw_palette)
+                (if (== prev_down 0)
+                    {
+                      ;; ---- 按下沿 ----
+                      (set! last_cx -99)
+                      (set! last_cy -99)
+                      (if (== palette_open 1)
+                          (palette_tap touch_x touch_y)
+                          (if (and (and (>= touch_x MB_X) (< touch_x (+ MB_X MB_W)))
+                                   (and (>= touch_y MB_Y) (< touch_y (+ MB_Y MB_H))))
                               {
-                                (repaint_panel_area)
-                                (draw_hud)
-                              })
-                        }
-                        #f))
-              }
-              #f)
-          ;; ---- 按住拖动：撒料（HUD 带与面板不撒）----
-          (if (== palette_open 0)
-              (if (>= touch_y HUD_H)
-                  (do_pour touch_x touch_y)
-                  #f)
-              #f)
-          (set! prev_down 1)
+                                (set! palette_open (- 1 palette_open))
+                                (if (== palette_open 1)
+                                    (draw_palette)
+                                    {
+                                      (repaint_panel_area)
+                                      (draw_hud)
+                                    })
+                              }
+                              #f))
+                    }
+                    #f)
+                ;; ---- 按住拖动：撒料（HUD 带与面板不撒）----
+                (if (== palette_open 0)
+                    (if (>= touch_y HUD_H)
+                        (do_pour touch_x touch_y)
+                        #f)
+                    #f)
+                (set! prev_down 1)
+              })
         }
         (set! prev_down 0))))
 
 ;; =============================================================================
-;; 每拍
+;; 对外入口（外壳 App 只调 init / tick / draw / budget / steps）
 ;; =============================================================================
 
+(define step_no 0)
+
+;; 单帧时间片：本页一步最多处理 MAXPROC 个活跃格，给默认的 2 倍预算（宿主夹在 4 倍内）
+(define budget 625000)
+
+;; 一拍：姿态→重力、物理一步、输入（撒料/面板）→ 增量重绘 → 顶栏/面板
 (define tick
   (lambda ()
-    (EX.check)                                  ; 返回请求 / 右上角「退出」按钮
+    {
+      ;; 姿态 → 重力方向（8 方位量化）
+      (S.set_gravity (Imu.gravity_x) (Imu.gravity_y))
 
-    ;; 姿态 → 重力方向（8 方位量化）
-    (S.set_gravity (Imu.gravity_x) (Imu.gravity_y))
+      ;; 物理一步（带耗时读数）
+      (set! t_begin (Diag.ms))
+      (S.step)
+      (set! step_ms (- (Diag.ms) t_begin))
+      (set! step_no (+ step_no 1))
 
-    ;; 物理一步（带耗时读数）
-    (set! t_begin (Diag.ms))
-    (S.step)
-    (set! step_ms (- (Diag.ms) t_begin))
+      ;; 输入（撒料）→ 增量重绘 → HUD
+      (read_touch)
+      (draw_dirty)
+      (draw_hud)
+      (if (== palette_open 1) (draw_palette) #f)
+    }))
 
-    ;; 输入（撒料）→ 增量重绘 → HUD
-    (read_touch)
-    (draw_dirty)
-    (draw_hud)
-    (if (== palette_open 1) (draw_palette) #f)
-    (Gfx.refresh)))
+;; 只重绘（切页回来 / 模态框关闭后的补帧，不改物理状态）
+(define draw
+  (lambda ()
+    {
+      (draw_all)
+      (if (== palette_open 1) (draw_palette) #f)
+    }))
 
-;; =============================================================================
-;; 启动
-;; =============================================================================
+;; 已推进的步数（诊断用，见 alife_gol.scm 的同名条目）
+(define steps
+  (lambda () step_no))
 
-(define relayout
+;; 一次性初始化（宿主启动时调一次，之后状态一直留在本模块里）
+(define init
   (lambda ()
     {
       (layout_init)
       (set! prev_down 0)
       (set! last_cx -99)
       (set! last_cy -99)
-      (draw_all)
-      (if (== palette_open 1) (draw_palette) #f)
-      (Gfx.refresh)
-      #t
+      (set! imu_ok (if (Imu.is_available) 1 0))
+      (S.scene_init)
+      (draw)
     }))
 
-(define _timer 0)
-(EX.install_with draw_all)
-(EX.on_resume relayout)
-(layout_init)
-(set! imu_ok (if (Imu.is_available) 1 0))
-(S.scene_init)
-(draw_all)
-(Gfx.refresh)
-(set! _timer (System.set_interval TICK_MS tick))
+;; ---- 启动：本模块作为库被 import 时**不做任何事**（不装定时器、不刷屏）------

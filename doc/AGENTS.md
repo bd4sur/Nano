@@ -30811,3 +30811,56 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
 - `python3 infer/tools/check_scm_arity.py infer/app/fallingsand.scm`：0 处问题。
 - 同步：`infer/app/fallingsand.scm` → `/home/bd4sur/linglong/app/fallingsand.scm`，
   更新 `infer/webgui/manifest.json` 对应 size（26886）。
+
+# 2026-12-21 灵机 App 整合：流沙（fallingsand）并入人工生命（emergence）作为第五页
+
+需求：把 `infer/app/fallingsand.scm` 以**库**形式整合进 `infer/app/emergence.scm`，
+作为人工生命的第五个功能（页签「流沙」）；不再保留独立的 `app/fallingsand.scm`
+应用入口（`git rm infer/app/fallingsand.scm`，资源目录与 manifest 同步移除）。
+
+## 结构改动
+
+- **新增 `infer/app/lib/alife_fallingsand.scm`**（由原 `app/fallingsand.scm` 降格）：
+  保留沙盒物理界面与 8 材质交互，去掉独立 App 外壳职责（不装定时器、不推屏、
+  不管退出按钮/返回键、不 import `exit.scm`），对外只暴露与其它 alife 页面一致的
+  入口：`init` / `tick` / `draw` / `budget` / `steps`。
+  - 版面改从共用 `alife_layout.scm` 取：`TOP_H=AL.CONT_Y`（顶栏 = 页签栏 =
+    round(1.6×中号行高)）、内容区 `AL.CONT_Y..AL.TAB_Y`、厚度比例 `AL.K`、
+    `PM` 取 `AL.PM`（极端字号下仍按控件不出屏 / 面板放得进内容区 / 标签放得进槽
+    逐 px 收小，下限 8）。
+  - 顶栏内画材质按钮 / 重力方位箭头 / 活跃格数+单步耗时读数条，统一按栏高垂直
+    居中；不再画右上「退出」按钮（外壳统一画在页签栏右端）。
+  - 106×80 网格铺满内容区（左右留 `u(1)` 边框，纵向从 `CONT_Y` 到 `TAB_Y`）；
+    底部材质面板贴内容区底边（`TAB_Y - PN_H`），不压页签栏；页签栏
+    `y >= TAB_Y` 的触摸归外壳，本库只做电平记账不响应。
+  - `tick` 每步物理 + 读取触屏 + 增量绘制 + HUD/面板；`draw` 完整重绘当前状态；
+    `budget=625000`（默认 2 倍，宿主夹 4 倍内）；`steps` 返回已推进步数。
+- **`infer/app/emergence.scm`**：`TAB_N 4→5`，增加 `(import FS "app/lib/alife_fallingsand.scm")`；
+  `pace_of(4)=2`（每 2 个 8ms 回调一步 ≈ 原独立 App 的 30 步/秒）、`budget_of(4)=FS.budget`、
+  `label_of(4)="流沙"`、`name_of(4)="fallingsand"`、`steps_of(4)=(FS.steps)`；
+  `run_tick/run_draw` 分发第 5 页；数字键直跳扩展到 1~5（ASCII 49..53）；切页诊断
+  行 `all=` 增加第五项 `FS.steps`；启动时调用 `(FS.init)`；版本更新 `2026-12-21`。
+- **测试探针同步**（`infer/tools/e2e/browser/`，该目录按惯例不入库）：
+  `regress_emergence.js` 更新为 5 页（boot tabs=5、五页 `all=`、第 5 页流沙演化与
+  切页往返）；`probe_emergence_res.js` 更新为 5 页签断言，新增流沙网格在内容区内、
+  顶栏控件在顶栏内、触屏切第 5 页及流沙材质像素断言；同时把主菜单内置项偏移改为
+  读取主菜单日志中的实际可见数量（避免屏蔽项变化导致点错格）。
+- **资源同步**：`infer/app/emergence.scm`、`infer/app/lib/alife_fallingsand.scm`
+  同步到 `/home/bd4sur/linglong/app/`，删除 `/home/bd4sur/linglong/app/fallingsand.scm`，
+  `infer/webgui/manifest.json` 移除 `app/fallingsand.scm`、加入
+  `app/lib/alife_fallingsand.scm` 并更新 emergence size（19688 / 27523）。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 18765；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）：流沙页整合
+  探针 **90/90 PASS**（每档 18 项：页签 5 枚不越退出按钮、流沙网格严格落在内容区内、
+  顶栏三控件在顶栏内垂直居中、面板贴页签栏上沿、初始沙/水/石像素、顶栏读数文字墨迹
+  居中、材质按钮开面板→选火、画布拖动撒沙增沙、切页往返保留流沙步数、无 pageerror）。
+- **任意字号**（`data/font_scale.txt` + MiSans 子集）：320×240+中号24、320×240+中号48
+  （流沙有效字号收到 19）、480×360+10、640×480+40、960×720+12 各 **19/19 PASS**
+  （合计 95/95）；极端 320×240+48 时顶/底栏各 94px、内容区 52px，流沙面板与控件仍
+  收小自洽。
+- **既有 emergence 回归**：`regress_emergence.js` 320×240 **39/39 PASS**；
+  `probe_emergence_res.js` 320×240 **57/0 PASS**（5 页签与流沙页检查全过）。
+- `python3 infer/tools/check_scm_arity.py infer/app/emergence.scm infer/app/lib/alife_fallingsand.scm`：
+  0 处问题。
