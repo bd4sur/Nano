@@ -83,9 +83,9 @@
 //           滚动区左缘居中的竖条是滚动进度条（低饱和灰，提示本面板可滚动）。
 //   - 右侧：静态按钮，仅响应短点按（返回/设置/自述/关机）。
 //   - 分组模态框：3 列网格，内部可滚动；浏览态点 App 启动、点外部/关闭按钮返回；
-//           编辑态（分组动作面板「管理应用」）左「添加」右「完成」，点 App 弹移出/移动面板。
-//   - 管理：新建分组 / 重命名（复用文本输入控件）/ 添加未归组 App / 移出 / 移到其他分组 /
-//           解散（确认后成员回主菜单）；布局模型无嵌套（成员只允许 App 引用）。
+//           编辑态（分组动作面板「管理应用」）左「添加」右「完成」，点 App 弹移出面板。
+//   - 管理：新建分组 / 重命名（复用文本输入控件）/ 添加未归组 App / 移出 / 解散
+//           （确认后成员回主菜单）；布局模型无嵌套（成员只允许 App 引用）。
 //   - 键盘：数字键 1-9 = 顶层前 9 格；Esc/Shift/Ctrl/Enter = 返回/设置/自述/关机；
 //           上/下键整行滚动；模态框内 Esc 关闭、数字键选行/启动、上下键滚动。
 //           触屏不派生任何键码（全屏宫格软键已整体退场，见 get_input_event）。
@@ -1112,7 +1112,7 @@ static void ui_main_menu_draw_scroll_area(
 // 全部作为 STATE_MAIN_MENU 内部子状态（s_ov_kind），不新增全局 STATE：
 //   · 分组模态框：3 列网格，浏览态点 App 启动、点外部/关闭按钮返回；编辑态（"管理应用"）
 //     点 App 弹动作面板，左"添加"右"完成"；
-//   · 动作面板：长按 App/分组弹底部面板；分组内编辑态点 App 弹“移出/移到其他分组”；
+//   · 动作面板：长按 App/分组弹底部面板；分组内图标长按/编辑态点按弹“移出分组”；
 //   · 选择器：移入目标分组（含“＋ 新建分组”）/ 向分组添加未归组 App；
 //   · 确认框：解散分组前确认，应用回到主菜单；
 //   · 重命名：复用现有文本输入控件 w_input_main（拼音/全键盘/九键随系统）；
@@ -1180,10 +1180,83 @@ typedef struct Ui_Menu_Modal_Geo {
     int32_t title_cx, title_cy;
 } Ui_Menu_Modal_Geo;
 
-typedef struct Menu_Sheet_Opt {
+// ---------------------------------------------------------------------------
+// 可复用组件 A：上下文菜单（main_menu 内部通用）
+//   Ui_Main_Menu_Context_Menu = 标题 + 选项列表（label / action / muted）+ 按下项。
+//   顶层 App、顶层分组、分组内 App（浏览态长按 / 编辑态点按）全部走这一套
+//   init/add/geom/hit/draw，绘制与命中严格共用同一几何；组件不关心动作含义，
+//   调用方按 action 分发。选项列表最多 UI_MENU_CTX_OPT_MAX 项（含“取消”）。
+// ---------------------------------------------------------------------------
+#define UI_MENU_CTX_OPT_MAX (6)
+
+typedef struct Ui_Main_Menu_Context_Item {
     const wchar_t *label;
     int32_t action;
-} Menu_Sheet_Opt;
+    int32_t muted;          // 1 = 弱化显示（“取消”行）
+} Ui_Main_Menu_Context_Item;
+
+typedef struct Ui_Main_Menu_Context_Menu {
+    const wchar_t *title;
+    Ui_Main_Menu_Context_Item items[UI_MENU_CTX_OPT_MAX];
+    int32_t item_count;
+    int32_t pressed;        // 当前按下项下标（-1 = 无）
+} Ui_Main_Menu_Context_Menu;
+
+typedef struct Ui_Main_Menu_Context_Geom {
+    int32_t px, py, pw, ph;
+    int32_t row_h, pad, radius, border_w;
+    int32_t item_count;
+} Ui_Main_Menu_Context_Geom;
+
+// ---------------------------------------------------------------------------
+// 可复用组件 B：长按识别（达阈值即弹出，不等松手）
+//   arm(target, now) → 按住期间每帧 fire_if_due(now) → 在 UP 沿用 release_result(now)
+//   兜底（慢帧恰好跨阈值）；拖动开始/目标取消时调用 cancel。target 对调用方是
+//   不透明整数（顶层格子下标 / 分组内网格下标等）。
+// ---------------------------------------------------------------------------
+typedef struct Ui_Main_Menu_LongPress {
+    uint64_t start_ts;
+    int32_t target;         // -1 = 无候选
+    int32_t fired;
+} Ui_Main_Menu_LongPress;
+
+static void menu_lp_reset(Ui_Main_Menu_LongPress *lp) {
+    lp->start_ts = 0;
+    lp->target = -1;
+    lp->fired = 0;
+}
+static void menu_lp_arm(Ui_Main_Menu_LongPress *lp, int32_t target, uint64_t now) {
+    menu_lp_reset(lp);
+    if (target >= 0) {
+        lp->target = target;
+        lp->start_ts = now;
+    }
+}
+static void menu_lp_cancel(Ui_Main_Menu_LongPress *lp) {
+    menu_lp_reset(lp);
+}
+static int32_t menu_lp_target_get(const Ui_Main_Menu_LongPress *lp) {
+    return lp->target;
+}
+static int32_t menu_lp_fire_if_due(Ui_Main_Menu_LongPress *lp, uint64_t now) {
+    if (lp->target < 0 || lp->fired) return 0;
+    if (now >= lp->start_ts && now - lp->start_ts >= (uint64_t)UI_APP_MENU_LONGPRESS_MS) {
+        lp->fired = 1;
+        return 1;
+    }
+    return 0;
+}
+// UP 沿结算：返回长按目标下标（>=0）；未构成返回 -1，并复位状态
+static int32_t menu_lp_release_result(Ui_Main_Menu_LongPress *lp, uint64_t now) {
+    int32_t t = lp->target;
+    int32_t hit = 0;
+    if (t >= 0 && (lp->fired
+        || (now >= lp->start_ts && now - lp->start_ts >= (uint64_t)UI_APP_MENU_LONGPRESS_MS))) {
+        hit = 1;
+    }
+    menu_lp_reset(lp);
+    return hit ? t : -1;
+}
 
 static int32_t s_ov_kind = MENU_OV_NONE;
 static int32_t s_ov_sheet_ctx = 0;
@@ -1203,11 +1276,11 @@ static int32_t s_ov_swallow_touch = 0;
 // 解散分组确认复用项目通用确认模态框（ui.h / ui.c 的 ui_confirm_modal_*）
 static Ui_Confirm_Modal s_ov_confirm_modal;
 static wchar_t s_ov_confirm_body[96];
-
-// 顶层长按识别状态
-static uint64_t s_lp_start_ts = 0;
-static int32_t  s_lp_target = -1;   // 顶层格子下标
-static int32_t  s_lp_fired = 0;
+// 可复用上下文菜单实例（当前打开的动作面板内容）
+static Ui_Main_Menu_Context_Menu s_ctx_menu;
+// 长按识别：顶层主菜单格子 / 浮层分组网格格子
+static Ui_Main_Menu_LongPress s_base_lp;
+static Ui_Main_Menu_LongPress s_ov_lp;
 
 static void menu_overlay_palette(Global_State *gs, Menu_Overlay_Palette *p) {
     if (gs->ui_color_style == UI_COLOR_LIGHT) {
@@ -1398,31 +1471,31 @@ static void menu_draw_scrollbar_v(Global_State *gs, int32_t x, int32_t y, int32_
         pal->muted_r, pal->muted_g, pal->muted_b, 1);
 }
 
-// 动作面板选项表（按 s_ov_sheet_ctx）
-static int32_t menu_sheet_build_opts(Menu_Sheet_Opt *opts, int32_t cap) {
-    int32_t n = 0;
-    if (s_ov_sheet_ctx == MENU_SHEET_TOP_APP) {
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"新建分组", MENU_ACT_NEW_GROUP };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"移入分组…", MENU_ACT_MOVE_GROUP };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"取消", MENU_ACT_NONE };
-    }
-    else if (s_ov_sheet_ctx == MENU_SHEET_TOP_GROUP) {
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"重命名", MENU_ACT_RENAME };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"管理应用", MENU_ACT_MANAGE };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"解散分组", MENU_ACT_DISSOLVE };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"取消", MENU_ACT_NONE };
-    }
-    else if (s_ov_sheet_ctx == MENU_SHEET_GROUP_APP) {
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"移出分组", MENU_ACT_REMOVE_GROUP };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"移到其他分组…", MENU_ACT_MOVE_GROUP };
-        if (n < cap) opts[n++] = (Menu_Sheet_Opt){ L"取消", MENU_ACT_NONE };
-    }
-    return n;
+// ---- 上下文菜单组件实现 ----
+static void menu_ctx_init(Ui_Main_Menu_Context_Menu *cm, const wchar_t *title) {
+    memset(cm, 0, sizeof(*cm));
+    cm->title = (title != NULL) ? title : L"";
+    cm->pressed = -1;
 }
 
-static void menu_sheet_geo(Global_State *gs, int32_t *out_px, int32_t *out_py,
-                           int32_t *out_pw, int32_t *out_ph, int32_t *out_row_h,
-                           int32_t *out_nopts) {
+static int32_t menu_ctx_add_item(Ui_Main_Menu_Context_Menu *cm, const wchar_t *label,
+                                 int32_t action, int32_t muted) {
+    if (cm == NULL || cm->item_count >= UI_MENU_CTX_OPT_MAX) return -1;
+    int32_t i = cm->item_count++;
+    cm->items[i].label = label;
+    cm->items[i].action = action;
+    cm->items[i].muted = muted ? 1 : 0;
+    return i;
+}
+
+static void menu_ctx_set_pressed(Ui_Main_Menu_Context_Menu *cm, int32_t idx) {
+    if (cm == NULL) return;
+    if (idx < 0 || idx >= cm->item_count) idx = -1;
+    cm->pressed = idx;
+}
+
+static void menu_ctx_geom(Global_State *gs, const Ui_Main_Menu_Context_Menu *cm,
+                          Ui_Main_Menu_Context_Geom *gg) {
     Ui_App_Menu_Geometry g;
     menu_geometry(gs->gfx, &g);
     int32_t a = g.font_px > 0 ? g.font_px : 12;
@@ -1430,25 +1503,75 @@ static void menu_sheet_geo(Global_State *gs, int32_t *out_px, int32_t *out_py,
     if (margin < 2) margin = 2;
     int32_t row_h = g.line_h + a;
     if (row_h < 2 * a + a / 2) row_h = 2 * a + a / 2;
-    Menu_Sheet_Opt opts[6];
-    int32_t n = menu_sheet_build_opts(opts, 6);
     int32_t pad = a / 2;
     if (pad < 2) pad = 2;
+    int32_t n = (cm != NULL) ? cm->item_count : 0;
     int32_t W = (int32_t)gs->gfx->width;
     int32_t H = (int32_t)gs->gfx->height;
     int32_t w = (W * 3) / 4;
     if (w > W - 2 * margin) w = W - 2 * margin;
     if (w < 1) w = 1;
-    int32_t h = row_h * (1 + n) + 2 * pad;
-    if (h > H - 2 * margin) h = H - 2 * margin;
+    int32_t content_h = row_h * (1 + n);
+    int32_t h = content_h + 2 * pad;
+    if (h > H - 2 * margin) {
+        h = H - 2 * margin;
+        if (h < 1) h = 1;
+        pad = (h - content_h) / 2;
+        if (pad < 0) pad = 0;
+    }
     if (h < 1) h = 1;
-    *out_px = (W - w) / 2;
-    *out_py = H - margin - h;
-    if (*out_py < margin) *out_py = margin;
-    *out_pw = w;
-    *out_ph = h;
-    *out_row_h = row_h;
-    *out_nopts = n;
+    gg->px = (W - w) / 2;
+    gg->py = H - margin - h;
+    if (gg->py < margin) gg->py = margin;
+    gg->pw = w;
+    gg->ph = h;
+    gg->row_h = row_h;
+    gg->pad = pad;
+    gg->item_count = n;
+    gg->radius = (a * 2) / 3;
+    if (gg->radius < 3) gg->radius = 3;
+    gg->border_w = (a >= 18) ? 2 : 1;
+}
+
+// 命中：返回选项下标（0..n-1）；MENU_HIT_NONE = 面板内空白/标题行；MENU_HIT_OUTSIDE = 面板外
+static int32_t menu_ctx_hit(Global_State *gs, const Ui_Main_Menu_Context_Menu *cm,
+                            int32_t x, int32_t y) {
+    Ui_Main_Menu_Context_Geom gg;
+    menu_ctx_geom(gs, cm, &gg);
+    if (x < gg.px || x >= gg.px + gg.pw || y < gg.py || y >= gg.py + gg.ph) return MENU_HIT_OUTSIDE;
+    int32_t row = (y - (gg.py + gg.pad)) / gg.row_h;
+    if (row <= 0 || row > gg.item_count) return MENU_HIT_NONE;
+    return row - 1;
+}
+
+// 构建当前上下文的菜单内容（标题 + 选项）；ctx 决定动作集
+static void menu_ctx_build_for(Ui_Main_Menu_Context_Menu *cm, int32_t ctx,
+                               const char *gid, const char *ref) {
+    const wchar_t *title = L"";
+    if (ctx == MENU_SHEET_TOP_GROUP) {
+        int32_t gi = (gid != NULL) ? ui_menu_layout_find_group(&s_menu_layout, gid) : -1;
+        if (gi >= 0) title = s_menu_layout.groups[gi].name;
+    }
+    else {
+        int32_t ii = (ref != NULL) ? menu_item_find_by_ref(ref) : -1;
+        if (ii >= 0 && s_menu_items[ii].title != NULL) title = s_menu_items[ii].title;
+    }
+    menu_ctx_init(cm, title);
+    if (ctx == MENU_SHEET_TOP_APP) {
+        menu_ctx_add_item(cm, L"新建分组", MENU_ACT_NEW_GROUP, 0);
+        menu_ctx_add_item(cm, L"移入分组…", MENU_ACT_MOVE_GROUP, 0);
+        menu_ctx_add_item(cm, L"取消", MENU_ACT_NONE, 1);
+    }
+    else if (ctx == MENU_SHEET_TOP_GROUP) {
+        menu_ctx_add_item(cm, L"重命名", MENU_ACT_RENAME, 0);
+        menu_ctx_add_item(cm, L"管理应用", MENU_ACT_MANAGE, 0);
+        menu_ctx_add_item(cm, L"解散分组", MENU_ACT_DISSOLVE, 0);
+        menu_ctx_add_item(cm, L"取消", MENU_ACT_NONE, 1);
+    }
+    else if (ctx == MENU_SHEET_GROUP_APP) {
+        menu_ctx_add_item(cm, L"移出分组", MENU_ACT_REMOVE_GROUP, 0);
+        menu_ctx_add_item(cm, L"取消", MENU_ACT_NONE, 1);
+    }
 }
 
 // 选择器行数据
@@ -1475,15 +1598,21 @@ static int32_t menu_pick_add_items(int32_t *items, int32_t cap) {
     return n;
 }
 
+static int32_t menu_group_scroll_max_for(Global_State *gs, const char *gid) {
+    Ui_Menu_Modal_Geo mg;
+    menu_modal_geo(gs, &mg);
+    int32_t vi = menu_group_view_find(gid);
+    int32_t n = (vi >= 0) ? s_menu_group_views[vi].item_count : 0;
+    int32_t rows = (n + 2) / 3;
+    int32_t content_h = rows * mg.cell_h;
+    return menu_i32_max(0, content_h - mg.h);
+}
+
 static int32_t menu_overlay_scroll_max(Global_State *gs) {
     Ui_Menu_Modal_Geo mg;
     menu_modal_geo(gs, &mg);
     if (s_ov_kind == MENU_OV_GROUP) {
-        int32_t vi = menu_group_view_find(s_ov_group_gid);
-        int32_t n = (vi >= 0) ? s_menu_group_views[vi].item_count : 0;
-        int32_t rows = (n + 2) / 3;
-        int32_t content_h = rows * mg.cell_h;
-        return menu_i32_max(0, content_h - mg.h);
+        return menu_group_scroll_max_for(gs, s_ov_group_gid);
     }
     if (s_ov_kind == MENU_OV_PICK) {
         int32_t rows = 0;
@@ -1535,30 +1664,31 @@ static int32_t menu_overlay_hit(Global_State *gs, int32_t x, int32_t y) {
         return MENU_HIT_NONE;
     }
     if (s_ov_kind == MENU_OV_SHEET) {
-        int32_t px, py, pw, ph, row_h, nopts;
-        menu_sheet_geo(gs, &px, &py, &pw, &ph, &row_h, &nopts);
-        if (x < px || x >= px + pw || y < py || y >= py + ph) return MENU_HIT_OUTSIDE;
-        int32_t pad = (ph - row_h * (1 + nopts)) / 2;
-        int32_t row = (y - py - pad) / row_h;
-        if (row <= 0 || row > nopts) return MENU_HIT_NONE;
-        return MENU_HIT_SHEET_BASE + (row - 1);
+        int32_t hit = menu_ctx_hit(gs, &s_ctx_menu, x, y);
+        return (hit >= 0) ? (MENU_HIT_SHEET_BASE + hit) : hit;
     }
     return MENU_HIT_NONE;
 }
 
 // ---- 绘制各类面板（只画面板本身，不负责背景压暗） ----
-static void menu_overlay_draw_group(Global_State *gs, const Ui_Menu_Modal_Geo *mg,
-                                    const Menu_Overlay_Palette *pal) {
+// 分组模态框绘制（可指定 gid / 浏览或编辑态 / 滚动位置 / 按下目标）：
+//   - 当前浮层为分组模态框时 pressed_target = s_ov_pressed、scroll 指向 s_ov_scroll.scroll_px；
+//   - 作为上下文菜单/选择器下层重绘时 pressed_target = -1、scroll 指向 s_ov_saved_group_scroll。
+// 这两条路径共用同一套面板/网格绘制，不保存帧缓冲快照。
+static void menu_overlay_draw_group_ex(Global_State *gs, const char *gid, int32_t edit_mode,
+                                       int32_t *scroll_px_io, int32_t pressed_target,
+                                       const Ui_Menu_Modal_Geo *mg,
+                                       const Menu_Overlay_Palette *pal) {
     Ui_App_Menu_Geometry g;
     menu_geometry(gs->gfx, &g);
     menu_panel_frame(gs, mg->px, mg->py, mg->pw, mg->ph, mg->radius, mg->border_w, pal);
 
-    int32_t vi = menu_group_view_find(s_ov_group_gid);
+    int32_t vi = menu_group_view_find(gid);
     const Ui_Menu_Group_View *gv = (vi >= 0) ? &s_menu_group_views[vi] : NULL;
     int32_t n = gv ? gv->item_count : 0;
-    int32_t scroll_max = menu_overlay_scroll_max(gs);
-    s_ov_scroll.scroll_px = menu_i32_clamp(s_ov_scroll.scroll_px, 0, scroll_max);
-    int32_t scroll = s_ov_scroll.scroll_px;
+    int32_t scroll_max = menu_group_scroll_max_for(gs, gid);
+    int32_t scroll = menu_i32_clamp(*scroll_px_io, 0, scroll_max);
+    *scroll_px_io = scroll;
 
     // 页眉标题
     menu_draw_text_fit_center(gs, GFX_FONT_LARGE, gv ? gv->name : L"分组",
@@ -1566,15 +1696,15 @@ static void menu_overlay_draw_group(Global_State *gs, const Ui_Menu_Modal_Geo *m
         pal->text_r, pal->text_g, pal->text_b);
 
     // 页眉按钮：浏览=右关闭；编辑=左“添加”右“完成”
-    if (s_ov_group_edit) {
+    if (edit_mode) {
         menu_draw_header_btn(gs, mg->lx, mg->ly, mg->lw, mg->lh, L"添加", 0,
-            s_ov_pressed == MENU_HIT_LEFT_BTN, pal);
+            pressed_target == MENU_HIT_LEFT_BTN, pal);
         menu_draw_header_btn(gs, mg->rx, mg->ry, mg->rw, mg->rh, L"完成", 0,
-            s_ov_pressed == MENU_HIT_RIGHT_BTN, pal);
+            pressed_target == MENU_HIT_RIGHT_BTN, pal);
     }
     else {
         menu_draw_header_btn(gs, mg->rx, mg->ry, mg->rw, mg->rh, NULL, 1,
-            s_ov_pressed == MENU_HIT_RIGHT_BTN, pal);
+            pressed_target == MENU_HIT_RIGHT_BTN, pal);
     }
 
     if (n == 0) {
@@ -1599,7 +1729,7 @@ static void menu_overlay_draw_group(Global_State *gs, const Ui_Menu_Modal_Geo *m
                 if (ii < 0 || ii >= s_menu_item_num) continue;
                 const Ui_App_Menu_Item *item = &s_menu_items[ii];
                 int32_t x0 = mg->x0 + col * mg->cell_w;
-                int32_t pressed = (s_ov_pressed == MENU_HIT_GRID_BASE + idx);
+                int32_t pressed = (pressed_target == MENU_HIT_GRID_BASE + idx);
                 uint8_t bg_r = pressed ? pal->hover_r : pal->panel_r;
                 uint8_t bg_g = pressed ? pal->hover_g : pal->panel_g;
                 uint8_t bg_b = pressed ? pal->hover_b : pal->panel_b;
@@ -1618,50 +1748,69 @@ static void menu_overlay_draw_group(Global_State *gs, const Ui_Menu_Modal_Geo *m
     }
 }
 
-static void menu_overlay_draw_sheet(Global_State *gs, const Menu_Overlay_Palette *pal) {
-    int32_t px, py, pw, ph, row_h, nopts;
-    menu_sheet_geo(gs, &px, &py, &pw, &ph, &row_h, &nopts);
-    Menu_Sheet_Opt opts[6];
-    int32_t n = menu_sheet_build_opts(opts, 6);
-    if (nopts > n) nopts = n;
-    int32_t pad = (ph - row_h * (1 + nopts)) / 2;
-    if (pad < 0) pad = 0;
+static void menu_overlay_draw_group(Global_State *gs, const Ui_Menu_Modal_Geo *mg,
+                                    const Menu_Overlay_Palette *pal) {
+    menu_overlay_draw_group_ex(gs, s_ov_group_gid, s_ov_group_edit,
+                               &s_ov_scroll.scroll_px, s_ov_pressed, mg, pal);
+}
+
+// 上下文菜单 / 添加应用选择器是否叠在分组模态框之上：
+// 打开子浮层前 s_ov_ret_gid 已记录父分组 gid（滚动位置 s_ov_saved_group_scroll、
+// 浏览/编辑态 s_ov_ret_edit 一并保留），此处只按需重绘父层，不占帧缓冲内存。
+static int32_t menu_parent_group_active(void) {
+    if (s_ov_kind != MENU_OV_SHEET && s_ov_kind != MENU_OV_PICK) return 0;
+    if (s_ov_ret_gid[0] == '\0') return 0;
+    if (menu_group_view_find(s_ov_ret_gid) < 0) return 0;
+    return 1;
+}
+
+// 重绘下层分组模态框：先压暗主菜单，再画分组层（不做按下态；滚动使用保存值）
+static void menu_parent_group_draw(Global_State *gs, const Menu_Overlay_Palette *pal) {
+    if (!menu_parent_group_active()) return;
+    Ui_Menu_Modal_Geo mg;
+    menu_modal_geo(gs, &mg);
+    int32_t px = mg.px - mg.border_w;
+    int32_t py = mg.py - mg.border_w;
+    int32_t pw = mg.pw + 2 * mg.border_w;
+    int32_t ph = mg.ph + 2 * mg.border_w;
+    menu_dim_outside_panel(gs, px, py, pw, ph, pal);
+    menu_overlay_draw_group_ex(gs, s_ov_ret_gid, s_ov_ret_edit ? 1 : 0,
+                               &s_ov_saved_group_scroll, -1, &mg, pal);
+}
+
+// ---- 上下文菜单组件绘制（与 menu_ctx_hit/geom 同一几何） ----
+static void menu_ctx_draw(Global_State *gs, const Ui_Main_Menu_Context_Menu *cm,
+                          const Menu_Overlay_Palette *pal) {
+    Ui_Main_Menu_Context_Geom gg;
+    menu_ctx_geom(gs, cm, &gg);
+    menu_panel_frame(gs, gg.px, gg.py, gg.pw, gg.ph, gg.radius, gg.border_w, pal);
+
     Ui_App_Menu_Geometry g;
     menu_geometry(gs->gfx, &g);
-    int32_t radius = (g.font_px * 2) / 3;
-    if (radius < 3) radius = 3;
-    menu_panel_frame(gs, px, py, pw, ph, radius, (g.font_px >= 18) ? 2 : 1, pal);
-
-    // 标题行（目标名称）
-    const wchar_t *title = L"";
-    if (s_ov_sheet_ctx == MENU_SHEET_TOP_GROUP) {
-        int32_t gi = ui_menu_layout_find_group(&s_menu_layout, s_ov_group_gid);
-        if (gi >= 0) title = s_menu_layout.groups[gi].name;
-    }
-    else {
-        int32_t ii = menu_item_find_by_ref(s_ov_app_ref);
-        if (ii >= 0 && s_menu_items[ii].title != NULL) title = s_menu_items[ii].title;
-    }
-    int32_t ty = py + pad + row_h / 2;
-    menu_draw_text_fit_center(gs, GFX_FONT_MEDIUM, title, px + pw / 2, ty, pw - 2 * g.font_px / 2,
-        pal->muted_r, pal->muted_g, pal->muted_b);
-    gfx_draw_line(gs->gfx, px + 2, py + pad + row_h - 1, px + pw - 3, py + pad + row_h - 1,
+    int32_t px = gg.px, py = gg.py, pw = gg.pw;
+    int32_t ty = py + gg.pad + gg.row_h / 2;
+    menu_draw_text_fit_center(gs, GFX_FONT_MEDIUM, cm->title, px + pw / 2, ty,
+        pw - 2 * g.font_px / 2, pal->muted_r, pal->muted_g, pal->muted_b);
+    gfx_draw_line(gs->gfx, px + 2, py + gg.pad + gg.row_h - 1,
+        px + pw - 3, py + gg.pad + gg.row_h - 1,
         pal->divider_r, pal->divider_g, pal->divider_b, 1);
-    for (int32_t i = 0; i < nopts; i++) {
-        int32_t y0 = py + pad + (1 + i) * row_h;
-        int32_t pressed = (s_ov_pressed == MENU_HIT_SHEET_BASE + i);
-        if (pressed) {
+
+    for (int32_t i = 0; i < gg.item_count; i++) {
+        int32_t y0 = py + gg.pad + (1 + i) * gg.row_h;
+        if (cm->pressed == i) {
             gfx_draw_rectangle(gs->gfx, (uint32_t)(px + 2), (uint32_t)y0,
-                (uint32_t)(pw - 4), (uint32_t)(row_h - 1), pal->hover_r, pal->hover_g, pal->hover_b, 1);
+                (uint32_t)(pw - 4), (uint32_t)(gg.row_h - 1),
+                pal->hover_r, pal->hover_g, pal->hover_b, 1);
         }
-        int32_t is_cancel = (opts[i].action == MENU_ACT_NONE);
-        uint8_t tr = is_cancel ? pal->muted_r : pal->text_r;
-        uint8_t tg = is_cancel ? pal->muted_g : pal->text_g;
-        uint8_t tb = is_cancel ? pal->muted_b : pal->text_b;
-        menu_draw_text_fit_center(gs, GFX_FONT_MEDIUM, opts[i].label, px + pw / 2,
-            y0 + row_h / 2, pw - 2 * g.font_px / 2, tr, tg, tb);
-        if (i + 1 < nopts) {
-            gfx_draw_line(gs->gfx, px + 2, y0 + row_h - 1, px + pw - 3, y0 + row_h - 1,
+        int32_t muted = cm->items[i].muted;
+        uint8_t tr = muted ? pal->muted_r : pal->text_r;
+        uint8_t tg = muted ? pal->muted_g : pal->text_g;
+        uint8_t tb = muted ? pal->muted_b : pal->text_b;
+        menu_draw_text_fit_center(gs, GFX_FONT_MEDIUM, cm->items[i].label, px + pw / 2,
+            y0 + gg.row_h / 2, pw - 2 * g.font_px / 2, tr, tg, tb);
+        if (i + 1 < gg.item_count) {
+            gfx_draw_line(gs->gfx, px + 2, y0 + gg.row_h - 1,
+                px + pw - 3, y0 + gg.row_h - 1,
                 pal->divider_r, pal->divider_g, pal->divider_b, 1);
         }
     }
@@ -1670,8 +1819,7 @@ static void menu_overlay_draw_sheet(Global_State *gs, const Menu_Overlay_Palette
 static void menu_overlay_draw_picker(Global_State *gs, const Ui_Menu_Modal_Geo *mg,
                                      const Menu_Overlay_Palette *pal) {
     menu_panel_frame(gs, mg->px, mg->py, mg->pw, mg->ph, mg->radius, mg->border_w, pal);
-    const wchar_t *title = (s_ov_pick_mode == MENU_PICK_ADD) ? L"添加应用"
-        : ((s_ov_sheet_ctx == MENU_SHEET_GROUP_APP) ? L"移到其他分组" : L"移入分组");
+    const wchar_t *title = (s_ov_pick_mode == MENU_PICK_ADD) ? L"添加应用" : L"移入分组";
     menu_draw_text_fit_center(gs, GFX_FONT_LARGE, title, mg->title_cx, mg->title_cy,
         mg->pw - 2 * (mg->btn_sz + mg->pad) - mg->a, pal->text_r, pal->text_g, pal->text_b);
     menu_draw_header_btn(gs, mg->rx, mg->ry, mg->rw, mg->rh, NULL, 1,
@@ -1798,7 +1946,10 @@ static void menu_overlay_draw_panel(Global_State *gs) {
         menu_overlay_draw_group(gs, &mg, &pal);
     }
     else if (s_ov_kind == MENU_OV_SHEET) {
-        menu_overlay_draw_sheet(gs, &pal);
+        int32_t pressed = (s_ov_pressed >= MENU_HIT_SHEET_BASE)
+            ? (s_ov_pressed - MENU_HIT_SHEET_BASE) : -1;
+        menu_ctx_set_pressed(&s_ctx_menu, pressed);
+        menu_ctx_draw(gs, &s_ctx_menu, &pal);
     }
     else if (s_ov_kind == MENU_OV_PICK) {
         Ui_Menu_Modal_Geo mg;
@@ -1816,6 +1967,9 @@ static void menu_overlay_draw_over(Global_State *gs) {
     }
     Menu_Overlay_Palette pal;
     menu_overlay_palette(gs, &pal);
+    // 合理堆叠：子浮层（上下文菜单 / 添加选择器）打开且父分组仍在时，先把分组层
+    // 画在底层主菜单之上，再在该层上压暗并画子浮层；全部按需重绘，无帧缓冲快照。
+    menu_parent_group_draw(gs, &pal);
     int32_t px = 0, py = 0, pw = 0, ph = 0;
     if (s_ov_kind == MENU_OV_GROUP || s_ov_kind == MENU_OV_PICK) {
         Ui_Menu_Modal_Geo mg;
@@ -1824,8 +1978,10 @@ static void menu_overlay_draw_over(Global_State *gs) {
         pw = mg.pw + 2 * mg.border_w; ph = mg.ph + 2 * mg.border_w;
     }
     else if (s_ov_kind == MENU_OV_SHEET) {
-        int32_t row_h, nopts;
-        menu_sheet_geo(gs, &px, &py, &pw, &ph, &row_h, &nopts);
+        Ui_Main_Menu_Context_Geom cg;
+        menu_ctx_geom(gs, &s_ctx_menu, &cg);
+        px = cg.px - cg.border_w; py = cg.py - cg.border_w;
+        pw = cg.pw + 2 * cg.border_w; ph = cg.ph + 2 * cg.border_w;
     }
     if (pw > 0 && ph > 0) menu_dim_outside_panel(gs, px, py, pw, ph, &pal);
     menu_overlay_draw_panel(gs);
@@ -1852,9 +2008,9 @@ static void menu_overlay_state_clear(void) {
     s_ov_swallow_touch = 0;
     s_ov_confirm_modal.armed = UI_CONFIRM_BTN_NONE;
     memset(&s_ov_scroll, 0, sizeof(s_ov_scroll));
-    s_lp_start_ts = 0;
-    s_lp_target = -1;
-    s_lp_fired = 0;
+    menu_ctx_init(&s_ctx_menu, L"");
+    menu_lp_reset(&s_base_lp);
+    menu_lp_reset(&s_ov_lp);
 }
 
 static void menu_overlay_reset_all(void) {
@@ -1869,8 +2025,8 @@ static void menu_overlay_begin(Key_Event *ke, Global_State *gs) {
     s_ov_scroll.touch_is_dragging = 0;
     s_ov_scroll.fling_velocity = 0.0f;
     s_app_menu_scroll.fling_velocity = 0.0f;
-    s_lp_target = -1;
-    s_lp_fired = 0;
+    menu_lp_reset(&s_base_lp);
+    menu_lp_reset(&s_ov_lp);
     ui_main_menu_draw(ke, gs, 1);
 }
 
@@ -1903,22 +2059,43 @@ static void menu_overlay_open_sheet(Key_Event *ke, Global_State *gs, int32_t ctx
     s_ov_sheet_ctx = ctx;
     if (gid != NULL) strncpy(s_ov_group_gid, gid, sizeof(s_ov_group_gid) - 1);
     if (ref != NULL) strncpy(s_ov_app_ref, ref, sizeof(s_ov_app_ref) - 1);
-    // 分组内子浮层：记住返回分组编辑态的滚动位置（只对 GROUP_APP 上下文生效）
+    // 分组内子浮层：记住返回分组态的滚动位置（只对 GROUP_APP 上下文生效）
     if (ctx == MENU_SHEET_GROUP_APP) {
         memcpy(s_ov_ret_gid, ret_gid, sizeof(s_ov_ret_gid));
         s_ov_ret_edit = ret_edit;
         s_ov_saved_group_scroll = saved_group_scroll;
     }
+    menu_ctx_build_for(&s_ctx_menu, ctx, s_ov_group_gid, s_ov_app_ref);
     menu_overlay_begin(ke, gs);
 }
 
-// 从分组编辑态打开的动作面板：先记住当前滚动
-static void menu_open_sheet_from_group(Key_Event *ke, Global_State *gs, const char *gid, const char *ref) {
+// 从分组模态框（浏览态长按 / 编辑态点按或长按）打开的动作面板：
+// 先记住当前滚动位置与返回模式（0=浏览态，1=编辑态），关闭/移出后回原态
+static void menu_open_sheet_from_group(Key_Event *ke, Global_State *gs, const char *gid,
+                                       const char *ref, int32_t edit_mode) {
     s_ov_saved_group_scroll = s_ov_scroll.scroll_px;
     strncpy(s_ov_ret_gid, gid, sizeof(s_ov_ret_gid) - 1);
     s_ov_ret_gid[sizeof(s_ov_ret_gid) - 1] = '\0';
-    s_ov_ret_edit = 1;
+    s_ov_ret_edit = edit_mode ? 1 : 0;
     menu_overlay_open_sheet(ke, gs, MENU_SHEET_GROUP_APP, gid, ref);
+}
+
+// 打开分组内第 idx 个 App 的上下文菜单（浏览态长按 / 编辑态点按或长按共用）
+static int32_t menu_overlay_open_group_app_menu(Key_Event *ke, Global_State *gs, int32_t idx) {
+    int32_t vi = menu_group_view_find(s_ov_group_gid);
+    if (vi < 0) return 0;
+    Ui_Menu_Group_View *gv = &s_menu_group_views[vi];
+    if (idx < 0 || idx >= gv->item_count) return 0;
+    int32_t ii = gv->item_index[idx];
+    if (ii < 0 || ii >= s_menu_item_num) return 0;
+    char gid[UI_MENU_GID_MAX];
+    char ref[UI_MENU_REF_MAX];
+    strncpy(gid, s_ov_group_gid, sizeof(gid) - 1);
+    gid[sizeof(gid) - 1] = '\0';
+    strncpy(ref, s_menu_items[ii].ref, sizeof(ref) - 1);
+    ref[sizeof(ref) - 1] = '\0';
+    menu_open_sheet_from_group(ke, gs, gid, ref, s_ov_group_edit ? 1 : 0);
+    return 1;
 }
 
 static void menu_overlay_open_sheet_top(Key_Event *ke, Global_State *gs, int32_t top_index) {
@@ -2007,10 +2184,11 @@ static void menu_overlay_return_or_base(Key_Event *ke, Global_State *gs) {
     gid[sizeof(gid) - 1] = '\0';
     int32_t saved = s_ov_saved_group_scroll;
     if (gid[0] != '\0' && menu_group_view_find(gid) >= 0) {
+        int32_t edit_mode = s_ov_ret_edit;
         menu_overlay_state_clear();
         s_ov_kind = MENU_OV_GROUP;
         strncpy(s_ov_group_gid, gid, sizeof(s_ov_group_gid) - 1);
-        s_ov_group_edit = 1;
+        s_ov_group_edit = edit_mode ? 1 : 0;
         s_ov_scroll.scroll_px = saved;
         menu_overlay_begin(ke, gs);
         return;
@@ -2072,17 +2250,11 @@ static void menu_overlay_activate(Key_Event *ke, Global_State *gs, int32_t targe
             if (idx < 0 || idx >= gv->item_count) return;
             int32_t ii = gv->item_index[idx];
             if (ii < 0 || ii >= s_menu_item_num) return;
-            char gid[UI_MENU_GID_MAX];
-            strncpy(gid, s_ov_group_gid, sizeof(gid) - 1);
-            gid[sizeof(gid) - 1] = '\0';
-            char ref[UI_MENU_REF_MAX];
-            strncpy(ref, s_menu_items[ii].ref, sizeof(ref) - 1);
-            ref[sizeof(ref) - 1] = '\0';
             if (s_ov_group_edit) {
-                menu_open_sheet_from_group(ke, gs, gid, ref);
+                (void)menu_overlay_open_group_app_menu(ke, gs, idx);
             }
             else {
-                // 浏览态：关闭模态框后按原表动作启动 App
+                // 浏览态短点按：关闭模态框后按原表动作启动 App
                 menu_overlay_state_clear();
                 int32_t new_state = menu_activate_item(ke, gs, ii);
                 if (new_state != gs->STATE) {
@@ -2099,10 +2271,8 @@ static void menu_overlay_activate(Key_Event *ke, Global_State *gs, int32_t targe
     if (s_ov_kind == MENU_OV_SHEET) {
         if (target < MENU_HIT_SHEET_BASE) return;
         int32_t opt_i = target - MENU_HIT_SHEET_BASE;
-        Menu_Sheet_Opt opts[6];
-        int32_t n = menu_sheet_build_opts(opts, 6);
-        if (opt_i < 0 || opt_i >= n) return;
-        int32_t act = opts[opt_i].action;
+        if (opt_i < 0 || opt_i >= s_ctx_menu.item_count) return;
+        int32_t act = s_ctx_menu.items[opt_i].action;
         if (act == MENU_ACT_NONE) {
             menu_overlay_return_or_base(ke, gs);
             return;
@@ -2142,15 +2312,16 @@ static void menu_overlay_activate(Key_Event *ke, Global_State *gs, int32_t targe
             gid[sizeof(gid) - 1] = '\0';
             if (ui_menu_layout_remove_app_from_group(&s_menu_layout, gid, s_ov_app_ref) == 0) {
                 menu_layout_changed(gs);
-                // 返回分组编辑态继续整理（若分组已解散则回主菜单）
+                // 返回原分组态（浏览/编辑由 ret_edit 决定）；分组已解散则回主菜单
                 int32_t saved = s_ov_saved_group_scroll;
+                int32_t edit_mode = s_ov_ret_edit;
                 char ret[UI_MENU_GID_MAX];
                 memcpy(ret, gid, sizeof(ret));
                 menu_overlay_state_clear();
                 if (menu_group_view_find(ret) >= 0) {
                     s_ov_kind = MENU_OV_GROUP;
                     strncpy(s_ov_group_gid, ret, sizeof(s_ov_group_gid) - 1);
-                    s_ov_group_edit = 1;
+                    s_ov_group_edit = edit_mode ? 1 : 0;
                     s_ov_scroll.scroll_px = saved;
                     menu_overlay_begin(ke, gs);
                 }
@@ -2187,8 +2358,9 @@ static void menu_overlay_activate(Key_Event *ke, Global_State *gs, int32_t targe
             if (ui_menu_layout_move_app_to_group(&s_menu_layout, s_menu_items[ii].ref, dst_gid) == 0) {
                 menu_layout_changed(gs);
                 if (menu_group_view_find(dst_gid) >= 0) {
+                    // 父分组层（在其下）成员已变化：整屏重绘 base + 分组层 + 选择器
                     s_ov_scroll.scroll_px = menu_i32_clamp(s_ov_scroll.scroll_px, 0, menu_overlay_scroll_max(gs));
-                    menu_overlay_redraw_panel(gs);
+                    ui_main_menu_draw(ke, gs, 1);
                 }
                 else {
                     menu_overlay_close_base(ke, gs);
@@ -2397,9 +2569,7 @@ static void menu_overlay_event(Key_Event *ke, Global_State *gs) {
         }
         if (s_ov_kind == MENU_OV_SHEET && key >= NANO_KEY_1 && key <= NANO_KEY_9) {
             int32_t idx = (int32_t)(key - NANO_KEY_1);
-            Menu_Sheet_Opt opts[6];
-            int32_t n = menu_sheet_build_opts(opts, 6);
-            if (idx < n) menu_overlay_activate(ke, gs, MENU_HIT_SHEET_BASE + idx);
+            if (idx < s_ctx_menu.item_count) menu_overlay_activate(ke, gs, MENU_HIT_SHEET_BASE + idx);
             return;
         }
         if (s_ov_kind == MENU_OV_PICK && key >= NANO_KEY_1 && key <= NANO_KEY_9) {
@@ -2433,17 +2603,27 @@ static void menu_overlay_event(Key_Event *ke, Global_State *gs) {
         s_ov_scroll.touch_start_x = sx;
         s_ov_scroll.touch_start_y = sy;
         s_ov_scroll.touch_anchor_scroll_px = s_ov_scroll.scroll_px;
+        uint64_t now0 = get_timestamp_in_ms();
         s_ov_scroll.touch_track_scroll = s_ov_scroll.scroll_px;
-        s_ov_scroll.touch_track_ts = get_timestamp_in_ms();
+        s_ov_scroll.touch_track_ts = now0;
         s_ov_scroll.touch_track_vel = 0.0f;
         s_ov_down_target = menu_overlay_hit(gs, sx, sy);
         s_ov_pressed = 0;
+        // 分组模态框内图标长按（浏览/编辑态均可）：候选目标为网格 cell 下标
+        int32_t lp_idx = -1;
+        if (s_ov_kind == MENU_OV_GROUP && s_ov_down_target >= MENU_HIT_GRID_BASE) {
+            int32_t idx = s_ov_down_target - MENU_HIT_GRID_BASE;
+            int32_t vi = menu_group_view_find(s_ov_group_gid);
+            if (vi >= 0 && idx >= 0 && idx < s_menu_group_views[vi].item_count) lp_idx = idx;
+        }
+        menu_lp_arm(&s_ov_lp, lp_idx, now0);
     }
     if (ke->is_touching && s_ov_scroll.touch_active) {
         int32_t dy = ke->touch_y - s_ov_scroll.touch_start_y;
         if (!s_ov_scroll.touch_is_dragging
             && (dy > UI_APP_MENU_DRAG_THRESHOLD || dy < -UI_APP_MENU_DRAG_THRESHOLD)) {
             s_ov_scroll.touch_is_dragging = 1;
+            menu_lp_cancel(&s_ov_lp); // 构成拖动：取消长按候选
             if (s_ov_pressed != 0) { s_ov_pressed = 0; menu_overlay_redraw_panel(gs); }
         }
         if (s_ov_scroll.touch_is_dragging) {
@@ -2469,6 +2649,15 @@ static void menu_overlay_event(Key_Event *ke, Global_State *gs) {
                 s_ov_pressed = new_pressed;
                 menu_overlay_redraw_panel(gs);
             }
+            // 分组内图标长按：达到阈值立即弹出上下文菜单（不等松手），并吞掉本次按住
+            if (s_ov_kind == MENU_OV_GROUP && menu_lp_fire_if_due(&s_ov_lp, get_timestamp_in_ms())) {
+                int32_t idx = menu_lp_target_get(&s_ov_lp);
+                menu_lp_cancel(&s_ov_lp);
+                if (menu_overlay_open_group_app_menu(ke, gs, idx)) {
+                    if (ke->is_touching) s_ov_swallow_touch = 1;
+                    return;
+                }
+            }
         }
         return;
     }
@@ -2477,6 +2666,7 @@ static void menu_overlay_event(Key_Event *ke, Global_State *gs) {
         int32_t was_dragging = s_ov_scroll.touch_is_dragging;
         s_ov_scroll.touch_is_dragging = 0;
         if (was_dragging) {
+            menu_lp_cancel(&s_ov_lp);
             uint64_t now = get_timestamp_in_ms();
             float v0 = (now - s_ov_scroll.touch_track_ts <= 100) ? s_ov_scroll.touch_track_vel : 0.0f;
             if (v0 > UI_APP_MENU_FLING_VMAX) v0 = UI_APP_MENU_FLING_VMAX;
@@ -2489,6 +2679,15 @@ static void menu_overlay_event(Key_Event *ke, Global_State *gs) {
             if (s_ov_pressed != 0) { s_ov_pressed = 0; menu_overlay_redraw_panel(gs); }
         }
         else {
+            // 松手帧才跨过长按阈值（此前无渲染帧）：按长按结算，优先于短点按
+            uint64_t now = get_timestamp_in_ms();
+            int32_t lp_idx = (s_ov_kind == MENU_OV_GROUP) ? menu_lp_release_result(&s_ov_lp, now) : -1;
+            if (s_ov_kind != MENU_OV_GROUP) menu_lp_cancel(&s_ov_lp);
+            if (lp_idx >= 0) {
+                s_ov_pressed = 0;
+                s_ov_down_target = MENU_HIT_NONE;
+                if (menu_overlay_open_group_app_menu(ke, gs, lp_idx)) return;
+            }
             int32_t up_hit = menu_overlay_hit(gs, ke->touch_x, ke->touch_y);
             int32_t down_hit = s_ov_down_target;
             int32_t old_pressed = s_ov_pressed;
@@ -2606,8 +2805,7 @@ static int32_t menu_activate_top(Key_Event *key_event, Global_State *global_stat
 static void menu_base_open_sheet_longpress(Key_Event *key_event, Global_State *global_state, int32_t target) {
     s_app_menu_scroll.touch_active = 0;
     s_app_menu_scroll.touch_is_dragging = 0;
-    s_lp_target = -1;
-    s_lp_fired = 0;
+    menu_lp_cancel(&s_base_lp);
     menu_overlay_open_sheet_top(key_event, global_state, target);
     if (key_event->is_touching) s_ov_swallow_touch = 1;
 }
@@ -2709,23 +2907,22 @@ void ui_main_menu_event_handler(Key_Event *key_event, Global_State *global_state
             s_app_menu_scroll.touch_start_x = key_event->touch_x;
             s_app_menu_scroll.touch_start_y = key_event->touch_y;
         }
+        uint64_t now0 = get_timestamp_in_ms();
         s_app_menu_scroll.touch_anchor_scroll_px = s_app_menu_scroll.scroll_px;
         s_app_menu_scroll.touch_track_scroll = s_app_menu_scroll.scroll_px;
-        s_app_menu_scroll.touch_track_ts = get_timestamp_in_ms();
+        s_app_menu_scroll.touch_track_ts = now0;
         s_app_menu_scroll.touch_track_vel = 0.0f;
-        // 长按判定起点：按下点命中左侧滚动区格子才有候选
-        s_lp_start_ts = s_app_menu_scroll.touch_track_ts;
-        s_lp_fired = 0;
-        s_lp_target = menu_top_index_at(global_state,
-            s_app_menu_scroll.touch_start_x, s_app_menu_scroll.touch_start_y);
+        // 长按判定起点：按下点命中左侧滚动区格子才有候选（复用长按识别组件）
+        menu_lp_arm(&s_base_lp,
+            menu_top_index_at(global_state, s_app_menu_scroll.touch_start_x,
+                              s_app_menu_scroll.touch_start_y), now0);
     }
     else if (key_event->is_touching && s_app_menu_scroll.touch_active) {
         int32_t dy = key_event->touch_y - s_app_menu_scroll.touch_start_y; // >0：手指下滑
         if (!s_app_menu_scroll.touch_is_dragging
             && (dy > UI_APP_MENU_DRAG_THRESHOLD || dy < -UI_APP_MENU_DRAG_THRESHOLD)) {
             s_app_menu_scroll.touch_is_dragging = 1;
-            s_lp_target = -1; // 构成拖动：取消长按候选
-            s_lp_fired = 0;
+            menu_lp_cancel(&s_base_lp); // 构成拖动：取消长按候选
         }
         if (s_app_menu_scroll.touch_is_dragging) {
             // 手指下滑 → 内容下移 → 滚动位置前移；相对锚点按像素计算，1:1 跟手无累计误差
@@ -2747,15 +2944,11 @@ void ui_main_menu_event_handler(Key_Event *key_event, Global_State *global_state
                 s_app_menu_scroll.touch_track_ts = now;
             }
         }
-        else if (s_lp_target >= 0 && !s_lp_fired) {
-            uint64_t now = get_timestamp_in_ms();
-            if (now >= s_lp_start_ts && now - s_lp_start_ts >= (uint64_t)UI_APP_MENU_LONGPRESS_MS) {
-                // 达成长按阈值：立刻弹出动作面板（不等待松手）；本次按住由 swallow 吞掉
-                int32_t target = s_lp_target;
-                s_lp_fired = 1;
-                menu_base_open_sheet_longpress(key_event, global_state, target);
-                return;
-            }
+        else if (menu_lp_fire_if_due(&s_base_lp, get_timestamp_in_ms())) {
+            // 达成长按阈值：立刻弹出动作面板（不等待松手）；本次按住由 swallow 吞掉
+            int32_t target = menu_lp_target_get(&s_base_lp);
+            menu_base_open_sheet_longpress(key_event, global_state, target);
+            return;
         }
     }
     // 触摸序列结束：UP 边沿（同帧 DOWN+UP 的亚帧点按亦走到这里）或电平兜底
@@ -2763,8 +2956,7 @@ void ui_main_menu_event_handler(Key_Event *key_event, Global_State *global_state
         s_app_menu_scroll.touch_active = 0;
         if (s_app_menu_scroll.touch_is_dragging) {
             // 构成拖动：松手按速度启动惯性（手指停顿过久则速度作废）
-            s_lp_target = -1;
-            s_lp_fired = 0;
+            menu_lp_cancel(&s_base_lp);
             uint64_t now = get_timestamp_in_ms();
             float v0 = (now - s_app_menu_scroll.touch_track_ts <= 100) ? s_app_menu_scroll.touch_track_vel : 0.0f;
             if (v0 > UI_APP_MENU_FLING_VMAX) v0 = UI_APP_MENU_FLING_VMAX;
@@ -2776,15 +2968,9 @@ void ui_main_menu_event_handler(Key_Event *key_event, Global_State *global_state
             }
         }
         else {
-            uint64_t now = get_timestamp_in_ms();
-            int32_t lp_target = s_lp_target;
-            int32_t lp_hit = (lp_target >= 0
-                && (s_lp_fired || (now >= s_lp_start_ts
-                    && now - s_lp_start_ts >= (uint64_t)UI_APP_MENU_LONGPRESS_MS))) ? 1 : 0;
-            s_lp_target = -1;
-            s_lp_fired = 0;
-            if (lp_hit) {
-                // 松手帧才跨过阈值（此前没有渲染帧）：此时手指已抬起，直接打开面板
+            // 松手帧才跨过阈值（此前没有渲染帧）：此时手指已抬起，直接打开面板
+            int32_t lp_target = menu_lp_release_result(&s_base_lp, get_timestamp_in_ms());
+            if (lp_target >= 0) {
                 menu_base_open_sheet_longpress(key_event, global_state, lp_target);
                 return;
             }
