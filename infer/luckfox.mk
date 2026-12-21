@@ -142,6 +142,7 @@ $(BIN): $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
                         ui_linglong.c \
                         ui_linglong_ctrl.c \
                         ui_main_menu.c \
+                        ui_main_menu_model.c \
                         ui_settings.c \
                         ui_icon.c \
                         ui_llm.c \
