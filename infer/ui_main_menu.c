@@ -1245,6 +1245,7 @@ typedef struct Ui_Main_Menu_Drag {
     int32_t finger_x, finger_y;
     int32_t last_x, last_y;
     int32_t changed;        // 本次拖动是否真的改过顺序（决定松手时是否落盘）
+    char    group_target_gid[UI_MENU_GID_MAX]; // 非空 = 顶层 App 正悬停在可移入的分组上
 } Ui_Main_Menu_Drag;
 
 static void menu_lp_reset(Ui_Main_Menu_LongPress *lp) {
@@ -2318,6 +2319,17 @@ static int32_t menu_drag_find_top_index(void) {
     return -1;
 }
 
+static int32_t menu_drag_find_top_group_index(const char *gid) {
+    if (gid == NULL || gid[0] == '\0') return -1;
+    for (int32_t i = 0; i < s_menu_top_num; i++) {
+        if (s_menu_top[i].kind != UI_MENU_TOP_GROUP) continue;
+        int32_t vi = s_menu_top[i].index;
+        if (vi >= 0 && vi < s_menu_group_view_num
+            && strcmp(s_menu_group_views[vi].gid, gid) == 0) return i;
+    }
+    return -1;
+}
+
 static int32_t menu_drag_find_group_index(const Ui_Menu_Group_View *gv) {
     if (gv == NULL) return -1;
     for (int32_t i = 0; i < gv->item_count; i++) {
@@ -2421,6 +2433,30 @@ static int32_t menu_drag_update(Global_State *gs) {
     int32_t row = (y - g.scroll_y0 + s_app_menu_scroll.scroll_px) / g.scroll_cell_h;
     int32_t target = row * UI_APP_MENU_SCROLL_COLS + col;
     target = menu_i32_clamp(target, 0, s_menu_top_num - 1);
+
+    // 顶层 App 拖到分组格上：悬停高亮分组，冻结顶层换序，松手移入该分组
+    if (s_drag.top_kind == UI_MENU_TOP_APP && s_menu_top[target].kind == UI_MENU_TOP_GROUP) {
+        int32_t vi = s_menu_top[target].index;
+        if (vi >= 0 && vi < s_menu_group_view_num) {
+            const char *gid = s_menu_group_views[vi].gid;
+            // 目标分组已满：不视为可移入目标（按普通换序处理）
+            int32_t mgi = ui_menu_layout_find_group(&s_menu_layout, gid);
+            int32_t full = (mgi >= 0 && s_menu_layout.groups[mgi].member_count >= UI_MENU_GROUP_MEMBER_MAX) ? 1 : 0;
+            if (!full) {
+                if (strcmp(s_drag.group_target_gid, gid) != 0) {
+                    strncpy(s_drag.group_target_gid, gid, sizeof(s_drag.group_target_gid) - 1);
+                    s_drag.group_target_gid[sizeof(s_drag.group_target_gid) - 1] = '\0';
+                    changed = 1;
+                }
+                return changed;
+            }
+        }
+    }
+    // 离开分组格：清除移入目标高亮，恢复正常换序
+    if (s_drag.group_target_gid[0] != '\0') {
+        s_drag.group_target_gid[0] = '\0';
+        changed = 1;
+    }
     int32_t src = menu_drag_find_top_index();
     if (src >= 0 && target != src) {
         int32_t anchor_kind = 0;
@@ -2509,13 +2545,25 @@ static void menu_drag_event(Key_Event *ke, Global_State *gs) {
     }
     int32_t changed = menu_drag_update(gs);
 
-    // 松手结算：有改序才落盘；分组拖动回到分组模态框，顶层拖动回顶层主菜单
+    // 松手结算：悬停分组则移入分组，否则有改序才落盘；最后回到原层级
     if ((ke->touch_edge & TOUCH_EDGE_UP) || !ke->is_touching) {
-        if (s_drag.changed) {
+        int32_t dropped_into_group = 0;
+        if (s_drag.group_target_gid[0] != '\0' && s_drag.top_kind == UI_MENU_TOP_APP) {
+            if (ui_menu_layout_move_app_to_group(&s_menu_layout, s_drag.ref,
+                                                 s_drag.group_target_gid) == 0) {
+                menu_layout_changed(gs);
+                dropped_into_group = 1;
+            }
+            else {
+                printf("[main-menu] 拖入分组失败（分组已满或不存在）\n");
+            }
+        }
+        if (!dropped_into_group && s_drag.changed) {
             menu_layout_changed(gs);
         }
         s_drag.active = 0;
         s_drag.changed = 0;
+        s_drag.group_target_gid[0] = '\0';
         s_ov_swallow_touch = 0;
         s_drag_cand.active = 0;
         menu_lp_reset(&s_base_lp);
@@ -2577,14 +2625,21 @@ static void menu_drag_draw_over(Global_State *gs) {
         }
     }
     else {
-        int32_t idx = menu_drag_find_top_index();
+        int32_t idx = -1;
+        if (s_drag.group_target_gid[0] != '\0') {
+            idx = menu_drag_find_top_group_index(s_drag.group_target_gid);
+        }
+        else {
+            idx = menu_drag_find_top_index();
+        }
         if (idx >= 0) {
             int32_t col = idx % UI_APP_MENU_SCROLL_COLS;
             int32_t row = idx / UI_APP_MENU_SCROLL_COLS;
             int32_t x0 = g.scroll_x0 + col * g.cell_w;
             int32_t y0 = g.scroll_y0 + row * g.scroll_cell_h - s_app_menu_scroll.scroll_px;
             gfx_set_clip(gs->gfx, g.scroll_x0, g.scroll_y0, g.scroll_w, g.scroll_h);
-            menu_draw_rect_outline(gs, x0, y0, g.cell_w, g.scroll_cell_h, 2, 2,
+            menu_draw_rect_outline(gs, x0, y0, g.cell_w, g.scroll_cell_h, 2,
+                (s_drag.group_target_gid[0] != '\0') ? 3 : 2,
                 pal.accent_r, pal.accent_g, pal.accent_b);
             gfx_reset_clip(gs->gfx);
         }
@@ -2649,6 +2704,39 @@ static void menu_drag_draw_over(Global_State *gs) {
     int32_t text_cy = by + a / 2 + g.icon_px + g.gap_px + g.line_h / 2;
     gfx_font_draw_text_centered(gs->gfx, GFX_FONT_MEDIUM, tbuf, gx, text_cy,
         pal.text_r, pal.text_g, pal.text_b, 1);
+
+    // 顶层 App 悬停在分组上：顶部提示“松手移入「分组名」”
+    if (s_drag.group_target_gid[0] != '\0') {
+        int32_t vi = menu_group_view_find(s_drag.group_target_gid);
+        const wchar_t *gname = (vi >= 0) ? s_menu_group_views[vi].name : L"";
+        wchar_t prompt[96];
+        swprintf(prompt, sizeof(prompt) / sizeof(prompt[0]), L"松手移入「%ls」", gname);
+        int32_t margin = a / 2;
+        if (margin < 2) margin = 2;
+        int32_t padx = a / 2;
+        if (padx < 4) padx = 4;
+        int32_t pady = a / 4;
+        if (pady < 2) pady = 2;
+        int32_t max_tw = W - 2 * margin - 2 * padx - 2;
+        if (max_tw < 1) max_tw = 1;
+        wchar_t pbuf[96];
+        menu_text_fit(GFX_FONT_MEDIUM, prompt, pbuf, (int32_t)(sizeof(pbuf) / sizeof(pbuf[0])), max_tw);
+        int32_t ptw = gfx_font_measure_text(GFX_FONT_MEDIUM, pbuf);
+        int32_t pw = ptw + 2 * padx;
+        if (pw > W - 2 * margin) pw = W - 2 * margin;
+        int32_t ph = g.line_h + 2 * pady;
+        int32_t px0 = (W - pw) / 2;
+        int32_t py0 = margin;
+        int32_t pr = ph / 2;
+        if (pr < 3) pr = 3;
+        gfx_draw_rounded_rectangle(gs->gfx, px0 - 1, py0 - 1, pw + 2, ph + 2,
+            pr + 1, pr + 1, pr + 1, pr + 1,
+            pal.accent_r, pal.accent_g, pal.accent_b, 1);
+        gfx_draw_rounded_rectangle(gs->gfx, px0, py0, pw, ph, pr, pr, pr, pr,
+            pal.panel_r, pal.panel_g, pal.panel_b, 1);
+        gfx_font_draw_text_centered(gs->gfx, GFX_FONT_MEDIUM, pbuf,
+            px0 + pw / 2, py0 + ph / 2, pal.text_r, pal.text_g, pal.text_b, 1);
+    }
 }
 
 // 子浮层取消/完成后：有返回分组则回分组编辑态（滚动位置保留），否则回主菜单
