@@ -62,8 +62,8 @@
 // 一律由表给出，绘制与点按分发都只认表，不再有「画一份、点一份」的重复分支：
 //   · 内置应用 → 静态表 s_app_menu_builtin_items[]（C 侧，表里加一行即新增入口；
 //     个别入口可用 s_app_menu_hidden_actions[] **屏蔽**——只不上菜单，实现与点击行为
-//     都保留，当前屏蔽了与灵机 App 同名的 C 版「音乐盒」「词典」，以及已由灵机 App
-//     「电子鹦鹉」取代的 C 版「鹦鹉笼」与二级菜单「小游戏」）；
+//     都保留，当前屏蔽了与灵机 App 同名的 C 版「音乐盒」「词典」「沙漏番茄钟」，以及
+//     已由灵机 App「电子鹦鹉」取代的 C 版「鹦鹉笼」与二级菜单「小游戏」）；
 //   · 灵机 App → 进入菜单时扫描 app/ 目录，逐个读出源码头部元数据 ;@title= 当标题
 //     （见 ui_scheme_app.h），图标默认 icon/default.png（若 icon/<id>.png 存在则用它），
 //     点击行为 = 启动该 App。新增 App = 往 app/ 丢一个带元数据的 .scm，固件无需改动。
@@ -234,7 +234,7 @@ static int32_t menu_act_poweroff(Key_Event *ke, Global_State *gs, const Ui_App_M
 // 决定（见下方），这样点击行为与表项都还在，恢复时删一行屏蔽记录即可。
 // -------------------------------------------------------------------------------
 static const Ui_App_Menu_Builtin_Item s_app_menu_builtin_items[] = {
-    { L"沙漏番茄钟", PLATFORM_ROOT_DIR "/icon/fanqie.png",   menu_act_flip     },
+    { L"沙漏番茄钟", PLATFORM_ROOT_DIR "/icon/fanqie.png",   menu_act_flip     },  // 已屏蔽（见下）
     { L"鹦鹉笼", PLATFORM_ROOT_DIR "/icon/nano.png",      menu_act_model    },  // 已屏蔽（见下）
     { L"玲珑天象仪", PLATFORM_ROOT_DIR "/icon/linglong.png",  menu_act_linglong },
     { L"电子书", PLATFORM_ROOT_DIR "/icon/ebook.png",     menu_act_ebook    },
@@ -254,16 +254,20 @@ static const Ui_App_Menu_Builtin_Item s_app_menu_builtin_items[] = {
 //     且沿用同一图标 icon/nano.png（见下方 s_scheme_app_icon_override），两个同名
 //     格子并存会分不清；
 //   · 「小游戏」—— 二级菜单里的 C 版游戏入口（黄金矿工/遗传算法/水波/水池）退场，
-//     游戏类 App 统一由主菜单的灵机 App 入口直达。
+//     游戏类 App 统一由主菜单的灵机 App 入口直达；
+//   · 「沙漏番茄钟」—— 灵机 App 版「电子沙漏」（app/hourglass.scm）已在同一张表里，
+//     且沿用同一图标 icon/fanqie.png（见下方 s_scheme_app_icon_override），只保留
+//     Scheme 版入口。
 // 屏蔽的只是**菜单入口**：点击行为（menu_act_musicbox / menu_act_dict /
-// menu_act_model / menu_act_game）、状态机（STATE_MUSICBOX_MENU /
-// STATE_DICT_QUERY / STATE_MODEL_MENU / STATE_GAME_MENU）与 C 侧实现全在，随时可恢复——
-// 删掉对应那一行即可。
+// menu_act_model / menu_act_game / menu_act_flip）、状态机（STATE_MUSICBOX_MENU /
+// STATE_DICT_QUERY / STATE_MODEL_MENU / STATE_GAME_MENU / STATE_FLIP）与 C 侧实现全在，
+// 随时可恢复——删掉对应那一行即可。
 static const Ui_App_Menu_Action s_app_menu_hidden_actions[] = {
     menu_act_musicbox,
     menu_act_dict,
     menu_act_model,
     menu_act_game,
+    menu_act_flip,
 };
 
 static int32_t menu_builtin_hidden(Ui_App_Menu_Action action) {
