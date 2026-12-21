@@ -19,7 +19,7 @@
 ;;   · 进入目录 / 返回上级；文件选中后「进入」= **用对应类型的 App 打开**
 ;;     （映射表见下方 openers；**纯文本/代码/日志/配置类一律 → Markdown 阅读器 App**
 ;;      （txt md markdown log json py c h cpp scm js … 见 OPENER_TEXT），
-;;      png / jpg / jpeg / bmp / gif / tga → 时光集（图片查看器）App，
+;;      png / jpg / jpeg / bmp / gif / tga → 相册（图片查看器）App，
 ;;      wav / mp3 → 音乐盒 App，传绝对路径直接开播）；
 ;;     没有映射的类型仍弹出详情框（路径 / 大小 / 类型）；
 ;;   · 新建文件：默认 **.txt**，默认文件名为**时间戳**（如 20261020-020000.txt）；
@@ -655,7 +655,7 @@
 (define build_openers
   (lambda ()
     (set! openers (new_list))
-    ;; 图片 → 时光集（app/album.scm）：扩展名表与 album 的 ext_ok 保持一致
+    ;; 图片 → 相册（app/album.scm）：扩展名表与 album 的 ext_ok 保持一致
     ;; （stb_image 能解码的常见格式；改一处要同步改另一处）
     (push openers (mk2 "png,jpg,jpeg,bmp,gif,tga" "album"))
     ;; 纯文本 / 代码 / 日志 / 配置 → Markdown 阅读器：它不做类型筛选，**任何文件都按

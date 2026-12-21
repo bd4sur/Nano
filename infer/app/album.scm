@@ -1,10 +1,10 @@
 ;@id=album
-;@title=时光集
+;@title=相册
 ;@version=2026-12-10
 ;; ============================================================================
-;; 时光集（Album）—— 灵机应用程序：图片浏览 / 相册
+;; 相册（Album）—— 灵机应用程序：图片浏览 / 相册
 ;;
-;; 参考实现：infer/ui_app.c 的 STATE_ALBUM（C 版「时光集」，键盘浏览 PLATFORM_ROOT_DIR/
+;; 参考实现：infer/ui_app.c 的 STATE_ALBUM（C 版「相册」，键盘浏览 PLATFORM_ROOT_DIR/
 ;; image 下的图片）。本 App 是同一功能的 Scheme 重做，只针对 **WASM-GUI 目标**
 ;; （infer/build_wasm_gui.sh → infer/webgui/），并补齐触屏交互。
 ;;
@@ -568,7 +568,7 @@
     (define name_max 0)              ; 文件名可用宽（设计 px；下面的公式在 320×240 上 = 210）
     (define ex_bw 0)
     (frect 0 0 SW TOP_H 30 36 46)
-    (dtxt "时光集" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
+    (dtxt "相册" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
     (paint_hb)
     ;; 「退出」按钮的几何由 app/lib/exit.scm 按屏幕像素算（46×16 设计基准 × k），
     ;; 这里换算回设计 px 参与右对齐（别写死 40，按钮加宽过——见 doc/AGENTS.md
@@ -660,9 +660,9 @@
     (define l3 "正在自动检测…（会自动重试，按 R 立即重扫）")
     (frect 0 0 SW SH 14 17 22)
     (frect 0 0 SW TOP_H 30 36 46)
-    (dtxt "时光集" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
+    (dtxt "相册" 6 (+ HEAD_TXT_Y TXT_GAP) 150 210 255)
     (draw_exit_btn)
-    (dtxt16 "时光集" (center_x "时光集") (+ (+ 62 eoff) TXT_GAP_L) 235 240 245)
+    (dtxt16 "相册" (center_x "相册") (+ (+ 62 eoff) TXT_GAP_L) 235 240 245)
     (if (== dir_ok 1)
         (set! l1 "图片目录为空")
         (set! l1 "读不到图片目录（资源可能仍在载入）"))
