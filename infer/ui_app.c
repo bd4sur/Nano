@@ -977,16 +977,37 @@ static void ui_app_animac_cleanup(Key_Event *key_event, Global_State *global_sta
 // 全部图形都走抗锯齿原语：圆角矩形（8×8 超采样）与抗锯齿线段（箭头）。
 // ===============================================================================
 
-#define UI_SHUTDOWN_TRACK_MAX_W   (260) // 轨道最大宽度（大屏居中，不铺满全屏）
-#define UI_SHUTDOWN_TRACK_MAX_H   (48)  // 轨道最大高度（胶囊高度）
-#define UI_SHUTDOWN_TRACK_MIN_H   (20)  // 轨道最小高度（128x64 小屏仍可拖动）
-#define UI_SHUTDOWN_COMPLETE_PCT  (90)  // 松手判定阈值：滑过 90% 即视为滑到底
-#define UI_SHUTDOWN_GRAB_SLOP     (12)  // 推钮命中额外余量（px），便于手指抓取
+// 相对尺寸基准（任意分辨率 / 任意字号适配）：
+//   设计基准 = 320x240 + 默认中号 12px / 大号 16px（原实现的几何值即该基准下的像素值）。
+//   运行时取基准单位 a（320x240 默认字体下 = 12，与 font_scale.c / ui_settings.c /
+//   ui_ofdm.c 同一口径：分辨率基准、当前中号 px、当前大号 3/4 三者取最大），
+//   所有设计像素按 round(design * a / 12) 等比换算：
+//     · 默认字体下随分辨率等比放大（480x360/480x480 a=18、640x480 a=24、960x720 a=36）；
+//     · 用户在设置里改字号时轨道高度、命中余量、箭头线宽等随字号一起缩放；
+//     · 轨道宽度仍按屏宽 80%（原基准 256px）并受按 a 缩放的上限约束；
+//     · 页眉/页脚已按实际字体行高计算，文字使用语义字号（GFX_FONT_*），不再写死像素字号。
+#define UI_SHUTDOWN_BASE_PX             (12)
+#define UI_SHUTDOWN_TRACK_MAX_W         (260) // 轨道最大宽度（设计 px，大屏居中不铺满全屏）
+#define UI_SHUTDOWN_TRACK_MAX_H         (48)  // 轨道高度（设计 px，基准 320x240 下为 48）
+#define UI_SHUTDOWN_TRACK_MIN_H         (20)  // 轨道最小高度（设计 px）
+#define UI_SHUTDOWN_TRACK_MIN_H_FALLBACK (12) // 可用高度极小时的兜底最小高度（设计 px）
+#define UI_SHUTDOWN_TRACK_MIN_W         (64)  // 轨道最小宽度（设计 px，再窄则退化贴边）
+#define UI_SHUTDOWN_TRACK_EDGE_INSET    (8)   // 极窄屏轨道左右最小留边（设计 px）
+#define UI_SHUTDOWN_TRACK_TINY_W        (16)  // 连贴边都放不下时铺满（设计 px）
+#define UI_SHUTDOWN_TRACK_VGAP          (4)   // 轨道与页眉/页脚的最小垂直间隙（设计 px）
+#define UI_SHUTDOWN_GRAB_SLOP           (12)  // 推钮命中额外余量（设计 px）
+#define UI_SHUTDOWN_LABEL_LARGE_MIN_H   (36)  // 轨道高 ≥ 该值才用大号粗体（设计 px）
+#define UI_SHUTDOWN_ARROW_MIN_S         (4)   // 推钮箭头最小半高（设计 px）
+#define UI_SHUTDOWN_ARROW_LW_R          (18)  // 推钮半径 ≥ 该值用 3px 线宽（设计 px）
+#define UI_SHUTDOWN_COMPLETE_PCT        (90)  // 松手判定阈值：滑过 90% 即视为滑到底
 
 typedef struct Shutdown_Ui {
     int32_t track_x, track_y, track_w, track_h; // 轨道矩形（胶囊）
     int32_t knob_r;        // 推钮半径（恒 = track_h / 2，与轨道端部同一半径）
     int32_t knob_x0, knob_x1; // 推钮圆心可移动范围（左端 / 右端）
+    int32_t a;             // 基准单位（320x240 默认字体下 = 12）
+    int32_t grab_slop;     // 推钮命中额外余量（随基准单位等比）
+    uint32_t label_font;   // 轨道提示文字字体（语义粗体，按轨道高度/字号选档）
 } Shutdown_Ui;
 
 typedef struct Shutdown_Palette {
@@ -1003,26 +1024,68 @@ static int32_t s_shutdown_grab_dx = 0;       // 抓取点与推钮圆心的水�
 static int32_t s_shutdown_drawn_progress = -1; // 上次绘制的进度（仅在变化时重绘）
 static int32_t s_shutdown_busy = 0;          // 正在关机 / 失败提示中，忽略输入
 
+// 设计值 → 当前基准单位下的像素值（四舍五入；负值对称处理）
+static inline int32_t ui_shutdown_scale(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + UI_SHUTDOWN_BASE_PX / 2) / UI_SHUTDOWN_BASE_PX;
+    return -(((-design) * a + UI_SHUTDOWN_BASE_PX / 2) / UI_SHUTDOWN_BASE_PX);
+}
+
+// 分辨率基准字号：与 font_scale.c 的 screen_k2 / 预置表同一口径（非 4:3 取短边）
+static int32_t ui_shutdown_screen_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (UI_SHUTDOWN_BASE_PX * k2 + 1) / 2;
+    return (a < 1) ? 1 : a;
+}
+
 static void ui_shutdown_layout(Global_State *global_state, Shutdown_Ui *u) {
     const int32_t w = (int32_t)global_state->gfx->width;
     const int32_t h = (int32_t)global_state->gfx->height;
     const int32_t header_h = ui_std_header_height(global_state->ui_font);
     const int32_t footer_h = gfx_font_line_height(global_state->ui_font) + 1;
 
-    // 轨道宽度：左右各留 10% 边距，大屏封顶；极窄屏退化为贴边
-    int32_t track_w = w - 2 * (w / 10);
-    if (track_w > UI_SHUTDOWN_TRACK_MAX_W) track_w = UI_SHUTDOWN_TRACK_MAX_W;
-    if (track_w < 64) track_w = w - 8;
-    if (track_w < 16) track_w = w;
+    // 基准单位：分辨率基准 + 当前中/大号字号三者取最大（与 ui_settings/ui_ofdm 一致）
+    int32_t a = ui_shutdown_screen_unit(global_state->gfx);
+    int32_t medium = font_scale_px(FONT_ROLE_MEDIUM);
+    int32_t large = font_scale_px(FONT_ROLE_LARGE);
+    int32_t large_a = (large * 3 + 2) / 4; // 大号 16px = 4a/3 → a = 3/4 大号字
+    if (medium > a) a = medium;
+    if (large_a > a) a = large_a;
+    if (a < 1) a = 1;
+    u->a = a;
+    u->grab_slop = ui_shutdown_scale(UI_SHUTDOWN_GRAB_SLOP, a);
+    if (u->grab_slop < 1) u->grab_slop = 1;
 
-    // 轨道高度：可用高度（页眉与页脚之间）的 1/4，钳制到 [MIN, MAX]
+    // 轨道宽度：左右各留 10% 边距，大屏封顶（上限按基准等比）；极窄屏退化为贴边
+    int32_t track_w = w - 2 * (w / 10);
+    int32_t max_w = ui_shutdown_scale(UI_SHUTDOWN_TRACK_MAX_W, a);
+    if (track_w > max_w) track_w = max_w;
+    int32_t min_w = ui_shutdown_scale(UI_SHUTDOWN_TRACK_MIN_W, a);
+    if (track_w < min_w) track_w = w - ui_shutdown_scale(UI_SHUTDOWN_TRACK_EDGE_INSET, a);
+    int32_t tiny_w = ui_shutdown_scale(UI_SHUTDOWN_TRACK_TINY_W, a);
+    if (track_w < tiny_w) track_w = w;
+    if (track_w < 1) track_w = 1;
+
+    // 轨道高度：基准设计值随基准单位等比；同时钳制到页眉/页脚之间的可用高度内，
+    // 保证字号调大时轨道随字放大、又不会压到页眉/页脚
     int32_t avail_h = h - header_h - footer_h;
-    if (avail_h < 16) avail_h = 16;
-    int32_t track_h = avail_h / 4;
-    if (track_h > UI_SHUTDOWN_TRACK_MAX_H) track_h = UI_SHUTDOWN_TRACK_MAX_H;
-    if (track_h < UI_SHUTDOWN_TRACK_MIN_H) track_h = UI_SHUTDOWN_TRACK_MIN_H;
-    if (track_h > avail_h - 4) track_h = avail_h - 4;
-    if (track_h < 12) track_h = 12;
+    int32_t min_avail_h = ui_shutdown_scale(16, a);
+    if (avail_h < min_avail_h) avail_h = min_avail_h;
+    int32_t track_h = ui_shutdown_scale(UI_SHUTDOWN_TRACK_MAX_H, a);
+    int32_t min_h = ui_shutdown_scale(UI_SHUTDOWN_TRACK_MIN_H, a);
+    if (track_h < min_h) track_h = min_h;
+    int32_t vgap = ui_shutdown_scale(UI_SHUTDOWN_TRACK_VGAP, a);
+    if (vgap < 1) vgap = 1;
+    if (track_h > avail_h - vgap) track_h = avail_h - vgap;
+    int32_t fallback_min_h = ui_shutdown_scale(UI_SHUTDOWN_TRACK_MIN_H_FALLBACK, a);
+    if (track_h < fallback_min_h) track_h = fallback_min_h;
+    if (track_h < 2) track_h = 2;
 
     u->track_w = track_w;
     u->track_h = track_h;
@@ -1033,10 +1096,21 @@ static void ui_shutdown_layout(Global_State *global_state, Shutdown_Ui *u) {
     // 推钮 = 轨道端部半圆：半径恒为轨道高度的一半，圆心在轨道内缘（不内缩），
     // 因此推钮轮廓与胶囊端部完全重合，进度 0/100% 时严丝合缝地贴住轨道两端
     u->knob_r = track_h / 2;
-    if (u->knob_r < 6) u->knob_r = 6;
+    if (u->knob_r < 1) u->knob_r = 1;
     u->knob_x0 = u->track_x + u->knob_r;
     u->knob_x1 = u->track_x + track_w - u->knob_r;
     if (u->knob_x1 < u->knob_x0) u->knob_x1 = u->knob_x0;
+
+    // 提示文字：大号粗体（基准 16px）与中号粗体（基准 12px）按设计阈值随 a 等比选择；
+    // 同时确认大号行高放得进轨道，放不下时回落中号
+    int32_t large_min_h = ui_shutdown_scale(UI_SHUTDOWN_LABEL_LARGE_MIN_H, a);
+    uint32_t large_bold = GFX_FONT_BOLD(GFX_FONT_LARGE);
+    if (track_h >= large_min_h && gfx_font_line_height(large_bold) <= track_h) {
+        u->label_font = large_bold;
+    }
+    else {
+        u->label_font = GFX_FONT_BOLD(GFX_FONT_MEDIUM);
+    }
 }
 
 static int32_t ui_shutdown_knob_cx(const Shutdown_Ui *u, int32_t progress) {
@@ -1092,7 +1166,7 @@ static void ui_shutdown_draw_slider(Global_State *global_state, const Shutdown_U
     const int32_t fill_w = knob_cx - x + r;  // 右端半圆（圆心 knob_cx）即推钮，故 +r
     const int32_t armed = (progress >= UI_SHUTDOWN_COMPLETE_PCT);
     const uint8_t *ac = armed ? p.hot : p.accent;
-    const uint32_t label_font = GFX_FONT_BOLD((h >= 36) ? GFX_FONT_ALPHA_16 : GFX_FONT_ALPHA_12);
+    const uint32_t label_font = u->label_font;
     const int32_t text_cx = x + w / 2;
 
     // 1. 轨道胶囊（抗锯齿圆角矩形；圆角半径 = 高度/2）
@@ -1122,12 +1196,17 @@ static void ui_shutdown_draw_slider(Global_State *global_state, const Shutdown_U
     }
 
     // 5. 推钮内的右向箭头：抗锯齿线段（加色模式 3：白线在红色胶囊上自然过渡）
+    //    箭头尺寸与线宽同样按基准单位 a 等比缩放（小轨道保持可辨识的 1px 下限）
     {
         int32_t s = r / 2;                   // 箭头半高
-        if (s < 4) s = 4;
+        int32_t min_s = ui_shutdown_scale(UI_SHUTDOWN_ARROW_MIN_S, u->a);
+        if (min_s < 1) min_s = 1;
+        if (s < min_s) s = min_s;
         const float ax = (float)knob_cx + (float)s * 0.15f; // 视觉居中略偏右一点点
         const float ay = (float)cy;
-        const float lw = (r >= 18) ? 3.0f : 2.0f;
+        float lw_design = (r >= ui_shutdown_scale(UI_SHUTDOWN_ARROW_LW_R, u->a)) ? 3.0f : 2.0f;
+        float lw = lw_design * (float)u->a / (float)UI_SHUTDOWN_BASE_PX;
+        if (lw < 1.0f) lw = 1.0f;
         gfx_draw_line_anti_aliasing(gfx, ax - (float)s * 0.5f, ay - (float)s,
             ax + (float)s * 0.5f, ay, lw,
             p.on_accent[0], p.on_accent[1], p.on_accent[2], 3);
@@ -1177,7 +1256,7 @@ static void ui_shutdown_draw_status(Key_Event *key_event, Global_State *global_s
     uint8_t tr = 240, tg = 240, tb = 240;
     if (is_error) { tr = 220; tg = 64; tb = 64; }
     else if (global_state->ui_color_style == UI_COLOR_LIGHT) { tr = 34; tg = 34; tb = 34; }
-    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_ALPHA_16, (wchar_t *)text,
+    gfx_font_draw_text_centered(global_state->gfx, GFX_FONT_LARGE, (wchar_t *)text,
         (int32_t)global_state->gfx->width / 2, (int32_t)global_state->gfx->height / 2, tr, tg, tb, 1);
     gfx_refresh(global_state->gfx);
 }
@@ -2062,7 +2141,7 @@ int32_t main_event_handler(Key_Event *key_event, Global_State *global_state) {
         if (key_event->touch_edge & TOUCH_EDGE_DOWN) {
             int32_t knob_cx = ui_shutdown_knob_cx(&u, s_shutdown_progress);
             int32_t cy = u.track_y + u.track_h / 2;
-            int32_t hit_r = u.knob_r + UI_SHUTDOWN_GRAB_SLOP;
+            int32_t hit_r = u.knob_r + u.grab_slop;
             int32_t dx = key_event->touch_down_x - knob_cx;
             int32_t dy = key_event->touch_down_y - cy;
             if (dx * dx + dy * dy <= hit_r * hit_r) {
