@@ -951,11 +951,10 @@ static void ui_main_menu_draw_group_cell(
             big, big, big_corner, icon_clip);
     }
 
-    // 计数角标（存活成员 >4 时）
+    // 计数角标（存活成员 >4 时）：显示完整成员数（上限 32，两位数可容纳）
     if (gv->item_count > 4) {
         wchar_t cnt[8];
-        if (gv->item_count > 9) wcscpy(cnt, L"9+");
-        else swprintf(cnt, sizeof(cnt) / sizeof(cnt[0]), L"%d", (int)gv->item_count);
+        swprintf(cnt, sizeof(cnt) / sizeof(cnt[0]), L"%d", (int)gv->item_count);
         int32_t cw_px = gfx_font_measure_text(GFX_FONT_SMALL, cnt);
         int32_t line_h_s = gfx_font_line_height(GFX_FONT_SMALL);
         if (line_h_s < 8) line_h_s = 8;
