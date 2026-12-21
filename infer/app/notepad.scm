@@ -87,7 +87,6 @@
 (TV.set_scrollbar_colors np_view 30 36 46 96 120 154)
 (TV.set_scrollbar_border np_view #f 0 0 0)
 (TV.set_scrollbar_style np_view #f 0 8)
-(TV.set_wrap_mode np_view 0)
 (define layout_dirty 1)
 (define cur_path "")         ;; 当前文件（资源根相对路径；"" = 新建未命名）
 (define dirty 0)             ;; 有未保存修改
@@ -139,7 +138,7 @@
 (define relayout
   (lambda ()
     (sync_np_view)
-    (TV.set_text np_view text BODY_W)
+    (TV.set_text np_view text)
     (set! layout_dirty 0)
     #t))
 

@@ -1401,7 +1401,6 @@
 (TV.set_scrollbar_colors llm_view 38 42 54 122 134 154)
 (TV.set_scrollbar_border llm_view #t 150 164 186)
 (TV.set_scrollbar_style llm_view #f 0 8)
-(TV.set_wrap_mode llm_view 0)
 
 ;; ---------------- 可视化状态（模型框图 + 相位高亮 + 候选词元）----------------
 ;; 相位编号与 infer.h 的 NANO_LLM_PHASE_* 对齐（上游 ui_llm.c 的框图按同一套相位高亮）
@@ -2128,12 +2127,13 @@
     (define ty (if (== vis_on 1) TXT_TOP_VIS TXT_TOP))
     (define tw (if (== vis_on 1) (- COL_R TXT_X) (- SW (* 2 TXT_X_FULL))))
     (define ts (if (== vis_on 1) TXT_STEP_VIS TXT_STEP))
-    (TV.set_geom llm_view tx ty tw (max2 1 (- TXT_BOT ty)))
+    (define sbw (max2 2 (sx 3)))
+    (define cw (max2 8 (- tw (+ sbw (max2 1 (sx 2))))))
+    (TV.set_geom llm_view tx ty cw (max2 1 (- TXT_BOT ty)))
     (TV.set_font llm_view FPX ts)
     (TV.set_text_dy llm_view 0)
-    (TV.set_scrollbar_geom llm_view -1 (max2 2 (sx 3)))
+    (TV.set_scrollbar_geom llm_view (+ tx (- tw sbw)) sbw)
     (TV.set_scrollbar_style llm_view #f 0 (max2 8 (sx 6)))
-    (TV.set_wrap_mode llm_view 0)
     #t))
 
 ;; 按钮（active=高亮）：标签在按钮内**水平与垂直都居中**（draw_btn_px 的 px 参数
@@ -2436,7 +2436,6 @@
 (define draw_scenario2
   (lambda ()
     (define tx 0)
-    (define tu 0)
     (define ty 0)
     (define ts 0)
     (define tw 0)
@@ -2456,8 +2455,6 @@
           (set! ts TXT_STEP)
           (set! tw (- (- SW TXT_X_FULL) TXT_X_FULL))
         })
-    ;; 折行宽度（像素）：右侧预留滚动条宽度，保证文字不压到滚动条上
-    (set! tu (max2 8 (- tw (+ (max2 2 (sx 3)) (max2 1 (sx 2))))))
     ;; 「种子 …」信息行（超出可用宽度就裁剪）
     (set! line (String.concat "种子 " (String.concat (String.atom_to_string s2_seed)
                     (String.concat " · " s2_prompt))))
@@ -2467,7 +2464,7 @@
         #f)
     ;; 流式文本：通用文本控件（折行/滚动条/拖动/惯性；默认自动贴底）
     (sync_llm_view)
-    (TV.set_text llm_view gen_line tu)
+    (TV.set_text llm_view gen_line)
     (TV.draw llm_view)
     (draw_s2_status)
     (if (== s2_stage 1)

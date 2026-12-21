@@ -63,7 +63,6 @@
 
 (import EX "app/lib/exit.scm")         ; 硬 A/ESC → 全局退出确认框 + 右上角「退出」按钮
 (import ML "app/lib/menu_list.scm")    ; 候选表控件（高亮/滚动/点选）
-(import TXT "app/lib/chat_text.scm")   ; 硬换行 / 控制字符清理（折行宽度由本文件按像素实测）
 (import TV "app/lib/text_view.scm")    ; 通用文本显示控件（显示/折行/滚动条/拖动/惯性）
 (import DI "app/lib/dict_index.scm")   ; 词典数据层（稀疏索引 + 前缀查询 + 字段解析）
 
@@ -184,15 +183,14 @@
 (define d_word "")
 (define d_phon "")
 (define d_def "")
-(define d_lines (cdr '(0)))      ; 折行后的正文行（第 0 行是音标）
-(define d_records (cdr '(0)))    ; 带颜色的行记录（喂给通用文本控件）
+(define d_records (cdr '(0)))    ; 带颜色的内容块（喂给通用文本控件）
 (define d_view (TV.new))         ; 详情正文的通用文本显示控件
 (TV.set_auto_bottom d_view #f)
 (TV.set_scrollbar d_view #t)
 (TV.set_scrollbar_colors d_view 34 40 52 96 116 148)
 (TV.set_scrollbar_border d_view #f 0 0 0)
 (TV.set_scrollbar_style d_view #f 0 8)
-(TV.set_wrap_mode d_view 0)
+(TV.set_kinsoku d_view #t)
 (define d_scroll 0)
 (define d_idx 0)                 ; 当前词条在候选表中的下标
 (define d_prev 0)                ; 详情页触屏上一拍是否按住
@@ -285,94 +283,6 @@
 (define mtxt (lambda (s) (Gfx.text_width_px PM s)))
 (define mchr (lambda (cp) (Gfx.text_width_px PM (String.fromCharCode cp))))
 
-;; 把 src 的全部元素追加到 dst 尾部（dst 被原地 push）
-(define push_all
-  (lambda (dst src)
-    (define n (length src))
-    (define i 0)
-    (while (< i n) {
-      (push dst (get_item src i))
-      (set! i (+ i 1))
-    })
-    dst))
-
-;; ---- 释义折行 ------------------------------------------------------------
-;; 复用 chat_text 的硬换行(TXT.hard_lines) 与控制字符清理(TXT.clean)，只把"软折行"
-;; 自己写一遍：TXT.wrap_lines 严格按半角单位切断，会出现"上一行以（喂 结尾、下一行只剩
-;; 一个 )"的孤字行（本词典释义里很常见）。这里按**像素宽**折行：对每个字符问宿主实测
-;; 字宽（不用「半角 n 个单位」的估算，矢量字体下必错），且**不在收尾标点前断行**
-;; （右括号/右引号/句读等），允许该行略微超宽。
-
-(define is_tail
-  (lambda (c)
-    (cond ((== c 41) #t)     ; )
-          ((== c 93) #t)     ; ]
-          ((== c 125) #t)    ; }
-          ((== c 44) #t)     ; ,
-          ((== c 46) #t)     ; .
-          ((== c 59) #t)     ; ;
-          ((== c 58) #t)     ; :
-          ((== c 33) #t)     ; !
-          ((== c 63) #t)     ; ?
-          ((== c 12289) #t)  ; 、
-          ((== c 12290) #t)  ; 。
-          ((== c 65292) #t)  ; ，
-          ((== c 65294) #t)  ; ．
-          ((== c 65307) #t)  ; ；
-          ((== c 65306) #t)  ; ：
-          ((== c 65281) #t)  ; ！
-          ((== c 65311) #t)  ; ？
-          ((== c 65289) #t)  ; ）
-          ((== c 12301) #t)  ; 」
-          ((== c 12299) #t)  ; 〉
-          ((== c 12309) #t)  ; 】
-          ((== c 8250) #t)   ; ›
-          ((== c 8217) #t)   ; ’
-          ((== c 8221) #t)   ; ”
-          (else #f))))
-
-(define wrap_para
-  (lambda (line maxw out)
-    (define n (String.length line))
-    (define i 0)
-    (define u 0.0)
-    (define start 0)
-    (define c 0)
-    (define w 0.0)
-    (define g "")
-    (while (< i n) {
-      (set! g (String.charAt line i))   ; 注意：charAt 是（串 下标），charCodeAt 是（下标 串）
-      (set! c (String.charCodeAt i line))
-      (set! w (* 1.0 (Gfx.text_width_px BODY_PX g)))
-      ;; 严格保证行长不超过 maxw：收尾标点超宽时也在标点前断行（旧版为避头点
-      ;; 放行 is_tail 会让该行实际超出版心宽，文字溢出到右侧外面）
-      (if (and (> (+ u w) maxw) (> i start))
-          {
-            (push out (String.slice line start i))
-            (set! start i)
-            (set! u 0.0)
-          }
-          #f)
-      (set! u (+ u w))
-      (set! i (+ i 1))
-    })
-    (if (< start n) (push out (String.slice line start n)) #f)
-    (if (== n 0) (push out "") #f)
-    out))
-
-(define wrap_text
-  (lambda (s maxw)
-    (define hs (TXT.hard_lines s))
-    (define n (length hs))
-    (define i 0)
-    (define out (new_list))
-    (if (< maxw 1) (set! maxw 1) #f)
-    (while (< i n) {
-      (set! out (wrap_para (TXT.clean (get_item hs i)) maxw out))
-      (set! i (+ i 1))
-    })
-    out))
-
 ;; ---- 音标转写 ------------------------------------------------------------
 ;; 12px 字模只有 ASCII + CJK，本词典音标用到的 18 个 IPA 字符全都没有字形，
 ;; 直接画会满屏 '?'。这里按"传统词典的 ASCII 音标"习惯做一次显示层转写
@@ -464,40 +374,30 @@
 
 (define sync_dict_view
   (lambda ()
+    (define sbx 0)
     (TV.set_geom d_view DET_TX DET_Y DET_MAXW (max2 1 (- DET_FOOT_Y DET_Y)))
     (TV.set_font d_view BODY_PX BODY_LH)
     (TV.set_text_dy d_view (max2 0 (Math.floor (/ (- BODY_LH BODY_IH) 2))))
-    (TV.set_scrollbar_geom d_view -1 (max2 2 (ksc 2)))
+    (set! sbx (+ DET_TX DET_MAXW))
+    (TV.set_scrollbar_geom d_view sbx (max2 2 (ksc 2)))
     (TV.set_scrollbar_style d_view #f 0 (max2 8 (ksc 8)))
     #t))
 
 (define build_detail
   (lambda ()
     (define ph "")
-    (define i 0)
-    (define ln "")
-    (set! d_lines (new_list))
-    ;; 与 C 版一致：正文第一行是**词条**（青色），接着音标（暗色）、一个空行、释义正文
-    (push d_lines d_word)
+    (set! d_records (new_list))
+    ;; 与 C 版一致：正文第一块是**词条**（青色），接着音标（暗色）、一个空行、释义正文；
+    ;; 折行/避头点/换行全部由通用文本控件完成
+    (push d_records (TV.make_line d_word C_WRD_R C_WRD_G C_WRD_B))
     (if (> (String.length d_phon) 0)
         (set! ph (String.concat "/" (String.concat (ipa_ascii d_phon) "/")))
         (set! ph ""))
-    (push d_lines ph)
-    (push d_lines "")
-    (push_all d_lines (wrap_text d_def DET_MAXW))
-    ;; 转成带颜色行表（词条青色 / 音标暗色 / 释义正文常规色）
-    (set! d_records (new_list))
-    (while (< i (length d_lines)) {
-      (set! ln (get_item d_lines i))
-      (if (== i 0)
-          (push d_records (TV.make_line ln C_WRD_R C_WRD_G C_WRD_B))
-          (if (== i 1)
-              (push d_records (TV.make_line ln C_DIM_R C_DIM_G C_DIM_B))
-              (push d_records (TV.make_line ln C_TXT_R C_TXT_G C_TXT_B))))
-      (set! i (+ i 1))
-    })
+    (push d_records (TV.make_line ph C_DIM_R C_DIM_G C_DIM_B))
+    (push d_records (TV.make_line "" C_TXT_R C_TXT_G C_TXT_B))
+    (push d_records (TV.make_line d_def C_TXT_R C_TXT_G C_TXT_B))
     (sync_dict_view)
-    (TV.set_lines d_view d_records)
+    (TV.set_blocks d_view d_records)
     #t))
 
 ;; 打开展示候选表第 idx 条
@@ -531,7 +431,7 @@
     ;; 诊断行（浏览器探针据此验证详情页与折行，不必去认帧缓冲里的字）
     (display "[dict] detail idx=") (display d_idx)
     (display " word=") (display d_word)
-    (display " lines=") (display (length d_lines))
+    (display " lines=") (display (TV.line_count d_view))
     (newline)
     ;; 详情页右上角是「返回」：撤掉宿主登记的退出按钮热区，否则点它会变成退出请求
     (App.set_exit_button 0 0 0 0)

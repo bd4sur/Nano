@@ -248,9 +248,8 @@
 (define c_role (cdr '(0)))
 (define c_text (cdr '(0)))
 
-;; 折行缓存（避免每帧重排整段对话）
-(define ln_text (cdr '(0)))
-(define ln_kind (cdr '(0)))     ; 1=用户标签 2=助手标签 3=用户正文 4=助手正文
+;; 对话内容缓存（折行由通用文本控件内部完成）
+(define ln_blank_count 0)        ; 记录分隔空行数（诊断用）
 (define ln_dirty 1)
 (define conv_view (TV.new))      ; 通用文本显示控件（对话区：显示/折行/滚动条/拖动）
 (define force_bottom 0)          ; 1=下一次重建折行后强制贴到最新（发出新消息时）
@@ -611,11 +610,6 @@
 (define conv_units
   (lambda () (max2 4 (Math.floor (/ (conv_w) UH)))))
 
-;; 逐字符实际步进（用通用控件带缓存的字宽查询，与 (Gfx.draw_text_px FPX ...) 同源）
-(define conv_measure
-  (lambda (cp)
-    (TV.char_width conv_view cp)))
-
 (define conv_lines
   (lambda () (max2 1 (Math.floor (/ (- CONV_BOT (conv_y0)) LINE_H)))))
 
@@ -631,120 +625,73 @@
     (TV.set_text_dy conv_view 0)
     (TV.set_scrollbar_geom conv_view SB_X SB_W)
     (TV.set_scrollbar_style conv_view #f 0 (max2 8 (sx 8)))
-    (TV.set_wrap_mode conv_view 0)
     #t))
 
-;; 折行：把 s 切成若干行追加进 ln_text/ln_kind。
-;; 硬换行（'\n'）与软折行由通用文本控件 TV.wrap_px 完成（按实际字形步进量宽）。
-(define wrap_push
-  (lambda (s kind maxw)
-    (define ls (TV.wrap_px s maxw conv_measure))
-    (define n (length ls))
-    (define i 0)
-    (while (< i n) {
-      (push ln_text (get_item ls i))
-      (push ln_kind kind)
-      (set! i (+ i 1))
-    })
-    #t))
-
-;; 把 ln_text/ln_kind 转成带颜色行表喂给通用文本控件
-(define sync_view_lines
+;; 重建对话内容块表（折行与颜色行表由通用文本控件统一处理）
+(define build_lines
   (lambda ()
-    (define out (cdr '(0)))
     (define i 0)
-    (define kind 0)
-    (define r 230)
-    (define g 236)
-    (define b 244)
-    (while (< i (length ln_text)) {
-      (set! kind (get_item ln_kind i))
-      (cond ((== kind 1) { (set! r 110) (set! g 170) (set! b 250) })
-            ((== kind 2) { (set! r 110) (set! g 226) (set! b 160) })
-            (else { (set! r 230) (set! g 236) (set! b 244) }))
-      (push out (TV.make_line (get_item ln_text i) r g b))
+    (define n (length c_text))
+    (define out (cdr '(0)))
+    (sync_conv_view)
+    (set! ln_blank_count 0)
+    (while (< i n) {
+      ;; 每条记录之前留一个空行（第一条除外），把相邻的问答隔开
+      (if (> i 0)
+          {
+            (push out (TV.make_line "" 230 236 244))
+            (set! ln_blank_count (+ ln_blank_count 1))
+          }
+          #f)
+      (if (== (get_item c_role i) 1)
+          {
+            (push out (TV.make_line "我" 110 170 250))
+            (push out (TV.make_line (get_item c_text i) 230 236 244))
+          }
+          {
+            ;; 身份标题用**具体模型名**（如 Nano-56M），不是笼统的 "Nano"
+            (push out (TV.make_line model_name 110 226 160))
+            (push out (TV.make_line (get_item c_text i) 230 236 244))
+          })
       (set! i (+ i 1))
     })
-    (TV.set_lines conv_view out)
+    ;; 生成中的流式文本也放进来（它此刻还没落到对话表里）
+    (if (== gen 1)
+        {
+          ;; 正在生成的这一条同样与上一条隔一个空行
+          (if (> (length c_text) 0)
+              {
+                (push out (TV.make_line "" 230 236 244))
+                (set! ln_blank_count (+ ln_blank_count 1))
+              }
+              #f)
+          (push out (TV.make_line model_name 110 226 160))
+          (if (String.equals gen_text "")
+              (push out (TV.make_line "…" 230 236 244))
+              (push out (TV.make_line gen_text 230 236 244)))
+        }
+        #f)
+    (TV.set_blocks conv_view out)
     (if (== force_bottom 1)
         {
           (TV.scroll_end conv_view)
           (set! force_bottom 0)
         }
         #f)
-    #t))
-
-;; 重建折行缓存（内容/宽度变化时才调用）
-(define build_lines
-  (lambda ()
-    (define i 0)
-    (define n (length c_text))
-    (define mu (conv_w))
-    (sync_conv_view)
-    (set! ln_text (cdr '(0)))
-    (set! ln_kind (cdr '(0)))
-    (while (< i n) {
-      ;; 每条记录之前留一个空行（第一条除外），把相邻的问答隔开
-      (if (> i 0)
-          {
-            (push ln_text "")
-            (push ln_kind 0)
-          }
-          #f)
-      (if (== (get_item c_role i) 1)
-          {
-            (push ln_text "我")
-            (push ln_kind 1)
-            (wrap_push (get_item c_text i) 3 mu)
-          }
-          {
-            ;; 身份标题用**具体模型名**（如 Nano-56M），不是笼统的 "Nano"
-            (push ln_text model_name)
-            (push ln_kind 2)
-            (wrap_push (get_item c_text i) 4 mu)
-          })
-      (set! i (+ i 1))
-    })
-    ;; 生成中的流式文本也排进来（它此刻还没落到对话表里）
-    (if (== gen 1)
-        {
-          ;; 正在生成的这一条同样与上一条隔一个空行
-          (if (> (length c_text) 0)
-              {
-                (push ln_text "")
-                (push ln_kind 0)
-              }
-              #f)
-          (push ln_text model_name)
-          (push ln_kind 2)
-          (if (String.equals gen_text "")
-              {
-                (push ln_text "…")
-                (push ln_kind 4)
-              }
-              (wrap_push gen_text 4 mu))
-        }
-        #f)
     (set! ln_dirty 0)
-    (sync_view_lines)
     #t))
 
-;; 对话行数
+;; 对话显示行数
 (define line_num
   (lambda ()
     (if (== ln_dirty 1) (build_lines) #f)
-    (length ln_text)))
+    (TV.line_count conv_view)))
 
-;; 折行缓存里"空行（记录分隔）"的条数——诊断用（端到端测试据此断言记录之间有间隔）
+;; 记录分隔空行数（诊断用）
 (define blank_num
   (lambda ()
-    (define i 0)
-    (define k 0)
-    (while (< i (length ln_kind)) {
-      (if (== (get_item ln_kind i) 0) (set! k (+ k 1)) #f)
-      (set! i (+ i 1))
-    })
-    k))
+    (if (== ln_dirty 1) (build_lines) #f)
+    ln_blank_count))
 
 ;; ---------------------------------------------------------------- 绘制：公共件
 
@@ -1461,8 +1408,8 @@
           (cond ((== reason 1) "已中断 · 点输入框继续")
                 ((== reason 2) "已达上下文上限 · 点输入框继续")
                 (else "就绪 · 点输入框继续")))
-    (line_num)   ; 强制重建折行缓存，下面的统计才是当前值
-    (logln (String.concat "lines=" (String.concat (i2s (length ln_text))
+    (line_num)   ; 强制重建内容块并折行，下面的统计才是当前值
+    (logln (String.concat "lines=" (String.concat (i2s (line_num))
             (String.concat " blanks=" (String.concat (i2s (blank_num)) " ")))))
     (logln (String.concat "done gen=" (String.concat (i2s gen_tokens)
             (String.concat " tps=" (String.concat (f1 gen_tps)
