@@ -76,6 +76,16 @@ int32_t ui_menu_layout_group_name_is_used(const Ui_Menu_Layout *m, const wchar_t
 // 追加一个顶层 App 引用（用于把默认扁平布局物化成显式布局）
 int32_t ui_menu_layout_top_add_app(Ui_Menu_Layout *m, const char *ref);
 
+// 长按拖动排序：把顶层条目（moved_kind/moved_ref）移动到 anchor 条目之前；
+// anchor_ref == NULL 表示移到顶层末尾。只改内存模型，保存由调用方在松手时统一做。
+int32_t ui_menu_layout_move_top_before(Ui_Menu_Layout *m, int32_t moved_kind, const char *moved_ref,
+                                       int32_t anchor_kind, const char *anchor_ref);
+
+// 长按拖动排序：把分组成员 ref 移动到 before_ref 之前；before_ref == NULL 表示移到组末。
+// 只改内存模型，保存由调用方在松手时统一做。
+int32_t ui_menu_layout_move_group_member_before(Ui_Menu_Layout *m, const char *gid,
+                                                const char *ref, const char *before_ref);
+
 // 由顶层 App 原地新建分组（用分组替换该 App 的顶层格子），成员只有该 App
 int32_t ui_menu_layout_create_group_from_top_app(Ui_Menu_Layout *m, const char *ref, char *out_gid);
 

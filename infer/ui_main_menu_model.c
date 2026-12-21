@@ -318,6 +318,81 @@ int32_t ui_menu_layout_top_add_app(Ui_Menu_Layout *m, const char *ref) {
     return menu_top_insert_at(m, m->top_count, UI_MENU_TOP_APP, ref);
 }
 
+static int32_t menu_top_find_entry(const Ui_Menu_Layout *m, int32_t kind, const char *ref) {
+    if (m == NULL || ref == NULL) return -1;
+    for (int32_t i = 0; i < m->top_count; i++) {
+        if (m->top[i].kind == kind && strcmp(m->top[i].ref, ref) == 0) return i;
+    }
+    return -1;
+}
+
+int32_t ui_menu_layout_move_top_before(Ui_Menu_Layout *m, int32_t moved_kind, const char *moved_ref,
+                                       int32_t anchor_kind, const char *anchor_ref) {
+    if (m == NULL || moved_ref == NULL) return -1;
+    int32_t mi = menu_top_find_entry(m, moved_kind, moved_ref);
+    if (mi < 0) return -1;
+    int32_t ti;
+    if (anchor_ref == NULL) {
+        ti = m->top_count - 1; // 删除自身后的末尾插入下标
+    }
+    else {
+        int32_t ai = menu_top_find_entry(m, anchor_kind, anchor_ref);
+        if (ai < 0) return -1;
+        if (ai == mi) return 0;
+        ti = (ai > mi) ? (ai - 1) : ai;
+    }
+    if (ti < 0) ti = 0;
+    if (ti >= m->top_count) ti = m->top_count - 1;
+    if (ti == mi) return 0;
+    Ui_Menu_Top_Entry tmp = m->top[mi];
+    if (mi < ti) {
+        for (int32_t i = mi; i < ti; i++) m->top[i] = m->top[i + 1];
+    }
+    else {
+        for (int32_t i = mi; i > ti; i--) m->top[i] = m->top[i - 1];
+    }
+    m->top[ti] = tmp;
+    return 0;
+}
+
+int32_t ui_menu_layout_move_group_member_before(Ui_Menu_Layout *m, const char *gid,
+                                                const char *ref, const char *before_ref) {
+    int32_t gi = ui_menu_layout_find_group(m, gid);
+    if (gi < 0 || ref == NULL) return -1;
+    Ui_Menu_Group *g = &m->groups[gi];
+    int32_t mi = -1;
+    for (int32_t i = 0; i < g->member_count; i++) {
+        if (strcmp(g->members[i], ref) == 0) { mi = i; break; }
+    }
+    if (mi < 0) return -1;
+    int32_t ti;
+    if (before_ref == NULL) {
+        ti = g->member_count - 1;
+    }
+    else {
+        int32_t bi = -1;
+        for (int32_t i = 0; i < g->member_count; i++) {
+            if (strcmp(g->members[i], before_ref) == 0) { bi = i; break; }
+        }
+        if (bi < 0) return -1;
+        if (bi == mi) return 0;
+        ti = (bi > mi) ? (bi - 1) : bi;
+    }
+    if (ti < 0) ti = 0;
+    if (ti >= g->member_count) ti = g->member_count - 1;
+    if (ti == mi) return 0;
+    char tmp[UI_MENU_REF_MAX];
+    memcpy(tmp, g->members[mi], sizeof(tmp));
+    if (mi < ti) {
+        for (int32_t i = mi; i < ti; i++) memcpy(g->members[i], g->members[i + 1], UI_MENU_REF_MAX);
+    }
+    else {
+        for (int32_t i = mi; i > ti; i--) memcpy(g->members[i], g->members[i - 1], UI_MENU_REF_MAX);
+    }
+    memcpy(g->members[ti], tmp, sizeof(tmp));
+    return 0;
+}
+
 int32_t ui_menu_layout_create_group_from_top_app(Ui_Menu_Layout *m, const char *ref, char *out_gid) {
     if (m == NULL || !menu_ref_is_app(ref)) return -1;
     int32_t ti = ui_menu_layout_find_top_app(m, ref);
