@@ -152,6 +152,7 @@
 (define tap2_drag 0)         ; 1 = 第二按已拖动 → 点拖缩放模式
 (define tap2_t0 0)           ; 第二次按下物理时刻（ms）
 (define tdrag_base_z 1.0)    ; 点拖开始时的缩放倍率
+(define tdrag_fx 0.5) (define tdrag_fy 0.5) ; 拖动起点在图像内的归一化位置（锚点）
 (define t_press_ms 0)        ; 本次按下物理时刻（ms；判点按时长）
 (define auto_on 0)           ; 自动放映（C 版初值也是关）
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
@@ -611,6 +612,43 @@
           (zoom_set (/ 1.0 (* RS (base_fit_scale)))) }
         #f)))
 
+;; 以屏幕锚点 (ax,ay) 为中心缩放/平移：锚点对应的图像归一化坐标 (fx,fy) 在缩放后
+;; 仍落在屏幕同一点 (ax,ay) 上（边界处由 layout_photo 钳制）。不写日志，供拖动逐帧调用。
+(define zoom_apply_anchor
+  (lambda (fx fy ax ay nz)
+    (define cz 1.0)
+    (define ndw 0.0)
+    (define ndh 0.0)
+    (define ncx 0.0)
+    (define ncy 0.0)
+    (if (and (== cur_ok 1) (> img_w 0) (> img_h 0))
+        { (set! cz (clampv (+ 0.0 nz) ZOOM_MIN ZOOM_MAX))
+          (fit_page img_w img_h)
+          (set! ndw (max2 1 (Math.floor (* fit_dw cz))))
+          (set! ndh (max2 1 (Math.floor (* fit_dh cz))))
+          (set! ncx (/ (- (+ 0.0 SW) ndw) 2.0))
+          (set! ncy (+ (+ 0.0 p_top) (/ (- (+ 0.0 p_h) ndh) 2.0)))
+          (set! pan_x (- (- (+ 0.0 ax) (* fx ndw)) ncx))
+          (set! pan_y (- (- (+ 0.0 ay) (* fy ndh)) ncy))
+          (set! zoom cz)
+          (layout_photo)
+          (set! dirty 1)
+          #t }
+        #f)))
+
+;; 以当前画面中屏幕点 (ax,ay) 下的图像位置为锚点缩放到 nz（双击/按钮用，带日志）
+(define zoom_around
+  (lambda (ax ay nz)
+    (define fx 0.5)
+    (define fy 0.5)
+    (if (and (== cur_ok 1) (> dw 0) (> dh 0))
+        { (set! fx (clampv (/ (- (+ 0.0 ax) (+ 0.0 dx)) (+ 0.0 dw)) 0.0 1.0))
+          (set! fy (clampv (/ (- (+ 0.0 ay) (+ 0.0 dy)) (+ 0.0 dh)) 0.0 1.0))
+          (if (zoom_apply_anchor fx fy ax ay nz)
+              { (display "[album] zoom=") (display (Math.to_fixed zoom 2)) (newline) }
+              #f) }
+        #f)))
+
 ;; 为跟手拖动准备「相邻页」的快照（不改当前下标/状态；只读文件头算排版）。
 (define prep_drag
   (lambda (d)
@@ -1061,33 +1099,13 @@
       (set! tap_py py)
       (set! tap_due (+ now TAP_WINDOW_MS)) }))
 
-;; 双击：未放大则放大到 DOUBLE_ZOOM（以双击落点为锚点，边界仍由 layout_photo 钳制）；
-;; 已放大则回到 100% 居中。
+;; 双击：以点击位置为缩放中心，未放大则放大到 DOUBLE_ZOOM，已放大则回到 100%。
 (define do_double_tap
   (lambda (px py)
-    (define fx 0.5)
-    (define fy 0.5)
-    (define ndw 0.0)
-    (define ndh 0.0)
-    (define ncx 0.0)
-    (define ncy 0.0)
     (if (== cur_ok 1)
         (if (> zoom 1.0001)
-            { (set! pan_x 0.0)
-              (set! pan_y 0.0)
-              (zoom_set 1.0) }
-            { (fit_page img_w img_h)
-              (set! fx (/ (- (+ 0.0 px) (+ 0.0 fit_dx)) (+ 0.0 fit_dw)))
-              (set! fy (/ (- (+ 0.0 py) (+ 0.0 fit_dy)) (+ 0.0 fit_dh)))
-              (set! fx (clampv fx 0.0 1.0))
-              (set! fy (clampv fy 0.0 1.0))
-              (set! ndw (* fit_dw DOUBLE_ZOOM))
-              (set! ndh (* fit_dh DOUBLE_ZOOM))
-              (set! ncx (/ (- (+ 0.0 SW) ndw) 2.0))
-              (set! ncy (+ (+ 0.0 p_top) (/ (- (+ 0.0 p_h) ndh) 2.0)))
-              (set! pan_x (- (- (+ 0.0 px) (* fx ndw)) ncx))
-              (set! pan_y (- (- (+ 0.0 py) (* fy ndh)) ncy))
-              (zoom_set DOUBLE_ZOOM) })
+            (zoom_around px py 1.0)
+            (zoom_around px py DOUBLE_ZOOM))
         #f)))
 
 ;; 触屏状态机：按下（武装按钮 / 记落点）→ 按住（拖出按钮即取消）→ 松手（按钮动作 /
@@ -1161,16 +1179,23 @@
                 (if (== tap2_drag 0)
                     (if (or (> adx TAP2_DRAG_MIN) (> ady TAP2_DRAG_MIN))
                         { (set! tap2_drag 1)
-                          (set! tdrag_base_z zoom) }
+                          (set! tdrag_base_z zoom)
+                          ;; 记录拖动开始点 (t_x0,t_y0) 下的图像归一化位置作为缩放锚点
+                          (if (and (> dw 0) (> dh 0))
+                              { (set! tdrag_fx
+                                      (clampv (/ (- (+ 0.0 t_x0) (+ 0.0 dx)) (+ 0.0 dw)) 0.0 1.0))
+                                (set! tdrag_fy
+                                      (clampv (/ (- (+ 0.0 t_y0) (+ 0.0 dy)) (+ 0.0 dh)) 0.0 1.0)) }
+                              { (set! tdrag_fx 0.5)
+                                (set! tdrag_fy 0.5) }) }
                         #f)
                     #f)
                 (if (== tap2_drag 1)
-                    { ;; 点拖缩放：越往上拖（dy<0）越大，越往下拖（dy>0）越小
-                      (set! zoom (clampv (* tdrag_base_z
-                                             (Math.pow 2.0 (/ (- 0.0 ddy) ZOOM_DRAG_PX)))
-                                         ZOOM_MIN ZOOM_MAX))
-                      (layout_photo)
-                      (set! dirty 1) }
+                    { ;; 点拖缩放：越往上拖（dy<0）越大，越往下拖（dy>0）越小；
+                      ;; 缩放中心固定在拖动开始位置 (t_x0,t_y0)
+                      (zoom_apply_anchor tdrag_fx tdrag_fy t_x0 t_y0
+                        (* tdrag_base_z
+                           (Math.pow 2.0 (/ (- 0.0 ddy) ZOOM_DRAG_PX)))) }
                     #f) }
               { (if (>= arm_btn 0)
                     (if (not (== (hit_btn x y) arm_btn))
@@ -1209,7 +1234,7 @@
                 (if (== tap2_drag 1)
                     { (display "[album] zoom=") (display (Math.to_fixed zoom 2)) (newline) }
                     (if (<= (- now tap2_t0) TAP_HOLD_MS)
-                        (do_double_tap x y)
+                        (do_double_tap t_x0 t_y0)
                         #f))
                 (set! tap2_active 0)
                 (set! tap2_drag 0) }
