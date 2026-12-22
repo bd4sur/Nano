@@ -27,12 +27,37 @@ static uint32_t s_fb_epoch = 0;   // 刷新计数（每次 display_hal_refresh +
 // 即同步 putImageData 上屏（C 推 JS，零轮询延迟、无覆盖窗口）。
 // 页面侧以 Module._nano_canvas_ctx/_nano_canvas_img 提供 canvas 上下文与 ImageData 单例；
 // 未初始化（node 测试等无 DOM 环境）时直接返回。
-EM_JS(void, wasm_gui_present_js, (const uint8_t *rgba, uint32_t w, uint32_t h), {
+//
+// 脏矩形上屏优化：ImageData 单例常驻并保留上一帧内容，这里只把脏矩形 (x0,y0,vw,vh)
+// 从 s_fb_rgba 拷进 ImageData 的对应位置，再用 putImageData 的 dirty 参数只提交该矩形；
+// 整帧/整宽横带（相册照片区等常见情形）走单次连续 subarray+set，非整宽才逐行拷贝。
+EM_JS(void, wasm_gui_present_js, (const uint8_t *rgba, uint32_t w, uint32_t h,
+                                  uint32_t x0, uint32_t y0, uint32_t vw, uint32_t vh), {
   const ctx = Module["_nano_canvas_ctx"];
   const img = Module["_nano_canvas_img"];
   if (!ctx || !img) return;
-  img.data.set(Module.HEAPU8.subarray(rgba, rgba + w * h * 4));
-  ctx.putImageData(img, 0, 0);
+  if (x0 >= w || y0 >= h) return;
+  if (x0 + vw > w) vw = w - x0;
+  if (y0 + vh > h) vh = h - y0;
+  if (vw === 0 || vh === 0) return;
+  const heap = Module.HEAPU8;
+  const data = img.data;
+  const stride = w * 4;
+  if (vw === w && vh === h && x0 === 0 && y0 === 0) {
+    data.set(heap.subarray(rgba, rgba + stride * h));
+    ctx.putImageData(img, 0, 0);
+  } else if (vw === w) {
+    const off = (y0 * w + x0) * 4;
+    const nbytes = stride * vh;
+    data.set(heap.subarray(rgba + off, rgba + off + nbytes), off);
+    ctx.putImageData(img, 0, 0, x0, y0, vw, vh);
+  } else {
+    for (let row = 0; row < vh; row++) {
+      const off = ((y0 + row) * w + x0) * 4;
+      data.set(heap.subarray(rgba + off, rgba + off + vw * 4), off);
+    }
+    ctx.putImageData(img, 0, 0, x0, y0, vw, vh);
+  }
   if (Module["_nano_frame_count"] !== undefined) Module["_nano_frame_count"]++;
 });
 
@@ -88,7 +113,7 @@ void display_hal_refresh(
         }
     }
     s_fb_epoch++;
-    wasm_gui_present_js(s_fb_rgba, FB_WIDTH, FB_HEIGHT); // refresh 即上屏（同步 putImageData）
+    wasm_gui_present_js(s_fb_rgba, FB_WIDTH, FB_HEIGHT, x0, y0, view_width, view_height); // 脏矩形同步上屏
 }
 
 // RGB565 路径不参与（gfx 为 RGB888 模式，同其他 Linux 目标）
