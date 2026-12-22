@@ -56,7 +56,8 @@
 ;; ---- 常量 ------------------------------------------------------------------
 
 (define IMG_DIR "image")     ; 图片目录（相对业务资源根）
-(define TICK_MS 33)          ; 33ms 一拍（≈30Hz，触屏点按不漏）
+(define TICK_MS 33)          ; 空闲拍间隔（≈30Hz；静态查看省电）
+(define FAST_TICK_MS 16)     ; 交互/动画拍间隔（≈60Hz，跟手与动效更顺滑）
 (define AUTO_MS 6000)        ; 自动放映间隔（与 C 版一致）
 (define ANIM_MS 200)         ; 横向翻页动效时长（ms，约 6 拍）
 (define ZOOM_STEP 1.5)       ; 放大/缩小一档的倍率（相对 100% 适应尺寸）
@@ -156,7 +157,9 @@
 (define t_press_ms 0)        ; 本次按下物理时刻（ms；判点按时长）
 (define auto_on 0)           ; 自动放映（C 版初值也是关）
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
-(define dirty 1)             ; 需要整屏重绘
+(define dirty 1)             ; 需要整屏重绘（含工具条）
+(define photo_dirty 0)       ; 只需要重绘照片区（拖动/缩放/继续动画时复用静态工具条）
+(define cur_tick_ms TICK_MS) ; 当前定时器间隔（交互时切 16ms，静止切回 33ms）
 (define last_pw -1)          ; 上一次画出的进度条像素宽（-1 = 未画）
 ;; 横向翻页动效：go 先保存旧页快照，再把当前状态切到新图，随后在 ANIM_MS 内把
 ;; 旧页与新页按方向并排平移（旧页滑出、新页滑入）。dirty/心跳等静态逻辑不变。
@@ -210,6 +213,16 @@
 (define min2 (lambda (a b) (if (< a b) a b)))
 (define max2 (lambda (a b) (if (> a b) a b)))
 (define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+
+;; 动态切换主循环节拍：交互/动画期间 16ms（≈60Hz），静止回 33ms（省电）。
+;; 用 System.clear_interval + set_interval 重建定时器；同一速率不重复重建。
+(define set_tick_rate
+  (lambda (ms)
+    (if (not (== ms cur_tick_ms))
+        { (System.clear_timeout ts)
+          (set! cur_tick_ms ms)
+          (set! ts (System.set_interval ms tick)) }
+        #f)))
 
 ;; ---- 设计 → 屏幕 映射 ------------------------------------------------------
 ;; sxi/syi：取整版（fill_rect/fill_circle 等整型图元）；ssz：长度版，>0 时下限 1
@@ -632,7 +645,7 @@
           (set! pan_y (- (- (+ 0.0 ay) (* fy ndh)) ncy))
           (set! zoom cz)
           (layout_photo)
-          (set! dirty 1)
+          (set! photo_dirty 1)
           #t }
         #f)))
 
@@ -699,13 +712,37 @@
     (dtxt t2 (+ (center_x t2) off) (+ (+ 148 eoff) TXT_GAP) 150 160 175)
     #t))
 
-;; 在横向偏移 off（设计 px）处画一页：正常图走 draw_image_region（支持负坐标并把
-;; 目标矩形自动裁到屏幕；垂直方向始终在照片区内），坏图/读失败画占位页。
+;; 在照片区内绘制缩放后的图：draw_image_region 只裁屏幕不裁照片区（工具条），
+;; 图片垂直越界时会盖住顶/底栏；部分重绘不重画工具条，所以越界时按可见纵向范围
+;; 裁源矩形再画，保证只落在照片区（横向由 draw_image_region 自己裁屏幕）。
+(define draw_img_in_photo
+  (lambda (path ow oh tx ty tw th)
+    (define cy0 0)
+    (define cy1 0)
+    (define vy0 0)
+    (define vy1 0)
+    (define sy0 0)
+    (define sh 0)
+    (set! cy0 (syi p_top))
+    (set! cy1 (+ cy0 (ssz p_h)))
+    (if (and (>= ty cy0) (<= (+ ty th) cy1))
+        (Gfx.draw_image_region path 0 0 ow oh tx ty tw th)
+        { (set! vy0 (max2 ty cy0))
+          (set! vy1 (min2 (+ ty th) cy1))
+          (if (>= vy0 vy1)
+              #t
+              { (set! sy0 (Math.round (/ (* (- vy0 ty) (+ 0.0 oh)) (+ 0.0 th))))
+                (set! sh (max2 1 (Math.round (/ (* (- vy1 vy0) (+ 0.0 oh)) (+ 0.0 th)))))
+                (if (> (+ sy0 sh) oh) (set! sy0 (- oh sh)) #f)
+                (if (< sy0 0) (set! sy0 0) #f)
+                (Gfx.draw_image_region path 0 sy0 ow sh tx vy0 tw (- vy1 vy0)) }) })))
+
+;; 在横向偏移 off（设计 px）处画一页：正常图走照片区裁剪绘制，坏图/读失败画占位页。
 (define draw_page_at
   (lambda (nm path ok ow oh px py pw ph off)
     (if (== ok 1)
-        (if (not (Gfx.draw_image_region path 0 0 ow oh
-                                        (sxi (+ px off)) (syi py) (ssz pw) (ssz ph)))
+        (if (not (draw_img_in_photo path ow oh
+                                    (sxi (+ px off)) (syi py) (ssz pw) (ssz ph)))
             (draw_broken_at nm off)
             #t)
         (draw_broken_at nm off))))
@@ -716,14 +753,13 @@
   (lambda (e)
     (define off_cur (* (- 0 drag_dir) (* e SW)))
     (define off_tgt (* drag_dir (* (- 1.0 e) SW)))
-    (frect 0 0 SW SH 0 0 0)
+    ;; 只重画照片区：顶栏/底栏保持上一帧（静态），避免每帧重画文字与按钮
+    (frect 0 p_top SW p_h 0 0 0)
     (draw_page_at cur_name cur_path cur_ok img_w img_h
                   dx dy dw dh off_cur)
     (draw_page_at drag_t_name drag_t_path drag_t_ok drag_t_w drag_t_h
                   drag_t_dx drag_t_dy drag_t_dw drag_t_dh off_tgt)
-    (if (== chrome 1)
-        { (draw_top) (draw_bottom) (draw_exit_btn) }
-        (App.set_exit_button 0 0 0 0))
+    (if (and (== auto_on 1) (== chrome 1)) (draw_progress_bar) #f)
     (Gfx.refresh)
     #t))
 
@@ -761,15 +797,13 @@
         { (set! e (+ anim_p0 (* (- 1.0 anim_p0) mv)))
           (set! old_off (* (- 0 anim_dir) (* e SW)))
           (set! new_off (* anim_dir (* (- 1.0 e) SW)))
-          (frect 0 0 SW SH 0 0 0)
+          (frect 0 p_top SW p_h 0 0 0)
           (draw_page_at anim_old_name anim_old_path anim_old_ok
                         anim_old_w anim_old_h
                         anim_old_dx anim_old_dy anim_old_dw anim_old_dh old_off)
           (draw_page_at cur_name cur_path cur_ok img_w img_h
                         dx dy dw dh new_off)
-          (if (== chrome 1)
-              { (draw_top) (draw_bottom) (draw_exit_btn) }
-              (App.set_exit_button 0 0 0 0))
+          (if (and (== auto_on 1) (== chrome 1)) (draw_progress_bar) #f)
           (Gfx.refresh) })
     #t))
 
@@ -970,15 +1004,29 @@
                  (< (Math.abs pan_x) 0.01)
                  (< (Math.abs pan_y) 0.01))
             (Gfx.draw_image cur_path (sxi dx) (syi dy) (ssz dw) (ssz dh))
-            (Gfx.draw_image_region cur_path 0 0 img_w img_h
-                                   (sxi dx) (syi dy) (ssz dw) (ssz dh)))
+            (draw_img_in_photo cur_path img_w img_h
+                               (sxi dx) (syi dy) (ssz dw) (ssz dh)))
         #f)))
+
+;; 只重绘照片区（平移/点拖缩放等连续交互帧）：工具条、文字、按钮全部复用上一帧
+(define draw_photo_only
+  (lambda ()
+    (frect 0 p_top SW p_h 0 0 0)
+    (if (== cur_ok 1)
+        (if (not (draw_main_image))
+            (draw_broken)
+            #f)
+        (draw_broken))
+    (if (and (== auto_on 1) (== chrome 1)) (draw_progress_bar) #f)
+    (Gfx.refresh)
+    (set! photo_dirty 0)
+    #t))
 
 ;; 整屏重绘（照片 + 工具条）；沉浸模式下顺带撤掉宿主的退出按钮热区
 (define draw_all
   (lambda ()
-    ;; 纯黑打底：照片的黑边、工具条、坏图提示都从这块底色上重画
-    (frect 0 0 SW SH 0 0 0)
+    ;; 纯黑打底只覆盖照片区；工具条区域由 draw_top/draw_bottom 整块覆盖
+    (frect 0 p_top SW p_h 0 0 0)
     (if (== cur_ok 1)
         (if (not (draw_main_image))
             (draw_broken)
@@ -989,6 +1037,7 @@
         (App.set_exit_button 0 0 0 0))
     (Gfx.refresh)
     (set! dirty 0)
+    (set! photo_dirty 0)
     #t))
 
 ;; 空目录 / 目录尚未挂载（WASM 的 image/ 是 p2 后台层，App 可能先启动）
@@ -1211,7 +1260,7 @@
                               { (set! pan_x (+ pan_base_x (+ 0.0 ddx)))
                                 (set! pan_y (+ pan_base_y (+ 0.0 ddy)))
                                 (layout_photo)
-                                (set! dirty 1) }
+                                (set! photo_dirty 1) }
                               (if (and (> n 1) (> adx 8) (> adx ady))
                                   { (set! d (if (< ddx 0) 1 -1))
                                     (if (or (not (== drag_on 1)) (not (== drag_dir d)))
@@ -1344,6 +1393,7 @@
 
 (define tick
   (lambda ()
+    (define fast 0)
     { ;; 后台实例被再次拉起（换一张图）：先把参数消费掉并画新画面
       (launch_open)
       (if (== chrome 1)
@@ -1369,7 +1419,9 @@
                   (draw_drag_live)
                   (if (== dirty 1)
                       (draw_all)
-                      (if (and (== auto_on 1) (== chrome 1)) (paint_progress) #f))))
+                      (if (== photo_dirty 1)
+                          (draw_photo_only)
+                          (if (and (== auto_on 1) (== chrome 1)) (paint_progress) #f)))))
           { (set! empty_ctr (+ empty_ctr 1))
             ;; 前 30 秒 0.5s 一次（WASM 的 p2 资源分批挂载），之后降到 2s 一次：
             ;; 空目录页可能长期停留（用户还没放图），不必每半秒读一次目录。
@@ -1378,38 +1430,52 @@
                   (reload)
                   (if (> n 0) (draw_all) (draw_empty)) }
                 #f) })
-      ;; 后台挂载期静默重扫
-      (if (and (< (- (System.timestamp) boot_ms) 30000) (> n 0))
-          { (set! rescan_ctr (+ rescan_ctr 1))
-            (if (>= rescan_ctr 150)
-                { (set! rescan_ctr 0) (rescan_diff) }
+      ;; 后台挂载期静默重扫 / 心跳 / 诊断行：只在空闲 33ms 拍里计数（避免切到 16ms
+      ;; 快拍时这些周期任务被提速；它们是低优先级维护，不需要跟手节奏）。
+      (set! fast (if (or (== anim_active 1)
+                         (== drag_on 1)
+                         (== tap2_active 1)
+                         (== tap_pending 1)
+                         (== t_down 1))
+                      1 0))
+      (if (== fast 0)
+          { ;; 后台挂载期静默重扫
+            (if (and (< (- (System.timestamp) boot_ms) 30000) (> n 0))
+                { (set! rescan_ctr (+ rescan_ctr 1))
+                  (if (>= rescan_ctr 150)
+                      { (set! rescan_ctr 0) (rescan_diff) }
+                      #f) }
+                #f)
+            ;; 心跳（约 1s 一次）：只在「静态查看器」状态下需要（自动放映/空目录页
+            ;; 本来就在周期刷新）；画完呼吸点后立即推帧。
+            (set! hb (+ hb 1))
+            (if (>= hb 30)
+                { (set! hb 0)
+                  (if (== hb_on 1) (set! hb_on 0) (set! hb_on 1))
+                  (if (and (== chrome 1) (== auto_on 0) (== dirty 0) (> n 0))
+                      { (paint_hb) (Gfx.refresh) }
+                      #f) }
+                #f)
+            ;; 诊断行（≈2s 一条；e2e 与现场排查用）
+            (set! stat_ctr (+ stat_ctr 1))
+            (if (>= stat_ctr 60)
+                { (set! stat_ctr 0)
+                  (display "[album] n=") (display n)
+                  (display " idx=") (display idx)
+                  (display " ok=") (display cur_ok)
+                  (display " auto=") (display auto_on)
+                  (display " chrome=") (display chrome)
+                  (display " dims=") (display img_w) (display "x") (display img_h)
+                  (display " zoom=") (display (Math.to_fixed zoom 2))
+                  (display " pan=") (display (Math.round pan_x))
+                  (display ",") (display (Math.round pan_y))
+                  (newline) }
                 #f) }
           #f)
-      ;; 心跳（约 1s 一次）：只在「静态查看器」状态下需要（自动放映/空目录页
-      ;; 本来就在周期刷新）；画完呼吸点后立即推帧。
-      (set! hb (+ hb 1))
-      (if (>= hb 30)
-          { (set! hb 0)
-            (if (== hb_on 1) (set! hb_on 0) (set! hb_on 1))
-            (if (and (== chrome 1) (== auto_on 0) (== dirty 0) (> n 0))
-                { (paint_hb) (Gfx.refresh) }
-                #f) }
-          #f)
-      ;; 诊断行（≈2s 一条；e2e 与现场排查用）
-      (set! stat_ctr (+ stat_ctr 1))
-      (if (>= stat_ctr 60)
-          { (set! stat_ctr 0)
-            (display "[album] n=") (display n)
-            (display " idx=") (display idx)
-            (display " ok=") (display cur_ok)
-            (display " auto=") (display auto_on)
-            (display " chrome=") (display chrome)
-            (display " dims=") (display img_w) (display "x") (display img_h)
-            (display " zoom=") (display (Math.to_fixed zoom 2))
-            (display " pan=") (display (Math.round pan_x))
-            (display ",") (display (Math.round pan_y))
-            (newline) }
-          #f) }))
+      ;; 交互/动画/挂起单击期间提到 ≈60Hz，静止后回 33ms 省电
+      (if (== fast 1)
+          (set_tick_rate FAST_TICK_MS)
+          (set_tick_rate TICK_MS)) }))
 
 ;; ---- 启动 ------------------------------------------------------------------
 
