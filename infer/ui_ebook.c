@@ -922,8 +922,20 @@ static void ebook_load_window(Key_Event *key_event, Global_State *global_state, 
     ta->scroll_sub_offset = 0; // 换窗整行跳转：吸附回整行（像素滚动不变量）
     ta->is_modified = 1;
     s_buf_start_line = start_line;
-    // 立即排版，使 line_num/view_lines 可供滑动判定使用
-    typeset_line_breaks(key_event, global_state, ta);
+    // 立即排版，使 line_num/view_lines 可供滑动判定使用。
+    // 必须沿用当前阅读主题的文字色：换窗常发生在轻量滚动渲染路径（is_modified=0，不再重排），
+    // 若此时按全局亮/暗默认色排版，滚动后正文会突然变成白色/黑色而丢失阅读主题配色。
+    {
+        EbookReadingTheme th;
+        ebook_reading_theme_get(global_state, &th);
+        int32_t old_use = ta->use_custom_colors;
+        uint8_t old_text[3] = { ta->custom_text[0], ta->custom_text[1], ta->custom_text[2] };
+        ta->use_custom_colors = 1;
+        memcpy(ta->custom_text, th.text, 3);
+        typeset_line_breaks(key_event, global_state, ta);
+        ta->use_custom_colors = (uint8_t)old_use;
+        memcpy(ta->custom_text, old_text, 3);
+    }
 }
 
 // ===============================================================================
