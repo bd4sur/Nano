@@ -1,6 +1,6 @@
 ;@id=album
 ;@title=相册
-;@version=2026-12-10
+;@version=2026-12-22
 ;; ============================================================================
 ;; 相册（Album）—— 灵机应用程序：图片浏览 / 相册
 ;;
@@ -56,6 +56,7 @@
 (define IMG_DIR "image")     ; 图片目录（相对业务资源根）
 (define TICK_MS 33)          ; 33ms 一拍（≈30Hz，触屏点按不漏）
 (define AUTO_MS 6000)        ; 自动放映间隔（与 C 版一致）
+(define ANIM_MS 200)         ; 横向翻页动效时长（ms，约 6 拍）
 
 ;; ---- 画布：**任意逻辑分辨率适配**（320×240 设计坐标系 + 单一半等比缩放）------
 ;; 全部版面数值（工具条高度、按钮矩形、文字落点、手势阈值）都写在 **320×240 设计
@@ -130,6 +131,38 @@
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
 (define dirty 1)             ; 需要整屏重绘
 (define last_pw -1)          ; 上一次画出的进度条像素宽（-1 = 未画）
+;; 横向翻页动效：go 先保存旧页快照，再把当前状态切到新图，随后在 ANIM_MS 内把
+;; 旧页与新页按方向并排平移（旧页滑出、新页滑入）。dirty/心跳等静态逻辑不变。
+;; 触屏横向拖动是“跟手”模式：手指按住时按位移 1:1 平移当前页并拉入邻页，松手后
+;; 越过阈值就从当前偏移继续滑到下一页，未过阈值则从当前偏移回弹回原页。
+(define anim_active 0)       ; 1 = 动效进行中
+(define anim_kind 1)         ; 1 = 翻页（旧页→当前页），2 = 松手回弹（当前页↔邻页）
+(define anim_dir 1)          ; +1 下一张（旧页左滑），-1 上一张（旧页右滑）
+(define anim_start 0)        ; 动效开始时刻（ms）
+(define anim_p0 0.0)         ; 动效起始进度（0..1；跟手松手后从当前偏移接着走）
+(define anim_dur ANIM_MS)    ; 本次动效时长（ms；随剩余距离缩放）
+(define anim_old_name "")
+(define anim_old_path "")
+(define anim_old_ok 0)
+(define anim_old_w 0)
+(define anim_old_h 0)
+(define anim_old_dx 0) (define anim_old_dy 0)
+(define anim_old_dw 0) (define anim_old_dh 0)
+;; 跟手拖动状态（当前页偏移 + 邻页快照）
+(define drag_on 0)           ; 1 = 正在跟手拖动（或回弹动效持有邻页快照）
+(define drag_dir 1)          ; +1 下一张，-1 上一张
+(define drag_off 0.0)        ; 当前页横向偏移（设计 px，随手指变化）
+(define drag_ready 0)        ; 1 = drag_t_* 的邻页快照有效
+(define drag_t_name "")
+(define drag_t_path "")
+(define drag_t_ok 0)
+(define drag_t_w 0)
+(define drag_t_h 0)
+(define drag_t_dx 0) (define drag_t_dy 0)
+(define drag_t_dw 0) (define drag_t_dh 0)
+;; fit_page 的临时结果（避免为一次版面计算分配列表）
+(define fit_dx 0) (define fit_dy 0)
+(define fit_dw 0) (define fit_dh 0)
 (define t_down 0)            ; 上一拍的触屏电平
 (define t_x0 0) (define t_y0 0) ; 本次按下的落点
 (define t_start_btn 0)       ; 本次按下是否落在底部按钮上（是则松手不做滑动/轻点）
@@ -372,6 +405,10 @@
     (define old cur_name)
     (define launched (if (> (String.length want) 0) 1 0))
     (define found -1)
+    (set! anim_active 0)
+    (set! drag_on 0)
+    (set! drag_ready 0)
+    (set! drag_off 0.0)
     (set! names (new_list))
     (set! n 0)
     ;; 注意用 list? 而不是 null? 判“枚举失败”：null? 对空表与 #null 都为真，
@@ -452,11 +489,27 @@
 
 ;; ---- 版式 ------------------------------------------------------------------
 
+;; 按当前照片区把一张 (iw,ih) 的图等比缩放居中，结果放进 fit_*（坏图/空尺寸占满照片区）。
+(define fit_page
+  (lambda (iw ih)
+    (define s 1.0)
+    (if (and (> iw 0) (> ih 0))
+        { (set! s (/ SW iw))
+          (if (< (/ p_h ih) s) (set! s (/ p_h ih)) #f)
+          (set! fit_dw (Math.floor (* iw s)))
+          (set! fit_dh (Math.floor (* ih s)))
+          (set! fit_dw (max2 1 (min2 SW fit_dw)))
+          (set! fit_dh (max2 1 (min2 p_h fit_dh)))
+          (set! fit_dx (Math.floor (/ (- SW fit_dw) 2)))
+          (set! fit_dy (+ p_top (Math.floor (/ (- p_h fit_dh) 2)))) }
+        { (set! fit_dx 0) (set! fit_dy p_top)
+          (set! fit_dw SW) (set! fit_dh p_h) })
+    #t))
+
 ;; 按「显示工具条 / 沉浸」计算照片区，再按 min(宽比, 高比) 等比缩放居中。
 ;; 照片区之外保持纯黑（上下工具条随后覆盖），因此竖拍/超宽图是黑边而非拉伸。
 (define layout_photo
   (lambda ()
-    (define s 1.0)
     (if (== chrome 1)
         { (set! p_top TOP_H) (set! p_h (- (- SH TOP_H) BAR_H)) }
         { (set! p_top 0) (set! p_h SH) })
@@ -464,31 +517,171 @@
     ;; 更高的屏（如 480×480 → 设计 320×320）与更高的工具条（1.6 行高）都会挪动这条中线，
     ;; eoff 就是这段位移。
     (set! eoff (- (Math.floor (+ p_top (/ p_h 2))) MID_BASE))
-    (if (and (== cur_ok 1) (> img_w 0) (> img_h 0))
-        { (set! s (/ SW img_w))
-          (if (< (/ p_h img_h) s) (set! s (/ p_h img_h)) #f)
-          (set! dw (Math.floor (* img_w s)))
-          (set! dh (Math.floor (* img_h s)))
-          (set! dw (max2 1 (min2 SW dw)))
-          (set! dh (max2 1 (min2 p_h dh)))
-          (set! dx (Math.floor (/ (- SW dw) 2)))
-          (set! dy (+ p_top (Math.floor (/ (- p_h dh) 2)))) }
-        { (set! dx 0) (set! dy p_top) (set! dw SW) (set! dh p_h) })
+    (if (== cur_ok 1)
+        (fit_page img_w img_h)
+        (fit_page 0 0))
+    (set! dx fit_dx)
+    (set! dy fit_dy)
+    (set! dw fit_dw)
+    (set! dh fit_dh)
+    #t))
+
+;; 为跟手拖动准备「相邻页」的快照（不改当前下标/状态；只读文件头算排版）。
+(define prep_drag
+  (lambda (d)
+    (define ti (+ idx d))
+    (define nm "")
+    (define path "")
+    (define dims #null)
+    (if (< ti 0) (set! ti (- n 1)) #f)
+    (if (>= ti n) (set! ti 0) #f)
+    (set! nm (get_item names ti))
+    (set! path (join_dir cur_dir nm))
+    (set! dims (Gfx.image_size path))
+    (set! drag_t_name nm)
+    (set! drag_t_path path)
+    (if (null? dims)
+        { (set! drag_t_ok 0)
+          (set! drag_t_w 0)
+          (set! drag_t_h 0)
+          (fit_page 0 0) }
+        { (set! drag_t_ok 1)
+          (set! drag_t_w (get_item dims 0))
+          (set! drag_t_h (get_item dims 1))
+          (fit_page drag_t_w drag_t_h) })
+    (set! drag_t_dx fit_dx)
+    (set! drag_t_dy fit_dy)
+    (set! drag_t_dw fit_dw)
+    (set! drag_t_dh fit_dh)
+    (set! drag_dir d)
+    (set! drag_ready 1)
+    #t))
+
+;; ---- 横向翻页动效 ----------------------------------------------------------
+
+;; 坏图占位页（支持横向偏移 off：翻页动效里旧/新页一起平移）
+(define draw_broken_at
+  (lambda (nm off)
+    (define t1 "无法显示此图片")
+    (define t2 "")
+    (dtxt t1 (+ (center_x t1) off) (+ (+ 98 eoff) TXT_GAP) 255 140 120)
+    (set! t2 (clip_text nm (- SW 40)))
+    (dtxt t2 (+ (center_x t2) off) (+ (+ 118 eoff) TXT_GAP) 190 190 190)
+    (set! t2 "用「上一张 / 下一张」跳过")
+    (dtxt t2 (+ (center_x t2) off) (+ (+ 148 eoff) TXT_GAP) 150 160 175)
+    #t))
+
+;; 在横向偏移 off（设计 px）处画一页：正常图走 draw_image_region（支持负坐标并把
+;; 目标矩形自动裁到屏幕；垂直方向始终在照片区内），坏图/读失败画占位页。
+(define draw_page_at
+  (lambda (nm path ok ow oh px py pw ph off)
+    (if (== ok 1)
+        (if (not (Gfx.draw_image_region path 0 0 ow oh
+                                        (sxi (+ px off)) (syi py) (ssz pw) (ssz ph)))
+            (draw_broken_at nm off)
+            #t)
+        (draw_broken_at nm off))))
+
+;; 把当前页（偏移 off_cur）与拖动目标邻页并排画一帧。e 为翻页进度 0..1：
+;; 当前页偏移 -dir*e*SW，邻页偏移 dir*(1-e)*SW（与 go 动效的几何完全一致）。
+(define draw_pair_e
+  (lambda (e)
+    (define off_cur (* (- 0 drag_dir) (* e SW)))
+    (define off_tgt (* drag_dir (* (- 1.0 e) SW)))
+    (frect 0 0 SW SH 0 0 0)
+    (draw_page_at cur_name cur_path cur_ok img_w img_h
+                  dx dy dw dh off_cur)
+    (draw_page_at drag_t_name drag_t_path drag_t_ok drag_t_w drag_t_h
+                  drag_t_dx drag_t_dy drag_t_dw drag_t_dh off_tgt)
+    (if (== chrome 1)
+        { (draw_top) (draw_bottom) (draw_exit_btn) }
+        (App.set_exit_button 0 0 0 0))
+    (Gfx.refresh)
+    #t))
+
+;; 手指按住拖动中的一帧：直接按当前 drag_off（1:1 跟手）换算进度绘制。
+(define draw_drag_live
+  (lambda ()
+    (define e (/ (* (- 0 drag_off) drag_dir) SW))
+    (if (< e 0) (set! e 0) #f)
+    (if (> e 1) (set! e 1) #f)
+    (draw_pair_e e)))
+
+;; 动效中的一帧：
+;;   kind 1 = 翻页（旧页滑出 + 当前页滑入），从 anim_p0 缓出到 1；
+;;   kind 2 = 松手回弹（当前页回中 + 邻页退回另一侧），从 anim_p0 缓出到 0。
+;; 缓出三次：factor = 1-(1-u)^3，起手快、临近落位慢。
+(define draw_anim
+  (lambda ()
+    (define el (- (System.timestamp) anim_start))
+    (define dur anim_dur)
+    (define u 0.0)
+    (define q 0.0)
+    (define mv 0.0)
+    (define e 0.0)
+    (define old_off 0.0)
+    (define new_off 0.0)
+    (if (< el 0) (set! el 0) #f)
+    (if (< dur 1) (set! dur 1) #f)
+    (if (> el dur) (set! el dur) #f)
+    (set! u (/ (+ 0.0 el) dur))
+    (set! q (- 1.0 u))
+    (set! mv (- 1.0 (* q (* q q))))
+    (if (== anim_kind 2)
+        { (set! e (* anim_p0 (- 1.0 mv)))
+          (draw_pair_e e) }
+        { (set! e (+ anim_p0 (* (- 1.0 anim_p0) mv)))
+          (set! old_off (* (- 0 anim_dir) (* e SW)))
+          (set! new_off (* anim_dir (* (- 1.0 e) SW)))
+          (frect 0 0 SW SH 0 0 0)
+          (draw_page_at anim_old_name anim_old_path anim_old_ok
+                        anim_old_w anim_old_h
+                        anim_old_dx anim_old_dy anim_old_dw anim_old_dh old_off)
+          (draw_page_at cur_name cur_path cur_ok img_w img_h
+                        dx dy dw dh new_off)
+          (if (== chrome 1)
+              { (draw_top) (draw_bottom) (draw_exit_btn) }
+              (App.set_exit_button 0 0 0 0))
+          (Gfx.refresh) })
     #t))
 
 ;; ---- 图片切换 / 自动放映 ---------------------------------------------------
 
-;; 相对切换（d = ±1；只有上/下一张两处调用，故直接回绕，不用 mod）
-(define go
-  (lambda (d)
+;; 相对切换（d = ±1；只有上/下一张两处调用，故直接回绕，不用 mod）。
+;; 先保存旧页快照，open_current 切到新页后再启动横向滑动动效（只有一张图时不播）。
+;; p0 = 起始进度（跟手拖动松手时传入当前偏移比例，从该处继续滑到 1，不跳回起点）。
+(define go_from
+  (lambda (d p0)
     (if (> n 0)
-        { (set! idx (+ idx d))
+        { (set! anim_old_name cur_name)
+          (set! anim_old_path cur_path)
+          (set! anim_old_ok cur_ok)
+          (set! anim_old_w img_w)
+          (set! anim_old_h img_h)
+          (set! anim_old_dx dx)
+          (set! anim_old_dy dy)
+          (set! anim_old_dw dw)
+          (set! anim_old_dh dh)
+          (set! idx (+ idx d))
           (if (< idx 0) (set! idx (- n 1)) #f)
           (if (>= idx n) (set! idx 0) #f)
           (open_current)
+          (set! drag_on 0)
+          (set! drag_ready 0)
+          (set! drag_off 0.0)
+          (if (> n 1)
+              { (set! anim_kind 1)
+                (set! anim_dir d)
+                (set! anim_p0 (clampv (+ 0.0 p0) 0.0 1.0))
+                (set! anim_dur (max2 70 (Math.round (* ANIM_MS (- 1.0 anim_p0)))))
+                (set! anim_start (System.timestamp))
+                (set! anim_active 1) }
+              (set! anim_active 0))
           (display "[album] idx=") (display (+ idx 1))
           (display "/") (display n) (newline) }
         #f)))
+
+(define go (lambda (d) (go_from d 0.0)))
 
 (define toggle_auto
   (lambda ()
@@ -501,7 +694,11 @@
 ;; 沉浸模式开关（隐藏/显示上下工具条）
 (define set_chrome
   (lambda (v)
-    { (set! chrome v)
+    { (set! anim_active 0)
+      (set! drag_on 0)
+      (set! drag_ready 0)
+      (set! drag_off 0.0)
+      (set! chrome v)
       (layout_photo)
       (set! last_pw -1)
       (set! dirty 1) }))
@@ -626,14 +823,7 @@
 ;; 坏图占位（文件头都读不出来时；仍可用上/下一张跳过）
 (define draw_broken
   (lambda ()
-    (define t1 "无法显示此图片")
-    (define t2 "")
-    (dtxt t1 (center_x t1) (+ (+ 98 eoff) TXT_GAP) 255 140 120)
-    (set! t2 (clip_text cur_name (- SW 40)))
-    (dtxt t2 (center_x t2) (+ (+ 118 eoff) TXT_GAP) 190 190 190)
-    (set! t2 "用「上一张 / 下一张」跳过")
-    (dtxt t2 (center_x t2) (+ (+ 148 eoff) TXT_GAP) 150 160 175)
-    #t))
+    (draw_broken_at cur_name 0)))
 
 ;; 整屏重绘（照片 + 工具条）；沉浸模式下顺带撤掉宿主的退出按钮热区
 (define draw_all
@@ -741,26 +931,52 @@
     (define y 0)
     (define ddx 0)
     (define ddy 0)
+    (define adx 0)
+    (define ady 0)
+    (define d 0)
+    (define p0 0.0)
     (define b -1)
     (set! p (if (Touch.is_pressed) 1 0))
     ;; 触点先换算到设计坐标：下面所有落点/按钮/手势判定都用设计 px，与版面同一套
     (set! x (Math.round (tdx)))
     (set! y (Math.round (tdy)))
-    ;; 按下沿
+    ;; 按下沿：新触摸立即接管（取消尚未结束的翻页/回弹动效，从当前页重新开始跟手）
     (if (and (== p 1) (== t_down 0))
         { (set! t_x0 x)
           (set! t_y0 y)
           (set! arm_btn (hit_btn x y))
           (set! t_start_btn (if (>= arm_btn 0) 1 0))
+          (set! anim_active 0)
+          (set! drag_on 0)
+          (set! drag_ready 0)
+          (set! drag_off 0.0)
           (set! dirty 1) }
         #f)
-    ;; 按住：拖出按钮即取消武装
+    ;; 按住：拖出按钮即取消武装；照片区横向拖动时当前页 1:1 跟手并拉入邻页
     (if (and (== p 1) (== t_down 1))
         { (if (>= arm_btn 0)
               (if (not (== (hit_btn x y) arm_btn))
                   { (set! arm_btn -1) (set! dirty 1) }
                   #f)
-              #f) }
+              (if (== t_start_btn 0)
+                  { (set! ddx (- x t_x0))
+                    (set! ddy (- y t_y0))
+                    (set! adx (Math.abs ddx))
+                    (set! ady (Math.abs ddy))
+                    (if (and (> n 1) (> adx 8) (> adx ady))
+                        { (set! d (if (< ddx 0) 1 -1))
+                          (if (or (not (== drag_on 1)) (not (== drag_dir d)))
+                              (prep_drag d)
+                              #f)
+                          (set! drag_on 1)
+                          (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                          (set! dirty 1) }
+                        (if (== drag_on 1)
+                            { ;; 已经起拖后继续按当前横向位移更新（回中/轻微纵向抖动不脱手）
+                              (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                              (set! dirty 1) }
+                            #f)) }
+                  #f)) }
         #f)
     ;; 松开沿
     (if (and (== p 0) (== t_down 1))
@@ -772,20 +988,41 @@
               (if (== t_start_btn 0)
                   { (set! ddx (- x t_x0))
                     (set! ddy (- y t_y0))
-                    (if (and (> (Math.abs ddx) 36) (> (Math.abs ddx) (Math.abs ddy)))
-                        ;; 横向滑动：左滑=下一张，右滑=上一张
-                        (if (< ddx 0) (go 1) (go -1))
-                        (if (and (< (Math.abs ddx) 14) (< (Math.abs ddy) 14))
-                            ;; 轻点：在照片区内才响应（顶栏/底栏的轻点留给按钮与退出）
-                            (if (in_photo t_x0 t_y0)
-                                (if (== chrome 0)
-                                    (set_chrome 1)
-                                    ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
-                                    (if (< t_x0 (/ SW 4)) (go -1)
-                                        (if (> t_x0 (/ (* SW 3) 4)) (go 1)
-                                            (set_chrome 0))))
-                                #f)
-                            #f)) }
+                    (set! adx (Math.abs ddx))
+                    (set! ady (Math.abs ddy))
+                    (if (and (> adx 36) (> adx ady))
+                        ;; 横向滑动：左滑=下一张，右滑=上一张。
+                        ;; 跟手拖动中松手 → 从当前偏移接着滑到目标页；否则播完整动效。
+                        { (set! d (if (< ddx 0) 1 -1))
+                          (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
+                          (if (== drag_on 1) (go_from d p0) (go d)) }
+                        (if (== drag_on 1)
+                            ;; 起拖过但没过翻页阈值：从当前偏移回弹回当前页（不触发轻点）
+                            { (set! d (if (< ddx 0) 1 -1))
+                              (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
+                              (if (and (== d drag_dir) (> p0 0.005))
+                                  { (set! anim_kind 2)
+                                    (set! anim_active 1)
+                                    (set! anim_dir d)
+                                    (set! drag_dir d)
+                                    (set! anim_p0 p0)
+                                    (set! anim_dur (max2 60 (Math.round (* 160.0 p0))))
+                                    (set! anim_start (System.timestamp)) }
+                                  { (set! drag_on 0)
+                                    (set! drag_ready 0)
+                                    (set! drag_off 0.0) })
+                              (set! dirty 1) }
+                            (if (and (< adx 14) (< ady 14))
+                                ;; 轻点：在照片区内才响应（顶栏/底栏的轻点留给按钮与退出）
+                                (if (in_photo t_x0 t_y0)
+                                    (if (== chrome 0)
+                                        (set_chrome 1)
+                                        ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
+                                        (if (< t_x0 (/ SW 4)) (go -1)
+                                            (if (> t_x0 (/ (* SW 3) 4)) (go 1)
+                                                (set_chrome 0))))
+                                    #f)
+                                #f))) }
                   #f))
           (set! arm_btn -1)
           (set! t_start_btn 0)
@@ -857,9 +1094,20 @@
       (if (> n 0) (handle_touch) #f)
       (if (and (> n 0) (== auto_on 1)) (step_auto) #f)
       (if (> n 0)
-          (if (== dirty 1)
-              (draw_all)
-              (if (and (== auto_on 1) (== chrome 1)) (paint_progress) #f))
+          (if (== anim_active 1)
+              (if (>= (- (System.timestamp) anim_start) anim_dur)
+                  { (set! anim_active 0)
+                    (if (== anim_kind 2)
+                        { (set! drag_on 0) (set! drag_ready 0) (set! drag_off 0.0) }
+                        #f)
+                    (set! dirty 1)
+                    (draw_all) }
+                  (draw_anim))
+              (if (and (== drag_on 1) (== t_down 1))
+                  (draw_drag_live)
+                  (if (== dirty 1)
+                      (draw_all)
+                      (if (and (== auto_on 1) (== chrome 1)) (paint_progress) #f))))
           { (set! empty_ctr (+ empty_ctr 1))
             ;; 前 30 秒 0.5s 一次（WASM 的 p2 资源分批挂载），之后降到 2s 一次：
             ;; 空目录页可能长期停留（用户还没放图），不必每半秒读一次目录。
