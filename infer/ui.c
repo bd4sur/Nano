@@ -206,8 +206,13 @@ void typeset_line_breaks(Key_Event *key_event, Global_State *global_state, Widge
     int32_t text_len = wcslen(textarea_state->text);
     uint32_t style_code = 0x00000000;
 
-    // 默认样式与全局的色彩风格有关
-    if (global_state->ui_color_style == UI_COLOR_LIGHT) {
+    // 默认样式：优先使用宿主自定义配色（电子书阅读主题），否则跟随全局亮/暗风格
+    if (textarea_state->use_custom_colors) {
+        style_code = ((uint32_t)textarea_state->custom_text[0] << 16)
+                   | ((uint32_t)textarea_state->custom_text[1] << 8)
+                   | (uint32_t)textarea_state->custom_text[2];
+    }
+    else if (global_state->ui_color_style == UI_COLOR_LIGHT) {
         style_code = 0x00000000;
     }
     else if (global_state->ui_color_style == UI_COLOR_DARK) {
@@ -669,6 +674,9 @@ void ui_widget_textarea_init(Key_Event *key_event, Global_State *global_state, W
     textarea_state->header_badge = NULL;
     memset(textarea_state->header_badge_bg, 0, sizeof(textarea_state->header_badge_bg));
     memset(textarea_state->header_badge_fg, 0, sizeof(textarea_state->header_badge_fg));
+    memset(textarea_state->custom_bg, 0, sizeof(textarea_state->custom_bg));
+    memset(textarea_state->custom_text, 0, sizeof(textarea_state->custom_text));
+    textarea_state->use_custom_colors = 0;
     textarea_state->header_padded = 0;
     textarea_state->custom_footer_h = 0;
     // 像素级连续滚动与触屏交互状态（见 AGENTS.md 第九节）
@@ -698,6 +706,7 @@ void ui_widget_textarea_set(Key_Event *key_event, Global_State *global_state, Wi
     textarea_state->is_modified = 1;
     textarea_state->header_title = NULL; // 防止跨页面残留菜单风格顶栏标题
     textarea_state->header_badge = NULL;
+    textarea_state->use_custom_colors = 0;
     textarea_state->custom_footer_h = 0; // 防止跨页面残留自定义底栏高度
     textarea_state->current_line = current_line;
     textarea_state->scroll_sub_offset = 0; // 整行路径：吸附回整行（像素滚动不变量，见 AGENTS.md 第九节）
@@ -729,6 +738,7 @@ void ui_widget_textarea_reset_geometry(Key_Event *key_event, Global_State *globa
     (void)key_event;
     textarea_state->header_title = NULL;
     textarea_state->header_badge = NULL;
+    textarea_state->use_custom_colors = 0;
     textarea_state->header_padded = 0;
     textarea_state->custom_footer_h = 0;
     textarea_state->x = 0;
@@ -767,7 +777,12 @@ void ui_widget_textarea_draw(Key_Event *key_event, Global_State *global_state, W
     typeset_view_range(textarea_state, gfx_font_line_height(global_state->ui_font));
 
     uint8_t textarea_bg_R = 0, textarea_bg_G = 0, textarea_bg_B = 0;
-    if (global_state->ui_color_style == UI_COLOR_LIGHT) {
+    if (textarea_state->use_custom_colors) {
+        textarea_bg_R = textarea_state->custom_bg[0];
+        textarea_bg_G = textarea_state->custom_bg[1];
+        textarea_bg_B = textarea_state->custom_bg[2];
+    }
+    else if (global_state->ui_color_style == UI_COLOR_LIGHT) {
         textarea_bg_R = 255; textarea_bg_G = 255; textarea_bg_B = 255;
     }
     else if (global_state->ui_color_style == UI_COLOR_DARK) {

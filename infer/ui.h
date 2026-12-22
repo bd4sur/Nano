@@ -241,6 +241,11 @@ typedef struct Widget_Textarea_State {
     const wchar_t *header_badge; // 页眉右侧附加字段（如电子书页码；NULL=不显示）
     uint8_t header_badge_bg[3];
     uint8_t header_badge_fg[3];
+    // 可选自定义配色（电子书阅读主题用）：use_custom_colors=1 时
+    // 背景取 custom_bg、默认文字色取 custom_text（内嵌 [#rrggbb] 仍可在其上覆盖）
+    uint8_t custom_bg[3];
+    uint8_t custom_text[3];
+    uint8_t use_custom_colors;
     int32_t header_padded; // 1=当前已按菜单风格顶栏应用左右水平 padding（几何复位用）
     int32_t custom_footer_h; // >0 时覆盖标准页脚高度（如电子书自定义底栏；0=默认行高+1）
 
