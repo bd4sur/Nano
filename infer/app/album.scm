@@ -21,9 +21,10 @@
 ;;   ① **等比缩放、居中留黑边**。C 版把图直接解到 SCREEN_WIDTH×SCREEN_HEIGHT
 ;;      （stbir_resize 拉伸到满屏，宽高比失真）；本版按 min(宽比, 高比) 缩放后居中，
 ;;      竖拍/超宽图不再被压扁。
-;;   ② **触屏**：左右滑动切图；轻点画面左/右 1/4 切图、中间切换「沉浸模式」
-;;      （隐藏上下工具条，照片满屏；再点一下恢复）；底部三枚按钮（上一张 / 自动 / 下一张）
-;;      按下高亮、在同一按钮上松手才生效（拖出取消），与音乐盒/词典 App 同一范式。
+;;   ② **触屏**：100% 时左右滑动切图；轻点画面左/右 1/4 切图、中间切换「沉浸模式」
+;;      （隐藏上下工具条，照片满屏；再点一下恢复）。底栏自左向右：自动 / 缩小 / 放大 /
+;;      100% / 实际尺寸，按下高亮、在同一按钮上松手才生效（拖出取消）。放大超过 100%
+;;      后可用触屏拖动查看图片局部（平移，边界自动钳制）。
 ;;   ③ **不睡 3 秒列目录**。C 版进相册先画文件清单再 sleep_in_ms(3000)，是调试期产物；
 ;;      本版直接显示第一张，文件名/序号/原始分辨率常驻顶栏。
 ;;   ④ **空目录/坏图不再是死路**：目录为空时自动重扫（前 30 秒每 0.5 秒——WASM 的
@@ -57,6 +58,9 @@
 (define TICK_MS 33)          ; 33ms 一拍（≈30Hz，触屏点按不漏）
 (define AUTO_MS 6000)        ; 自动放映间隔（与 C 版一致）
 (define ANIM_MS 200)         ; 横向翻页动效时长（ms，约 6 拍）
+(define ZOOM_STEP 1.5)       ; 放大/缩小一档的倍率（相对 100% 适应尺寸）
+(define ZOOM_MIN 0.05)       ; 缩放下限（相对 100%）
+(define ZOOM_MAX 16.0)       ; 缩放上限（相对 100%）
 
 ;; ---- 画布：**任意逻辑分辨率适配**（320×240 设计坐标系 + 单一半等比缩放）------
 ;; 全部版面数值（工具条高度、按钮矩形、文字落点、手势阈值）都写在 **320×240 设计
@@ -127,6 +131,11 @@
 (define eoff 0)              ; 居中版式（坏图占位/空态页）的竖直偏移（见 layout_photo）
 (define MID_BASE 118)        ; 旧版面照片区中线（320×240 设计基准）：eoff 的参考点
 (define chrome 1)            ; 1 = 显示上下工具条；0 = 沉浸模式（照片满屏）
+(define zoom 1.0)            ; 缩放倍率（相对 100% 适应屏幕尺寸；=1 与原版一致）
+(define pan_x 0.0)           ; 放大后的平移量（设计 px，相对居中位置；已钳到边界内）
+(define pan_y 0.0)
+(define pan_base_x 0.0)      ; 本次触屏拖动开始时的平移量（拖动用相对量）
+(define pan_base_y 0.0)
 (define auto_on 0)           ; 自动放映（C 版初值也是关）
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
 (define dirty 1)             ; 需要整屏重绘
@@ -166,7 +175,7 @@
 (define t_down 0)            ; 上一拍的触屏电平
 (define t_x0 0) (define t_y0 0) ; 本次按下的落点
 (define t_start_btn 0)       ; 本次按下是否落在底部按钮上（是则松手不做滑动/轻点）
-(define arm_btn -1)          ; 武装中的按钮（-1 无 / 0 上一张 / 1 自动 / 2 下一张）
+(define arm_btn -1)          ; 武装中的按钮（-1 无 / 0 自动 / 1 缩小 / 2 放大 / 3 100% / 4 实际尺寸）
 (define empty_ctr 0)         ; 空目录重扫计数（15 拍 ≈ 0.5s）
 (define rescan_ctr 0)        ; 后台挂载期静默重扫计数（150 拍 ≈ 5s）
 (define stat_ctr 0)          ; 诊断行计数（60 拍 ≈ 2s）
@@ -482,6 +491,10 @@
           (set! cur_ok 1)
           (display "[album] open ") (display cur_path)
           (display " ") (display img_w) (display "x") (display img_h) (newline) })
+    ;; 换图回到 100% 适应屏幕、居中（与常见相册一致；避免带着上一张的缩放/平移看新图）
+    (set! zoom 1.0)
+    (set! pan_x 0.0)
+    (set! pan_y 0.0)
     (layout_photo)
     (set! dirty 1)
     (if (== auto_on 1) (set! auto_due (+ (System.timestamp) AUTO_MS)) #f)
@@ -510,6 +523,8 @@
 ;; 照片区之外保持纯黑（上下工具条随后覆盖），因此竖拍/超宽图是黑边而非拉伸。
 (define layout_photo
   (lambda ()
+    (define mx 0.0)
+    (define my 0.0)
     (if (== chrome 1)
         { (set! p_top TOP_H) (set! p_h (- (- SH TOP_H) BAR_H)) }
         { (set! p_top 0) (set! p_h SH) })
@@ -518,13 +533,63 @@
     ;; eoff 就是这段位移。
     (set! eoff (- (Math.floor (+ p_top (/ p_h 2))) MID_BASE))
     (if (== cur_ok 1)
-        (fit_page img_w img_h)
-        (fit_page 0 0))
-    (set! dx fit_dx)
-    (set! dy fit_dy)
-    (set! dw fit_dw)
-    (set! dh fit_dh)
+        { (fit_page img_w img_h)
+          ;; 在适应屏幕（100%）基础上乘缩放倍率；缩放为 1 时与旧版逐像素一致
+          (set! dw (max2 1 (Math.floor (* fit_dw zoom))))
+          (set! dh (max2 1 (Math.floor (* fit_dh zoom))))
+          ;; 平移量按「放大后图片超出照片区的一半」钳位；未超出的轴居中不动
+          (set! mx (if (> dw SW) (/ (- (+ 0.0 dw) SW) 2.0) 0.0))
+          (set! my (if (> dh p_h) (/ (- (+ 0.0 dh) p_h) 2.0) 0.0))
+          (set! pan_x (clampv pan_x (- 0.0 mx) mx))
+          (set! pan_y (clampv pan_y (- 0.0 my) my))
+          (set! dx (Math.floor (+ (/ (- (+ 0.0 SW) dw) 2.0) pan_x)))
+          (set! dy (Math.floor (+ (+ (+ 0.0 p_top) (/ (- (+ 0.0 p_h) dh) 2.0)) pan_y))) }
+        { (fit_page 0 0)
+          (set! dx fit_dx)
+          (set! dy fit_dy)
+          (set! dw fit_dw)
+          (set! dh fit_dh)
+          (set! pan_x 0.0)
+          (set! pan_y 0.0) })
     #t))
+
+;; 适应屏幕（100%）时每源像素占多少设计 px（沉浸/工具条切换改变照片区时会变）
+(define base_fit_scale
+  (lambda ()
+    (define s 1.0)
+    (if (and (> img_w 0) (> img_h 0))
+        { (set! s (/ SW img_w))
+          (if (< (/ p_h img_h) s) (set! s (/ p_h img_h)) #f) }
+        #f)
+    s))
+
+;; 缩放控制：100% = 适应屏幕（与原版一致）；“实际尺寸”= 1 源像素 = 1 屏幕像素
+;; （设计坐标下 = 1/RS，因此相对 100% 的倍率 = 1/(RS × base_fit_scale)）。
+(define zoom_set
+  (lambda (z)
+    (if (== cur_ok 1)
+        { (set! zoom (clampv (+ 0.0 z) ZOOM_MIN ZOOM_MAX))
+          (layout_photo)
+          (set! dirty 1)
+          (display "[album] zoom=") (display (Math.to_fixed zoom 2)) (newline) }
+        #f)))
+
+(define zoom_by
+  (lambda (k)
+    (if (== cur_ok 1) (zoom_set (* zoom k)) #f)))
+
+(define zoom_100
+  (lambda ()
+    (if (== cur_ok 1)
+        { (set! pan_x 0.0) (set! pan_y 0.0) (zoom_set 1.0) }
+        #f)))
+
+(define zoom_actual
+  (lambda ()
+    (if (and (== cur_ok 1) (> img_w 0) (> img_h 0))
+        { (set! pan_x 0.0) (set! pan_y 0.0)
+          (zoom_set (/ 1.0 (* RS (base_fit_scale)))) }
+        #f)))
 
 ;; 为跟手拖动准备「相邻页」的快照（不改当前下标/状态；只读文件头算排版）。
 (define prep_drag
@@ -549,10 +614,15 @@
           (set! drag_t_w (get_item dims 0))
           (set! drag_t_h (get_item dims 1))
           (fit_page drag_t_w drag_t_h) })
-    (set! drag_t_dx fit_dx)
-    (set! drag_t_dy fit_dy)
-    (set! drag_t_dw fit_dw)
-    (set! drag_t_dh fit_dh)
+    (if (== drag_t_ok 1)
+        { (set! drag_t_dw (max2 1 (Math.floor (* fit_dw zoom))))
+          (set! drag_t_dh (max2 1 (Math.floor (* fit_dh zoom))))
+          (set! drag_t_dx (Math.floor (/ (- (+ 0.0 SW) drag_t_dw) 2.0)))
+          (set! drag_t_dy (+ p_top (Math.floor (/ (- (+ 0.0 p_h) drag_t_dh) 2.0)))) }
+        { (set! drag_t_dx fit_dx)
+          (set! drag_t_dy fit_dy)
+          (set! drag_t_dw fit_dw)
+          (set! drag_t_dh fit_dh) })
     (set! drag_dir d)
     (set! drag_ready 1)
     #t))
@@ -567,7 +637,7 @@
     (dtxt t1 (+ (center_x t1) off) (+ (+ 98 eoff) TXT_GAP) 255 140 120)
     (set! t2 (clip_text nm (- SW 40)))
     (dtxt t2 (+ (center_x t2) off) (+ (+ 118 eoff) TXT_GAP) 190 190 190)
-    (set! t2 "用「上一张 / 下一张」跳过")
+    (set! t2 "左右滑动跳过")
     (dtxt t2 (+ (center_x t2) off) (+ (+ 148 eoff) TXT_GAP) 150 160 175)
     #t))
 
@@ -784,19 +854,21 @@
         #f)
     #t))
 
-;; 底栏：三枚按钮 + 序号 + 自动放映进度条
+;; 底栏：自动（最左）+ 缩小 / 放大 / 100% / 实际尺寸 + 序号 + 自动放映进度条
 (define draw_bottom
   (lambda ()
     (define bt "")
     (frect 0 (- SH BAR_H) SW BAR_H 24 28 38)
-    (draw_btn 6 BTN_Y 56 BTN_H "上一张" 0)
     (if (== auto_on 1)
-        (draw_btn 70 BTN_Y 72 BTN_H "自动 开" 1)
-        (draw_btn 70 BTN_Y 72 BTN_H "自动 关" 1))
-    (draw_btn 150 BTN_Y 56 BTN_H "下一张" 2)
+        (draw_btn 4 BTN_Y 52 BTN_H "自动 开" 0)
+        (draw_btn 4 BTN_Y 52 BTN_H "自动 关" 0))
+    (draw_btn 60 BTN_Y 38 BTN_H "缩小" 1)
+    (draw_btn 102 BTN_Y 38 BTN_H "放大" 2)
+    (draw_btn 144 BTN_Y 40 BTN_H "100%" 3)
+    (draw_btn 188 BTN_Y 56 BTN_H "实际尺寸" 4)
     (set! bt (idx_text))
-    ;; 序号文本右对齐到「屏宽 − 52」（320 宽时右缘 = 268，与旧版面一致）
-    (dtxt bt (- (- SW 52) (text_w bt)) (+ BTN_Y TXT_GAP) 150 165 185)
+    ;; 序号文本右对齐到屏宽 − 8（320 宽时右缘 = 312）
+    (dtxt bt (- (- SW 8) (text_w bt)) (+ BTN_Y TXT_GAP) 150 165 185)
     (if (== auto_on 1) (draw_progress_bar) #f)
     #t))
 
@@ -825,13 +897,26 @@
   (lambda ()
     (draw_broken_at cur_name 0)))
 
+;; 主图绘制：100% 居中时沿用 draw_image（LRU 缩放缓存，与原版一致）；
+;; 放大/缩小后改用 draw_image_region（支持负坐标与屏幕裁剪，可平移查看局部）。
+(define draw_main_image
+  (lambda ()
+    (if (== cur_ok 1)
+        (if (and (< (Math.abs (- zoom 1.0)) 0.001)
+                 (< (Math.abs pan_x) 0.01)
+                 (< (Math.abs pan_y) 0.01))
+            (Gfx.draw_image cur_path (sxi dx) (syi dy) (ssz dw) (ssz dh))
+            (Gfx.draw_image_region cur_path 0 0 img_w img_h
+                                   (sxi dx) (syi dy) (ssz dw) (ssz dh)))
+        #f)))
+
 ;; 整屏重绘（照片 + 工具条）；沉浸模式下顺带撤掉宿主的退出按钮热区
 (define draw_all
   (lambda ()
     ;; 纯黑打底：照片的黑边、工具条、坏图提示都从这块底色上重画
     (frect 0 0 SW SH 0 0 0)
     (if (== cur_ok 1)
-        (if (not (Gfx.draw_image cur_path (sxi dx) (syi dy) (ssz dw) (ssz dh)))
+        (if (not (draw_main_image))
             (draw_broken)
             #f)
         (draw_broken))
@@ -906,14 +991,16 @@
 
 ;; ---- 输入：触屏 ------------------------------------------------------------
 
-;; 底部按钮命中（返回 0/1/2；未命中 -1）
+;; 底部按钮命中（0=自动 / 1=缩小 / 2=放大 / 3=100% / 4=实际尺寸；未命中 -1）
 (define hit_btn
   (lambda (px py)
     (if (== chrome 0) -1
         (if (and (>= py BTN_Y) (< py (+ BTN_Y BTN_H)))
-            (if (and (>= px 6) (< px 62)) 0
-                (if (and (>= px 70) (< px 142)) 1
-                    (if (and (>= px 150) (< px 206)) 2 -1)))
+            (if (and (>= px 4) (< px 56)) 0
+                (if (and (>= px 60) (< px 98)) 1
+                    (if (and (>= px 102) (< px 140)) 2
+                        (if (and (>= px 144) (< px 184)) 3
+                            (if (and (>= px 188) (< px 244)) 4 -1)))))
             -1))))
 
 ;; 触点是否落在照片区（顶栏/底栏不算；沉浸模式下就是全屏）
@@ -944,6 +1031,8 @@
     (if (and (== p 1) (== t_down 0))
         { (set! t_x0 x)
           (set! t_y0 y)
+          (set! pan_base_x pan_x)
+          (set! pan_base_y pan_y)
           (set! arm_btn (hit_btn x y))
           (set! t_start_btn (if (>= arm_btn 0) 1 0))
           (set! anim_active 0)
@@ -952,7 +1041,7 @@
           (set! drag_off 0.0)
           (set! dirty 1) }
         #f)
-    ;; 按住：拖出按钮即取消武装；照片区横向拖动时当前页 1:1 跟手并拉入邻页
+    ;; 按住：拖出按钮即取消武装；放大超过 100% 时拖动平移图片；否则横向拖动翻页跟手
     (if (and (== p 1) (== t_down 1))
         { (if (>= arm_btn 0)
               (if (not (== (hit_btn x y) arm_btn))
@@ -963,66 +1052,85 @@
                     (set! ddy (- y t_y0))
                     (set! adx (Math.abs ddx))
                     (set! ady (Math.abs ddy))
-                    (if (and (> n 1) (> adx 8) (> adx ady))
-                        { (set! d (if (< ddx 0) 1 -1))
-                          (if (or (not (== drag_on 1)) (not (== drag_dir d)))
-                              (prep_drag d)
-                              #f)
-                          (set! drag_on 1)
-                          (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                    (if (and (== cur_ok 1) (> zoom 1.0001))
+                        ;; 放大态：触点拖动平移查看（layout_photo 内按边界钳制）
+                        { (set! pan_x (+ pan_base_x (+ 0.0 ddx)))
+                          (set! pan_y (+ pan_base_y (+ 0.0 ddy)))
+                          (layout_photo)
                           (set! dirty 1) }
-                        (if (== drag_on 1)
-                            { ;; 已经起拖后继续按当前横向位移更新（回中/轻微纵向抖动不脱手）
+                        (if (and (> n 1) (> adx 8) (> adx ady))
+                            { (set! d (if (< ddx 0) 1 -1))
+                              (if (or (not (== drag_on 1)) (not (== drag_dir d)))
+                                  (prep_drag d)
+                                  #f)
+                              (set! drag_on 1)
                               (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
                               (set! dirty 1) }
-                            #f)) }
+                            (if (== drag_on 1)
+                                { ;; 已经起拖后继续按当前横向位移更新（回中/轻微纵向抖动不脱手）
+                                  (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                                  (set! dirty 1) }
+                                #f))) }
                   #f)) }
         #f)
     ;; 松开沿
     (if (and (== p 0) (== t_down 1))
         { (set! b (hit_btn x y))
           (if (and (>= arm_btn 0) (== b arm_btn))
-              { (if (== arm_btn 0) (go -1) #f)
-                (if (== arm_btn 1) (toggle_auto) #f)
-                (if (== arm_btn 2) (go 1) #f) }
+              { (if (== arm_btn 0) (toggle_auto) #f)
+                (if (== arm_btn 1) (zoom_by (/ 1.0 ZOOM_STEP)) #f)
+                (if (== arm_btn 2) (zoom_by ZOOM_STEP) #f)
+                (if (== arm_btn 3) (zoom_100) #f)
+                (if (== arm_btn 4) (zoom_actual) #f) }
               (if (== t_start_btn 0)
                   { (set! ddx (- x t_x0))
                     (set! ddy (- y t_y0))
                     (set! adx (Math.abs ddx))
                     (set! ady (Math.abs ddy))
-                    (if (and (> adx 36) (> adx ady))
-                        ;; 横向滑动：左滑=下一张，右滑=上一张。
-                        ;; 跟手拖动中松手 → 从当前偏移接着滑到目标页；否则播完整动效。
-                        { (set! d (if (< ddx 0) 1 -1))
-                          (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
-                          (if (== drag_on 1) (go_from d p0) (go d)) }
-                        (if (== drag_on 1)
-                            ;; 起拖过但没过翻页阈值：从当前偏移回弹回当前页（不触发轻点）
+                    (if (and (== cur_ok 1) (> zoom 1.0001))
+                        ;; 放大态：拖动已用于平移，松手不切页；仅无位移的轻点保留原语义
+                        (if (and (< adx 14) (< ady 14))
+                            (if (in_photo t_x0 t_y0)
+                                (if (== chrome 0)
+                                    (set_chrome 1)
+                                    (if (< t_x0 (/ SW 4)) (go -1)
+                                        (if (> t_x0 (/ (* SW 3) 4)) (go 1)
+                                            (set_chrome 0))))
+                                #f)
+                            #f)
+                        (if (and (> adx 36) (> adx ady))
+                            ;; 横向滑动：左滑=下一张，右滑=上一张。
+                            ;; 跟手拖动中松手 → 从当前偏移接着滑到目标页；否则播完整动效。
                             { (set! d (if (< ddx 0) 1 -1))
                               (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
-                              (if (and (== d drag_dir) (> p0 0.005))
-                                  { (set! anim_kind 2)
-                                    (set! anim_active 1)
-                                    (set! anim_dir d)
-                                    (set! drag_dir d)
-                                    (set! anim_p0 p0)
-                                    (set! anim_dur (max2 60 (Math.round (* 160.0 p0))))
-                                    (set! anim_start (System.timestamp)) }
-                                  { (set! drag_on 0)
-                                    (set! drag_ready 0)
-                                    (set! drag_off 0.0) })
-                              (set! dirty 1) }
-                            (if (and (< adx 14) (< ady 14))
-                                ;; 轻点：在照片区内才响应（顶栏/底栏的轻点留给按钮与退出）
-                                (if (in_photo t_x0 t_y0)
-                                    (if (== chrome 0)
-                                        (set_chrome 1)
-                                        ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
-                                        (if (< t_x0 (/ SW 4)) (go -1)
-                                            (if (> t_x0 (/ (* SW 3) 4)) (go 1)
-                                                (set_chrome 0))))
-                                    #f)
-                                #f))) }
+                              (if (== drag_on 1) (go_from d p0) (go d)) }
+                            (if (== drag_on 1)
+                                ;; 起拖过但没过翻页阈值：从当前偏移回弹回当前页（不触发轻点）
+                                { (set! d (if (< ddx 0) 1 -1))
+                                  (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
+                                  (if (and (== d drag_dir) (> p0 0.005))
+                                      { (set! anim_kind 2)
+                                        (set! anim_active 1)
+                                        (set! anim_dir d)
+                                        (set! drag_dir d)
+                                        (set! anim_p0 p0)
+                                        (set! anim_dur (max2 60 (Math.round (* 160.0 p0))))
+                                        (set! anim_start (System.timestamp)) }
+                                      { (set! drag_on 0)
+                                        (set! drag_ready 0)
+                                        (set! drag_off 0.0) })
+                                  (set! dirty 1) }
+                                (if (and (< adx 14) (< ady 14))
+                                    ;; 轻点：在照片区内才响应（顶栏/底栏的轻点留给按钮与退出）
+                                    (if (in_photo t_x0 t_y0)
+                                        (if (== chrome 0)
+                                            (set_chrome 1)
+                                            ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
+                                            (if (< t_x0 (/ SW 4)) (go -1)
+                                                (if (> t_x0 (/ (* SW 3) 4)) (go 1)
+                                                    (set_chrome 0))))
+                                        #f)
+                                    #f)))) }
                   #f))
           (set! arm_btn -1)
           (set! t_start_btn 0)
@@ -1143,6 +1251,9 @@
             (display " auto=") (display auto_on)
             (display " chrome=") (display chrome)
             (display " dims=") (display img_w) (display "x") (display img_h)
+            (display " zoom=") (display (Math.to_fixed zoom 2))
+            (display " pan=") (display (Math.round pan_x))
+            (display ",") (display (Math.round pan_y))
             (newline) }
           #f) }))
 
