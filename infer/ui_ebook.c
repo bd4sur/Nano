@@ -8,6 +8,7 @@
 #include "ui_softkbd.h"
 #include "hal_key.h"
 #include "platform.h"
+#include "font_scale.h"
 
 #define EBOOK_READ_CHUNK      (2048)
 #define EBOOK_MAX_GOTO_DIGITS (6)
@@ -35,10 +36,12 @@ static int32_t   s_ta_width = 0;        // 折行宽度（px）
 static int32_t   s_total_lines = 0;     // 全文总行数（预扫描统计）
 static int32_t   s_buf_start_line = 0;  // 缓冲区首行的全局行号（滑动窗口起点）
 
-// “跳转到页”模态框
+// “跳转到页”全屏界面
 static int32_t   s_goto_active = 0;
 static char      s_goto_digits[EBOOK_MAX_GOTO_DIGITS + 1];
 static int32_t   s_goto_len = 0;
+static int32_t   s_goto_need_input = 0; // 空输入点确认后提示“请输入页码”
+static Ui_Button_Tracker s_goto_tracker; // 跳页键盘按下/滑动取消/长按退格
 
 static uint8_t   s_rbuf[EBOOK_READ_CHUNK];
 
@@ -193,6 +196,7 @@ void ui_ebook_close(void) {
     s_total_lines = 0;
     s_buf_start_line = 0;
     s_goto_active = 0;
+    s_goto_need_input = 0;
 }
 
 // 预扫描全文：按与 typeset_line_breaks 一致的折行规则，计算每页（view_lines 行）的起始字节偏移
@@ -429,128 +433,767 @@ static void ui_ebook_draw_progress_bar(Key_Event *key_event, Global_State *globa
 }
 
 // ===============================================================================
-// “跳转到页”全屏界面（2026-08 重构：原模态框+叠加键盘 → 全屏黑底 + 输入行 + 圆角软键盘）
-// 进入/确认/取消时整屏切换；交互过程（数字/退格）仅重绘输入行条带
-// （ui_ebook_goto_render_input_line），消除旧实现每击键全页重绘（文本区重排版 +
-// 全屏推帧）造成的刷新闪烁。键盘键位为圆角矩形（半径 6px，浅灰底 + 深色文字，
-//  gfx_draw_rounded_rectangle）。
+// “跳转到页”全屏界面（分辨率自适应 + 亮/暗双主题）
+//
+// 视觉与原生设置/菜单/音乐盒统一：渐变背景、圆角卡片、强调色确认键；
+// 几何以 320x240 为设计基准、按实际分辨率等比缩放，字体按可用框高逐级适配。
+// 交互：按下即高亮、滑出按钮取消、退格长按连删；输入行实时校验范围，
+// 确认非法时夹到 [1, total]，空输入留在当前界面并提示；触屏右上角“取消”退出。
+// 数字/退格只重绘输入卡片与变化的键帽，借助脏区推帧避免整屏闪烁。
 // ===============================================================================
 
-// 输入行条带（页顶）
-#define EBOOK_GOTO_INPUT_Y    (8)
-#define EBOOK_GOTO_INPUT_H    (44)
+#define EBOOK_GOTO_COLS        (4)
+#define EBOOK_GOTO_ROWS        (3)
+#define EBOOK_GOTO_KEY_COUNT   (EBOOK_GOTO_COLS * EBOOK_GOTO_ROWS)
+#define EBOOK_GOTO_ID_BACKSPACE (3)   // 第 0 行第 3 列
+#define EBOOK_GOTO_ID_CONFIRM   (11)  // 第 2 行第 3 列
+#define EBOOK_GOTO_ID_CANCEL    (EBOOK_GOTO_KEY_COUNT)
+#define EBOOK_GOTO_BTN_COUNT    (EBOOK_GOTO_KEY_COUNT + 1)
 
-// 键盘布局：3行4列，尽量填满可用空间并留边距/间距（与原模态框键盘同尺寸）
-#define EBOOK_GOTO_PAD_X0    (8)
-#define EBOOK_GOTO_PAD_Y0    (56)
-#define EBOOK_GOTO_PAD_X1    (312)
-#define EBOOK_GOTO_PAD_Y1    (232)
-#define EBOOK_GOTO_PAD_GAP   (8)
-#define EBOOK_GOTO_PAD_COLS  (4)
-#define EBOOK_GOTO_PAD_ROWS  (3)
-#define EBOOK_GOTO_PAD_CELL_W ((EBOOK_GOTO_PAD_X1 - EBOOK_GOTO_PAD_X0 - (EBOOK_GOTO_PAD_COLS - 1) * EBOOK_GOTO_PAD_GAP) / EBOOK_GOTO_PAD_COLS)
-#define EBOOK_GOTO_PAD_CELL_H ((EBOOK_GOTO_PAD_Y1 - EBOOK_GOTO_PAD_Y0 - (EBOOK_GOTO_PAD_ROWS - 1) * EBOOK_GOTO_PAD_GAP) / EBOOK_GOTO_PAD_ROWS)
-#define EBOOK_GOTO_KEY_RADIUS (6)
-
-static const wchar_t *const S_EBOOK_GOTO_LABEL[EBOOK_GOTO_PAD_ROWS][EBOOK_GOTO_PAD_COLS] = {
+static const wchar_t *const S_EBOOK_GOTO_LABEL[EBOOK_GOTO_ROWS][EBOOK_GOTO_COLS] = {
     {L"1", L"2", L"3", L"退格"},
     {L"4", L"5", L"6", L"0"},
     {L"7", L"8", L"9", L"确认"},
 };
 
-static void ui_ebook_goto_theme(Ui_Button_Theme *t) {
-    memset(t, 0, sizeof(*t));
-    Ui_RGB normal = {0x33, 0x33, 0x33};
-    Ui_RGB press = {0x55, 0x55, 0x55};
-    Ui_RGB text = {0xff, 0xff, 0xff};
-    for (int32_t i = 0; i < UI_BTN_VIS_COUNT; i++) {
-        t->bg[i] = normal;
-        t->fg[i] = text;
-        t->bg_alpha[i] = 1;
-        t->border_alpha[i] = 0;
-    }
-    t->bg[UI_BTN_VIS_PRESSED] = press;
+// 与 ui_settings.c / ui.c 菜单调色板同一套数值，保证亮暗主题切换时观感一致
+typedef struct {
+    uint8_t bg_top[3];
+    uint8_t bg_bot[3];
+    uint8_t card[3];
+    uint8_t card_edge[3];
+    uint8_t field_bg[3];
+    uint8_t key[3];
+    uint8_t key_press[3];
+    uint8_t key_edge[3];
+    uint8_t pill_bg[3];
+    uint8_t surface_press[3];
+    uint8_t text[3];
+    uint8_t dim[3];
+    uint8_t accent[3];
+    uint8_t accent_press[3];
+    uint8_t accent_ink[3];
+    uint8_t on_accent[3];
+    uint8_t on_accent_press[3];
+    uint8_t warn[3];
+} EbookGotoPalette;
+
+static void ebook_goto_palette(Global_State *gs, EbookGotoPalette *p) {
+    static const EbookGotoPalette dark = {
+        .bg_top          = {13, 16, 22},
+        .bg_bot          = {22, 28, 38},
+        .card            = {27, 33, 44},
+        .card_edge       = {42, 52, 68},
+        .field_bg        = {17, 22, 30},
+        .key             = {37, 46, 60},
+        .key_press       = {58, 74, 96},
+        .key_edge        = {52, 63, 79},
+        .pill_bg         = {37, 46, 60},
+        .surface_press   = {58, 74, 96},
+        .text            = {237, 242, 249},
+        .dim             = {138, 150, 168},
+        .accent          = {102, 204, 255},
+        .accent_press    = {62, 168, 220},
+        .accent_ink      = {102, 204, 255},
+        .on_accent       = {10, 20, 32},
+        .on_accent_press = {10, 20, 32},
+        .warn            = {248, 113, 113},
+    };
+    static const EbookGotoPalette light = {
+        .bg_top          = {246, 248, 252},
+        .bg_bot          = {228, 235, 245},
+        .card            = {255, 255, 255},
+        .card_edge       = {218, 226, 238},
+        .field_bg        = {243, 247, 252},
+        .key             = {255, 255, 255},
+        .key_press       = {212, 226, 242},
+        .key_edge        = {205, 215, 230},
+        .pill_bg         = {255, 255, 255},
+        .surface_press   = {212, 226, 242},
+        .text            = {24, 32, 46},
+        .dim             = {104, 118, 136},
+        .accent          = {102, 204, 255},
+        .accent_press    = {23, 74, 184},
+        .accent_ink      = {12, 132, 186},
+        .on_accent       = {8, 24, 36},
+        .on_accent_press = {255, 255, 255},
+        .warn            = {220, 38, 38},
+    };
+    *p = (gs->ui_color_style == UI_COLOR_LIGHT) ? light : dark;
 }
 
-static void ui_ebook_goto_build_buttons(Ui_Button out[EBOOK_GOTO_PAD_ROWS * EBOOK_GOTO_PAD_COLS]) {
-    for (int32_t row = 0; row < EBOOK_GOTO_PAD_ROWS; row++) {
-        for (int32_t col = 0; col < EBOOK_GOTO_PAD_COLS; col++) {
-            int32_t idx = row * EBOOK_GOTO_PAD_COLS + col;
-            int32_t x = EBOOK_GOTO_PAD_X0 + col * (EBOOK_GOTO_PAD_CELL_W + EBOOK_GOTO_PAD_GAP);
-            int32_t y = EBOOK_GOTO_PAD_Y0 + row * (EBOOK_GOTO_PAD_CELL_H + EBOOK_GOTO_PAD_GAP);
-            ui_button_init(&out[idx], idx, x, y, EBOOK_GOTO_PAD_CELL_W, EBOOK_GOTO_PAD_CELL_H);
-            out[idx].style = UI_BTN_STYLE_ROUNDED;
-            out[idx].radius = EBOOK_GOTO_KEY_RADIUS;
-            out[idx].flags = UI_BTN_FLAG_DRAW_BG;
-            out[idx].font_id = GFX_FONT_ALPHA_16;
-            ui_button_set_text(&out[idx], S_EBOOK_GOTO_LABEL[row][col], NULL);
+typedef struct {
+    int32_t w, h, a;
+    int32_t header_h;
+    int32_t margin_x, margin_y;
+    int32_t card_x, card_y, card_w, card_h, card_r;
+    int32_t card_pad_x, card_pad_y;
+    int32_t field_x, field_y, field_w, field_h, field_r;
+    int32_t key_x, key_y, key_w, key_h;
+    int32_t cell_w, cell_h, gap, key_r;
+    int32_t cancel_x, cancel_y, cancel_w, cancel_h;
+    uint32_t title_font, cancel_font, info_font, input_font, key_font;
+    int32_t title_lh, cancel_lh, info_lh, input_lh, key_lh;
+} EbookGotoLayout;
+
+static inline int32_t ebook_goto_sc(int32_t design, int32_t a) {
+    if (design >= 0) return (design * a + 6) / 12;
+    return -(((-design) * a + 6) / 12);
+}
+
+static inline int32_t ebook_goto_sc_min1(int32_t design, int32_t a) {
+    int32_t v = ebook_goto_sc(design, a);
+    return (v < 1) ? 1 : v;
+}
+
+// 分辨率基准单位（与 ui.c 的 ui_menu_unit / font_scale.c 的 screen_k2 同一口径），
+// 再按真实宽高做一次小屏兜底，保证 128x64 等极小屏也能等比压缩。
+static int32_t ebook_goto_unit(Nano_GFX *gfx) {
+    int32_t w = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t h = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (w < 1) w = 320;
+    if (h < 1) h = 240;
+    int32_t k2w = (w * 2 + 160) / 320;
+    int32_t k2h = (h * 2 + 120) / 240;
+    int32_t k2 = (k2w < k2h) ? k2w : k2h;
+    if (k2 < 1) k2 = 1;
+    int32_t a = (12 * k2 + 1) / 2;
+    int32_t aw = (w * 12 + 160) / 320;
+    int32_t ah = (h * 12 + 120) / 240;
+    if (aw < 1) aw = 1;
+    if (ah < 1) ah = 1;
+    if (a > aw) a = aw;
+    if (a > ah) a = ah;
+    if (a < 1) a = 1;
+    return a;
+}
+
+static uint32_t ebook_goto_fit_font(int32_t box_h, int32_t pad, int32_t max_px,
+                                    int32_t bold, int32_t *out_lh) {
+    if (max_px > FONT_SCALE_MAX_PX) max_px = FONT_SCALE_MAX_PX;
+    if (max_px < FONT_SCALE_MIN_PX) max_px = FONT_SCALE_MIN_PX;
+    if (box_h < 1) box_h = 1;
+    for (int32_t px = max_px; px >= FONT_SCALE_MIN_PX; px--) {
+        uint32_t fid = GFX_FONT_PX(px);
+        if (bold) fid = GFX_FONT_BOLD(fid);
+        int32_t lh = gfx_font_line_height(fid);
+        if (lh + pad <= box_h) {
+            if (out_lh != NULL) *out_lh = lh;
+            return fid;
         }
     }
+    uint32_t fid = GFX_FONT_PX(FONT_SCALE_MIN_PX);
+    if (bold) fid = GFX_FONT_BOLD(fid);
+    if (out_lh != NULL) *out_lh = gfx_font_line_height(fid);
+    return fid;
 }
 
-static int32_t ui_ebook_goto_key_hit(int32_t x, int32_t y) {
-    Ui_Button buttons[EBOOK_GOTO_PAD_ROWS * EBOOK_GOTO_PAD_COLS];
-    ui_ebook_goto_build_buttons(buttons);
-    for (int32_t i = 0; i < EBOOK_GOTO_PAD_ROWS * EBOOK_GOTO_PAD_COLS; i++) {
-        if (ui_button_hit(&buttons[i], x, y)) return i;
+static void ebook_goto_layout(Global_State *gs, EbookGotoLayout *L) {
+    memset(L, 0, sizeof(*L));
+    Nano_GFX *gfx = gs->gfx;
+    int32_t W = (gfx != NULL) ? (int32_t)gfx->width : 320;
+    int32_t H = (gfx != NULL) ? (int32_t)gfx->height : 240;
+    if (W < 1) W = 1;
+    if (H < 1) H = 1;
+    int32_t a = ebook_goto_unit(gfx);
+    if (a < 1) a = 1;
+    L->w = W; L->h = H; L->a = a;
+
+    int32_t header_h = ui_theme_header_height(gs);
+    if (header_h > H / 4) header_h = H / 4;
+    if (header_h < 1) header_h = 1;
+    L->header_h = header_h;
+
+    L->margin_x = ebook_goto_sc(10, a);
+    if (L->margin_x > W / 5) L->margin_x = W / 20;
+    if (L->margin_x < 0) L->margin_x = 0;
+    L->margin_y = ebook_goto_sc(8, a);
+    if (L->margin_y > H / 10) L->margin_y = H / 20;
+    if (L->margin_y < 0) L->margin_y = 0;
+
+    int32_t gap = ebook_goto_sc_min1(6, a);
+    L->gap = gap;
+    int32_t avail_h = H - header_h - L->margin_y * 2;
+    if (avail_h < 1) avail_h = 1;
+    int32_t min_cell_h = ebook_goto_sc_min1(14, a);
+    int32_t card_h = ebook_goto_sc(58, a);
+    int32_t max_card_h = avail_h - gap - (EBOOK_GOTO_ROWS * min_cell_h + (EBOOK_GOTO_ROWS - 1) * gap);
+    if (max_card_h < 1) max_card_h = 1;
+    if (card_h > max_card_h) card_h = max_card_h;
+    int32_t min_card_h = ebook_goto_sc_min1(24, a);
+    if (card_h < min_card_h && max_card_h >= min_card_h) card_h = min_card_h;
+    if (card_h < 1) card_h = 1;
+
+    L->card_x = L->margin_x;
+    L->card_w = W - 2 * L->margin_x;
+    if (L->card_w < 1) { L->card_x = 0; L->card_w = W; }
+    L->card_y = header_h + L->margin_y;
+    L->card_h = card_h;
+    L->card_r = ebook_goto_sc_min1(12, a);
+    int32_t card_min_dim = (L->card_w < L->card_h) ? L->card_w : L->card_h;
+    if (L->card_r > card_min_dim / 2) L->card_r = card_min_dim / 2;
+    if (L->card_r < 0) L->card_r = 0;
+
+    // 页眉右上角“取消”胶囊
+    int32_t cancel_w = ebook_goto_sc(58, a);
+    if (cancel_w > W / 2) cancel_w = W / 2;
+    if (cancel_w < 1) cancel_w = 1;
+    int32_t cancel_h = ebook_goto_sc(24, a);
+    if (header_h > 2 && cancel_h > header_h - 2) cancel_h = header_h - 2;
+    if (cancel_h < 1) cancel_h = 1;
+    L->cancel_w = cancel_w;
+    L->cancel_h = cancel_h;
+    L->cancel_x = W - L->margin_x - cancel_w;
+    if (L->cancel_x < 0) L->cancel_x = 0;
+    L->cancel_y = (header_h - cancel_h) / 2;
+    if (L->cancel_y < 0) L->cancel_y = 0;
+
+    // 数字键盘：均分剩余区域
+    L->key_x = L->margin_x;
+    L->key_w = W - 2 * L->margin_x;
+    if (L->key_w < 1) { L->key_x = 0; L->key_w = W; }
+    L->key_y = L->card_y + L->card_h + gap;
+    int32_t key_bottom = H - L->margin_y;
+    L->key_h = key_bottom - L->key_y;
+    if (L->key_h < 1) L->key_h = 1;
+    int32_t cell_w = (L->key_w - (EBOOK_GOTO_COLS - 1) * gap) / EBOOK_GOTO_COLS;
+    int32_t cell_h = (L->key_h - (EBOOK_GOTO_ROWS - 1) * gap) / EBOOK_GOTO_ROWS;
+    if (cell_w < 1) cell_w = 1;
+    if (cell_h < 1) cell_h = 1;
+    L->cell_w = cell_w;
+    L->cell_h = cell_h;
+    L->key_r = ebook_goto_sc_min1(8, a);
+    int32_t cell_min_dim = (cell_w < cell_h) ? cell_w : cell_h;
+    if (L->key_r > cell_min_dim / 3) L->key_r = cell_min_dim / 3;
+    if (L->key_r < 1) L->key_r = 1;
+
+    // 字体：按各自控件可用高度取能放下的最大字号
+    L->title_font = ebook_goto_fit_font(header_h, ebook_goto_sc(4, a),
+        font_scale_px(FONT_ROLE_LARGE), 1, &L->title_lh);
+    L->cancel_font = ebook_goto_fit_font(cancel_h, ebook_goto_sc(2, a),
+        font_scale_px(FONT_ROLE_MEDIUM), 0, &L->cancel_lh);
+
+    int32_t pad_x = ebook_goto_sc(8, a);
+    int32_t pad_y = ebook_goto_sc(5, a);
+    if (pad_x * 2 >= L->card_w) pad_x = 0;
+    if (pad_y * 2 >= L->card_h) pad_y = 0;
+    L->card_pad_x = pad_x;
+    L->card_pad_y = pad_y;
+
+    int32_t info_box_h = ebook_goto_sc(18, a);
+    if (info_box_h < 1) info_box_h = 1;
+    L->info_font = ebook_goto_fit_font(info_box_h, 0,
+        font_scale_px(FONT_ROLE_MEDIUM), 0, &L->info_lh);
+
+    int32_t field_gap = ebook_goto_sc(2, a);
+    int32_t inner_h = L->card_h - pad_y * 2;
+    int32_t field_h = inner_h - L->info_lh - field_gap;
+    int32_t min_field_h = ebook_goto_sc_min1(18, a);
+    if (field_h < min_field_h) {
+        field_h = min_field_h;
+        if (field_h > inner_h - 2) field_h = (inner_h > 2) ? (inner_h - 2) : 1;
     }
-    return -1;
+    if (field_h < 1) field_h = 1;
+    L->field_x = L->card_x + pad_x;
+    L->field_w = L->card_w - pad_x * 2;
+    if (L->field_w < 1) { L->field_x = L->card_x; L->field_w = L->card_w; }
+    L->field_y = L->card_y + pad_y + L->info_lh + field_gap;
+    int32_t max_field_bottom = L->card_y + L->card_h - pad_y;
+    if (L->field_y + field_h > max_field_bottom) {
+        field_h = max_field_bottom - L->field_y;
+        if (field_h < 1) {
+            field_h = 1;
+            L->field_y = max_field_bottom - 1;
+            if (L->field_y < L->card_y) L->field_y = L->card_y;
+        }
+    }
+    L->field_h = field_h;
+    L->field_r = ebook_goto_sc_min1(8, a);
+    int32_t field_min_dim = (L->field_w < L->field_h) ? L->field_w : L->field_h;
+    if (L->field_r > field_min_dim / 3) L->field_r = field_min_dim / 3;
+    if (L->field_r < 1) L->field_r = 1;
+
+    L->input_font = ebook_goto_fit_font(L->field_h, ebook_goto_sc(4, a),
+        font_scale_px(FONT_ROLE_LARGE), 1, &L->input_lh);
+    L->key_font = ebook_goto_fit_font(cell_h, ebook_goto_sc(4, a),
+        font_scale_px(FONT_ROLE_LARGE), 0, &L->key_lh);
 }
 
-// 跳页确认（硬按键 D 与触屏“确认”按钮共用）
-static void ui_ebook_goto_confirm(Key_Event *key_event, Global_State *global_state) {
+// 背景纵向渐变：按全局 8px 带对齐，使局部清底重绘与整屏首帧颜色逐条一致
+static void ebook_goto_paint_bg(Nano_GFX *gfx, const EbookGotoPalette *p,
+                                int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (gfx == NULL || w <= 0 || h <= 0) return;
+    int32_t W = (int32_t)gfx->width;
+    int32_t H = (int32_t)gfx->height;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return;
+    int32_t denom = (H > 1) ? (H - 1) : 1;
+    int32_t y_end = y + h;
+    int32_t yy = y;
+    while (yy < y_end) {
+        int32_t band_start = (yy / 8) * 8;
+        int32_t band_end = band_start + 8;
+        int32_t ye = (band_end < y_end) ? band_end : y_end;
+        int32_t t = (band_start * 255) / denom;
+        if (t < 0) t = 0;
+        if (t > 255) t = 255;
+        uint8_t r = (uint8_t)(p->bg_top[0] + ((int32_t)p->bg_bot[0] - (int32_t)p->bg_top[0]) * t / 255);
+        uint8_t g = (uint8_t)(p->bg_top[1] + ((int32_t)p->bg_bot[1] - (int32_t)p->bg_top[1]) * t / 255);
+        uint8_t b = (uint8_t)(p->bg_top[2] + ((int32_t)p->bg_bot[2] - (int32_t)p->bg_top[2]) * t / 255);
+        gfx_draw_rectangle(gfx, (uint32_t)x, (uint32_t)yy, (uint32_t)w, (uint32_t)(ye - yy), r, g, b, 1);
+        yy = ye;
+    }
+}
+
+static void ebook_goto_paint_header(Global_State *gs, const EbookGotoLayout *L,
+                                    const EbookGotoPalette *p) {
+    Nano_GFX *gfx = gs->gfx;
+    int32_t header_h = L->header_h;
+    int32_t a = L->a;
+    int32_t bar_w = ebook_goto_sc_min1(3, a);
+    int32_t bar_h = ebook_goto_sc(14, a);
+    int32_t bar_max_h = header_h - ebook_goto_sc(4, a);
+    if (bar_h > bar_max_h) bar_h = bar_max_h;
+    if (bar_h < bar_w) bar_h = bar_w;
+    if (bar_h > header_h) bar_h = header_h;
+    if (bar_h < 1) bar_h = 1;
+    int32_t left = L->margin_x;
+    int32_t bar_y = (header_h - bar_h) / 2;
+    if (bar_y < 0) bar_y = 0;
+    gfx_draw_rounded_rectangle(gfx, left, bar_y, bar_w, bar_h,
+        bar_w / 2, bar_w / 2, bar_w / 2, bar_w / 2,
+        p->accent[0], p->accent[1], p->accent[2], 1);
+
+    int32_t title_x = left + bar_w + ebook_goto_sc(6, a);
+    int32_t title_y = (header_h - L->title_lh) / 2;
+    if (title_y < 0) title_y = 0;
+    gfx_font_draw_text(gfx, L->title_font, (wchar_t *)L"跳转到页", title_x, title_y,
+        p->text[0], p->text[1], p->text[2], 1);
+
+    if (header_h >= 1) {
+        gfx_draw_rectangle(gfx, 0, (uint32_t)(header_h - 1), (uint32_t)L->w, 1,
+            p->card_edge[0], p->card_edge[1], p->card_edge[2], 1);
+    }
+}
+
+static int32_t ebook_goto_parse_digits(void) {
+    int32_t v = 0;
+    for (int32_t i = 0; i < s_goto_len; i++) {
+        if (s_goto_digits[i] < '0' || s_goto_digits[i] > '9') continue;
+        v = v * 10 + (s_goto_digits[i] - '0');
+        if (v > 999999) { v = 999999; break; }
+    }
+    return v;
+}
+
+static int32_t ebook_goto_current_page(Global_State *gs) {
+    Widget_Textarea_State *ta = gs->w_textarea_main;
+    int32_t lines_per_page = (s_view_lines > 0) ? s_view_lines : 1;
+    int32_t cur = (s_buf_start_line + ta->current_line) / lines_per_page + 1;
+    int32_t total = (s_page_count > 0) ? s_page_count : 1;
+    if (cur < 1) cur = 1;
+    if (cur > total) cur = total;
+    return cur;
+}
+
+static void ebook_goto_hint_text(wchar_t *out, size_t n, const EbookGotoPalette *p,
+                                 const uint8_t **color) {
+    int32_t total = (s_page_count > 0) ? s_page_count : 1;
+    if (s_goto_len <= 0) {
+        if (s_goto_need_input) {
+            swprintf(out, n, L"请输入页码");
+            *color = p->warn;
+        }
+        else {
+            swprintf(out, n, L"范围 1-%d", total);
+            *color = p->dim;
+        }
+        return;
+    }
+    int32_t target = ebook_goto_parse_digits();
+    if (target < 1) {
+        swprintf(out, n, L"请输入 1-%d", total);
+        *color = p->warn;
+    }
+    else if (target > total) {
+        swprintf(out, n, L"超出范围 1-%d", total);
+        *color = p->warn;
+    }
+    else {
+        swprintf(out, n, L"跳转到第 %d 页", target);
+        *color = p->accent_ink;
+    }
+}
+
+static void ebook_goto_paint_card(Global_State *gs, const EbookGotoLayout *L,
+                                  const EbookGotoPalette *p) {
+    Nano_GFX *gfx = gs->gfx;
+    // 先用同一条背景渐变清掉旧卡片（含圆角抗锯齿像素），再重绘卡片
+    ebook_goto_paint_bg(gfx, p, L->card_x, L->card_y, L->card_w, L->card_h);
+
+    int32_t r = L->card_r;
+    gfx_draw_rounded_rectangle(gfx, L->card_x, L->card_y, L->card_w, L->card_h,
+        r, r, r, r, p->card_edge[0], p->card_edge[1], p->card_edge[2], 1);
+    if (L->card_w > 2 && L->card_h > 2) {
+        int32_t ir = (r > 1) ? (r - 1) : 0;
+        gfx_draw_rounded_rectangle(gfx, L->card_x + 1, L->card_y + 1,
+            L->card_w - 2, L->card_h - 2, ir, ir, ir, ir,
+            p->card[0], p->card[1], p->card[2], 1);
+    }
+
+    int32_t total = (s_page_count > 0) ? s_page_count : 1;
+    int32_t cur_page = ebook_goto_current_page(gs);
+    wchar_t cur_buf[48];
+    wchar_t hint_buf[48];
+    const uint8_t *hint_color = p->dim;
+    swprintf(cur_buf, 48, L"当前 %d/%d", cur_page, total);
+    ebook_goto_hint_text(hint_buf, 48, p, &hint_color);
+    int32_t inner_w = L->card_w - L->card_pad_x * 2;
+    if (inner_w < 1) inner_w = 1;
+    int32_t min_gap = ebook_goto_sc(6, L->a);
+    int32_t hint_w = gfx_font_measure_text(L->info_font, hint_buf);
+    int32_t cur_w = gfx_font_measure_text(L->info_font, cur_buf);
+    if (cur_w + min_gap + hint_w > inner_w) {
+        swprintf(cur_buf, 48, L"%d/%d", cur_page, total);
+        cur_w = gfx_font_measure_text(L->info_font, cur_buf);
+    }
+    if (cur_w + min_gap + hint_w > inner_w) cur_buf[0] = L'\0';
+    int32_t info_y = L->card_y + L->card_pad_y;
+    if (cur_buf[0] != L'\0') {
+        gfx_font_draw_text(gfx, L->info_font, cur_buf,
+            L->card_x + L->card_pad_x, info_y,
+            p->dim[0], p->dim[1], p->dim[2], 1);
+    }
+    int32_t hint_x = L->card_x + L->card_w - L->card_pad_x - hint_w;
+    if (hint_x < L->card_x + L->card_pad_x) hint_x = L->card_x + L->card_pad_x;
+    gfx_font_draw_text(gfx, L->info_font, hint_buf, hint_x, info_y,
+        hint_color[0], hint_color[1], hint_color[2], 1);
+
+    // 输入框：空/合法/超范围用不同边框色提示
+    const uint8_t *edge = p->card_edge;
+    if (s_goto_len > 0) {
+        int32_t target = ebook_goto_parse_digits();
+        edge = (target >= 1 && target <= total) ? p->accent : p->warn;
+    }
+    else if (s_goto_need_input) {
+        edge = p->warn;
+    }
+    int32_t fr = L->field_r;
+    gfx_draw_rounded_rectangle(gfx, L->field_x, L->field_y, L->field_w, L->field_h,
+        fr, fr, fr, fr, edge[0], edge[1], edge[2], 1);
+    if (L->field_w > 2 && L->field_h > 2) {
+        int32_t ir = (fr > 1) ? (fr - 1) : 0;
+        gfx_draw_rounded_rectangle(gfx, L->field_x + 1, L->field_y + 1,
+            L->field_w - 2, L->field_h - 2, ir, ir, ir, ir,
+            p->field_bg[0], p->field_bg[1], p->field_bg[2], 1);
+    }
+
+    if (s_goto_len == 0) {
+        gfx_font_draw_text_centered(gfx, L->input_font, (wchar_t *)L"输入页码",
+            L->field_x + L->field_w / 2, L->field_y + L->field_h / 2,
+            p->dim[0], p->dim[1], p->dim[2], 1);
+    }
+    else {
+        wchar_t digits_w[EBOOK_MAX_GOTO_DIGITS + 2];
+        for (int32_t i = 0; i < s_goto_len; i++) digits_w[i] = (wchar_t)s_goto_digits[i];
+        digits_w[s_goto_len] = L'\0';
+        wchar_t caret_w[2] = {L'_', L'\0'};
+        int32_t dw = gfx_font_measure_text(L->input_font, digits_w);
+        int32_t cw = gfx_font_measure_text(L->input_font, caret_w);
+        int32_t total_w = dw + cw;
+        int32_t pad_x = ebook_goto_sc(4, L->a);
+        int32_t start_x = L->field_x + (L->field_w - total_w) / 2;
+        if (start_x < L->field_x + pad_x) start_x = L->field_x + pad_x;
+        int32_t y_top = L->field_y + (L->field_h - L->input_lh) / 2;
+        if (y_top < L->field_y) y_top = L->field_y;
+        gfx_font_draw_text(gfx, L->input_font, digits_w, start_x, y_top,
+            p->text[0], p->text[1], p->text[2], 1);
+        gfx_font_draw_text(gfx, L->input_font, caret_w, start_x + dw, y_top,
+            p->accent_ink[0], p->accent_ink[1], p->accent_ink[2], 1);
+    }
+}
+
+static void ebook_goto_build_buttons(const EbookGotoLayout *L,
+                                     Ui_Button out[EBOOK_GOTO_BTN_COUNT]) {
+    int32_t pdy = ebook_goto_sc(1, L->a);
+    if (pdy < 1) pdy = 1;
+    if (pdy > 3) pdy = 3;
+    for (int32_t row = 0; row < EBOOK_GOTO_ROWS; row++) {
+        for (int32_t col = 0; col < EBOOK_GOTO_COLS; col++) {
+            int32_t idx = row * EBOOK_GOTO_COLS + col;
+            int32_t x = L->key_x + col * (L->cell_w + L->gap);
+            int32_t y = L->key_y + row * (L->cell_h + L->gap);
+            ui_button_init(&out[idx], idx, x, y, L->cell_w, L->cell_h);
+            out[idx].style = UI_BTN_STYLE_ROUNDED;
+            out[idx].radius = (int16_t)L->key_r;
+            out[idx].flags = UI_BTN_FLAG_DRAW_BG | UI_BTN_FLAG_DRAW_BORDER;
+            out[idx].font_id = L->key_font;
+            out[idx].press_text_dy = (int8_t)pdy;
+            ui_button_set_text(&out[idx], S_EBOOK_GOTO_LABEL[row][col], NULL);
+            if (idx == EBOOK_GOTO_ID_BACKSPACE) {
+                out[idx].repeat_delay_ms = 450;
+                out[idx].repeat_interval_ms = 70;
+            }
+        }
+    }
+    Ui_Button *cancel = &out[EBOOK_GOTO_ID_CANCEL];
+    ui_button_init(cancel, EBOOK_GOTO_ID_CANCEL,
+        L->cancel_x, L->cancel_y, L->cancel_w, L->cancel_h);
+    cancel->style = UI_BTN_STYLE_PILL;
+    cancel->radius = (int16_t)(L->cancel_h / 2);
+    cancel->flags = UI_BTN_FLAG_DRAW_BG;
+    cancel->font_id = L->cancel_font;
+    cancel->press_text_dy = (int8_t)pdy;
+    ui_button_set_text(cancel, L"取消", NULL);
+}
+
+static Ui_RGB ebook_goto_rgb(const uint8_t c[3]) {
+    return (Ui_RGB){c[0], c[1], c[2]};
+}
+
+static void ebook_goto_button_theme(Ui_Button_Theme *t, const EbookGotoPalette *p,
+                                    int32_t id) {
+    memset(t, 0, sizeof(*t));
+    Ui_RGB nbg, pbg, nfg, pfg, edge;
+    int32_t border = 0;
+    if (id == EBOOK_GOTO_ID_CANCEL) {
+        nbg = ebook_goto_rgb(p->pill_bg);
+        pbg = ebook_goto_rgb(p->surface_press);
+        nfg = ebook_goto_rgb(p->text);
+        pfg = ebook_goto_rgb(p->text);
+        edge = ebook_goto_rgb(p->card_edge);
+    }
+    else if (id == EBOOK_GOTO_ID_CONFIRM) {
+        nbg = ebook_goto_rgb(p->accent);
+        pbg = ebook_goto_rgb(p->accent_press);
+        nfg = ebook_goto_rgb(p->on_accent);
+        pfg = ebook_goto_rgb(p->on_accent_press);
+        edge = ebook_goto_rgb(p->accent);
+    }
+    else {
+        nbg = ebook_goto_rgb(p->key);
+        pbg = ebook_goto_rgb(p->key_press);
+        nfg = ebook_goto_rgb(p->text);
+        pfg = ebook_goto_rgb(p->text);
+        edge = ebook_goto_rgb(p->key_edge);
+        border = 1;
+    }
+    for (int32_t i = 0; i < UI_BTN_VIS_COUNT; i++) {
+        t->bg[i] = nbg;
+        t->fg[i] = nfg;
+        t->bg_alpha[i] = 1;
+        t->border[i] = edge;
+        t->border_alpha[i] = (uint8_t)border;
+    }
+    t->bg[UI_BTN_VIS_PRESSED] = pbg;
+    t->fg[UI_BTN_VIS_PRESSED] = pfg;
+    t->bg[UI_BTN_VIS_SELECTED] = nbg;
+    t->fg[UI_BTN_VIS_SELECTED] = nfg;
+    t->bg[UI_BTN_VIS_SELECTED_PRESSED] = pbg;
+    t->fg[UI_BTN_VIS_SELECTED_PRESSED] = pfg;
+    t->bg[UI_BTN_VIS_DISABLED] = nbg;
+    t->fg[UI_BTN_VIS_DISABLED] = ebook_goto_rgb(p->dim);
+}
+
+static void ebook_goto_draw_button(Global_State *gs, const EbookGotoPalette *p,
+                                   const Ui_Button *b, Ui_Button_Visual vis) {
+    Ui_Button_Theme theme;
+    ebook_goto_button_theme(&theme, p, b->id);
+    ui_button_draw(gs->gfx, b, &theme, vis);
+}
+
+static void ebook_goto_repaint_button(Global_State *gs, const EbookGotoLayout *L,
+                                      const EbookGotoPalette *p, Ui_Button *buttons,
+                                      const Ui_Button_Tracker *tracker, int32_t id) {
+    if (id < 0 || id >= EBOOK_GOTO_BTN_COUNT) return;
+    Ui_Button *b = &buttons[id];
+    // 先用背景渐变原位清底，再按当前按压态重画（避免圆角/文字残影）
+    ebook_goto_paint_bg(gs->gfx, p, b->x, b->y, b->w, b->h);
+    (void)L;
+    ebook_goto_draw_button(gs, p, b, ui_button_visual(b, tracker));
+}
+
+static int32_t ui_ebook_goto_confirm(Key_Event *key_event, Global_State *global_state) {
+    if (s_goto_len <= 0) {
+        s_goto_need_input = 1;
+        return 0;
+    }
     s_goto_digits[s_goto_len] = '\0';
-    int32_t p = (s_goto_len > 0) ? atoi(s_goto_digits) : 0;
+    int32_t total = (s_page_count > 0) ? s_page_count : 1;
+    int32_t p = ebook_goto_parse_digits();
+    if (p < 1) p = 1;
+    if (p > total) p = total;
     s_goto_active = 0;
-    if (p >= 1) {
-        // 跳页：窗口起点对齐到目标页首行，视口置于缓冲区顶部
-        ebook_load_window(key_event, global_state, (p - 1) * s_view_lines);
-    }
+    // 跳页：窗口起点对齐到目标页首行，视口置于缓冲区顶部
+    ebook_load_window(key_event, global_state, (p - 1) * s_view_lines);
+    return 1;
 }
 
-// 输入行绘制（只画不刷帧）：黑底回填条带 + 重绘“跳转到页： NNN_”
-static void ui_ebook_goto_paint_input_line(Global_State *global_state) {
-    Nano_GFX *gfx = global_state->gfx;
-    gfx_draw_rectangle(gfx, 0, EBOOK_GOTO_INPUT_Y, gfx->width, EBOOK_GOTO_INPUT_H, 0, 0, 0, 1);
-    wchar_t buf[32];
-    wchar_t digits_w[EBOOK_MAX_GOTO_DIGITS + 2];
-    for (int32_t i = 0; i < s_goto_len; i++) digits_w[i] = (wchar_t)s_goto_digits[i];
-    digits_w[s_goto_len] = L'\0';
-    swprintf(buf, 32, L"跳转到页： %ls_", digits_w);
-    gfx_font_draw_text_centered(gfx, GFX_FONT_ALPHA_16, buf, gfx->width / 2,
-        EBOOK_GOTO_INPUT_Y + EBOOK_GOTO_INPUT_H / 2, 255, 255, 255, 1);
-}
-
-// 输入行局部重绘（交互过程唯一重绘点：数字/退格；脏区门控下仅推该条带，无闪烁）
-static void ui_ebook_goto_render_input_line(Key_Event *key_event, Global_State *global_state) {
+static void ui_ebook_goto_render_full(Key_Event *key_event, Global_State *global_state) {
     (void)key_event;
-    ui_ebook_goto_paint_input_line(global_state);
+    EbookGotoLayout L;
+    EbookGotoPalette p;
+    ebook_goto_layout(global_state, &L);
+    ebook_goto_palette(global_state, &p);
+    ebook_goto_paint_bg(global_state->gfx, &p, 0, 0, L.w, L.h);
+    ebook_goto_paint_header(global_state, &L, &p);
+    ebook_goto_paint_card(global_state, &L, &p);
+    Ui_Button buttons[EBOOK_GOTO_BTN_COUNT];
+    ebook_goto_build_buttons(&L, buttons);
+    for (int32_t i = 0; i < EBOOK_GOTO_BTN_COUNT; i++) {
+        ebook_goto_draw_button(global_state, &p, &buttons[i], UI_BTN_VIS_NORMAL);
+    }
     gfx_refresh(global_state->gfx);
 }
 
-// “跳转到页”全屏界面整绘（进入时一次）：黑底 + 圆角软键盘 + 输入行，单次推帧
-static void ui_ebook_goto_render_full(Key_Event *key_event, Global_State *global_state) {
-    (void)key_event;
-    Nano_GFX *gfx = global_state->gfx;
-    gfx_soft_clear(gfx); // 全屏黑底（不刷帧，末尾统一推屏）
+static void ui_ebook_goto_enter(Key_Event *key_event, Global_State *global_state) {
+    s_goto_active = 1;
+    s_goto_len = 0;
+    s_goto_digits[0] = '\0';
+    s_goto_need_input = 0;
+    s_eb_fling_vel = 0.0f;
+    ui_button_tracker_reset(&s_goto_tracker);
+    s_goto_tracker.follow_press = 1;
+    s_goto_tracker.require_up_edge = 1;
+    EbookGotoLayout L;
+    ebook_goto_layout(global_state, &L);
+    int32_t th = ebook_goto_sc(6, L.a);
+    if (th < 2) th = 2;
+    s_goto_tracker.drag_threshold = th;
+    ui_ebook_goto_render_full(key_event, global_state);
+}
 
-    // 触屏数字键盘（3行4列：1 2 3 退格 / 4 5 6 0 / 7 8 9 确认）
-    Ui_Button buttons[EBOOK_GOTO_PAD_ROWS * EBOOK_GOTO_PAD_COLS];
+static int32_t ui_ebook_goto_event_handler(Key_Event *key_event, Global_State *global_state) {
+    EbookGotoLayout L;
+    EbookGotoPalette p;
+    ebook_goto_layout(global_state, &L);
+    ebook_goto_palette(global_state, &p);
+
+    Ui_Button buttons[EBOOK_GOTO_BTN_COUNT];
+    ebook_goto_build_buttons(&L, buttons);
     Ui_Button_Group group;
-    Ui_Button_Theme theme;
-    ui_ebook_goto_build_buttons(buttons);
-    ui_ebook_goto_theme(&theme);
     group.items = buttons;
-    group.count = EBOOK_GOTO_PAD_ROWS * EBOOK_GOTO_PAD_COLS;
-    group.theme = &theme;
+    group.count = EBOOK_GOTO_BTN_COUNT;
+    group.theme = NULL;
     group.clip_x0 = 0;
     group.clip_y0 = 0;
     group.clip_x1 = 0;
     group.clip_y1 = 0;
-    ui_button_group_draw(gfx, &group, NULL);
 
-    ui_ebook_goto_paint_input_line(global_state);
-    gfx_refresh(gfx);
+    int32_t th = ebook_goto_sc(6, L.a);
+    if (th < 2) th = 2;
+    s_goto_tracker.drag_threshold = th;
+
+    int32_t prev_pressed = (s_goto_tracker.press_visual
+        && s_goto_tracker.pressed_id != UI_BTN_ID_NONE) ? s_goto_tracker.pressed_id : UI_BTN_ID_NONE;
+    Ui_Button_Result res = ui_button_group_event(&group, &s_goto_tracker, key_event,
+                                                 global_state->timestamp);
+    int32_t next_pressed = (s_goto_tracker.press_visual
+        && s_goto_tracker.pressed_id != UI_BTN_ID_NONE) ? s_goto_tracker.pressed_id : UI_BTN_ID_NONE;
+
+    int32_t need_buttons = res.visual_changed && (prev_pressed != next_pressed);
+    int32_t need_card = 0;
+    int32_t need_refresh = 0;
+
+    int32_t clicked = res.clicked_id;
+    if (clicked != UI_BTN_ID_NONE) {
+        if (clicked == EBOOK_GOTO_ID_CANCEL) {
+            s_goto_active = 0;
+            ui_button_tracker_reset(&s_goto_tracker);
+            ui_ebook_reading_render(key_event, global_state);
+            return 0;
+        }
+        if (clicked == EBOOK_GOTO_ID_CONFIRM) {
+            if (ui_ebook_goto_confirm(key_event, global_state)) {
+                ui_button_tracker_reset(&s_goto_tracker);
+                ui_ebook_reading_render(key_event, global_state);
+                return 0;
+            }
+            need_card = 1;
+        }
+        else if (clicked == EBOOK_GOTO_ID_BACKSPACE) {
+            if (s_goto_len > 0) s_goto_len--;
+            s_goto_need_input = 0;
+            need_card = 1;
+        }
+        else if (clicked >= 0 && clicked < EBOOK_GOTO_KEY_COUNT) {
+            int32_t row = clicked / EBOOK_GOTO_COLS;
+            int32_t col = clicked % EBOOK_GOTO_COLS;
+            if (!(row == 0 && col == 3) && !(row == 2 && col == 3)) {
+                if (s_goto_len < EBOOK_MAX_GOTO_DIGITS) {
+                    char d = (row == 1 && col == 3) ? '0'
+                        : (char)('1' + row * 3 + col);
+                    s_goto_digits[s_goto_len++] = d;
+                    s_goto_need_input = 0;
+                }
+                need_card = 1;
+            }
+        }
+    }
+
+    // 退格长按连删（按住时组事件持续发 repeated_id）
+    if (res.repeated_id == EBOOK_GOTO_ID_BACKSPACE && s_goto_tracker.press_visual
+        && s_goto_len > 0) {
+        s_goto_len--;
+        s_goto_need_input = 0;
+        need_card = 1;
+    }
+
+    // 硬按键：数字输入、←/退格删位、Enter 确认、ESC 取消
+    if (key_event->is_soft_key == 0) {
+        int32_t kc = key_event->key_code;
+        int8_t ke = key_event->key_edge;
+        if (ke == -1 && kc >= NANO_KEY_0 && kc <= NANO_KEY_9) {
+            if (s_goto_len < EBOOK_MAX_GOTO_DIGITS) {
+                s_goto_digits[s_goto_len++] = (char)('0' + (kc - NANO_KEY_0));
+                s_goto_need_input = 0;
+                need_card = 1;
+            }
+        }
+        else if ((ke == -1 || ke == -2)
+            && (kc == NANO_KEY_left || kc == NANO_KEY_backspace)) {
+            if (s_goto_len > 0) {
+                s_goto_len--;
+                s_goto_need_input = 0;
+                need_card = 1;
+            }
+        }
+        else if (ke == -1 && kc == NANO_KEY_enter) {
+            if (ui_ebook_goto_confirm(key_event, global_state)) {
+                ui_button_tracker_reset(&s_goto_tracker);
+                ui_ebook_reading_render(key_event, global_state);
+                return 0;
+            }
+            need_card = 1;
+        }
+        else if (ke == -1 && kc == NANO_KEY_esc) {
+            s_goto_active = 0;
+            ui_button_tracker_reset(&s_goto_tracker);
+            ui_ebook_reading_render(key_event, global_state);
+            return 0;
+        }
+    }
+
+    if (need_buttons) {
+        if (prev_pressed >= 0 && prev_pressed < EBOOK_GOTO_BTN_COUNT) {
+            ebook_goto_repaint_button(global_state, &L, &p, buttons, &s_goto_tracker, prev_pressed);
+            need_refresh = 1;
+        }
+        if (next_pressed >= 0 && next_pressed < EBOOK_GOTO_BTN_COUNT
+            && next_pressed != prev_pressed) {
+            ebook_goto_repaint_button(global_state, &L, &p, buttons, &s_goto_tracker, next_pressed);
+            need_refresh = 1;
+        }
+    }
+    if (need_card) {
+        ebook_goto_paint_card(global_state, &L, &p);
+        need_refresh = 1;
+    }
+    if (need_refresh) gfx_refresh(global_state->gfx);
+    return 0;
 }
 
 // ===============================================================================
@@ -756,6 +1399,12 @@ static void ebook_apply_scroll_px(Key_Event *key_event, Global_State *global_sta
 }
 
 int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *global_state) {
+    // 跳页界面激活：独立事件循环（按压高亮/滑动取消/长按退格/硬键盘输入），
+    // 屏蔽阅读页的拖动滚动、页脚与返回热点，避免误触。
+    if (s_goto_active) {
+        return ui_ebook_goto_event_handler(key_event, global_state);
+    }
+
     // 惯性滚动动画（窗内惯性：钳制在当前滑动窗口内推进，动画全程零 SD 访问）：
     // 本处理器每帧被调，惯性逐帧推进；任意新触摸/按键/滚轮立即终止惯性，事件照常下落处理
     if (s_eb_fling_vel != 0.0f) {
@@ -818,13 +1467,11 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
     if (key_event->touch_edge & TOUCH_EDGE_DOWN) {
         int32_t tx = key_event->touch_down_x;
         int32_t ty = key_event->touch_down_y;
-        if (!s_goto_active) {
-            int32_t id = ui_ebook_footer_hit(global_state, tx, ty);
-            if (id == 0 || id == 1) {
-                s_pad_hold = id + 1;
-                s_pad_hold_ts = global_state->timestamp;
-                s_pad_repeating = 0;
-            }
+        int32_t id = ui_ebook_footer_hit(global_state, tx, ty);
+        if (id == 0 || id == 1) {
+            s_pad_hold = id + 1;
+            s_pad_hold_ts = global_state->timestamp;
+            s_pad_repeating = 0;
         }
     }
     // 按住跟踪中：松手结算/计时/反复触发（本分支独占本次触摸序列）
@@ -889,7 +1536,7 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
         if (key_event->touch_edge & TOUCH_EDGE_DOWN) {
             int32_t tx = key_event->touch_down_x;
             int32_t ty = key_event->touch_down_y;
-            if (!s_goto_active && tx >= ta->x && tx < ta->x + ta->width
+            if (tx >= ta->x && tx < ta->x + ta->width
                 && ty >= ta->y && ty < ta->y + ta->height) {
                 s_eb_drag_active = 1;
                 s_eb_drag_start_y = ty;
@@ -978,39 +1625,6 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
     if (key_event->touch_edge & TOUCH_EDGE_UP) {
         int32_t tx = key_event->touch_down_x;
         int32_t ty = key_event->touch_down_y;
-        // 跳页界面激活：触屏数字键盘命中判定（退格/确认/数字）；键盘区域外松手沿视为取消
-        //（数字输入仅认硬按键与虚拟键盘，纯触屏设备上须有触摸逃生通道）
-        if (s_goto_active) {
-            if (ty >= EBOOK_GOTO_PAD_Y0 && ty < EBOOK_GOTO_PAD_Y1
-                && tx >= EBOOK_GOTO_PAD_X0 && tx < EBOOK_GOTO_PAD_X1) {
-                int32_t id = ui_ebook_goto_key_hit(tx, ty);
-                if (id >= 0) {
-                    int32_t row = id / EBOOK_GOTO_PAD_COLS;
-                    int32_t col = id % EBOOK_GOTO_PAD_COLS;
-                    if (row == 0 && col == 3) {          // 退格
-                        if (s_goto_len > 0) s_goto_len--;
-                        ui_ebook_goto_render_input_line(key_event, global_state); // 仅重绘输入行
-                    }
-                    else if (row == 2 && col == 3) {     // 确认
-                        ui_ebook_goto_confirm(key_event, global_state);
-                        ui_ebook_reading_render(key_event, global_state); // 恢复阅读页
-                    }
-                    else {                               // 数字（第二行第4列为 0）
-                        if (s_goto_len < EBOOK_MAX_GOTO_DIGITS) {
-                            char d = (row == 1 && col == 3) ? '0' : (char)('1' + row * 3 + col);
-                            s_goto_digits[s_goto_len++] = d;
-                        }
-                        ui_ebook_goto_render_input_line(key_event, global_state); // 仅重绘输入行
-                    }
-                }
-                // 命中键盘区域（含按钮间隙/无效格）：内容未变，不重绘（消除闪烁）
-                return 0;
-            }
-            // 键盘区域外松手：取消跳页，恢复阅读页
-            s_goto_active = 0;
-            ui_ebook_reading_render(key_event, global_state);
-            return 0;
-        }
         if (ty >= 0 && ty < header_h && tx >= UI_BACK_HOTSPOT_X0((int32_t)global_state->gfx->width)) {
             ui_ebook_close();
             global_state->STATE = STATE_EBOOK;
@@ -1022,9 +1636,7 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
                 // id 0/1（上页/下页）由上方按住跟踪分支处理，此处不再响应
                 // id 3：书签（占位符，暂不实现）
                 if (id == 2) {
-                    s_goto_active = 1;
-                    s_goto_len = 0;
-                    ui_ebook_goto_render_full(key_event, global_state); // 全屏跳页界面
+                    ui_ebook_goto_enter(key_event, global_state); // 全屏跳页界面
                 }
                 return 0;
             }
@@ -1040,31 +1652,6 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
         return 0;
     }
 
-    // 跳页界面激活：数字输入页码，D确认，←删位，A取消
-    //（交互期仅重绘输入行；确认/取消恢复阅读页整绘）
-    if (s_goto_active) {
-        if (key_event->key_code >= NANO_KEY_0 && key_event->key_code <= NANO_KEY_9 && key_event->key_edge == -1) {
-            if (s_goto_len < EBOOK_MAX_GOTO_DIGITS) {
-                s_goto_digits[s_goto_len++] = (char)key_event->key_code;
-            }
-            ui_ebook_goto_render_input_line(key_event, global_state);
-        }
-        else if (key_event->key_code == NANO_KEY_left && key_event->key_edge == -1) {
-            if (s_goto_len > 0) s_goto_len--;
-            ui_ebook_goto_render_input_line(key_event, global_state);
-        }
-        else if (key_event->key_code == NANO_KEY_enter && key_event->key_edge == -1) {
-            ui_ebook_goto_confirm(key_event, global_state);
-            ui_ebook_reading_render(key_event, global_state); // 恢复阅读页
-        }
-        else if (key_event->key_code == NANO_KEY_esc) {
-            s_goto_active = 0;
-            ui_ebook_reading_render(key_event, global_state); // 恢复阅读页
-        }
-        // 其余按键：内容未变，不重绘（消除闪烁）
-        return 0;
-    }
-
     // A(ESC)：关闭本书，返回文件菜单
     if (key_event->key_code == NANO_KEY_esc && key_event->key_edge == -1) {
         ui_ebook_close();
@@ -1073,9 +1660,7 @@ int32_t ui_ebook_reading_event_handler(Key_Event *key_event, Global_State *globa
     }
     // C(Ctrl)：进入“跳转到页”全屏界面
     if (key_event->key_code == NANO_KEY_ctrl && key_event->key_edge == -1) {
-        s_goto_active = 1;
-        s_goto_len = 0;
-        ui_ebook_goto_render_full(key_event, global_state);
+        ui_ebook_goto_enter(key_event, global_state);
         return 0;
     }
     // ←/→：逐行滚行，与分页取数融合——缓冲区是以视口为中心的滑动窗口，
