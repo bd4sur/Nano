@@ -24,7 +24,8 @@
 ;;   ② **触屏**：100% 时左右滑动切图；轻点画面左/右 1/4 切图、中间切换「沉浸模式」
 ;;      （隐藏上下工具条，照片满屏；再点一下恢复）。底栏自左向右：自动 / 缩小 / 放大 /
 ;;      100% / 实际尺寸，按下高亮、在同一按钮上松手才生效（拖出取消）。放大超过 100%
-;;      后可用触屏拖动查看图片局部（平移，边界自动钳制）。
+;;      后可用触屏拖动查看图片局部（平移，边界自动钳制）；双击放大/复位，
+;;      点按后快速再按下并拖动（上拖放大、下拖缩小）为点拖缩放（时间阈值按物理时间）。
 ;;   ③ **不睡 3 秒列目录**。C 版进相册先画文件清单再 sleep_in_ms(3000)，是调试期产物；
 ;;      本版直接显示第一张，文件名/序号/原始分辨率常驻顶栏。
 ;;   ④ **空目录/坏图不再是死路**：目录为空时自动重扫（前 30 秒每 0.5 秒——WASM 的
@@ -61,6 +62,13 @@
 (define ZOOM_STEP 1.5)       ; 放大/缩小一档的倍率（相对 100% 适应尺寸）
 (define ZOOM_MIN 0.05)       ; 缩放下限（相对 100%）
 (define ZOOM_MAX 16.0)       ; 缩放上限（相对 100%）
+(define DOUBLE_ZOOM 2.0)     ; 双击放大到的倍率（相对 100%）
+(define ZOOM_DRAG_PX 120.0)  ; 点拖缩放：纵向拖动 120 设计 px 改变 2 倍
+;; 手势时间阈值一律锚定物理时间（System.timestamp 毫秒），与 TICK_MS / 帧率无关。
+(define TAP_WINDOW_MS 220)   ; 首次点按松手 → 第二次按下的最长间隔（双击/点拖窗口）
+(define TAP_HOLD_MS 320)     ; 单次点按/双击第二下允许的最长按住时间
+(define DOUBLE_TAP_DIST 44.0) ; 双击/点拖两次落点的最大间距（设计 px）
+(define TAP2_DRAG_MIN 8.0)   ; 第二按后移动超过此值即判为点拖（不是双击）
 
 ;; ---- 画布：**任意逻辑分辨率适配**（320×240 设计坐标系 + 单一半等比缩放）------
 ;; 全部版面数值（工具条高度、按钮矩形、文字落点、手势阈值）都写在 **320×240 设计
@@ -136,6 +144,15 @@
 (define pan_y 0.0)
 (define pan_base_x 0.0)      ; 本次触屏拖动开始时的平移量（拖动用相对量）
 (define pan_base_y 0.0)
+;; 触屏点按/双击/点拖状态机（时间量均为 System.timestamp 物理毫秒）
+(define tap_pending 0)       ; 1 = 首次点按已松手，等待窗口内是否来第二按
+(define tap_due 0)           ; 单击动作到期时刻（ms）
+(define tap_px 0) (define tap_py 0) ; 首次点按落点（判定双击间距 / 延迟单击动作）
+(define tap2_active 0)       ; 1 = 第二次按下中（候选双击/点拖）
+(define tap2_drag 0)         ; 1 = 第二按已拖动 → 点拖缩放模式
+(define tap2_t0 0)           ; 第二次按下物理时刻（ms）
+(define tdrag_base_z 1.0)    ; 点拖开始时的缩放倍率
+(define t_press_ms 0)        ; 本次按下物理时刻（ms；判点按时长）
 (define auto_on 0)           ; 自动放映（C 版初值也是关）
 (define auto_due 0)          ; 下一次自动切图的时刻（ms）
 (define dirty 1)             ; 需要整屏重绘
@@ -418,6 +435,9 @@
     (set! drag_on 0)
     (set! drag_ready 0)
     (set! drag_off 0.0)
+    (set! tap_pending 0)
+    (set! tap2_active 0)
+    (set! tap2_drag 0)
     (set! names (new_list))
     (set! n 0)
     ;; 注意用 list? 而不是 null? 判“枚举失败”：null? 对空表与 #null 都为真，
@@ -739,6 +759,9 @@
           (set! drag_on 0)
           (set! drag_ready 0)
           (set! drag_off 0.0)
+          (set! tap_pending 0)
+          (set! tap2_active 0)
+          (set! tap2_drag 0)
           (if (> n 1)
               { (set! anim_kind 1)
                 (set! anim_dir d)
@@ -768,6 +791,9 @@
       (set! drag_on 0)
       (set! drag_ready 0)
       (set! drag_off 0.0)
+      (set! tap_pending 0)
+      (set! tap2_active 0)
+      (set! tap2_drag 0)
       (set! chrome v)
       (layout_photo)
       (set! last_pw -1)
@@ -1008,14 +1034,74 @@
   (lambda (px py)
     (and (>= py p_top) (< py (+ p_top p_h)))))
 
+;; 单击动作（延迟到双击窗口结束仍无第二按才执行；左右 1/4 切图、中间切沉浸）
+(define do_tap_action
+  (lambda (px py)
+    (if (in_photo px py)
+        (if (== chrome 0)
+            (set_chrome 1)
+            (if (< px (/ SW 4)) (go -1)
+                (if (> px (/ (* SW 3) 4)) (go 1)
+                    (set_chrome 0))))
+        #f)))
+
+;; 结算挂起的单击（先清标志再执行动作，动作里调用 go/set_chrome 不会再重入）
+(define flush_pending_tap
+  (lambda ()
+    (if (== tap_pending 1)
+        { (set! tap_pending 0)
+          (do_tap_action tap_px tap_py) }
+        #f)))
+
+;; 登记一次待判定的单击（tap_due 锚定物理时间 System.timestamp）
+(define arm_pending_tap
+  (lambda (px py now)
+    { (set! tap_pending 1)
+      (set! tap_px px)
+      (set! tap_py py)
+      (set! tap_due (+ now TAP_WINDOW_MS)) }))
+
+;; 双击：未放大则放大到 DOUBLE_ZOOM（以双击落点为锚点，边界仍由 layout_photo 钳制）；
+;; 已放大则回到 100% 居中。
+(define do_double_tap
+  (lambda (px py)
+    (define fx 0.5)
+    (define fy 0.5)
+    (define ndw 0.0)
+    (define ndh 0.0)
+    (define ncx 0.0)
+    (define ncy 0.0)
+    (if (== cur_ok 1)
+        (if (> zoom 1.0001)
+            { (set! pan_x 0.0)
+              (set! pan_y 0.0)
+              (zoom_set 1.0) }
+            { (fit_page img_w img_h)
+              (set! fx (/ (- (+ 0.0 px) (+ 0.0 fit_dx)) (+ 0.0 fit_dw)))
+              (set! fy (/ (- (+ 0.0 py) (+ 0.0 fit_dy)) (+ 0.0 fit_dh)))
+              (set! fx (clampv fx 0.0 1.0))
+              (set! fy (clampv fy 0.0 1.0))
+              (set! ndw (* fit_dw DOUBLE_ZOOM))
+              (set! ndh (* fit_dh DOUBLE_ZOOM))
+              (set! ncx (/ (- (+ 0.0 SW) ndw) 2.0))
+              (set! ncy (+ (+ 0.0 p_top) (/ (- (+ 0.0 p_h) ndh) 2.0)))
+              (set! pan_x (- (- (+ 0.0 px) (* fx ndw)) ncx))
+              (set! pan_y (- (- (+ 0.0 py) (* fy ndh)) ncy))
+              (zoom_set DOUBLE_ZOOM) })
+        #f)))
+
 ;; 触屏状态机：按下（武装按钮 / 记落点）→ 按住（拖出按钮即取消）→ 松手（按钮动作 /
 ;; 横向滑动 / 轻点）。全部用「电平 + 落点」判定，不消费 take_press/take_release，
 ;; 因此与 (EX.check) 的按钮判定互不干扰。
+;; 点按手势扩展：单击动作延迟到双击窗口（物理时间）结束再执行；窗口内快速
+;; 第二次按下后若移动则进入「点拖缩放」（上拖放大、下拖缩小），未移动直接松手
+;; 则判定为双击放大/复位。时间判定全部使用 System.timestamp，与帧长无关。
 (define handle_touch
   (lambda ()
     (define p 0)
     (define x 0)
     (define y 0)
+    (define now 0)
     (define ddx 0)
     (define ddy 0)
     (define adx 0)
@@ -1027,111 +1113,154 @@
     ;; 触点先换算到设计坐标：下面所有落点/按钮/手势判定都用设计 px，与版面同一套
     (set! x (Math.round (tdx)))
     (set! y (Math.round (tdy)))
+    ;; 所有时间阈值锚定物理时间（ms），不按拍数计数 ⇒ 帧率变化不改手势判定
+    (set! now (System.timestamp))
+    ;; 挂起的单击到期且没有第二按 → 结算为单击动作
+    (if (and (== tap_pending 1) (== tap2_active 0) (== p 0) (>= now tap_due))
+        (flush_pending_tap)
+        #f)
     ;; 按下沿：新触摸立即接管（取消尚未结束的翻页/回弹动效，从当前页重新开始跟手）
     (if (and (== p 1) (== t_down 0))
         { (set! t_x0 x)
           (set! t_y0 y)
+          (set! t_press_ms now)
           (set! pan_base_x pan_x)
           (set! pan_base_y pan_y)
-          (set! arm_btn (hit_btn x y))
-          (set! t_start_btn (if (>= arm_btn 0) 1 0))
           (set! anim_active 0)
           (set! drag_on 0)
           (set! drag_ready 0)
           (set! drag_off 0.0)
+          (if (and (== tap_pending 1)
+                   (<= now tap_due)
+                   (== cur_ok 1)
+                   (in_photo x y)
+                   (<= (Math.abs (- x tap_px)) DOUBLE_TAP_DIST)
+                   (<= (Math.abs (- y tap_py)) DOUBLE_TAP_DIST))
+              ;; 双击/点拖窗口内的第二次按下：先看后续是拖动还是直接松手
+              { (set! tap_pending 0)
+                (set! tap2_active 1)
+                (set! tap2_drag 0)
+                (set! tap2_t0 now)
+                (set! arm_btn -1)
+                (set! t_start_btn 0) }
+              { ;; 不是同一位置的第二按：若还有挂起单击立即结算，再开始普通按下
+                (if (== tap_pending 1) (flush_pending_tap) #f)
+                (set! tap2_active 0)
+                (set! tap2_drag 0)
+                (set! arm_btn (hit_btn x y))
+                (set! t_start_btn (if (>= arm_btn 0) 1 0)) })
           (set! dirty 1) }
         #f)
-    ;; 按住：拖出按钮即取消武装；放大超过 100% 时拖动平移图片；否则横向拖动翻页跟手
+    ;; 按住：拖出按钮即取消武装；第二按判双击/点拖；放大态拖动平移；否则横向翻页跟手
     (if (and (== p 1) (== t_down 1))
-        { (if (>= arm_btn 0)
-              (if (not (== (hit_btn x y) arm_btn))
-                  { (set! arm_btn -1) (set! dirty 1) }
-                  #f)
-              (if (== t_start_btn 0)
-                  { (set! ddx (- x t_x0))
-                    (set! ddy (- y t_y0))
-                    (set! adx (Math.abs ddx))
-                    (set! ady (Math.abs ddy))
-                    (if (and (== cur_ok 1) (> zoom 1.0001))
-                        ;; 放大态：触点拖动平移查看（layout_photo 内按边界钳制）
-                        { (set! pan_x (+ pan_base_x (+ 0.0 ddx)))
-                          (set! pan_y (+ pan_base_y (+ 0.0 ddy)))
-                          (layout_photo)
-                          (set! dirty 1) }
-                        (if (and (> n 1) (> adx 8) (> adx ady))
-                            { (set! d (if (< ddx 0) 1 -1))
-                              (if (or (not (== drag_on 1)) (not (== drag_dir d)))
-                                  (prep_drag d)
-                                  #f)
-                              (set! drag_on 1)
-                              (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
-                              (set! dirty 1) }
-                            (if (== drag_on 1)
-                                { ;; 已经起拖后继续按当前横向位移更新（回中/轻微纵向抖动不脱手）
-                                  (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
-                                  (set! dirty 1) }
-                                #f))) }
-                  #f)) }
+        { (if (== tap2_active 1)
+              { (set! ddx (- x t_x0))
+                (set! ddy (- y t_y0))
+                (set! adx (Math.abs ddx))
+                (set! ady (Math.abs ddy))
+                (if (== tap2_drag 0)
+                    (if (or (> adx TAP2_DRAG_MIN) (> ady TAP2_DRAG_MIN))
+                        { (set! tap2_drag 1)
+                          (set! tdrag_base_z zoom) }
+                        #f)
+                    #f)
+                (if (== tap2_drag 1)
+                    { ;; 点拖缩放：越往上拖（dy<0）越大，越往下拖（dy>0）越小
+                      (set! zoom (clampv (* tdrag_base_z
+                                             (Math.pow 2.0 (/ (- 0.0 ddy) ZOOM_DRAG_PX)))
+                                         ZOOM_MIN ZOOM_MAX))
+                      (layout_photo)
+                      (set! dirty 1) }
+                    #f) }
+              { (if (>= arm_btn 0)
+                    (if (not (== (hit_btn x y) arm_btn))
+                        { (set! arm_btn -1) (set! dirty 1) }
+                        #f)
+                    (if (== t_start_btn 0)
+                        { (set! ddx (- x t_x0))
+                          (set! ddy (- y t_y0))
+                          (set! adx (Math.abs ddx))
+                          (set! ady (Math.abs ddy))
+                          (if (and (== cur_ok 1) (> zoom 1.0001))
+                              ;; 放大态：触点拖动平移查看（layout_photo 内按边界钳制）
+                              { (set! pan_x (+ pan_base_x (+ 0.0 ddx)))
+                                (set! pan_y (+ pan_base_y (+ 0.0 ddy)))
+                                (layout_photo)
+                                (set! dirty 1) }
+                              (if (and (> n 1) (> adx 8) (> adx ady))
+                                  { (set! d (if (< ddx 0) 1 -1))
+                                    (if (or (not (== drag_on 1)) (not (== drag_dir d)))
+                                        (prep_drag d)
+                                        #f)
+                                    (set! drag_on 1)
+                                    (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                                    (set! dirty 1) }
+                                  (if (== drag_on 1)
+                                      { ;; 已经起拖后继续按当前横向位移更新（回中/轻微纵向抖动不脱手）
+                                        (set! drag_off (clampv (+ 0.0 ddx) (- 0.0 SW) SW))
+                                        (set! dirty 1) }
+                                      #f))) }
+                        #f)) }) }
         #f)
     ;; 松开沿
     (if (and (== p 0) (== t_down 1))
-        { (set! b (hit_btn x y))
-          (if (and (>= arm_btn 0) (== b arm_btn))
-              { (if (== arm_btn 0) (toggle_auto) #f)
-                (if (== arm_btn 1) (zoom_by (/ 1.0 ZOOM_STEP)) #f)
-                (if (== arm_btn 2) (zoom_by ZOOM_STEP) #f)
-                (if (== arm_btn 3) (zoom_100) #f)
-                (if (== arm_btn 4) (zoom_actual) #f) }
-              (if (== t_start_btn 0)
-                  { (set! ddx (- x t_x0))
-                    (set! ddy (- y t_y0))
-                    (set! adx (Math.abs ddx))
-                    (set! ady (Math.abs ddy))
-                    (if (and (== cur_ok 1) (> zoom 1.0001))
-                        ;; 放大态：拖动已用于平移，松手不切页；仅无位移的轻点保留原语义
-                        (if (and (< adx 14) (< ady 14))
-                            (if (in_photo t_x0 t_y0)
-                                (if (== chrome 0)
-                                    (set_chrome 1)
-                                    (if (< t_x0 (/ SW 4)) (go -1)
-                                        (if (> t_x0 (/ (* SW 3) 4)) (go 1)
-                                            (set_chrome 0))))
-                                #f)
-                            #f)
-                        (if (and (> adx 36) (> adx ady))
-                            ;; 横向滑动：左滑=下一张，右滑=上一张。
-                            ;; 跟手拖动中松手 → 从当前偏移接着滑到目标页；否则播完整动效。
-                            { (set! d (if (< ddx 0) 1 -1))
-                              (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
-                              (if (== drag_on 1) (go_from d p0) (go d)) }
-                            (if (== drag_on 1)
-                                ;; 起拖过但没过翻页阈值：从当前偏移回弹回当前页（不触发轻点）
-                                { (set! d (if (< ddx 0) 1 -1))
-                                  (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
-                                  (if (and (== d drag_dir) (> p0 0.005))
-                                      { (set! anim_kind 2)
-                                        (set! anim_active 1)
-                                        (set! anim_dir d)
-                                        (set! drag_dir d)
-                                        (set! anim_p0 p0)
-                                        (set! anim_dur (max2 60 (Math.round (* 160.0 p0))))
-                                        (set! anim_start (System.timestamp)) }
-                                      { (set! drag_on 0)
-                                        (set! drag_ready 0)
-                                        (set! drag_off 0.0) })
-                                  (set! dirty 1) }
-                                (if (and (< adx 14) (< ady 14))
-                                    ;; 轻点：在照片区内才响应（顶栏/底栏的轻点留给按钮与退出）
-                                    (if (in_photo t_x0 t_y0)
-                                        (if (== chrome 0)
-                                            (set_chrome 1)
-                                            ;; 左右各 1/4 屏切图、中间切换沉浸（320 宽时 = 80/240）
-                                            (if (< t_x0 (/ SW 4)) (go -1)
-                                                (if (> t_x0 (/ (* SW 3) 4)) (go 1)
-                                                    (set_chrome 0))))
-                                        #f)
-                                    #f)))) }
-                  #f))
+        { (if (== tap2_active 1)
+              { ;; 第二次按下松手：拖动过 → 点拖缩放收尾；未拖动 → 双击判定
+                (if (== tap2_drag 1)
+                    { (display "[album] zoom=") (display (Math.to_fixed zoom 2)) (newline) }
+                    (if (<= (- now tap2_t0) TAP_HOLD_MS)
+                        (do_double_tap x y)
+                        #f))
+                (set! tap2_active 0)
+                (set! tap2_drag 0) }
+              { (set! b (hit_btn x y))
+                (if (and (>= arm_btn 0) (== b arm_btn))
+                    { (if (== arm_btn 0) (toggle_auto) #f)
+                      (if (== arm_btn 1) (zoom_by (/ 1.0 ZOOM_STEP)) #f)
+                      (if (== arm_btn 2) (zoom_by ZOOM_STEP) #f)
+                      (if (== arm_btn 3) (zoom_100) #f)
+                      (if (== arm_btn 4) (zoom_actual) #f) }
+                    (if (== t_start_btn 0)
+                        { (set! ddx (- x t_x0))
+                          (set! ddy (- y t_y0))
+                          (set! adx (Math.abs ddx))
+                          (set! ady (Math.abs ddy))
+                          (if (and (== cur_ok 1) (> zoom 1.0001))
+                              ;; 放大态：拖动已用于平移，松手不切页；轻点交给单击/双击判定
+                              (if (and (< adx 14) (< ady 14) (in_photo t_x0 t_y0))
+                                  (if (<= (- now t_press_ms) TAP_HOLD_MS)
+                                      (arm_pending_tap t_x0 t_y0 now)
+                                      #f)
+                                  #f)
+                              (if (and (> adx 36) (> adx ady))
+                                  ;; 横向滑动：左滑=下一张，右滑=上一张。
+                                  ;; 跟手拖动中松手 → 从当前偏移接着滑到目标页；否则播完整动效。
+                                  { (set! d (if (< ddx 0) 1 -1))
+                                    (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
+                                    (if (== drag_on 1) (go_from d p0) (go d)) }
+                                  (if (== drag_on 1)
+                                      ;; 起拖过但没过翻页阈值：从当前偏移回弹回当前页（不触发轻点）
+                                      { (set! d (if (< ddx 0) 1 -1))
+                                        (set! p0 (clampv (/ (+ 0.0 adx) SW) 0.0 1.0))
+                                        (if (and (== d drag_dir) (> p0 0.005))
+                                            { (set! anim_kind 2)
+                                              (set! anim_active 1)
+                                              (set! anim_dir d)
+                                              (set! drag_dir d)
+                                              (set! anim_p0 p0)
+                                              (set! anim_dur (max2 60 (Math.round (* 160.0 p0))))
+                                              (set! anim_start (System.timestamp)) }
+                                            { (set! drag_on 0)
+                                              (set! drag_ready 0)
+                                              (set! drag_off 0.0) })
+                                        (set! dirty 1) }
+                                      (if (and (< adx 14) (< ady 14) (in_photo t_x0 t_y0))
+                                          ;; 轻点：延迟到双击窗口结束确认不是双击/点拖再执行
+                                          (if (<= (- now t_press_ms) TAP_HOLD_MS)
+                                              (arm_pending_tap t_x0 t_y0 now)
+                                              #f)
+                                          #f)))) }
+                        #f)) })
           (set! arm_btn -1)
           (set! t_start_btn 0)
           (set! dirty 1) }
