@@ -220,7 +220,7 @@ nano_tty 无姿态信息；Nano-Web 的姿态由网页客户端浏览器传感�
 
 ### 工具链（本机无 WASM 工具链，自建）
 
-emsdk 官方源（storage.googleapis.com）实测 320B/s~50KB/s 不可用；改用**清华 Ubuntu 镜像源手动下载 deb 解包组装**：`emscripten 3.1.6~dfsg-7`（noble universe，93MB，**自带 743MB 预编译 sysroot 缓存**——无需再从网络拉取）+ binaryen 108 + clang/lld/llvm-15 + libclang-rt-15 + node-acorn，装于 `/home/bd4sur/app/emscripten-deb/`（emconfig.py 指定 EMSCRIPTEN_ROOT/LLVM_ROOT/BINARYEN_ROOT/NODE_JS/CACHE；bin-wrappers/emcc 包装脚本修正 deb 死链；PATH/LD_LIBRARY_PATH/NODE_PATH 由 build_wasm_gui.sh 自动注入）。hello-world 与完整构建均验证通过。标准 emsdk 亦可（EMSDK_PATH 环境变量优先）。
+emsdk 官方源（storage.googleapis.com）实测 320B/s~50KB/s 不可用；改用**清华 Ubuntu 镜像源手动下载 deb 解包组装**：`emscripten 3.1.6~dfsg-7`（noble universe，93MB，**自带 743MB 预编译 sysroot 缓存**——无需再从网络拉取）+ binaryen 108 + clang/lld/llvm-15 + libclang-rt-15 + node-acorn，装于 `/home/bd4sur/tools/emsdk/`（emconfig.py 指定 EMSCRIPTEN_ROOT/LLVM_ROOT/BINARYEN_ROOT/NODE_JS/CACHE；bin-wrappers/emcc 包装脚本修正 deb 死链；PATH/LD_LIBRARY_PATH/NODE_PATH 由 build_wasm_gui.sh 自动注入）。hello-world 与完整构建均验证通过。标准 emsdk 亦可（EMSDK_PATH 环境变量优先）。
 
 ### 架构与文件
 
@@ -30864,3 +30864,48 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
   `probe_emergence_res.js` 320×240 **57/0 PASS**（5 页签与流沙页检查全过）。
 - `python3 infer/tools/check_scm_arity.py infer/app/emergence.scm infer/app/lib/alife_fallingsand.scm`：
   0 处问题。
+
+# 2026-12-23 WASM 工具链迁至 /home/bd4sur/tools/emsdk；移除 /home/bd4sur/emsdk 失效引用
+
+## 变更
+
+- **工具链搬家**：`/home/bd4sur/app/emscripten-deb` → `/home/bd4sur/tools/emsdk`（整体 `mv`）。
+  同步改掉工具链内部硬编码路径：`emconfig.py`（EMSCRIPTEN_ROOT/LLVM_ROOT/BINARYEN_ROOT/CACHE）、
+  `bin-wrappers/{emcc,em++}`、`usr/share/emscripten/cache/sanity.txt`。
+- **顺手修工具链内的 deb 死链**：`usr/share/emscripten/wrapper` 与 `wrapper-tools` 原来写死
+  `exec python3 /usr/share/emscripten/...`（deb 安装路径），改为按脚本自身 realpath 解析
+  （`DIR=$(dirname "$(readlink -f "$0")")`），否则 `emar`/`embuilder` 等经 `usr/bin/*` 调用会找不到
+  py 文件。
+- **注意（踩坑）**：`tools/shared.py:generate_sanity()` 把 `sanity.txt` 当成
+  `版本|LLVM_ROOT|clang版本|crc32(emconfig.py 内容)` 的校验和；改了 `emconfig.py` 却没同步
+  `sanity.txt` 时，首次 `emcc` 会判定「config changed, clearing cache」并 **`Cache.erase()` 清空
+  整份 743MB 预编译 sysroot 缓存**（本次已发生，随后从清华镜像重新下载
+  `emscripten_3.1.6~dfsg-7_all.deb` 解包恢复 cache，并按新 emconfig 算出匹配的 sanity.txt）。
+  以后改 emconfig.py 前先备份 cache，或改完把 sanity.txt 的 crc32 一并改对。
+- **项目内引用清理**：
+  - `infer/build_wasm.sh`：删除末尾 `if false` 死代码块（其中含 `/home/bd4sur/emsdk/upstream/emscripten/emcc`
+    的失效参考命令），改为一行注释指向 `build_wasm_gui.sh`。
+  - `infer/build_wasm_gui.sh`：默认工具链目录改为 `/home/bd4sur/tools/emsdk`；变量改为
+    `EMSDK_DIR`（兼容旧名 `EMSDK_DEB`），`EMSDK_PATH` 标准 emsdk 优先分支保持不变。
+  - `infer/tools/e2e/wasm/run_wasm_probe.sh`、`infer/tools/memprobe/wasm/build_wasm.sh`
+    （不入库的本地工具）同步改用相同默认目录/变量名。
+  - `doc/AGENTS.md` 工具链小节路径更新为本目录节上方新路径。
+- `/home/bd4sur/emsdk`（未装完的 emsdk 副本，只有 node + 未解压 tar）未删除，但项目已不再引用。
+
+## 验证
+
+- 工具链独立 sanity：`emcc -O2` 编译 hello-world 产出 h.js/h.wasm 成功（cache 保持 743MB 未被清）。
+- 全量构建：`cd infer && bash build_wasm_gui.sh` → 5 档（320x240/480x360/480x480/640x480/960x720）
+  全部产出，`llos_gui.wasm` 每档 5.8MB（6010212 B，320x240），耗时 2m30s；`manifest.json` 57 个 App。
+- `node infer/tools/e2e/webgui/test_webgui_vfs.js`：**49/49 PASS**。
+- 五档分辨率冒烟（无头 Chromium，独立端口 9104）：`?res=<W>x<H>` 逐档加载
+  `fb=W×H`、`state=80`、0 pageError —— **5/5 PASS**。
+- `run_browser_regress.sh`（PORT=9102，chromium，跳过可选专项）：
+  - `regress.js` 存活回归：57 个 App **56/57 state 80**，0 pageError、0 HTTP≥400
+    （`waterpool` 仍为已知「格子点击偶发落空」-2，见 2026-11-某条记录）；
+  - `regress_det.js` / `regress_ephemeris.js` 有批量 FAIL：原因与本次工具链迁移无关——
+    e2e 的 `menu_nav.js` 仍按旧「内置 5 项 + 全部 App 3 列宫格」几何算格子序号，
+    而主菜单已改为分组/可拖动排序（`7cf28a5` 起），点中的是别的 App
+    （实测 `regress_ephemeris` 点到了「旅行商」）；e2e 目录不入库、夹具待另行同步。
+- 9002 端口静态服务全程未启停（pid 280310 不变），只读校验：`/index.html` → 200、
+  `/res/320x240/llos_gui.wasm` 的 Content-Length 与本地新产物一致（6010212 B）。

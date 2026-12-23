@@ -23,25 +23,26 @@
 # 故 llos_gui.wasm / llos_gui.js 中不含任何业务文件内容与用户文件名
 # （审计记录见 doc/AGENTS.md 2026-10-13 条目）。
 #
-# 工具链：Ubuntu noble deb 解包版 emscripten 3.1.6（安装于 /home/bd4sur/app/emscripten-deb，
-# 含预编译 sysroot 缓存；emsdk 在线下载过慢时的替代，经清华镜像 apt 源下载解包组装）。
-# 也可用标准 emsdk：EMSDK_PATH=/path/to/emsdk 且存在 upstream/emscripten/emcc 时优先使用之。
+# 工具链：Ubuntu noble deb 解包版 emscripten 3.1.6（安装于 /home/bd4sur/tools/emsdk，
+# 含预编译 sysroot 缓存；deb 解包布局 emconfig.py + bin-wrappers/emcc，非标准 emsdk 目录）。
+# 目录可用 EMSDK_DIR（兼容旧名 EMSDK_DEB）覆盖；标准 emsdk 仍可经
+# EMSDK_PATH=/path/to/emsdk（存在 upstream/emscripten/emcc）优先使用之。
 
 set -e
 
-EMSDK_DEB=${EMSDK_DEB:-/home/bd4sur/app/emscripten-deb}
-if [ -n "$EMSDK_PATH" ] && [ -x "$EMSDK_PATH/upstream/emscripten/emcc" ]; then
+EMSDK_TOOLS=${EMSDK_DIR:-${EMSDK_DEB:-/home/bd4sur/tools/emsdk}}
+if [ -n "${EMSDK_PATH:-}" ] && [ -x "$EMSDK_PATH/upstream/emscripten/emcc" ]; then
     source "$EMSDK_PATH/emsdk_env.sh" >/dev/null
     EMCC="$EMSDK_PATH/upstream/emscripten/emcc"
 else
-    export EM_CONFIG="$EMSDK_DEB/emconfig.py"
-    export NODE_PATH="$EMSDK_DEB/usr/share/nodejs"
-    export LD_LIBRARY_PATH="$EMSDK_DEB/usr/lib/llvm-15/lib:$EMSDK_DEB/usr/lib/x86_64-linux-gnu"
-    export PATH="$EMSDK_DEB/bin-wrappers:$EMSDK_DEB/usr/bin:$EMSDK_DEB/usr/lib/llvm-15/bin:$PATH"
-    EMCC="$EMSDK_DEB/bin-wrappers/emcc"
+    export EM_CONFIG="$EMSDK_TOOLS/emconfig.py"
+    export NODE_PATH="$EMSDK_TOOLS/usr/share/nodejs"
+    export LD_LIBRARY_PATH="$EMSDK_TOOLS/usr/lib/llvm-15/lib:$EMSDK_TOOLS/usr/lib/x86_64-linux-gnu"
+    export PATH="$EMSDK_TOOLS/bin-wrappers:$EMSDK_TOOLS/usr/bin:$EMSDK_TOOLS/usr/lib/llvm-15/bin:$PATH"
+    EMCC="$EMSDK_TOOLS/bin-wrappers/emcc"
 fi
 if [ ! -x "$EMCC" ]; then
-    echo "emcc not found (EMSDK_PATH=$EMSDK_PATH EMSDK_DEB=$EMSDK_DEB)" >&2
+    echo "emcc not found (EMSDK_PATH=${EMSDK_PATH:-} EMSDK_DIR/EMSDK_DEB=$EMSDK_TOOLS)" >&2
     exit 1
 fi
 

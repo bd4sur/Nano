@@ -40,13 +40,4 @@ $LD --export-dynamic --allow-undefined --lto-O3 \
 
 rm -f obj_main_wasm.o obj_utils.o obj_tokenizer.o obj_tensor.o obj_infer.o
 
-# 作为参考，用emscripten编译的选项如下
-if false; then
-/home/bd4sur/emsdk/upstream/emscripten/emcc -O3 -ffast-math \
-    ../infer_c/infer.c \
-    -o infer.wasm \
-    -s WASM=1 \
-    -s STANDALONE_WASM \
-    -s EXPORTED_FUNCTIONS="[_malloc, _free, _init_nano, _generate_next_token_external, _encode_external, _decode_external, _close_nano]" \
-    --no-entry
-fi
+# Emscripten/WASM-GUI 另一条编译路线见 build_wasm_gui.sh（工具链在 /home/bd4sur/tools/emsdk）。
