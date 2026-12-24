@@ -2380,6 +2380,19 @@
       1
     }))
 
+;; 入口 App 的虚拟底栏高度由它按分辨率/字号现算（1.6×中号行高）；参考实现只写
+;; 底栏上方的行，故同步 BAR_H/RSTOP，避免与新底栏高度差出一截未上屏的黑带。
+(define set_bar_h
+  (lambda (h)
+    {
+      (set! BAR_H (if (> h 0) (Math.round h) 34))
+      (set! BAR_Y (- SH BAR_H))
+      (set! RSTOP (flr (+ (/ (* 1.0 (* RH (- SH BAR_H))) (* 1.0 SH)) 0.9999)))
+      (if (< RSTOP 1) (set! RSTOP 1) #f)
+      (if (> RSTOP RH) (set! RSTOP RH) #f)
+      1
+    }))
+
 (define scene
   (lambda (cax cay bx by bz br lx ly lz)
     {

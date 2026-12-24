@@ -1,6 +1,6 @@
 ;@id=waterpool
 ;@title=水池
-;@version=2026-12-08
+;@version=2026-12-25
 ;; ============================================================================
 ;; 水池（Raster 后端版）—— 灵机应用程序：**薄 C 后端 + 重 Scheme 前端**（唯一入口，双算法）
 ;;
@@ -81,6 +81,7 @@
 
 (native Gfx)
 (native Math)
+(native String)
 (native System)
 (native Touch)
 (native Raster)                   ; 3D 软光栅后端（见 am_native_Raster.h）
@@ -123,12 +124,317 @@
 (define SH (Gfx.height))
 (define TICK_MS 8)
 
-;; 底部控件栏（几何同 ui_water.c 的 wt_button_rect）
+;; ============================================================================
+;; 版面（任意分辨率 / 任意字号适配）
+;;   设计基准 = 320×240 + 中号 12px / 行高 16；启动与恢复时由 layout_init 现测
+;;   画布尺寸与宿主语义中号字号，现算全部屏幕几何：
+;;     · 虚拟顶栏与底栏同高 = max(round(1.6×中号行高), IH+2u(2), round(EX.btn_h))；
+;;     · 底栏六枚按钮：左右边距/间距 = u(4)、按钮上下内缩 u(2)（= 旧 gap/2），
+;;       按钮在栏内垂直居中，标签按实际字形墨迹盒在按钮内垂直居中；
+;;     · 顶栏标题「水池」与提示文字按墨迹盒在顶栏内垂直居中，提示左缘在基准 u(56)
+;;       与标题右侧之间取大，右端不压右上「退出」按钮；
+;;     · 文字宽度一律用 (Gfx.text_width_px) 实测，字号用 (Gfx.draw_text_px) 显式传入；
+;;       极端字号下 layout_init 逐 px 收小有效 PM（下限 8）。
+;;   中间水池渲染（相机/网格/仿真/光栅化）保持原样，只改虚拟顶栏与底栏。
+;; ============================================================================
+(define DW 320.0)
+(define DH 240.0)
+(define SX 1.0)
+(define SY 1.0)
+(define SC 1.0)
+(define KS 1.0)
+(define K 1.0)
+(define PMW 12)                   ; 宿主语义中号字号（诊断）
+(define PM 12)                    ; 有效中号字号（极端版面向下收小，下限 8）
+(define LH 16)                    ; 中号行高（现问宿主）
+(define IH 12)                    ; 中号墨高（「中」基线上高 + 下深）
+(define IHA 12.0)                 ; 「中」基线上高（实测）
+(define IHD 0.0)                  ; 「中」基线下深（实测）
+(define BAR_H 26)                 ; 虚拟顶栏 / 底栏高
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define PADX 4)                   ; 栏内左右边距
+(define TITLE_X 4)
+(define TITLE_TY 7)
+(define TITLE_W 24)
+(define HINT_X 56)
+(define HINT0_TY 7)
+(define HINT1_TY 7)
+(define HINT0_W 132)
+(define HINT1_W 180)
+(define HINT_MAXW 210)
+(define BTN_INSET 2)              ; 按钮距底栏上下缘（= 旧 BTN_GAP/2）
+(define BTN_PAD 4)                ; 标签两侧最少留白
+(define HINT0_S "拖动旋转视角·拖动圆球")
+(define HINT1_S "参考实现·逐像素 Scheme（较慢）")
+(define BTLABELS '("返回" "暂停" "继续" "重力开" "重力关" "光源" "加速" "参考"
+                   "画质1" "画质2" "画质3" "画质4" "画质5"))
+(define BTL_W (cons 0 (quote ())))
+(define BTL_TY (cons 0 (quote ())))
+
+;; 底部控件栏（几何同 ui_water.c 的 wt_button_rect，坐标由 layout_init 现算）
 ;;   矩形的唯一实现是下面的 wt_button_rect —— 这里不再另算一份 BTN_W/BTN_H/BTN_Y：
 ;;   两份公式并存时改一处忘一处，栏和按钮会错位。
-(define BAR_H 34)
 (define BTN_N 6)
 (define BTN_GAP 4)
+
+;; ---- 版面小工具 -----------------------------------------------------------
+(define max2 (lambda (a b) (if (> a b) a b)))
+(define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+;; 设计 px → 屏幕 px（0 仍为 0，其余下限 1）
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* (* 1.0 n) K))))))
+(define tw (lambda (s) (rnd (Gfx.text_width_px PM s))))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define set_ink
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm)
+          { (set! IHA (max2 0.0 (get_item gm 1)))
+            (set! IHD (max2 0.0 (get_item gm 2)))
+            (set! IH (max2 1 (rnd (+ IHA IHD)))) }
+          { (set! IH (max2 1 fb))
+            (set! IHA (max2 0.0 (- fb 1)))
+            (set! IHD 0.0) })
+    }))
+(define metrics
+  (lambda ()
+    {
+      (set! LH (line_h_of PM 16))
+      (set_ink PM 12)
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen (lambda (y h) (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按整串实际字形墨迹盒（含拉丁下伸/升降部）在 [by, by+bh) 内垂直居中：
+;; draw_text_px 的 y 是「中」的墨迹顶，实际墨迹中心还会受该串 max_asc/max_desc 影响。
+(define lbl_ink_top
+  (lambda (label by bh)
+    (define n (String.length label))
+    (define i 0)
+    (define cp 0)
+    (define gm #null)
+    (define ma 0.0)
+    (define md 0.0)
+    (define aa 0.0)
+    (define dd 0.0)
+    (define found #f)
+    (define dy 0.0)
+    (while (< i n) {
+      (set! cp (String.charCodeAt i label))
+      (set! gm (Gfx.glyph_metrics (+ 512 PM) cp))
+      (if (list? gm)
+          (if (> (get_item gm 3) 0)
+              { (set! aa (get_item gm 1))
+                (set! dd (get_item gm 2))
+                (if (== found #f)
+                    { (set! ma aa) (set! md dd) (set! found #t) }
+                    { (if (> aa ma) (set! ma aa) #f)
+                      (if (> dd md) (set! md dd) #f) }) }
+              #f)
+          #f)
+      (set! i (+ i 1))
+    })
+    (if (== found #f)
+        (vcen by bh)
+        { (set! dy (/ (- (- IHD md) (- IHA ma)) 2.0))
+          (+ (vcen by bh) (rnd dy)) })))
+;; 按像素宽裁剪（放得下原样返回）
+(define clip_px
+  (lambda (s maxw)
+    (define n (String.length s))
+    (define i 0)
+    (define acc "")
+    (define keep 1)
+    (if (<= maxw 0)
+        ""
+        (if (<= (tw s) maxw)
+            s
+            {
+              (while (and (< i n) (== keep 1))
+                {
+                  (if (<= (tw (String.concat acc (String.charAt s i))) maxw)
+                      (set! acc (String.concat acc (String.charAt s i)))
+                      (set! keep 0))
+                  (set! i (+ i 1))
+                })
+              acc
+            }))))
+;; 动态按钮标签 → 预缓存的宽度/墨迹顶下标
+(define btl_find
+  (lambda (s)
+    (define n (length BTLABELS))
+    (define i 0)
+    (define found -1)
+    (while (and (< i n) (< found 0))
+      {
+        (if (equal? (get_item BTLABELS i) s) (set! found i) #f)
+        (set! i (+ i 1))
+      })
+    found))
+
+;; ---- 版面现算（放不下返回 0，由 layout_init 逐 px 收小 PM）-------------------
+(define layout_calc
+  (lambda ()
+    (define ok 1)
+    (define i 0)
+    (define n 0)
+    (define exl 0)
+    (define exw 0)
+    (define exh 0)
+    (define titlew 0)
+    (define lblw 0)
+    (define lw 0)
+    (define btnw 0)
+    (define btnh 0)
+    (define bty 0)
+    (define btnlast 0)
+    {
+      (set! KS (/ (+ 0.0 PM) 12.0))
+      (set! K (min2 (max2 SC KS) SY))
+      (if (< K 0.05) (set! K 0.05) #f)
+      (metrics)
+
+      ;; 顶栏 / 底栏：高 = round(1.6 × 中号行高)，下限容下墨高与右上角「退出」按钮
+      (set! BAR_H (max2 (rnd (* 1.6 LH))
+                        (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+      (if (< BAR_H 1) (set! BAR_H 1) #f)
+      (set! TOP_H BAR_H)
+      (set! BOT_H BAR_H)
+      (set! BOT_Y (- SH BOT_H))
+      (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+
+      ;; 顶栏：标题 / 提示 / 右上角退出按钮
+      (set! PADX (u 4))
+      (set! TITLE_X PADX)
+      (set! TITLE_W (tw "水池"))
+      (set! titlew TITLE_W)
+      (set! TITLE_TY (lbl_ink_top "水池" 0 TOP_H))
+      (set! exl (rnd (EX.bx)))
+      (set! exw (rnd EX.btn_w))
+      (set! exh (rnd EX.btn_h))
+      (set! HINT_X (max2 (u 56) (+ (+ TITLE_X titlew) PADX)))
+      (set! HINT_MAXW (max2 1 (- (- exl PADX) HINT_X)))
+      (set! HINT0_W (tw HINT0_S))
+      (set! HINT1_W (tw HINT1_S))
+      (set! HINT0_TY (lbl_ink_top HINT0_S 0 TOP_H))
+      (set! HINT1_TY (lbl_ink_top HINT1_S 0 TOP_H))
+
+      ;; 底栏六枚按钮：左右边距与间距 = u(4)，上下内缩 u(2)；在底栏内垂直居中
+      (set! BTN_GAP (u 4))
+      (set! BTN_PAD (u 4))
+      (set! BTN_INSET (max2 1 (Math.floor (/ (* 1.0 BTN_GAP) 2.0))))
+      (set! n (if (> BTN_N 0) BTN_N 1))
+      (set! btnw (Math.floor (/ (- SW (* BTN_GAP (+ n 1))) n)))
+      (if (< btnw 1) (set! btnw 1) #f)
+      (set! btnh (- BAR_H (* 2 BTN_INSET)))
+      (if (< btnh 1) (set! btnh 1) #f)
+      (set! bty (+ BOT_Y (Math.floor (/ (- BAR_H btnh) 2.0))))
+      (set! btnlast (+ BTN_GAP (* (- n 1) (+ btnw BTN_GAP))))
+      (set! btnlast (+ btnlast btnw))
+
+      ;; 所有可能标签的宽度与墨迹顶（缓存给绘制；也用于可行性检查/收缩字号）
+      (set! BTL_W (cons 0 (quote ()))) (pop BTL_W)
+      (set! BTL_TY (cons 0 (quote ()))) (pop BTL_TY)
+      (set! lblw 0)
+      (set! i 0)
+      (while (< i (length BTLABELS))
+        {
+          (set! lw (tw (get_item BTLABELS i)))
+          (push BTL_W lw)
+          (push BTL_TY (lbl_ink_top (get_item BTLABELS i) bty btnh))
+          (if (> lw lblw) (set! lblw lw) #f)
+          (set! i (+ i 1))
+        })
+
+      ;; 放得下吗？放不下就逐 px 收小有效字号（下限 8）
+      (if (> HINT0_W HINT_MAXW) (set! ok 0) #f)
+      (if (> HINT1_W HINT_MAXW) (set! ok 0) #f)
+      (if (> (+ TITLE_X titlew) exl) (set! ok 0) #f)
+      (if (> exw SW) (set! ok 0) #f)
+      (if (> lblw (- btnw (* 2 BTN_PAD))) (set! ok 0) #f)
+      (if (< btnh IH) (set! ok 0) #f)
+      (if (> btnlast SW) (set! ok 0) #f)
+      (if (>= (* 2 BAR_H) SH) (set! ok 0) #f)
+      ok
+    }))
+
+(define diag_layout
+  (lambda ()
+    (define n (if (> BTN_N 0) BTN_N 1))
+    (define bw (Math.floor (/ (- SW (* BTN_GAP (+ n 1))) n)))
+    (define bh (- BAR_H (* 2 BTN_INSET)))
+    (define by (+ BOT_Y (Math.floor (/ (- BAR_H bh) 2.0))))
+    (define i 0)
+    (define lblmax 0)
+    (while (< i (length BTL_W))
+      {
+        (if (> (get_item BTL_W i) lblmax) (set! lblmax (get_item BTL_W i)) #f)
+        (set! i (+ i 1))
+      })
+    {
+      (display "[wp] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " title=") (display TITLE_X) (display ",") (display TITLE_TY)
+      (display ",") (display TITLE_W)
+      (display " hint=") (display HINT_X) (display ",") (display HINT0_TY)
+      (display ",") (display HINT0_W) (display ",") (display HINT_MAXW)
+      (display " btn=") (display BTN_GAP) (display ",") (display by)
+      (display ",") (display bw) (display ",") (display bh)
+      (display ",") (display BTN_GAP) (display ",") (display BTN_INSET)
+      (display ",") (display BTN_PAD) (display ",") (display (u 7))
+      (display " lbl=") (display lblmax)
+      (newline)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    (define done 0)
+    {
+      (set! SW (max2 1 (rnd (Gfx.width))))
+      (set! SH (max2 1 (rnd (Gfx.height))))
+      (set! SX (/ (+ 0.0 SW) DW))
+      (set! SY (/ (+ 0.0 SH) DH))
+      (set! SC (max2 0.01 (min2 SX SY)))
+      (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+      (set! PM PMW)
+      ;; 先让 exit.scm 按当前字号/分辨率重算「退出」按钮几何（拿 btn_h 作栏高下限）
+      (EX.set_bar_h 0)
+      (set! done 0)
+      (while (== done 0)
+        {
+          (set! done (layout_calc))
+          (if (== done 1)
+              #f
+              (if (> PM 8)
+                  (set! PM (- PM 1))
+                  (set! done 1)))
+        })
+      (EX.set_bar_h BAR_H)
+      (WR.set_bar_h BAR_H)
+      (diag_layout)
+      #t
+    }))
 
 (define BTN_BACK 0)
 (define BTN_PAUSE 1)
@@ -826,10 +1132,10 @@
       (define n (if (> BTN_N 0) BTN_N 1))
       (define bw (Math.floor (/ (- SW (* BTN_GAP (+ n 1))) n)))
       (if (< bw 1) (set! bw 1) #f)
-      (define bh (- BAR_H BTN_GAP))
+      (define bh (- BAR_H (* 2 BTN_INSET)))
       (if (< bh 1) (set! bh 1) #f)
       (set! btx (+ BTN_GAP (* idx (+ bw BTN_GAP))))
-      (set! bty (+ (- SH BAR_H) (Math.floor (/ (* 1.0 BTN_GAP) 2))))
+      (set! bty (+ (- SH BAR_H) (Math.floor (/ (- BAR_H bh) 2.0))))
       (set! btw bw)
       (set! bth bh)
     }))
@@ -885,7 +1191,7 @@
 (define wt_draw_ui
   (lambda ()
     {
-      (Gfx.rounded_rect 0 (- SH BAR_H) SW BAR_H 0 0 0 0 0 0 0 110)
+      (Gfx.rounded_rect 0 BOT_Y SW BAR_H 0 0 0 0 0 0 0 110)
       (define i 0)
       (while (< i BTN_N)
         {
@@ -927,11 +1233,27 @@
           (define cr 34) (define cg 46) (define cb 62)
           (if (== active 1) { (set! cr 28) (set! cg 104) (set! cb 92) } #f)
           (if (== pressed 1) { (set! cr 116) (set! cg 172) (set! cb 226) } #f)
-          (Gfx.rounded_rect btx bty btw bth 7 7 7 7 cr cg cb (if (== pressed 1) 240 200))
-          (Gfx.draw_text_centered 1 label
-                                  (Math.floor (+ btx (Math.floor (/ (* 1.0 btw) 2))))
-                                  (Math.floor (+ bty (Math.floor (/ (* 1.0 bth) 2))))
-                                  240 246 255 1)
+          (define rad (u 7))
+          (Gfx.rounded_rect btx bty btw bth rad rad rad rad cr cg cb (if (== pressed 1) 240 200))
+          (define li (btl_find label))
+          (define lw 0)
+          (define lty 0)
+          (define shown label)
+          (if (>= li 0)
+              { (set! lw (get_item BTL_W li))
+                (set! lty (get_item BTL_TY li)) }
+              { (set! lw (tw label))
+                (set! lty (lbl_ink_top label bty bth)) })
+          (if (> lw (- btw (* 2 BTN_PAD)))
+              {
+                (set! shown (clip_px label (- btw (* 2 BTN_PAD))))
+                (set! lw (tw shown))
+                (set! lty (lbl_ink_top shown bty bth))
+              }
+              #f)
+          (Gfx.draw_text_px PM shown
+                            (Math.floor (+ btx (/ (- btw lw) 2.0)))
+                            lty 240 246 255)
           (set! i (+ i 1))
         })
     }))
@@ -945,12 +1267,23 @@
   (lambda ()
     {
       (wt_draw_ui)
-      (Gfx.set_font 1)
-      (Gfx.draw_text "水池" 4 2 208 232 255)
+      (Gfx.draw_text_px PM "水池" TITLE_X TITLE_TY 208 232 255)
       ;; 顶部提示兼作算法指示：参考实现下多一句口径（与第 5 枚按钮一致）
+      (define hs "")
+      (define hty 0)
+      (define hw 0)
+      (define hr 190)
+      (define hg 205)
+      (define hb 225)
       (if (== ALGO 0)
-          (Gfx.draw_text "拖动旋转视角·拖动圆球" 56 2 190 205 225)
-          (Gfx.draw_text "参考实现·逐像素 Scheme（较慢）" 56 2 236 214 160))
+          { (set! hs HINT0_S) (set! hty HINT0_TY) (set! hw HINT0_W) }
+          { (set! hs HINT1_S) (set! hty HINT1_TY) (set! hw HINT1_W)
+            (set! hr 236) (set! hg 214) (set! hb 160) })
+      (if (> hw HINT_MAXW)
+          { (set! hs (clip_px hs HINT_MAXW))
+            (set! hty (lbl_ink_top hs 0 TOP_H)) }
+          #f)
+      (Gfx.draw_text_px PM hs HINT_X hty hr hg hb)
       (EX.draw_button)
     }))
 
@@ -962,10 +1295,10 @@
   (lambda ()
     {
       (Gfx.clear)
-      (Gfx.set_font 1)
-      (Gfx.draw_text "水池" 4 2 208 232 255)
-      (Gfx.draw_text "内存不足" 6 100 255 80 80)
-      (Gfx.draw_text "无法分配渲染缓冲" 6 118 190 205 225)
+      (Gfx.draw_text_px PM "水池" TITLE_X TITLE_TY 208 232 255)
+      (Gfx.draw_text_px PM "内存不足" (u 6) (Math.floor (* SH 0.40)) 255 80 80)
+      (Gfx.draw_text_px PM "无法分配渲染缓冲" (u 6)
+                        (+ (Math.floor (* SH 0.40)) LH) 190 205 225)
       (EX.draw_button)
     }))
 
@@ -1215,6 +1548,15 @@
           (tick_body))
     }))
 
+;; 恢复时重算版面（用户可能刚从设置页改了字号/字体），再整帧重画。
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (force_redraw)
+      #t
+    }))
+
 ;; 强制整帧重绘：登记给 (EX.install_with)，在「退出确认框→留下」与「后台恢复」之后调用。
 ;;   ① 重置 last_t（A3）：挂起/对话框存续期间 last_t 不前进，恢复后墙钟差会顶到
 ;;      1000ms 的钳位，一次 wt_physics(1.0) 会让圆球瞬移、波场按一秒位移排水；
@@ -1235,7 +1577,9 @@
 ;; (EX.install_with) 而不是 (EX.install)：暂停态不逐帧重绘，所以「留下」/后台恢复后
 ;;   必须有人把对话框/应用列表的像素擦掉，并把 last_t 重置（见 force_redraw）。
 (EX.install_with force_redraw)
+(EX.on_resume relayout)
 (EX.on_exit (lambda () (Raster.dispose)))
+(layout_init)
 (wt_alloc)
 (if (== ready 1)
     {

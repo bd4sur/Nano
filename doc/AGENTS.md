@@ -31034,3 +31034,61 @@ max(round(1.6 × 中号行高), IH+2u(2), round(EX.btn_h))**（默认五档恰�
 - `python3 infer/tools/check_scm_arity.py infer/app/chronoglow.scm`：0 处问题。
 - 同步：`infer/app/chronoglow.scm` → `/home/bd4sur/linglong/app/chronoglow.scm`，
   更新 `infer/webgui/manifest.json` 对应 size（124467）。
+
+# 2026-12-25 灵机 App 水池（app/waterpool.scm）：虚拟顶栏 / 底栏任意分辨率与字号适配
+
+需求：`infer/app/waterpool.scm`（`;@id=waterpool` / `;@title=水池` /
+`;@version=2026-12-25`）原按 **320×240 固定分辨率 + 固定 12px/16px 字体** 写死顶栏标题/
+提示与底栏控件栏（`BAR_H=34`、`BTN_GAP=4`、圆角 7、12px 字模、`set_font 1`）。现以
+320×240 布局为设计基准，按「现测画布尺寸 + 宿主语义中号字号」在 `layout_init` 现算
+虚拟顶栏 / 底栏几何；**中间水池渲染（相机/网格/仿真/光栅化）不动**。只改 `.scm`
+运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标；**9002 端口服务全程未启停**。
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 画布 / 视觉 / 厚度比例 | `SX=SW/320、SY=SH/240、SC=min(SX,SY)、KS=PM/12、K=min(max(SC,KS),SY)`；`u(n)=max(1,round(nK))` | 1 / 1 / 1 |
+| 虚拟顶栏 / 底栏高 | `BAR_H=max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`；`TOP_H=BOT_H=BAR_H`、`BOT_Y=SH-BAR_H` | 26；底栏 y=214..240 |
+| 顶栏标题 / 提示 | 标题 x=`u(4)`；提示 x=`max(u(56), 标题右缘+u(4))`，右缘不压退出按钮；均按整串字形墨迹盒在顶栏内垂直居中 | x=4 / 56，y=7；提示宽 126 / 参考 183 |
+| 右上「退出」按钮 | 交给 `exit.scm`，`(EX.set_bar_h BAR_H)` 在顶栏内垂直居中 | 46×18 @(270,4)，中线 y=13 |
+| 底栏 6 枚按钮（横向） | 左右边距 / 间距 = `u(4)`，宽 = `floor((SW−gap·7)/6)` | gap=4；x=4,56,108,160,212,264；宽 48 |
+| 底栏 6 枚按钮（纵向） | 上下内缩 `BTN_INSET=max(1,floor(gap/2))`（= 旧 gap/2），按钮高 = `BAR_H−2·inset`，在底栏内居中 | 高 22 @ y=216（中线 227） |
+| 按钮标签 | 宿主语义中号 `PM`；宽度 `text_width_px` 实测，按整串实际墨迹盒在按钮内垂直居中；标签两侧留 `u(4)` | PM=12；最长「重力开/重力关」36 |
+| 按钮圆角 | `u(7)` | 7 |
+
+## 实现要点
+
+- **任意字号**：`PMW=clamp(font_role_px(1),8,48)`，`PM` 初始 `PMW`；若标题/提示越出
+  顶栏可用宽、或最长按钮标签超按钮内宽、或按钮高装不下墨高，则逐 px 收小 `PM`
+  （下限 8）。文字全部 `Gfx.draw_text_px PM` 显式字号，不再用 `set_font` 单例；
+  宽度问 `text_width_px`，行高/墨高问 `font_info_px` / `glyph_metrics`。
+- **墨迹垂直居中**：`lbl_ink_top` 逐字符取 `glyph_metrics` 的 max_asc / max_desc，
+  按整串实际墨迹盒在栏/按钮内垂直居中；标题、两条提示、13 种按钮标签在
+  `layout_calc` 预缓存宽度与墨迹顶，热路径只读缓存（O(1)、零 native 调用）。
+- **虚拟顶栏 / 底栏**：顶栏只是布局区（不画空白底条，不缩减水池画面），底栏半透明
+  底板贴屏底 `BOT_Y`；底栏按钮/命中 `wt_button_rect` 共用同一份现算几何。
+- **参考实现同步**：`app/lib/waterpool_ref.scm` 新增导出 `(WR.set_bar_h h)`，把入口
+  App 现算的底栏高同步给参考渲染的 `BAR_H/RSTOP`，避免底栏高度变化后参考版按旧
+  34px 预留行数而在水池与底栏之间漏出黑带/越界。
+- **恢复重排**：新增 `(EX.on_resume relayout)`，从设置页改字号/字体返回时重算版面
+  并重绘（`relayout` = `layout_init` + `force_redraw`）。
+- **诊断行**（每次 layout 一条）：`[wp] layout screen=WxH sx= sy= sc= ks= k= pmw= pm=
+  lh= ih= bar= top= bot= boty= ex=x,y,w,h title=x,ty,tw hint=x,ty,tw,maxw
+  btn=x,y,w,h,gap,inset,pad,rad lbl=maxw`；原 `[wp] a=… ms=… x=… y=… q=…` 保留。
+
+## 验证（真 WASM + 无头 Chromium shell 1248，本地静态服务 18913；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）：各 **17/17
+  PASS**（合计 85/85）。栏高 `26/37/37/48/72 = round(1.6×中号行高)` 且顶=底栏同高
+  贴底；退出按钮与 6 枚按钮矩形在各自栏内垂直居中；帧缓冲实测按钮标签/退出标签
+  墨迹中线与目标中线误差 ≤1.5px；点暂停、切「加速/参考」、切回均正常；无 pageerror。
+- **任意字号**（`data/font_scale.txt` + MiSans 矢量字体）：320×240+中号24（PM→12）、
+  320×240+中号48（PM→9，栏高 61）、480×360+中号10、480×480+中号24（PM→19）、
+  640×480+中号40（PM→26）、960×720+中号12（栏高 48 受退出按钮撑高）各版面公式与
+  交互 PASS，无 pageerror；PM 9/10 的字形墨迹较细，帧缓冲按高亮阈值只采到少量像素，
+  放宽阈值后实测墨迹盒中心与按钮中线一致。
+- `python3 infer/tools/check_scm_arity.py infer/app/waterpool.scm infer/app/lib/waterpool_ref.scm`：
+  0 处问题。
+- 同步：两份 `.scm` 同步到 `/home/bd4sur/linglong/app/`，更新 `infer/webgui/manifest.json`
+  对应 size（67742 / 110430）。
