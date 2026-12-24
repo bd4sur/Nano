@@ -1,6 +1,6 @@
 ;@id=chronoglow
 ;@title=光粒时钟
-;@version=2026-12-01
+;@version=2026-12-24
 ;; ============================================================================
 ;; 光粒时钟（chronoglow）—— 灵机 App：**大量自由流动的发光粒子聚集成 Arial 数字**
 ;;
@@ -150,6 +150,7 @@
 (native Gfx)
 (native Math)
 (native Diag)
+(native String)
 (native System)
 (native Touch)
 (native Time)
@@ -396,24 +397,48 @@
 ;; 画法是一条沿径向的短线（长度 ∝ 速度，钳到 ±18px）+ 亮度随距离增大。
 (define NSTAR 100)                 ; 星星数量
 (define VK 0.0125)                 ; 径向速度系数：v(px/拍) = 距离 × VK（2026-11-25 晚：0.075 → 0.025 → 0.0125）
-;; ---- 版面：**任意尺寸自适应**（2026-12-01）----------------------------------
-;; 不再写死 320×240：启动时读 (Gfx.width)/(Gfx.height) 算一套版面，数字块整块居中。
-;;   SW/SH   逻辑画布尺寸
-;;   SC      数字块缩放：同时满足"宽 ≤ 88% 屏宽"和"高 ≤ 62% 屏高"（后者给底部按钮条留位），
-;;           取两者较小值 ⇒ 320×240 上 ≈1.0（与旧版面一致）、360×360 上 ≈1.13、640×480 上 ≈2.0
+;; ---- 版面：任意分辨率 / 任意字号（320×240 + 中号 12px 为设计基准）-----------
+;; 启动/恢复时读 (Gfx.width)/(Gfx.height) 与 (Gfx.font_role_px 1) 现算全部几何：
+;;   SW/SH   逻辑画布尺寸；SX=SW/320、SY=SH/240、SC=min(SX,SY)
+;;   PMW     宿主语义中号字号；PM 为有效字号（极端版面向下逐 px 收小，下限 8）
+;;   LH/IH   中号行高 / 墨迹高（实测 Gfx.font_info_px / glyph_metrics）
+;;   BAR_H   顶栏=底栏布局高 = max(round(1.6×LH), IH+2u(2), round(EX.btn_h))
+;;   KS=PM/12；K=min(max(SC,KS),SY)：边距/圆角/厚度比例；u(n)=max(1,round(nK))
+;;   GS      数字块缩放：宽 ≤88% 屏宽、高 ≤88% 两栏之间的可用高，取小后整块居中
 ;;   X0/Y0   数字块（按设计尺寸 CLKW×GD_H 缩放后）的左上角
 ;;   SCX/SCY 画面中心 = 星空爆心 = 数字块中心
 ;;   DRA/DRB 星空重生半径范围（按短边比例，随屏幕大小走）
-(define SW 320.0)
-(define SH 240.0)
+;; 视觉几何（粒子/星空/涟漪/热振/排斥/脉冲）按 SC 或 GS 等比缩放；
+;; 320×240 默认字号下与原版逐值对齐。
+(define DW 320.0)
+(define DH 240.0)
+(define SW 320)
+(define SH 240)
+(define SX 1.0)
+(define SY 1.0)
 (define SC 1.0)
+(define KS 1.0)
+(define K 1.0)
+(define PMW 12)
+(define PM 12)
+(define LH 16)
+(define IH 12)
+(define IHA 11.0)                 ; 中号「中」基线上高（实测，墨迹垂直居中用）
+(define IHD 1.0)                  ; 中号「中」基线下深
+(define BAR_H 26)
+(define TOP_H 26)
+(define BOT_H 26)
+(define BOT_Y 214)
+(define GS 1.0)
 (define SCX 160.0)
 (define SCY 120.0)
 (define DRA 10.0)
 (define DRB 56.0)
-(define RS 1.0)                     ; 绘制半径缩放（= min(SC, 2.6)；大屏上点/辉光的相对大小才一致）
+(define RS 1.0)                     ; 绘制半径缩放（= min(sqrt(GS), 1.8)）
 (define SK 1.7)                    ; 拖尾长度 = 速度 × SK（px）
 (define SKMAX 14.0)                ; 拖尾上限（px）
+(define SLW 1.0)                   ; 星丝线宽
+(define OMARG 30.0)                ; 星空出界余量（px）
 (define SB0 0.26)                  ; 内圈亮度（刚出中心时很暗）
 (define SB1 0.95)                  ; 亮度随 r² 增长的量（d²/(0.875·SW)² 归一化）
 (define SI2 0.0000128)             ; = 1/(0.875·SW)²：d² 归一化（启动时重算）
@@ -421,11 +446,74 @@
 (define Y0 88.0)                   ; 数字上边缘的屏幕 y（启动时按居中重算）
 ;; 冒号：字形自带的墨迹偏下（Arial 的冒号点靠近基线），这里整体上提 COLDY 让它在
 ;; 数字行高（GD_H）里视觉居中；两侧各留 COLMG 的边距，免得贴着相邻数字。
-;; 两个量都是**设计尺寸 px**（em=66 那套），实际绘制时乘缩放 SC。
+;; 两个量都是**设计尺寸 px**（em=66 那套），实际绘制时乘缩放 GS。
 (define COLDY 6.0)                 ; 冒号上提量（设计 px）
 (define COLMG 4.0)                 ; 冒号左右边距（设计 px）
 (define X0 0.0)                    ; 左起第一个数字笔位的屏幕 x（启动时按总宽居中）
+(define LBLMAX 0.0)                ; 底部按钮最宽标签的像素宽（诊断/收缩判据）
+(define max2 (lambda (a b) (if (> a b) a b)))
 (define min2 (lambda (a b) (if (< a b) a b)))
+(define rnd (lambda (x) (Math.round x)))
+(define clampv (lambda (v lo hi) (if (< v lo) lo (if (> v hi) hi v))))
+(define u (lambda (n) (if (<= n 0) 0 (max2 1 (rnd (* (* 1.0 n) K))))))
+(define tw (lambda (s) (Gfx.text_width_px PM s)))
+(define line_h_of
+  (lambda (px fb)
+    {
+      (define fi (Gfx.font_info_px px))
+      (if (list? fi) (max2 1 (rnd (get_item fi 2))) fb)
+    }))
+(define set_ink
+  (lambda (px fb)
+    {
+      (define gm (Gfx.glyph_metrics (+ 512 px) 20013))   ; U+4E2D「中」
+      (if (list? gm)
+          { (set! IHA (max2 0.0 (get_item gm 1)))
+            (set! IHD (max2 0.0 (get_item gm 2)))
+            (set! IH (max2 1 (rnd (+ IHA IHD)))) }
+          { (set! IH (max2 1 fb))
+            (set! IHA (max2 0.0 (- fb 1)))
+            (set! IHD 0.0) })
+    }))
+;; 在 [y, y+h) 内按墨迹盒垂直居中 → draw_text_px 要的墨迹顶
+(define vcen (lambda (y h) (+ y (max2 0 (Math.floor (/ (- h IH) 2.0))))))
+;; 按整串实际字形墨迹盒（含拉丁下伸/升降部）在按钮内垂直居中：
+;; draw_text_px 的 y 是「中」的墨迹顶，实际墨迹中心还会受该串 max_asc/max_desc 影响。
+(define lbl_ink_top
+  (lambda (label by bh)
+    (define n (String.length label))
+    (define i 0)
+    (define cp 0)
+    (define gm #null)
+    (define ma 0.0)
+    (define md 0.0)
+    (define aa 0.0)
+    (define dd 0.0)
+    (define found #f)
+    (define dy 0.0)
+    (set! i 0)
+    (while (< i n) {
+      (set! cp (String.charCodeAt i label))
+      (set! gm (Gfx.glyph_metrics (+ 512 PM) cp))
+      (if (list? gm)
+          (if (> (get_item gm 3) 0)
+              { (set! aa (get_item gm 1))
+                (set! dd (get_item gm 2))
+                (if (== found #f)
+                    { (set! ma aa) (set! md dd) (set! found #t) }
+                    { (if (> aa ma) (set! ma aa) #f)
+                      (if (> dd md) (set! md dd) #f) }) }
+              #f)
+          #f)
+      (set! i (+ i 1))
+    })
+    (if (== found #f)
+        (vcen by bh)
+        { (set! dy (/ (- (- IHD md) (- IHA ma)) 2.0))
+          (+ (vcen by bh) (rnd dy)) })))
+(define BTLABELS '("实心" "描边" "配色1" "配色2" "配色3" "配色4" "配色5" "配色6"
+                   "圆点" "细点" "短棒" "随机" "常亮" "波纹" "排斥" "涟漪"
+                   "新版" "10fps" "3fps"))
 
 ;; 8 个槽：数字 0 1 冒号 2 3 冒号 4 5 —— 冒号槽固定用字形下标 10
 (define SLOTD '(0 1 -1 2 3 -1 4 5))     ; 槽 → 数字下标（-1 = 冒号）
@@ -497,6 +585,7 @@
 (define GUARD 12)                  ; 启动保护：前 12 拍忽略触屏（吃掉从菜单点进来的余波）
 (define REPR 58.0)                 ; 排斥半径（px）
 (define REPR2 3364.0)              ; = REPR²
+(define REPF 20.0)                 ; 排斥力度（px/拍，随 SC 缩放）
 (define RTX 0.0)                   ; 当前触点
 (define RTY 0.0)
 (define PRESSED #f)
@@ -544,14 +633,17 @@
 (define WGY 0.0)
 (define WMAXA 0.0)                 ; 本拍全场最大 |amp|（诊断 + 静场判定）
 (define WN 0)                      ; 本拍发生位移的粒子数（诊断用）
-;; 底部六枚按钮（**按屏宽自适应**：左右各 8px、五道 4px 间距，平分剩余宽度，贴底 8px）：
+;; 底部六枚按钮（底栏布局高 BAR_H = round(1.6×中号行高)，按钮在栏内垂直居中；
+;; 横向左右各 u(8)、五道 u(4) 间距，平分剩余宽度）：
 ;;   ① 实心/描边  ② 配色1..6  ③ 圆点/细点/短棒  ④ 波纹/随机/常亮  ⑤ 排斥/涟漪
 ;;   ⑥ 实现档 新版/10fps/3fps（性能对照，见文件末尾三份 draw_clock 的说明）
-;; 标签一律压到 2~3 个字符（12px 字模 = 每汉字 12px）。320 宽时每枚 ≈57.6px（与旧版一致）。
+;; 标签一律压到 2~3 个字符（或 5 个拉丁字符），字号用宿主语义中号 PM；
+;; 极端字号下 PM 逐 px 收小（下限 8）以保证六枚按钮单行放得下。
 ;; **默认隐藏**：任一触摸让它们出现 10 秒（按住期间持续续期），超时自动隐藏 —— 见 BTMR。
-(define BW 58.0) (define BY 212.0) (define BH 20.0)
-(define B1X 8.0)   (define B2X 70.0)  (define B3X 128.0) (define B4X 190.0) (define B5X 252.0)
-(define B6X 300.0)
+(define BW 47.333) (define BY 217.0) (define BH 20.0)
+(define BTN_MAR 8.0) (define BTN_GAP 4.0) (define BTN_PAD 4.0)
+(define B1X 8.0)   (define B2X 59.333) (define B3X 110.667) (define B4X 162.0) (define B5X 213.333)
+(define B6X 264.667)
 ;; 按钮可见性：BTMR = 剩余可见秒数（>0 才画、才接受点按）；
 ;; VISP/EXVIS 记录上一帧的可见状态，只在翻转时通知 exit.scm（避免每帧改按钮状态）。
 (define BTMR 0.0)
@@ -637,72 +729,108 @@
           ((< _hi 5.0) { (set! HR (* _w 255.0)) (set! HG (* _p 255.0)) (set! HB (* v 255.0)) })
           (else       { (set! HR (* v 255.0)) (set! HG (* _p 255.0)) (set! HB (* _q 255.0)) }))))
 
-;; ---- 启动：按实际画布算版面（缩放/居中/按钮/波场），再算槽位与粒子容量 ----------
-(define build_layout
+;; ---- 单字容量 = 全部字形里的最大点数（与版面无关，只算一次）------------------
+(define build_capacity
   (lambda ()
     (define i 0)
-    (define x 0.0)
-    (define w 0.0)
-    (define nw 0)
-    (define nh 0)
-    (define sd 0.0)
-    ;; ---- 画布 ----
-    (set! nw (Gfx.width))
-    (set! nh (Gfx.height))
-    (if (> nw 0.0) (set! SW nw) #f)
-    (if (> nh 0.0) (set! SH nh) #f)
-    (set! SCX (/ SW 2.0))
-    (set! SCY (/ SH 2.0))
-    (set! sd (min2 SW SH))
-    (set! DRA (* 0.03 sd))
-    (set! DRB (* 0.18 sd))
-    (set! SI2 (/ 1.0 (* (* 0.875 SW) (* 0.875 SW))))
-    ;; ---- 单字容量 = 全部字形里的最大点数 ----
     (set! MAXPT 0)
     (set! i 0)
     (while (< i NGLYPH) {
       (if (> (get_item GD_CNT i) MAXPT) (set! MAXPT (get_item GD_CNT i)) #f)
       (if (> (get_item GO_CNT i) MAXPT) (set! MAXPT (get_item GO_CNT i)) #f)
       (set! i (+ i 1))
-    })
-    ;; ---- 数字块：设计总宽 = 6 个数字 + 2 个冒号（冒号两侧各加 COLMG 边距）----
-    (set! w (+ (* 6.0 GD_ADV) (* 2.0 (+ GD_CADV (* 2.0 COLMG)))))
-    ;; 缩放：宽 ≤88%、高 ≤62%（下方留按钮条），取小；再夹到 [0.35, 6] 免得极小/极大屏失控
-    (set! SC (min2 (/ (* SW 0.88) w) (/ (* SH 0.62) GD_H)))
-    (if (< SC 0.35) (set! SC 0.35) #f)
-    (if (> SC 6.0) (set! SC 6.0) #f)
-    ;; 点半径 / 辉光半径跟缩放走（否则大屏上"点距变大、点不变大"，数字会显得空洞）
-    ;; 点/辉光半径随缩放走的**软**版本（sqrt）：4 倍屏上半径只放大 2 倍 ——
-    ;; 既避免"大屏上点距变大、点不变大 ⇒ 数字发空洞"，又不会让绘制代价按 SC² 爆炸。
-    (set! RS (min2 (Math.sqrt SC) 1.8))
-    ;; 整块居中（水平居中 + 垂直居中）
-    (set! CLKW (* SC w))
-    (set! X0 (/ (- SW CLKW) 2.0))
-    (set! Y0 (/ (- SH (* SC GD_H)) 2.0))
-    ;; ---- 8 个槽的笔位 x（设计坐标 × SC）----
-    (set! SLOTX (cons 0.0 '())) (pop SLOTX)
-    (set! x X0)
+    })))
+
+;; ---- 版面现算（一次尝试；放不下返回 0，由 layout_init 逐 px 收小 PM）------
+(define layout_calc
+  (lambda ()
+    (define i 0)
+    (define w 0.0)
+    (define sd 0.0)
+    (define avh 0.0)
+    (define lbl 0.0)
+    (define lblmax 0.0)
+    (define ok 1)
+    (define bm 0)
+    (set! KS (/ (+ 0.0 PM) 12.0))
+    (set! K (min2 (max2 SC KS) SY))
+    (if (< K 0.05) (set! K 0.05) #f)
+    (set! LH (line_h_of PM 15))
+    (set_ink PM 11)
+
+    ;; 顶栏 / 底栏：布局高 = round(1.6 × 中号行高)，下限容下墨高与右上角「退出」按钮
+    (set! BAR_H (max2 (rnd (* 1.6 LH))
+                       (max2 (+ IH (* 2 (u 2))) (rnd EX.btn_h))))
+    (if (< BAR_H 1) (set! BAR_H 1) #f)
+    (set! TOP_H BAR_H)
+    (set! BOT_H BAR_H)
+    (set! BOT_Y (- SH BOT_H))
+    (if (< BOT_Y 1) (set! BOT_Y 1) #f)
+
+    ;; 底栏六枚按钮：左右各 u(8)、五道 u(4) 间距，平分剩余宽度；在总底栏内垂直居中
+    (set! BTN_MAR (u 8))
+    (set! BTN_GAP (u 4))
+    (set! BTN_PAD (u 4))
+    (set! BW (/ (- (- SW (* 2 BTN_MAR)) (* 5 BTN_GAP)) 6.0))
+    (set! bm (min2 (u 3) (max2 1 (Math.floor (/ (* 1.0 BOT_H) 6.0)))))
+    (set! BH (max2 1 (- BOT_H (* 2 bm))))
+    (set! BY (+ BOT_Y (Math.floor (/ (- BOT_H BH) 2.0))))
+    (set! B1X (+ BTN_MAR 0.0))
+    (set! B2X (+ (+ B1X BW) BTN_GAP))
+    (set! B3X (+ (+ B2X BW) BTN_GAP))
+    (set! B4X (+ (+ B3X BW) BTN_GAP))
+    (set! B5X (+ (+ B4X BW) BTN_GAP))
+    (set! B6X (+ (+ B5X BW) BTN_GAP))
+
+    ;; 最宽按钮标签（实测当前 PM 下的像素宽），用于可行性检查 / 收缩字号
+    (set! lblmax 0.0)
     (set! i 0)
-    (while (< i 8) {
-      (if (== (get_item SLOTD i) -1)
-          { (push SLOTX (+ x (* SC COLMG)))
-            (set! x (+ x (* SC (+ GD_CADV (* 2.0 COLMG))))) }
-          { (push SLOTX x)
-            (set! x (+ x (* SC GD_ADV))) })
+    (while (< i (length BTLABELS)) {
+      (set! lbl (tw (get_item BTLABELS i)))
+      (if (> lbl lblmax) (set! lblmax lbl) #f)
       (set! i (+ i 1))
     })
-    ;; ---- 底部按钮条：五等分 + 左右 8px + 四道 4px 间距 ----
-    (set! BH 20.0)
-    ;; 六枚按钮平分宽度（左右各 8、五道间距 4）
-    (set! BW (/ (- (- SW 16.0) 20.0) 6.0))
-    (set! BY (- SH (+ 8.0 BH)))
-    (set! B1X 8.0)
-    (set! B2X (+ (+ B1X BW) 4.0))
-    (set! B3X (+ (+ B2X BW) 4.0))
-    (set! B4X (+ (+ B3X BW) 4.0))
-    (set! B5X (+ (+ B4X BW) 4.0))
-    (set! B6X (+ (+ B5X BW) 4.0))
-    ;; ---- 涟漪波场：横向固定 32 格，格边与纵向格数按屏幕算 ----
+    (set! LBLMAX lblmax)
+    (if (< BW 8.0) (set! ok 0) #f)
+    (if (> lblmax (- BW (* 2 BTN_PAD))) (set! ok 0) #f)
+    (if (< BH IH) (set! ok 0) #f)
+    (if (> (* 2 BAR_H) (- SH 1)) (set! ok 0) #f)
+
+    ;; 数字块：设计总宽 = 6 个数字 + 2 个冒号（冒号两侧各加 COLMG 边距）
+    (set! w (+ (* 6.0 GD_ADV) (* 2.0 (+ GD_CADV (* 2.0 COLMG)))))
+    ;; 缩放：宽 ≤88% 屏宽、高 ≤88% 两栏之间可用高，取小；夹到 [0.25, 6]
+    (set! avh (max2 1 (- SH (* 2 BAR_H))))
+    (set! GS (min2 (/ (* SW 0.88) w) (/ (* avh 0.88) GD_H)))
+    (if (< GS 0.25) (set! GS 0.25) #f)
+    (if (> GS 6.0) (set! GS 6.0) #f)
+    (set! CLKW (* GS w))
+    (set! X0 (/ (- SW CLKW) 2.0))
+    (set! Y0 (/ (- SH (* GS GD_H)) 2.0))
+    ;; 点/辉光半径软缩放：4 倍屏上半径只放大 2 倍（避免大屏空洞，也控制绘制代价）
+    (set! RS (min2 (Math.sqrt GS) 1.8))
+
+    ;; 画面中心 / 星空 / 涟漪 / 脉冲 / 热振 / 排斥：视觉几何按 SC（或 GS）缩放
+    (set! SCX (/ SW 2.0))
+    (set! SCY (/ SH 2.0))
+    (set! sd (min2 SW SH))
+    (set! DRA (* 0.03 sd))
+    (set! DRB (* 0.18 sd))
+    (set! SI2 (/ 1.0 (* (* 0.875 SW) (* 0.875 SW))))
+    (set! SK (* 1.7 SC))
+    (set! SKMAX (* 14.0 SC))
+    (set! SLW (max2 1.0 SC))
+    (set! OMARG (* 30.0 SC))
+    (set! PKS (* 70.0 SC))
+    (set! PKI (/ 1.0 PKS))
+    (set! PKW (/ 0.13 SC))
+    (set! REPR (* 58.0 SC))
+    (set! REPR2 (* REPR REPR))
+    (set! REPF (* 20.0 SC))
+    (set! AJ (* 1.2 SC))
+    (set! WKR (* 0.045 SC))
+    (set! WLIM (* 24.0 SC))
+
+    ;; 涟漪波场：横向固定 32 格，格边与纵向格数按屏幕算
     (set! WCELL (Math.floor (/ SW 32.0)))
     (if (< WCELL 6.0) (set! WCELL 6.0) #f)
     (set! WGW (Math.floor (/ (+ SW (- WCELL 1.0)) WCELL)))
@@ -710,7 +838,99 @@
     (if (< WGW 8.0) (set! WGW 8.0) #f)
     (if (< WGH 8.0) (set! WGH 8.0) #f)
     (set! WPAGE (* WGW WGH))
-    ))
+    ok))
+
+;; 8 个槽的笔位 x（设计坐标 × GS）
+(define build_slots
+  (lambda ()
+    (define i 0)
+    (define x 0.0)
+    (set! SLOTX (cons 0.0 '()))
+    (pop SLOTX)
+    (set! x X0)
+    (set! i 0)
+    (while (< i 8) {
+      (if (== (get_item SLOTD i) -1)
+          { (push SLOTX (+ x (* GS COLMG)))
+            (set! x (+ x (* GS (+ GD_CADV (* 2.0 COLMG))))) }
+          { (push SLOTX x)
+            (set! x (+ x (* GS GD_ADV))) })
+      (set! i (+ i 1))
+    })))
+
+(define diag_layout
+  (lambda ()
+    {
+      (display "[cg] layout screen=") (display SW) (display "x") (display SH)
+      (display " sx=") (display (Math.to_fixed SX 3))
+      (display " sy=") (display (Math.to_fixed SY 3))
+      (display " sc=") (display (Math.to_fixed SC 3))
+      (display " ks=") (display (Math.to_fixed KS 3))
+      (display " k=") (display (Math.to_fixed K 3))
+      (display " pmw=") (display PMW) (display " pm=") (display PM)
+      (display " lh=") (display LH) (display " ih=") (display IH)
+      (display " bar=") (display BAR_H)
+      (display " top=") (display TOP_H) (display " bot=") (display BOT_H)
+      (display " boty=") (display BOT_Y)
+      (display " ex=") (display (rnd (EX.bx))) (display ",")
+      (display (rnd EX.btn_y)) (display ",")
+      (display (rnd EX.btn_w)) (display ",") (display (rnd EX.btn_h))
+      (display " btn=") (display (rnd B1X)) (display ",")
+      (display (rnd BY)) (display ",")
+      (display (rnd BW)) (display ",") (display (rnd BH)) (display ",")
+      (display (rnd BTN_GAP)) (display ",") (display (rnd BTN_MAR)) (display ",")
+      (display (rnd BTN_PAD))
+      (display " lbl=") (display (rnd LBLMAX))
+      (display " geo=") (display (Math.to_fixed GS 3)) (display ",")
+      (display (Math.to_fixed X0 2)) (display ",")
+      (display (Math.to_fixed Y0 2)) (display ",")
+      (display (Math.to_fixed CLKW 2)) (display ",")
+      (display (Math.to_fixed RS 3))
+      (display " wave=") (display WCELL) (display ",")
+      (display WGW) (display ",") (display WGH)
+      (display " rep=") (display (Math.to_fixed REPR 2)) (display ",")
+      (display (Math.to_fixed WLIM 2))
+      (display " pulse=") (display (Math.to_fixed PKS 2)) (display ",")
+      (display (Math.to_fixed PKW 4))
+      (newline)
+      #t
+    }))
+
+(define layout_init
+  (lambda ()
+    (define done 0)
+    (set! SW (max2 1 (rnd (Gfx.width))))
+    (set! SH (max2 1 (rnd (Gfx.height))))
+    (set! SX (/ (+ 0.0 SW) DW))
+    (set! SY (/ (+ 0.0 SH) DH))
+    (set! SC (max2 0.01 (min2 SX SY)))
+    (set! PMW (clampv (rnd (Gfx.font_role_px 1)) 8 48))
+    (if (< PMW 8) (set! PMW 8) #f)
+    (if (> PMW 48) (set! PMW 48) #f)
+    (set! PM PMW)
+    ;; 先让 exit.scm 按当前字号重算「退出」按钮几何（拿 btn_h 作为栏高下限）
+    (EX.set_bar_h 0)
+    (set! done 0)
+    (while (== done 0) {
+      (set! done (layout_calc))
+      (if (== done 1)
+          #f
+          (if (> PM 8)
+              (set! PM (- PM 1))
+              (set! done 1)))
+    })
+    (EX.set_bar_h BAR_H)
+    (build_slots)
+    (diag_layout)
+    #t))
+
+(define relayout
+  (lambda ()
+    {
+      (layout_init)
+      (build_targets)
+      #t
+    }))
 
 (define build_sintab
   (lambda ()
@@ -801,14 +1021,29 @@
 
 ;; ---- 底部两个按钮：样式（描边/实心）、配色 --------------------------------
 ;; 画法与 app/lib/exit.scm 的按钮同款：圆角底 + 1px 描边 + 居中 12px 字。
+;; 画法与 app/lib/exit.scm 的按钮同款：圆角底 + 1px 描边 + 居中中号字。
+;; 圆角与描边随 K 缩放；文字显式用 PM 并以上下墨迹盒居中（不依赖进程级字模单例）。
 (define button
   (lambda (bx by bw bh label active)
-    (Gfx.rounded_rect bx by bw bh 5 5 5 5 96 110 132 1)
+    (define rad 0)
+    (define st 0)
+    (define rad2 0)
+    (define tw1 0.0)
+    (define tx 0.0)
+    (define ty 0.0)
+    (set! rad (u 5))
+    (set! st (max2 1 (u 1)))
+    (set! rad2 (max2 0 (- rad st)))
+    (Gfx.rounded_rect bx by bw bh rad rad rad rad 96 110 132 1)
     (if active
-        (Gfx.rounded_rect (+ bx 1.0) (+ by 1.0) (- bw 2.0) (- bh 2.0) 4 4 4 4 46 96 130 1)
-        (Gfx.rounded_rect (+ bx 1.0) (+ by 1.0) (- bw 2.0) (- bh 2.0) 4 4 4 4 52 56 68 1))
-    (Gfx.set_font 1)
-    (Gfx.draw_text_centered 1 label (+ bx (* bw 0.5)) (+ by (* bh 0.5)) 226 232 242 1)))
+        (Gfx.rounded_rect (+ bx st) (+ by st) (- bw (* 2 st)) (- bh (* 2 st))
+                          rad2 rad2 rad2 rad2 46 96 130 1)
+        (Gfx.rounded_rect (+ bx st) (+ by st) (- bw (* 2 st)) (- bh (* 2 st))
+                          rad2 rad2 rad2 rad2 52 56 68 1))
+    (set! tw1 (tw label))
+    (set! tx (Math.round (+ bx (max2 0.0 (Math.floor (/ (- bw tw1) 2.0))))))
+    (set! ty (lbl_ink_top label by bh))
+    (Gfx.draw_text_px PM label tx ty 226 232 242)))
 
 (define draw_buttons
   (lambda ()
@@ -881,7 +1116,7 @@
       (set! x (+ x vx))
       (set! y (+ y vy))
       ;; 出界 → 回中心附近重生（角度随机、半径 DRA~DRB，避免全都挤在一点）
-      (if (or (< x -30.0) (> x (+ SW 30.0)) (< y -30.0) (> y (+ SH 30.0)))
+      (if (or (< x (- 0.0 OMARG)) (> x (+ SW OMARG)) (< y (- 0.0 OMARG)) (> y (+ SH OMARG)))
           { (set! ra (+ DRA (* (Math.random) (- DRB DRA))))
             (set! aa (* (Math.random) 6.2832))
             (set! x (+ SCX (* ra (Math.cos aa))))
@@ -901,7 +1136,7 @@
       (set! ty (* vy SK))
       (if (> tx SKMAX) (set! tx SKMAX) (if (< tx (- 0.0 SKMAX)) (set! tx (- 0.0 SKMAX)) #f))
       (if (> ty SKMAX) (set! ty SKMAX) (if (< ty (- 0.0 SKMAX)) (set! ty (- 0.0 SKMAX)) #f))
-      (Gfx.draw_line_aa (- x tx) (- y ty) x y 1.0 (* 172.0 br) (* 205.0 br) (* 255.0 br))
+      (Gfx.draw_line_aa (- x tx) (- y ty) x y SLW (* 172.0 br) (* 205.0 br) (* 255.0 br))
       (set! i (+ i 1))
     })))
 
@@ -1152,7 +1387,7 @@
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
       ;; 冒号槽：整体上提 COLDY（视觉上与数字行高中心对齐）
-      (set! y0 (if (< dv 0) (- Y0 (* SC COLDY)) Y0))
+      (set! y0 (if (< dv 0) (- Y0 (* GS COLDY)) Y0))
       (set! cnt (get_item tbcl g))
       ;; **颜色按槽算**（每帧 8 次 hsv）：实机微基准里逐颗 hsv 是 61µs/颗，
       ;; 700 颗就是 43ms/帧。槽内色相原本只差 ±0.05 的逐颗微扰，现在改成
@@ -1194,7 +1429,7 @@
               (set! ddy (- y RTY))
               (set! d2 (+ (* ddx ddx) (* ddy ddy)))
               (if (< d2 REPR2)
-                  { (set! rf (* (- 1.0 (/ d2 REPR2)) 20.0))
+                  { (set! rf (* (- 1.0 (/ d2 REPR2)) REPF))
                     (set! vx (+ vx (* rf (/ ddx REPR))))
                     (set! vy (+ vy (* rf (/ ddy REPR)))) }
                   #f) })
@@ -1353,7 +1588,7 @@
           (set! d2 (+ (* ddx ddx) (* ddy ddy)))
           (if (< d2 REPR2)
               { (set! rf (- 1.0 (/ d2 REPR2)))
-                (set! rf (* rf 20.0))
+                (set! rf (* rf REPF))
                 (set! vx (+ vx (* rf (/ ddx REPR))))
                 (set! vy (+ vy (* rf (/ ddy REPR)))) }
               #f) })
@@ -1530,7 +1765,7 @@
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
       ;; 冒号槽：整体上提 COLDY（视觉上与数字行高中心对齐）
-      (set! y0 (if (< dv 0) (- Y0 COLDY) Y0))
+      (set! y0 (if (< dv 0) (- Y0 (* GS COLDY)) Y0))
       (set! cnt (get_item TBC g))
       (set! base (get_item TBB g))
       (set! x0 (get_item SLOTX si))
@@ -1565,7 +1800,7 @@
               (set! ddy (- y RTY))
               (set! d2 (+ (* ddx ddx) (* ddy ddy)))
               (if (< d2 REPR2)
-                  { (set! rf (* (- 1.0 (/ d2 REPR2)) 20.0))
+                  { (set! rf (* (- 1.0 (/ d2 REPR2)) REPF))
                     (set! vx (+ vx (* rf (/ ddx REPR))))
                     (set! vy (+ vy (* rf (/ ddy REPR)))) }
                   #f) })
@@ -1670,7 +1905,7 @@
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
       ;; 冒号槽：整体上提 COLDY（视觉上与数字行高中心对齐）
-      (set! dy (if (< dv 0) (- 0.0 (* SC COLDY)) 0.0))
+      (set! dy (if (< dv 0) (- 0.0 (* GS COLDY)) 0.0))
       ;; 两套点表（实心 GD_* / 描边 GO_*）按 STYLE 选一套
       (set! cnt (get_item TBC g))
       (set! base (get_item TBB g))
@@ -1682,8 +1917,8 @@
             {
               (set! p (+ (* si MAXPT) j))
               (set! q (* 2 (+ base j)))       ; 点表里该点的下标
-              (set! tx (+ x0 (* SC (get_item TBP q))))
-              (set! ty (+ (+ Y0 (* SC (get_item TBP (+ q 1)))) dy))
+              (set! tx (+ x0 (* GS (get_item TBP q))))
+              (set! ty (+ (+ Y0 (* GS (get_item TBP (+ q 1)))) dy))
               (step_particle p tx ty hue t #t rp)
               (set! ACTIVE (+ ACTIVE 1))
             }
@@ -1713,7 +1948,7 @@
     (while (< si 8) {
       (set! dv (get_item SLOTD si))
       (set! g (if (< dv 0) 10 (get_item DIG dv)))
-      (set! y0 (if (< dv 0) (- Y0 (* SC COLDY)) Y0))
+      (set! y0 (if (< dv 0) (- Y0 (* GS COLDY)) Y0))
       (set! cnt (get_item TBC g))
       (set! base (get_item TBB g))
       (set! x0 (get_item SLOTX si))
@@ -1721,8 +1956,8 @@
       (set! q (* 2 base))
       (set! j 0)
       (while (< j cnt) {
-        (set_item! TX p (+ x0 (* SC (get_item TBP q))))
-        (set_item! TY p (+ y0 (* SC (get_item TBP (+ q 1)))))
+        (set_item! TX p (+ x0 (* GS (get_item TBP q))))
+        (set_item! TY p (+ y0 (* GS (get_item TBP (+ q 1)))))
         (set! j (+ j 1))
         (set! p (+ p 1))
         (set! q (+ q 2)) })
@@ -1849,7 +2084,7 @@
           (display "[cg] sec=") (display ss) (newline) }
         (set! PHASE (+ PHASE (/ now 1000.0))))          ; 否则照常推进
     (if (< PHASE PKT)
-        (set! PX (+ -70.0 (* (/ PHASE PKT) 460.0)))     ; 0.7s 从 -70 扫到 390
+        (set! PX (+ (- 0.0 PKS) (* (/ PHASE PKT) (+ SW (* 2.0 PKS)))))
         (set! PX 999.0))                               ; 本秒已扫完 → 屏外（无脉冲）
     ;; 波场推进一拍（水面已静则整段停算）
     (if (== WACT 1) (wave_step) #f)
@@ -1947,7 +2182,9 @@
 
 (EX.install)
 (EX.set_shown 0)                   ; 退出按钮也默认隐藏（触摸后与底部按钮一起出现）
-(build_layout)
+(EX.on_resume relayout)
+(build_capacity)
+(layout_init)
 (build_sintab)
 (build_particles)
 (build_targets)

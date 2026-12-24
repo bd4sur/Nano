@@ -30970,3 +30970,67 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
 - 交互回归：硬 Esc → 全局确认框 → Enter 回主菜单；点右上角「退出」按钮 → 确认 → 回主菜单。
 - 分辨率：480x360/480x480/640x480/960x720 逐档进入 App、准备页、训练页与暂停界面截图核对，
   版面/文字/按钮均无越界或重叠，0 pageerror。
+
+# 2026-12-24 灵机 App 光粒时钟（app/chronoglow.scm）：任意分辨率 / 任意字号版面适配
+
+需求：`infer/app/chronoglow.scm`（`;@id=chronoglow` / `;@title=光粒时钟` /
+`;@version=2026-12-24`）原按 **320×240 固定分辨率 + 固定 12px/16px 字体** 写死底部
+按钮（BH=20、BW=(SW-16-20)/6、BY=SH-8-BH、左/右 8px、五道 4px、12px 字模）、
+退出按钮未接栏高，数字块/星空/涟漪/脉冲/排斥/热振等视觉几何也只按旧版宽度缩放或
+写死像素。现以 320×240 + 中号 12px 为设计基准，由「现测画布尺寸 + 宿主语义中号
+字号」在 `layout_init` 现算全部几何；按要求**虚拟顶栏、底栏高度都 =
+max(round(1.6 × 中号行高), IH+2u(2), round(EX.btn_h))**（默认五档恰为
+26/37/37/48/72），顶/底栏等高、底栏贴底，栏内文字与按钮均按墨迹盒/矩形垂直居中。
+只改 `.scm` 运行时资源（无需重编 wasm），涉及 Nano-WASM-GUI 目标
+（`infer/build_wasm_gui.sh` → `infer/webgui/res/<W>x<H>/`），与 `infer/web/` 无关。
+**9002 端口服务全程未启停。**
+
+## 量出来的相对比例（320×240 设计基准）
+
+| 元素 | 相对度量 | 320×240 现值 |
+|---|---|---|
+| 画布比例 / 视觉比例 / 厚度比例 | `SX=SW/320、SY=SH/240、SC=min(SX,SY)、KS=PM/12、K=min(max(SC,KS),SY)`；`u(n)=max(1,round(nK))` | 1 / 1 / 1 |
+| 虚拟顶栏 / 底栏高 | `BAR_H=max(round(1.6×LH), IH+2u(2), round(EX.btn_h))`；`TOP_H=BOT_H=BAR_H`、`BOT_Y=SH-BAR_H` | 26；底栏 y=214..240 |
+| 右上「退出」按钮 | 交给 `exit.scm`，`(EX.set_bar_h BAR_H)` 在顶栏内垂直居中 | 46×18 @(270,4)，中线 y=13 |
+| 底部 6 枚按钮（横向） | 左右 `u(8)`、五道 `u(4)`，平分剩余宽 `BW=(SW-2·u8-5·u4)/6` | mar=8 gap=4；BW=47.33 |
+| 底部 6 枚按钮（纵向） | `BTN_M=min(u(3), max(1, floor(BAR_H/6)))`，`BH=BAR_H-2·BTN_M`，`BY=BOT_Y+floor((BAR_H-BH)/2)` | BH=20 @ y=217（中线 227=底栏中线） |
+| 按钮标签 | 宿主语义中号 `PM`，标签两侧 `u(4)` 内边距；逐串按 `glyph_metrics` 实际墨迹盒（含 `10fps/3fps` 下伸部）垂直居中 | PM=12，标签墨迹中线=按钮中线 |
+| 数字块 | 设计总宽 `w=6·GD_ADV+2·(GD_CADV+2·COLMG)`；`GS=min(0.88·SW/w, 0.88·(SH-2BAR_H)/GD_H)`（夹 0.25..6），居中 `X0=(SW-GS·w)/2、Y0=(SH-GS·GD_H)/2` | GS=1.005、CLKW≈281.6、X0≈19.2、Y0≈96.84 |
+| 点/辉光半径 | `RS=min(sqrt(GS), 1.8)`（软缩放，控制绘制代价） | RS≈1.003 |
+| 星空 / 脉冲 / 排斥 / 热振 | 出界余量 `30SC`、拖尾 `SK=1.7SC / SKMAX=14SC`、线宽 `max(1,SC)`；脉冲包宽 `PKS=70SC`、空间频率 `PKW=0.13/SC`、扫掠 `-PKS → SW+PKS`；排斥半径 `58SC`、力度 `20SC`；振动幅 `AJ=1.2SC` | 320 下与原值逐值一致 |
+| 涟漪波场 | 横向固定 32 格，`WCELL=floor(SW/32)`、`WGW/WGH` 按屏算；位移系数 `WKR=0.045SC`、单轴上限 `WLIM=24SC` | WCELL=10、32×24、WKR=0.045、WLIM=24 |
+| 字号 / 字模 | `PMW=clamp(font_role_px(1),8,48)`；`PM` 初始 `PMW`，极端放不下逐 px 收小（下限 8）；行高/墨高/墨迹顶问 `font_info_px` / `glyph_metrics` | PM=12 LH=16 IH=12 |
+
+## 实现要点
+
+- **任意字号**：`layout_calc` 每次以当前 `PM` 实测 `LH/IH/IHA/IHD`、`BTLABELS` 最宽
+  标签宽 `LBLMAX`、按钮/底栏几何；若标签宽 > `BW-2·u(4)` 或 `BH<IH` 或两栏占满屏高，
+  `layout_init` 逐 px 收小 `PM`（下限 8）后重算。所有按钮文字改为
+  `Gfx.draw_text_px PM` 显式字号，不再依赖进程级 `Gfx.set_font` 单例；
+  宽度用 `Gfx.text_width_px` 实测；垂直居中按整串字形墨迹盒计算。
+- **虚拟顶栏 / 底栏**：两栏同高 `BAR_H`，底栏贴屏底；顶栏无文字，仅右上「退出」按钮
+  经 `(EX.set_bar_h BAR_H)` 居中；底栏六枚按钮按矩形在栏内垂直居中、标签按墨迹盒在
+  按钮内垂直居中。两栏是虚拟布局区（背景仍纯黑、数字/星空仍铺满整屏，不画空白底条）。
+- **恢复重排**：新增 `(EX.on_resume relayout)`，字号/分辨率变化返回时重新
+  `layout_init` + 重建槽位/目标点（`build_slots` / `build_targets`）。
+- **诊断行**（每次 layout 一条）：`[cg] layout screen=WxH sx= sy= sc= ks= k= pmw= pm=
+  lh= ih= bar= top= bot= boty= ex=x,y,w,h btn=x,y,w,h,gap,mar,pad lbl= geo=gs,x0,y0,clkw,rs
+  wave=cell,w,h rep=r,lim pulse=pks,pkw`；原 `[cg] pts=…` / `[cg] sec=…` 行保持不变。
+
+## 验证（真 WASM + headless Chromium shell 1248，本地静态服务 9137；未启停 9002）
+
+- **五档默认字号**（320×240 / 480×360 / 480×480 / 640×480 / 960×720）各 **25/25 PASS**
+  （合计 125/125）：`bar=26/37/37/48/72 = round(1.6×中号行高)` 且顶=底栏等高贴底；
+  退出按钮在顶栏内垂直居中贴右缘；底栏 6 枚按钮按 `K` 缩放、在底栏内垂直居中，
+  帧缓冲实测按钮底色/标签墨迹居中（含「退出」标签）；两栏之间数字块有亮墨迹；
+  真触屏点⑤切涟漪 `tmd=1`、Esc→确认→Enter 回主菜单；无 pageerror。
+- **任意字号**（`data/font_scale.txt` + `data/font_ttf.txt` 切 MiSans 矢量字体）：
+  320×240+中号24（PM 收小至14）、320×240+中号48（收小至14，栏高被 EX 按钮撑到61）、
+  480×360+中号10、480×480+中号24（收小至21）、640×480+中号40（收小至29）、
+  960×720+中号12 各 **26/26 PASS**（合计 156/156）；所有按钮/退出标签墨迹居中、
+  六钮不越界、交互正常、无 pageerror。
+- **涟漪功能回归**（320×240 / 640×480 / 960×720）：按住 1.2s 后 `tmd=1, wav=1125,
+  wn≈670~690`，松手 3.5s 后 `wav=0, wn=0`（波场正常传播并衰减归位），无 pageerror。
+- `python3 infer/tools/check_scm_arity.py infer/app/chronoglow.scm`：0 处问题。
+- 同步：`infer/app/chronoglow.scm` → `/home/bd4sur/linglong/app/chronoglow.scm`，
+  更新 `infer/webgui/manifest.json` 对应 size（124467）。
