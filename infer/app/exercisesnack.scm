@@ -9,12 +9,15 @@
 ;; 顶部有圆形阶段倒计时与当前动作提示，下方有整体完成进度条；所有时间以墙钟
 ;; (System.timestamp) 为准，不依赖帧率/定时器回调次数，也不受运行时时间片设置影响。
 ;;
-;; 两项运动开始前均有 5 秒准备倒计时（不计入训练进度）；随后严格按伪代码三组 × 十次 + 每组后休息 30 秒：
-;;   坐姿提踵：抬起保持 5 秒 → 慢慢放下 3 秒；3 组 × 10 次；组间休息 30 秒；共 5:30
-;;   提肛    ：收紧保持 5 秒 → 放松 5 秒；3 组 × 10 次；组间休息 30 秒；共 6:30
+;; 所有倒计时秒数（预备倒计时、抬起/放下或收紧/放松、组间休息）均可在「设置」页自主调节，
+;; 通过 +/- 步进（每秒 1 档）并持久化到 data/exercisesnack.cfg；默认值：
+;;   坐姿提踵：预备 5 秒；抬起保持 5 秒 → 慢慢放下 3 秒；组间休息 30 秒；3 组 × 10 次；共 5:30
+;;   提肛    ：预备 5 秒；收紧保持 5 秒 → 放松 5 秒；组间休息 30 秒；3 组 × 10 次；共 6:30
 ;;
 ;; 界面：
-;;   选择页：两张运动卡片（点击或数字键 1/2 进入准备页）
+;;   选择页：两张运动卡片（点击或数字键 1/2 进入准备页）；右上「设置」进入倒计时设置
+;;   设置页：左列坐姿提踵 / 右列提肛，各 4 项倒计时（预备/发力/放松/休息）配 −/+ 调节；
+;;           底部「恢复默认」「完成」（S 快捷进入，Backspace/Enter 完成）
 ;;   准备页：准备姿势与节奏说明；「返回」/「开始训练」（Enter 或空格开始）
 ;;   训练页：音游轨道（3 条轨道：发力 / 放松 / 休息）+ 圆形倒计时 + 完成进度条；
 ;;           底部「暂停/继续」「重来」「选择」；空格暂停，R 重来，M 返回选择页
@@ -33,6 +36,7 @@
 (native Touch)
 (native Key)
 (native App)
+(native Fs)
 (import EX "app/lib/exit.scm")
 
 ;; ---------------------------------------------------------------- 基础工具
@@ -55,18 +59,28 @@
                       "放松盆底肌，保持自然呼吸"))
 (define EX_LANE0 '("抬起" "收紧"))
 (define EX_LANE1 '("放下" "放松"))
-(define CARD_L1 '("3组 × 10次 · 5秒抬起 / 3秒放下"
-                  "3组 × 10次 · 5秒收紧 / 5秒放松"))
-(define CARD_L2 '("约 5分30秒 · 餐后1小时更佳"
-                  "约 6分30秒 · 自然呼吸不憋气"))
-(define EX_SUMMARY '("3组×10次 · 休息30秒 · 共 5:30"
-                     "3组×10次 · 休息30秒 · 共 6:30"))
-(define EX_RHYTHM '("节奏：5秒抬起 → 3秒放下 · 每组10次"
-                    "节奏：5秒收紧 → 5秒放松 · 每组10次"))
+(define EX_TIP '("餐后1小时更佳" "自然呼吸不憋气"))
 (define EX_DONE_LINE '("坐姿提踵 · 3组 × 10次"
                        "提肛 · 3组 × 10次"))
-(define EX_DONE_TIME '("总用时 5:30 · 全部动作完成"
-                       "总用时 6:30 · 全部动作完成"))
+;; 由当前倒计时配置动态生成的文案（refresh_texts 更新；初始化为可变空表）
+(define CARD_L1 (elist))
+(define CARD_L2 (elist))
+(define EX_SUMMARY (elist))
+(define EX_RHYTHM (elist))
+(define EX_DONE_TIME (elist))
+(push CARD_L1 "") (push CARD_L1 "")
+(push CARD_L2 "") (push CARD_L2 "")
+(push EX_SUMMARY "") (push EX_SUMMARY "")
+(push EX_RHYTHM "") (push EX_RHYTHM "")
+(push EX_DONE_TIME "") (push EX_DONE_TIME "")
+
+;; 可调倒计时配置：按 [ex(0/1) * 4 + row] 平铺 8 个数（单位：秒）
+;; row: 0=预备倒计时 / 1=发力保持 / 2=放松(放下) / 3=组间休息
+(define CFG_PATH "data/exercisesnack.cfg")
+(define CFG_DEFAULT '(5 5 3 30  5 5 5 30))
+(define CFG (elist))
+(define SET_LABELS0 '("预备" "抬起" "放下" "休息"))
+(define SET_LABELS1 '("预备" "收紧" "放松" "休息"))
 
 ;; 准备姿势（每项 4 行，宽度按 320×240 中号字排好；极端字号由裁剪矩形兜底）
 (define PREP0
@@ -78,7 +92,7 @@
   '("· 选择舒适姿势（坐、卧、站均可），全身放松"
     "· 收紧盆底肌并向上提，保持自然呼吸不憋气"
     "· 放松时完全松开，感受肌肉回落"
-    "· 每次收紧保持5秒，放松保持5秒"))
+    "· 每次按设定秒数收紧与放松，保持自然呼吸"))
 
 ;; 每项三色：0=强调色 1=发力色 2=放松色 3=休息色；每色 3 个分量连续平铺
 (define PAL_ACCENT '(255 170 72  84 224 186))
@@ -157,6 +171,18 @@
 (define BTN3_X1 110)
 (define BTN3_X2 214)
 
+;; 右上「设置」小按钮与设置页两列/行几何（layout_core 现算）
+(define SET_BTN_W 38)
+(define SET_BTN_H 17)
+(define SET_BTN_X 224)
+(define SET_BTN_Y 4)
+(define SET_COL_GAP 8)
+(define SET_COL_W 150)
+(define SET_PADX 6)
+(define SET_ROW_H 26)
+(define SET_BTN 22)
+(define SET_Y0 62)
+
 (define font_lh
   (lambda (px)
     (define fi (Gfx.font_info_px px))
@@ -176,9 +202,11 @@
     (define menu_y (+ TOP_H (u 6)))
     (define menu_bot (- SH (u 22)))
     (define card_need (+ TLH (+ (* 2 LH) (* 2 (u 10)))))
+    (define set_need (+ SET_Y0 (* 4 SET_ROW_H)))
     (if (and (>= LANE_H min_lane)
              (and (>= (- prep_bot prep_y) prep_need)
-                  (>= CARD_H card_need)))
+                  (and (>= CARD_H card_need)
+                       (>= (- prep_bot (u 6)) set_need))))
         #t #f)))
 
 (define layout_core
@@ -235,6 +263,17 @@
       (set! BTN3_X0 MARGIN)
       (set! BTN3_X1 (+ (+ BTN3_X0 BTN3_W) GAP))
       (set! BTN3_X2 (+ (+ BTN3_X1 BTN3_W) GAP))
+      (set! SET_BTN_W (max2 (u 36) (+ (Gfx.text_width_px PM "设置") (u 14))))
+      (set! SET_BTN_H (max2 (u 17) (+ IH (u 5))))
+      (if (> SET_BTN_H (- TOP_H 2)) (set! SET_BTN_H (- TOP_H 2)) #f)
+      (set! SET_BTN_X (- (- (- (- SW MARGIN) (rint EX.btn_w)) GAP) SET_BTN_W))
+      (set! SET_BTN_Y (flr (/ (- TOP_H SET_BTN_H) 2.0)))
+      (set! SET_COL_GAP (u 8))
+      (set! SET_COL_W (flr (/ (- (- SW (* 2 MARGIN)) SET_COL_GAP) 2.0)))
+      (set! SET_PADX (u 6))
+      (set! SET_ROW_H (max2 (u 26) (+ LH (u 8))))
+      (set! SET_BTN (max2 (u 18) (- SET_ROW_H (u 4))))
+      (set! SET_Y0 (+ (+ PREP_Y (+ (u 8) TLH)) (u 4)))
       (EX.set_bar_h TOP_H)
       #t
     }))
@@ -279,6 +318,8 @@
       (display " hit_y=") (display (rint HIT_Y))
       (display " lane_h=") (display (rint LANE_H))
       (display " card_h=") (display (rint CARD_H))
+      (display " set_y0=") (display (rint SET_Y0))
+      (display " set_rh=") (display (rint SET_ROW_H))
       (newline)
       #t
     }))
@@ -305,8 +346,216 @@
     (define ss (- sec (* mm 60.0)))
     (cat (String.atom_to_string mm) (cat ":" (pad2 ss)))))
 
+;; 秒数 → "5分30秒" / "5分"（卡片时长文案）
+(define fmt_cn_dur
+  (lambda (sec)
+    (define mm (flr (/ sec 60.0)))
+    (define ss (- sec (* mm 60.0)))
+    (if (== ss 0)
+        (cat (String.atom_to_string mm) "分")
+        (cat (String.atom_to_string mm)
+             (cat "分" (cat (String.atom_to_string ss) "秒"))))))
+
+;; ---------------------------------------------------------------- 可调倒计时配置
+(define cfg_max
+  (lambda (row)
+    (if (== row 0) 30 (if (== row 3) 180 60))))
+
+(define cfg_get
+  (lambda (ex row)
+    (get_item CFG (+ (* ex 4) row))))
+
+(define cfg_set
+  (lambda (ex row v)
+    (set_item! CFG (+ (* ex 4) row) (clampv (rint v) 1 (cfg_max row)))
+    #t))
+
+(define calc_total_sec
+  (lambda (ex)
+    (define act (cfg_get ex 1))
+    (define rel (cfg_get ex 2))
+    (define rest (cfg_get ex 3))
+    (define rep (+ act rel))
+    (define grp (+ (* 10 rep) rest))
+    (* 3 grp)))
+
+(define refresh_texts
+  (lambda ()
+    (define ex 0)
+    (define act 0)
+    (define rel 0)
+    (define rest 0)
+    (define ts 0)
+    (define as "")
+    (define rs "")
+    (define rst "")
+    (define actw "")
+    (define relw "")
+    {
+      (set! ex 0)
+      (while (< ex 2)
+        {
+          (set! act (cfg_get ex 1))
+          (set! rel (cfg_get ex 2))
+          (set! rest (cfg_get ex 3))
+          (set! ts (calc_total_sec ex))
+          (set! as (String.atom_to_string act))
+          (set! rs (String.atom_to_string rel))
+          (set! rst (String.atom_to_string rest))
+          (set! actw (get_item EX_LANE0 ex))
+          (set! relw (get_item EX_LANE1 ex))
+          (set_item! CARD_L1 ex
+            (cat "3组 × 10次 · "
+                 (cat as (cat "秒" (cat actw
+                   (cat " / " (cat rs (cat "秒" relw))))))))
+          (set_item! CARD_L2 ex
+            (cat "约 " (cat (fmt_cn_dur ts)
+              (cat " · " (get_item EX_TIP ex)))))
+          (set_item! EX_SUMMARY ex
+            (cat "3组×10次 · 休息" (cat rst
+              (cat "秒 · 共 " (fmt_clock (* ts 1000))))))
+          (set_item! EX_RHYTHM ex
+            (cat "节奏：" (cat as (cat "秒" (cat actw
+              (cat " → " (cat rs (cat "秒" (cat relw " · 每组10次")))))))))
+          (set_item! EX_DONE_TIME ex
+            (cat "总用时 " (cat (fmt_clock (* ts 1000)) " · 全部动作完成")))
+          (set! ex (+ ex 1))
+        })
+      #t
+    }))
+
+(define cfg_defaults
+  (lambda ()
+    (define i 0)
+    {
+      (set! CFG (elist))
+      (set! i 0)
+      (while (< i 8)
+        {
+          (push CFG (get_item CFG_DEFAULT i))
+          (set! i (+ i 1))
+        })
+      #t
+    }))
+
+(define is_sep_char
+  (lambda (c)
+    (define k (String.charCodeAt 0 c))
+    (if (or (== k 32) (== k 9)) #t (if (== k 10) #t (== k 13)))))
+
+(define parse_cfg
+  (lambda (str)
+    (define n (String.length str))
+    (define i 0)
+    (define k 0)
+    (define tok "")
+    (define v 0)
+    {
+      (set! i 0)
+      (set! k 0)
+      (while (and (< k 8) (< i n))
+        {
+          (while (and (< i n) (is_sep_char (String.charAt str i)))
+            (set! i (+ i 1)))
+          (set! tok "")
+          (while (and (< i n) (not (is_sep_char (String.charAt str i))))
+            {
+              (set! tok (cat tok (String.charAt str i)))
+              (set! i (+ i 1))
+            })
+          (if (> (String.length tok) 0)
+              {
+                (set! v (String.parseNumber tok))
+                (if (number? v)
+                    {
+                      (set! v (rint v))
+                      (set! v (clampv v 1
+                        (if (== (mod k 4) 0) 30
+                            (if (== (mod k 4) 3) 180 60))))
+                      (set_item! CFG k v)
+                      (set! k (+ k 1))
+                    }
+                    #f)
+              }
+              #f)
+        })
+      #t
+    }))
+
+(define save_cfg
+  (lambda ()
+    (define i 0)
+    (define str "")
+    {
+      (set! i 0)
+      (set! str "")
+      (while (< i 8)
+        {
+          (set! str (cat str (String.atom_to_string (get_item CFG i))))
+          (if (< i 7)
+              (set! str (cat str " "))
+              (set! str (cat str "\n")))
+          (set! i (+ i 1))
+        })
+      (Fs.write CFG_PATH str)
+      #t
+    }))
+
+(define load_cfg
+  (lambda ()
+    (define str #null)
+    {
+      (cfg_defaults)
+      (if (Fs.exists CFG_PATH)
+          {
+            (set! str (Fs.read CFG_PATH))
+            (if (null? str) #f (parse_cfg str))
+          }
+          #f)
+      #t
+    }))
+
+(define init_cfg
+  (lambda ()
+    {
+      (load_cfg)
+      (refresh_texts)
+      (display "[snack] cfg ex=0 lead=") (display (cfg_get 0 0))
+      (display " act=") (display (cfg_get 0 1))
+      (display " rel=") (display (cfg_get 0 2))
+      (display " rest=") (display (cfg_get 0 3))
+      (newline)
+      (display "[snack] cfg ex=1 lead=") (display (cfg_get 1 0))
+      (display " act=") (display (cfg_get 1 1))
+      (display " rel=") (display (cfg_get 1 2))
+      (display " rest=") (display (cfg_get 1 3))
+      (newline)
+      #t
+    }))
+
+;; 设置页几何访问器（绘制与命中判定共用同一组公式）
+(define set_col_x
+  (lambda (col)
+    (+ MARGIN (* col (+ SET_COL_W SET_COL_GAP)))))
+
+(define set_row_y
+  (lambda (row)
+    (+ SET_Y0 (* row SET_ROW_H))))
+
+(define set_plus_x
+  (lambda (col)
+    (- (- (+ (set_col_x col) SET_COL_W) SET_PADX) SET_BTN)))
+
+(define set_minus_x
+  (lambda (col)
+    (- (- (set_plus_x col) (u 3)) SET_BTN)))
+
+(define set_btn_y
+  (lambda (row)
+    (+ (set_row_y row) (flr (/ (- SET_ROW_H SET_BTN) 2.0)))))
+
 ;; ---------------------------------------------------------------- 运动流程数据
-;; 阶段表：扁平并行列表（63 个阶段：每组 10 次 × 2 阶段 + 休息 30 秒）
+;; 阶段表：扁平并行列表（63 个阶段：每组 10 次 × 2 阶段 + 组间休息；秒数取自 CFG）
 (define ph_lane (elist))
 (define ph_start (elist))
 (define ph_end (elist))
@@ -330,8 +579,9 @@
 (define build_phases
   (lambda (ex)
     (define t 0)
-    (define act 5000)
+    (define act 0)
     (define rel 0)
+    (define rest 0)
     (define g 0)
     (define r 0)
     {
@@ -341,7 +591,9 @@
       (set! ph_dur (elist))
       (set! ph_grp (elist))
       (set! ph_rep (elist))
-      (set! rel (if (== ex 0) 3000 5000))
+      (set! act (* (cfg_get ex 1) 1000))
+      (set! rel (* (cfg_get ex 2) 1000))
+      (set! rest (* (cfg_get ex 3) 1000))
       (set! t 0)
       (set! g 0)
       (while (< g 3)
@@ -355,8 +607,8 @@
               (set! t (+ t rel))
               (set! r (+ r 1))
             })
-          (add_phase 2 t (+ t 30000) 30000 g 0)
-          (set! t (+ t 30000))
+          (add_phase 2 t (+ t rest) rest g 0)
+          (set! t (+ t rest))
           (set! g (+ g 1))
         })
       (set! ph_count (length ph_lane))
@@ -369,11 +621,13 @@
 (define SCR_PREP 1)
 (define SCR_PLAY 2)
 (define SCR_DONE 3)
+(define SCR_SETTINGS 4)
 (define screen SCR_MENU)
+(define settings_from SCR_MENU)
 (define sel 0)
 (define ex_current 0)
 (define paused 0)
-(define LEAD_MS 5000)
+(define lead_ms 5000)
 (define elapsed 0)
 (define total_ms 330000)
 (define cur_idx 0)
@@ -519,13 +773,21 @@
       #t
     }))
 
+(define draw_settings_button
+  (lambda ()
+    {
+      (draw_button SET_BTN_X SET_BTN_Y SET_BTN_W SET_BTN_H "设置" #f 0 0 0)
+      #t
+    }))
+
 (define draw_menu
   (lambda ()
     {
       (draw_header "运动零食" sel)
+      (draw_settings_button)
       (draw_menu_card 0 CARD_X CARD_Y0 CARD_W CARD_H)
       (draw_menu_card 1 CARD_X CARD_Y1 CARD_W CARD_H)
-      (text_c PM 0 IH "点按卡片选择 · 数字键 1 / 2" (/ SW 2.0) (- SH (u 14)) 120 140 172)
+      (text_c PM 0 IH "点按卡片选择 · S 设置倒计时" (/ SW 2.0) (- SH (u 14)) 120 140 172)
       #t
     }))
 
@@ -558,6 +820,7 @@
       (set! acb (pal_b PAL_ACCENT ex))
       (set! lh2 (+ LH (u 2)))
       (draw_header "运动零食" ex)
+      (draw_settings_button)
       (Gfx.rounded_rect px py pw ph (max2 4 (u 8)) (max2 4 (u 8))
                         (max2 4 (u 8)) (max2 4 (u 8)) 56 74 110 1)
       (Gfx.rounded_rect (+ px 1) (+ py 1) (- pw 2) (- ph 2)
@@ -595,6 +858,84 @@
       #t
     }))
 
+;; ---------------------------------------------------------------- 倒计时设置页
+(define draw_settings_col
+  (lambda (ex col)
+    (define cx 0)
+    (define cy 0)
+    (define cw 0)
+    (define ch 0)
+    (define acr 0)
+    (define acg 0)
+    (define acb 0)
+    (define labels (elist))
+    (define i 0)
+    (define ry 0)
+    (define ty 0)
+    (define vstr "")
+    (define vw 0)
+    (define vx 0)
+    (define mx 0)
+    (define px 0)
+    (define by 0)
+    {
+      (set! cx (set_col_x col))
+      (set! cy PREP_Y)
+      (set! cw SET_COL_W)
+      (set! ch (- PREP_BOT PREP_Y))
+      (set! acr (pal_r PAL_ACCENT ex))
+      (set! acg (pal_g PAL_ACCENT ex))
+      (set! acb (pal_b PAL_ACCENT ex))
+      (set! labels (if (== ex 0) SET_LABELS0 SET_LABELS1))
+      (Gfx.rounded_rect cx cy cw ch (max2 4 (u 8)) (max2 4 (u 8))
+                        (max2 4 (u 8)) (max2 4 (u 8)) 56 74 110 1)
+      (Gfx.rounded_rect (+ cx 1) (+ cy 1) (- cw 2) (- ch 2)
+                        (max2 3 (- (u 8) 1)) (max2 3 (- (u 8) 1))
+                        (max2 3 (- (u 8) 1)) (max2 3 (- (u 8) 1))
+                        20 27 46 1)
+      (Gfx.draw_text_px_w TPX 1 (get_item EX_TITLE ex)
+                          (+ cx (u 8)) (+ cy (u 8)) acr acg acb)
+      (set! i 0)
+      (while (< i 4)
+        {
+          (set! ry (set_row_y i))
+          (Gfx.rounded_rect (+ cx (u 2)) (+ ry (u 1)) (- cw (u 4)) (- SET_ROW_H (u 2))
+                            (max2 2 (u 4)) (max2 2 (u 4))
+                            (max2 2 (u 4)) (max2 2 (u 4))
+                            25 33 55 1)
+          (set! ty (+ ry (flr (/ (- SET_ROW_H IH) 2.0))))
+          (Gfx.draw_text_px PM (get_item labels i) (+ cx SET_PADX) ty 212 224 244)
+          (set! mx (set_minus_x col))
+          (set! px (set_plus_x col))
+          (set! by (set_btn_y i))
+          (set! vstr (cat (String.atom_to_string (cfg_get ex i)) "秒"))
+          (set! vw (Gfx.text_width_px PM vstr))
+          (set! vx (- (- mx (u 4)) vw))
+          (Gfx.draw_text_px PM vstr vx ty acr acg acb)
+          (draw_button mx by SET_BTN SET_BTN "-" #f 0 0 0)
+          (draw_button px by SET_BTN SET_BTN "+" #f 0 0 0)
+          (set! i (+ i 1))
+        })
+      #t
+    }))
+
+(define draw_settings
+  (lambda ()
+    (define acr 0)
+    (define acg 0)
+    (define acb 0)
+    {
+      (set! acr (pal_r PAL_ACCENT sel))
+      (set! acg (pal_g PAL_ACCENT sel))
+      (set! acb (pal_b PAL_ACCENT sel))
+      (draw_header "倒计时设置" sel)
+      (draw_settings_col 0 0)
+      (draw_settings_col 1 1)
+      (draw_button BTN2_A_X BTN_Y BTN2_A_W BOT_BTN_H "恢复默认" #f 0 0 0)
+      (draw_button BTN2_B_X BTN_Y BTN2_B_W BOT_BTN_H "完成" #t acr acg acb)
+      #t
+    }))
+
 ;; ---------------------------------------------------------------- 训练页
 (define draw_countdown_gauge
   (lambda ()
@@ -615,7 +956,7 @@
             (set! lg (pal_g PAL_ACCENT ex))
             (set! lb (pal_b PAL_ACCENT ex))
             (set! rem (- 0 elapsed))
-            (set! frac (/ (+ 0.0 (+ elapsed LEAD_MS)) (+ 0.0 LEAD_MS)))
+            (set! frac (/ (+ 0.0 (+ elapsed lead_ms)) (+ 0.0 lead_ms)))
           }
           {
             (if (== cv_lane 0)
@@ -1082,6 +1423,56 @@
       #t
     }))
 
+(define open_settings
+  (lambda ()
+    (if (or (== screen SCR_MENU) (== screen SCR_PREP))
+        {
+          (set! settings_from screen)
+          (set! screen SCR_SETTINGS)
+          (display "[snack] settings open") (newline)
+        }
+        #f)))
+
+(define close_settings
+  (lambda ()
+    {
+      (set! screen settings_from)
+      (display "[snack] settings close") (newline)
+      #t
+    }))
+
+(define reset_cfg
+  (lambda ()
+    {
+      (cfg_defaults)
+      (refresh_texts)
+      (save_cfg)
+      (display "[snack] cfg reset") (newline)
+      #t
+    }))
+
+(define settings_adjust
+  (lambda (col row delta)
+    (define ex col)
+    (define old 0)
+    (define nv 0)
+    {
+      (set! old (cfg_get ex row))
+      (set! nv (clampv (+ old delta) 1 (cfg_max row)))
+      (if (not (== nv old))
+          {
+            (set_item! CFG (+ (* ex 4) row) nv)
+            (refresh_texts)
+            (save_cfg)
+            (display "[snack] cfg ex=") (display ex)
+            (display " row=") (display row)
+            (display " sec=") (display nv)
+            (newline)
+          }
+          #f)
+      #t
+    }))
+
 (define enter_prep
   (lambda (ex)
     {
@@ -1163,8 +1554,9 @@
     {
       (set! ex_current ex)
       (set! sel ex)
+      (set! lead_ms (* (cfg_get ex 0) 1000))
       (build_phases ex)
-      (set! elapsed (- 0 LEAD_MS))
+      (set! elapsed (- 0 lead_ms))
       (set! cur_idx 0)
       (set! paused 0)
       (set! last_diag_idx -1)
@@ -1175,8 +1567,14 @@
       (display "[snack] start ex=") (display ex)
       (display " total=") (display total_ms)
       (display " session=") (display session_seq) (newline)
-      (display "[snack] lead=") (display LEAD_MS)
+      (display "[snack] lead=") (display lead_ms)
       (display " ex=") (display ex) (newline)
+      (display "[snack] cfg ex=") (display ex)
+      (display " lead=") (display (cfg_get ex 0))
+      (display " act=") (display (cfg_get ex 1))
+      (display " rel=") (display (cfg_get ex 2))
+      (display " rest=") (display (cfg_get ex 3))
+      (newline)
       #t
     }))
 
@@ -1224,23 +1622,60 @@
   (lambda (tx ty x y w h)
     (and (>= tx x) (< tx (+ x w)) (and (>= ty y) (< ty (+ y h))))))
 
+(define settings_tap
+  (lambda (tx ty)
+    (define col 0)
+    (define row 0)
+    {
+      (if (hit_rect tx ty BTN2_A_X BTN_Y BTN2_A_W BOT_BTN_H)
+          (reset_cfg)
+          (if (hit_rect tx ty BTN2_B_X BTN_Y BTN2_B_W BOT_BTN_H)
+              (close_settings)
+              {
+                (set! col 0)
+                (while (< col 2)
+                  {
+                    (set! row 0)
+                    (while (< row 4)
+                      {
+                        (if (hit_rect tx ty (set_minus_x col) (set_btn_y row) SET_BTN SET_BTN)
+                            (settings_adjust col row -1)
+                            #f)
+                        (if (hit_rect tx ty (set_plus_x col) (set_btn_y row) SET_BTN SET_BTN)
+                            (settings_adjust col row 1)
+                            #f)
+                        (set! row (+ row 1))
+                      })
+                    (set! col (+ col 1))
+                  })
+              }))
+      #t
+    }))
+
 (define on_tap
   (lambda (tx ty)
     (define scr screen)
     {
       (if (== scr SCR_MENU)
-          (if (hit_rect tx ty CARD_X CARD_Y0 CARD_W CARD_H)
-              (enter_prep 0)
-              (if (hit_rect tx ty CARD_X CARD_Y1 CARD_W CARD_H)
-                  (enter_prep 1)
-                  #f))
+          (if (hit_rect tx ty SET_BTN_X SET_BTN_Y SET_BTN_W SET_BTN_H)
+              (open_settings)
+              (if (hit_rect tx ty CARD_X CARD_Y0 CARD_W CARD_H)
+                  (enter_prep 0)
+                  (if (hit_rect tx ty CARD_X CARD_Y1 CARD_W CARD_H)
+                      (enter_prep 1)
+                      #f)))
           #f)
       (if (== scr SCR_PREP)
-          (if (hit_rect tx ty BTN2_A_X BTN_Y BTN2_A_W BOT_BTN_H)
-              (go_menu)
-              (if (hit_rect tx ty BTN2_B_X BTN_Y BTN2_B_W BOT_BTN_H)
-                  (start_session sel)
-                  #f))
+          (if (hit_rect tx ty SET_BTN_X SET_BTN_Y SET_BTN_W SET_BTN_H)
+              (open_settings)
+              (if (hit_rect tx ty BTN2_A_X BTN_Y BTN2_A_W BOT_BTN_H)
+                  (go_menu)
+                  (if (hit_rect tx ty BTN2_B_X BTN_Y BTN2_B_W BOT_BTN_H)
+                      (start_session sel)
+                      #f)))
+          #f)
+      (if (== scr SCR_SETTINGS)
+          (settings_tap tx ty)
           #f)
       (if (== scr SCR_PLAY)
           (if (hit_rect tx ty BTN3_X0 BTN_Y BTN3_W BOT_BTN_H)
@@ -1285,17 +1720,26 @@
     (define scr screen)
     {
       (if (== scr SCR_MENU)
-          (if (or (== k 13) (== k 32))
-              (enter_prep sel)
-              (if (== k 49) (enter_prep 0)
-                  (if (== k 50) (enter_prep 1) #f)))
+          (if (or (== k 115) (== k 83))
+              (open_settings)
+              (if (or (== k 13) (== k 32))
+                  (enter_prep sel)
+                  (if (== k 49) (enter_prep 0)
+                      (if (== k 50) (enter_prep 1) #f))))
           #f)
       (if (== scr SCR_PREP)
-          (if (or (== k 13) (== k 32))
-              (start_session sel)
-              (if (== k 49) (set! sel 0)
-                  (if (== k 50) (set! sel 1)
-                      (if (== k 8) (go_menu) #f))))
+          (if (or (== k 115) (== k 83))
+              (open_settings)
+              (if (or (== k 13) (== k 32))
+                  (start_session sel)
+                  (if (== k 49) (set! sel 0)
+                      (if (== k 50) (set! sel 1)
+                          (if (== k 8) (go_menu) #f)))))
+          #f)
+      (if (== scr SCR_SETTINGS)
+          (if (or (== k 8) (== k 13) (== k 32))
+              (close_settings)
+              (if (or (== k 114) (== k 82)) (reset_cfg) #f))
           #f)
       (if (== scr SCR_PLAY)
           (if (== k 32) (toggle_pause)
@@ -1334,7 +1778,9 @@
               (draw_prep)
               (if (== screen SCR_PLAY)
                   (draw_play)
-                  (draw_done))))
+                  (if (== screen SCR_SETTINGS)
+                      (draw_settings)
+                      (draw_done)))))
       #t
     }))
 
@@ -1365,6 +1811,7 @@
 (EX.install_with draw_all)
 (EX.set_style '(24 32 54) '(64 84 122) '(228 236 250) '(255 170 72))
 (layout_init)
+(init_cfg)
 (set! screen SCR_MENU)
 (set! sel 0)
 (set! ex_current 0)
