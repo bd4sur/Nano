@@ -1,8 +1,6 @@
-;@id=shoreclock
-;@title=海岸时钟
-;@version=2026-12-31
 ;; ============================================================================
-;; 海岸时钟（shoreclock）—— 灵机 App：实时海岸场景 + 数字时钟 / 公历 / 农历
+;; 海岸时钟核心库（clock_shore）—— 由原 app/shoreclock.scm 降格为共享库
+;; 供 app/clock.scm（统一时钟 App）使用：实时海岸场景 + 数字时钟 / 公历 / 农历
 ;;
 ;; 背景来自共享库 app/lib/shore.scm（原 app/shore.scm 提炼为背景渲染库；其视觉
 ;; 效果移植自 ShoreUI：https://github.com/terry65536/ShoreUI）：
@@ -38,8 +36,8 @@
 (native Touch)
 
 (import SH "app/lib/shore.scm")
-(import EX "app/lib/exit.scm")
 (import AL "app/lib/almanac.scm")
+(import EX "app/lib/exit.scm")
 
 ;; ---- 时区（与其它 App 一致：北京时间 UTC+8）--------------------------------
 (define TZ_SEC 28800)
@@ -227,9 +225,10 @@
     (define iht 0) (define ihd 0) (define ihl 0) (define ihb 0)
     (define pw 0) (define ph 0)
     (define maxpw 0) (define maxph 0)
-    (define reserve 0) (define ks 1.0) (define bw 0)
+    (define reserve 0) (define ks 1.0) (define bw 0) (define mbw 0)
     (define fit 0)
     (define tops 0)
+    (define topy 8)
 
     (set! w (max2 1 (rnd (Gfx.width))))
     (set! h (max2 1 (rnd (Gfx.height))))
@@ -257,7 +256,11 @@
     (set! ks (max2 1.0 scv))
     (set! bw (max2 (rnd (* 46.0 ks))
                    (+ (rnd (Gfx.text_width_px_w pmw 0 "退出")) (rnd (* 8.0 ks)))))
-    (set! reserve (+ bw (rnd (* 4.0 ks))))
+    ;; 右上角同时有「模式切换」按钮（外壳 app/clock.scm 绘制，宽与退出按钮同量级），
+    ;; 叠加面板必须把两枚按钮 + 间距都让出来，避免文字被按钮压住。
+    (set! mbw (max2 (rnd (* 46.0 ks))
+                    (+ (rnd (Gfx.text_width_px_w pmw 0 "海岸")) (rnd (* 8.0 ks)))))
+    (set! reserve (+ (+ bw mbw) (rnd (* 8.0 ks))))
     (set! maxpw (max2 40 (- (- w (* 2 mg)) reserve)))
     (set! maxph (max2 30 (Math.floor (* (* 1.0 h) 0.60))))
 
@@ -291,7 +294,16 @@
               }))
     })
 
-    (set! PAN_X mg) (set! PAN_Y mg)
+    ;; 极端大字号下即使收到最小 8px，叠加块仍可能宽过「退出 + 模式」两枚按钮留下的
+    ;; 横向空间：此时把面板整体移到顶栏按钮下方，横向放宽到整屏（不压按钮）。
+    (set! topy mg)
+    (if (> pw maxpw)
+        {
+          (set! topy (max2 mg (+ (+ (rnd EX.btn_y) (rnd EX.btn_h)) (u 4))))
+          (set! maxpw (max2 40 (- w (* 2 mg))))
+        }
+        #f)
+    (set! PAN_X mg) (set! PAN_Y topy)
     (set! PAN_W pw) (set! PAN_H ph)
     (set! PAN_RAD rad)
     (set! TXT_X (+ PAN_X padx))
@@ -300,7 +312,7 @@
     (set! LH_LUNAR lhl) (set! LH_BAY lhb)
     ;; 文字整体下移：第一行实际墨迹顶与左侧墨迹边距对齐（约 TXT_X + 1 设计 px），
     ;; 之后按实际墨迹高度与视觉间距依次排日期、农历（不再用含行框留白的行高）。
-    (set! tops (+ TXT_X (u 1)))
+    (set! tops (+ (+ PAN_Y padx) (u 1)))
     (set! Y_TIME (ink_y_at ft 1 s_time tops))
     (set! tops (+ tops iht))
     (set! tops (+ tops gap1))
@@ -495,8 +507,6 @@
     {
       (SH.render NOW_MIN_OF_DAY PHASE)
       (draw_overlay)
-      (EX.draw_button)
-      (Gfx.refresh)
       #t
     }))
 
@@ -507,22 +517,18 @@
       (update_clock)
       (update_bay_text)
       (SH.relayout)
-      (redraw_now)
       #t
     }))
 
 (define tick
   (lambda ()
     {
-      (EX.check)
       (handle_touch)
       (update_clock)
       (set! PHASE (+ PHASE 1))
       (set! T0 (System.timestamp))
       (SH.render NOW_MIN_OF_DAY PHASE)
       (draw_overlay)
-      (EX.draw_button)
-      (Gfx.refresh)
       (set! DT (- (System.timestamp) T0))
       (set! FRAME_N (+ FRAME_N 1))
       (if (== (mod FRAME_N 16) 0)
@@ -535,13 +541,26 @@
           #f)
     }))
 
-;; ---- 启动 ----------------------------------------------------------------
-(layout_init)
-(set! BAY_IDX (SH.get_bay))
-(update_bay_text)
-(update_clock)
-(EX.install_with redraw_now)
-(EX.on_resume relayout)
-(SH.setup)
-(redraw_now)
-(set! _timer (System.set_interval 125 tick))
+;; ---- 库入口（由外壳 app/clock.scm 调用）----------------------------------
+;; init     启动时一次：版面/海岸表初始化、同步地点与时间（不画屏不推屏）
+;; relayout 从后台/挂起恢复或字号变化时重排
+;; redraw_now 用当前时间与相位重画静止一帧（不推进相位、不推屏）
+;; tick     每拍（外壳按 ~125ms 节流调用）：推进相位并重绘（不画退出/模式按钮、不推屏）
+(define on_show
+  (lambda ()
+    {
+      ;; 切回海岸模式时取消未完成的地点按钮手势（触摸边沿已由外壳按钮吞掉）。
+      (set! BAY_ARMED 0)
+      #t
+    }))
+
+(define init
+  (lambda ()
+    {
+      (layout_init)
+      (set! BAY_IDX (SH.get_bay))
+      (update_bay_text)
+      (update_clock)
+      (SH.setup)
+      #t
+    }))

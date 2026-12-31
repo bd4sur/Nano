@@ -1,8 +1,6 @@
-;@id=chronoglow
-;@title=光粒时钟
-;@version=2026-12-24
 ;; ============================================================================
-;; 光粒时钟（chronoglow）—— 灵机 App：**大量自由流动的发光粒子聚集成 Arial 数字**
+;; 光粒时钟核心库（clock_glow）—— 由原 app/chronoglow.scm 降格为共享库
+;; 供 app/clock.scm（统一时钟 App）使用：**大量自由流动的发光粒子聚集成 Arial 数字**
 ;;
 ;; 字形不是点阵、也不是七段单线，而是 **Liberation Sans Bold（Arial 度量兼容的粗体）
 ;; 的真实字形**面积采样点**：离线（infer/tools/gen_digit_points.py）把 TrueType 轮廓
@@ -168,7 +166,7 @@
 ;; ==== 字形数据（Arial/Liberation Sans Bold 数字点表）============================
 ;; 由 `infer/tools/gen_digit_points.py` 生成，**请勿手工编辑**；改字体/字号用：
 ;;   python3 infer/tools/gen_digit_points.py --em 66 --step 2.7 --jitter 0.35
-;; （脚本默认 --splice 本文件，会精确替换下面 BEGIN/END 之间的内容）
+;; （脚本默认 --splice app/lib/clock_glow.scm，会精确替换下面 BEGIN/END 之间的内容）
 ;;   GD_PTS 扁平点表 (x y ...)：x 从数字笔位原点算起、y 从数字上边缘算起（屏幕坐标向下）
 ;;   GD_BASE/GD_CNT：'0'..'9' 与 ':' 在表里的起点与点数；GD_ADV/GD_CADV 步进；GD_H 字高
 ;; ==== BEGIN GDATA ====
@@ -176,7 +174,7 @@
 ;; 字体：LiberationSans-Bold.ttf　em=66.0px
 ;; 实心：面密度步长=2.7px 抖动=0.35×step
 ;; 描边：轮廓步长=2.4px + 内部网格=5.6px（稀疏内部）
-;; 数据用途见 app/chronoglow.scm 文件头；改字体/字号直接重跑本脚本即可（自动替换该区段）。
+;; 数据用途见 app/lib/clock_glow.scm 文件头；改字体/字号直接重跑本脚本即可（自动替换该区段）。
 
 (define GD_EM 66)
 (define GD_ADV 36.7061)
@@ -2011,7 +2009,6 @@
     ;; ---- 按钮可见性倒计时（默认隐藏；触摸后显示 10 秒）----
     (if (> BTMR 0.0) (set! BTMR (- BTMR (/ now 1000.0))) #f)
     (if (< BTMR 0.0) (set! BTMR 0.0) #f)
-    (EX.check)
     ;; ---- 触屏：按下沿先判按钮；不在按钮上则作为"排斥扰动" ----
     (set! RTX (Touch.x))
     (set! RTY (Touch.y))
@@ -2098,15 +2095,11 @@
           (else        (draw_clock_orig T)))
     (set! A3 (+ A3 (- (Diag.ms) P0))) (set! P0 (Diag.ms))
     ;; 按钮默认隐藏：只有 BTMR>0 才画、才接受点按（见上面的按下沿判定）。
-    ;; 右上角「退出」按钮跟着一起显隐；(EX.set_shown 1) 在"手指还按着"时会自行延后到
-    ;; 抬手后再生效（避免"触摸唤出按钮"的那一下被当成按在退出按钮上）。
+    ;; 右上角「退出」按钮与模式切换按钮由外壳 app/clock.scm 统一绘制与推屏。
     (set! vis (if (> BTMR 0.0) 1 0))
-    (if (not (== vis EXVIS)) { (set! EXVIS vis) (EX.set_shown vis) } #f)
     (if (== vis 1) (draw_buttons) #f)
-    (if (== vis 1) (EX.draw_button) #f)
-    (if (not (== vis VISP)) { (set! VISP vis) } #f)
     (set! A4 (+ A4 (- (Diag.ms) P0))) (set! P0 (Diag.ms))
-    (Gfx.refresh)
+    ;; 外壳在调用本函数后画模式/退出按钮并 (Gfx.refresh)，这里只记本拍绘制耗时
     (set! A5 (+ A5 (- (Diag.ms) P0)))
     (set! FRAMES (+ FRAMES 1))
     (set! ACC (+ ACC (- (Diag.ms) w0)))
@@ -2177,22 +2170,39 @@
 ;;   放大目视对照：`node grab_cg_frames.js ...` 出 8 帧 4× 蒙太奇。
 ;; ============================================================================
 
-;; ---- 启动 ----------------------------------------------------------------
-(define _timer 0)
+;; ---- 库入口（由外壳 app/clock.scm 调用）----------------------------------
+;; init     启动时一次：建容量/版面/正弦表/粒子/目标点/波场并读时间（不画屏不推屏）
+;; relayout 从后台/挂起恢复或字号变化时重排（重建版面与目标点）
+;; tick     每拍：更新并绘制当前帧（不画退出/模式按钮、不推屏）
+(define on_show
+  (lambda ()
+    {
+      ;; 切回光粒模式时清掉控制条与触摸残留（切换那一下的按下/松开沿已由外壳吞掉，
+      ;; 这里再用短 GUARD 吃掉亚帧点按保底可能补报的一拍电平）。
+      (set! GUARD 3)
+      (set! BTMR 0.0)
+      (set! BHOLD 0)
+      (set! PRESSED #f)
+      (set! REPT 0)
+      #t
+    }))
 
-(EX.install)
-(EX.set_shown 0)                   ; 退出按钮也默认隐藏（触摸后与底部按钮一起出现）
-(EX.on_resume relayout)
-(build_capacity)
-(layout_init)
-(build_sintab)
-(build_particles)
-(build_targets)
-(wave_init)
-(set! LASTMS (Diag.ms))
-(read_time)
-(draw_bg 0.0)
-(draw_dust 0.0)
-(draw_clock 0.0)
-(Gfx.refresh)
-(set! _timer (System.set_interval TICK_MS tick))
+;; 控制条（底部六枚按钮）当前是否可见：1 = 可见 / 0 = 隐藏。
+;; 外壳 app/clock.scm 用同一状态同步顶部的「模式」「退出」两枚按钮。
+(define is_visible
+  (lambda ()
+    (if (> BTMR 0.0) 1 0)))
+
+(define init
+  (lambda ()
+    {
+      (build_capacity)
+      (layout_init)
+      (build_sintab)
+      (build_particles)
+      (build_targets)
+      (wave_init)
+      (set! LASTMS (Diag.ms))
+      (read_time)
+      #t
+    }))

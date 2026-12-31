@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """把 TrueType 数字字形采样成"粒子目标点"表，输出灵机（Animac）Scheme 模块。
 
-用途：`infer/app/chronoglow.scm`（光粒时钟）的字形。粒子要"聚成 Arial 数字"，
+用途：`infer/app/lib/clock_glow.scm`（光粒时钟）的字形。粒子要"聚成 Arial 数字"，
 就需要字形墨迹范围内的采样点 —— 运行时没有字体栅格化器（Gfx 也没有像素回读），
 所以在**离线**把轮廓 flatten、按面密度均匀取点，粘成 Scheme 字面量。
 
-输出：默认**直接内联**进 `infer/app/chronoglow.scm` 的 `BEGIN GDATA` / `END GDATA`
+输出：默认**直接内联**进 `infer/app/lib/clock_glow.scm` 的 `BEGIN GDATA` / `END GDATA`
 标记之间（App 是自包含的，仓库里没有额外的数据文件）；加 `--out 路径` 则改为写独立片段。
 数据内容：
   GD_EM        字号（px，em 方框）
@@ -163,7 +163,7 @@ def main():
     ap.add_argument("--out", default=None,
                     help="写成独立片段文件（不给则内联进 --splice 指定的 App）")
     ap.add_argument("--splice", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                     "..", "app", "chronoglow.scm"),
+                                                     "..", "app", "lib", "clock_glow.scm"),
                     help="要内联的目标 App（替换其中 BEGIN GDATA..END GDATA 区段）")
     ap.add_argument("--preview", default=None)
     args = ap.parse_args()
@@ -274,7 +274,7 @@ def main():
     lines.append(f";; 字体：{os.path.basename(font_path)}　em={args.em}px")
     lines.append(f";; 实心：面密度步长={args.step}px 抖动={args.jitter}×step" + _extra)
     lines.append(f";; 描边：轮廓步长={args.outline_step}px + 内部网格={args.fill_step}px（稀疏内部）")
-    lines.append(";; 数据用途见 app/chronoglow.scm 文件头；改字体/字号直接重跑本脚本即可（自动替换该区段）。")
+    lines.append(";; 数据用途见 app/lib/clock_glow.scm 文件头；改字体/字号直接重跑本脚本即可（自动替换该区段）。")
     lines.append("")
     lines.append(f"(define GD_EM {_num(args.em)})")
     lines.append(f"(define GD_ADV {_num(adv['0'])})")
