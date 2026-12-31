@@ -1,8 +1,8 @@
-;@id=exercisesnack
-;@title=运动零食
+;@id=exercise
+;@title=运动
 ;@version=2026-12-24
 ;; ============================================================================
-;; 运动零食（Exercise Snack）—— 灵机应用程序
+;; 运动（Exercise）—— 灵机应用程序
 ;;
 ;; 用音游的节奏轨道指导碎片化运动：三种颜色的下落长条分别代表「发力」「放下/放松」
 ;; 「组间休息」，落到下方判定线时开始对应阶段，并在判定线处随剩余时间收缩（长按音符）。
@@ -10,7 +10,7 @@
 ;; (System.timestamp) 为准，不依赖帧率/定时器回调次数，也不受运行时时间片设置影响。
 ;;
 ;; 所有倒计时秒数（预备倒计时、抬起/放下或收紧/放松、组间休息）均可在「设置」页自主调节，
-;; 通过 +/- 步进（每秒 1 档）并持久化到 data/exercisesnack.cfg；默认值：
+;; 通过 +/- 步进（每秒 1 档）并持久化到 data/exercise.cfg；默认值：
 ;;   坐姿提踵：预备 5 秒；抬起保持 5 秒 → 慢慢放下 3 秒；组间休息 30 秒；3 组 × 10 次；共 5:30
 ;;   提肛    ：预备 5 秒；收紧保持 5 秒 → 放松 5 秒；组间休息 30 秒；3 组 × 10 次；共 6:30
 ;;
@@ -76,7 +76,7 @@
 
 ;; 可调倒计时配置：按 [ex(0/1) * 4 + row] 平铺 8 个数（单位：秒）
 ;; row: 0=预备倒计时 / 1=发力保持 / 2=放松(放下) / 3=组间休息
-(define CFG_PATH "data/exercisesnack.cfg")
+(define CFG_PATH "data/exercise.cfg")
 (define CFG_DEFAULT '(5 5 3 30  5 5 5 30))
 (define CFG (elist))
 (define SET_LABELS0 '("预备" "抬起" "放下" "休息"))
@@ -783,7 +783,7 @@
 (define draw_menu
   (lambda ()
     {
-      (draw_header "运动零食" sel)
+      (draw_header "运动" sel)
       (draw_settings_button)
       (draw_menu_card 0 CARD_X CARD_Y0 CARD_W CARD_H)
       (draw_menu_card 1 CARD_X CARD_Y1 CARD_W CARD_H)
@@ -819,7 +819,7 @@
       (set! acg (pal_g PAL_ACCENT ex))
       (set! acb (pal_b PAL_ACCENT ex))
       (set! lh2 (+ LH (u 2)))
-      (draw_header "运动零食" ex)
+      (draw_header "运动" ex)
       (draw_settings_button)
       (Gfx.rounded_rect px py pw ph (max2 4 (u 8)) (max2 4 (u 8))
                         (max2 4 (u 8)) (max2 4 (u 8)) 56 74 110 1)
@@ -1372,7 +1372,7 @@
       (set! acr (pal_r PAL_ACCENT ex))
       (set! acg (pal_g PAL_ACCENT ex))
       (set! acb (pal_b PAL_ACCENT ex))
-      (draw_header "运动零食" ex)
+      (draw_header "运动" ex)
       (Gfx.rounded_rect px py pw ph (max2 4 (u 8)) (max2 4 (u 8))
                         (max2 4 (u 8)) (max2 4 (u 8)) 56 74 110 1)
       (Gfx.rounded_rect (+ px 1) (+ py 1) (- pw 2) (- ph 2)

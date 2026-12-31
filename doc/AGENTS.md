@@ -30910,10 +30910,10 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
 - 9002 端口静态服务全程未启停（pid 280310 不变），只读校验：`/index.html` → 200、
   `/res/320x240/llos_gui.wasm` 的 Content-Length 与本地新产物一致（6010212 B）。
 
-# 2026-12-24 灵机 App 运动零食（app/exercisesnack.scm）：音游式碎片运动指导
+# 2026-12-24 灵机 App 运动（app/exercise.scm）：音游式碎片运动指导
 
-新增纯 Scheme 灵机应用程序 `infer/app/exercisesnack.scm`（元数据 `;@id=exercisesnack` /
-`;@title=运动零食` / `;@version=2026-12-24`），只针对 **Nano-WASM-GUI** 目标；**无 C/HAL/构建脚本改动**
+新增纯 Scheme 灵机应用程序 `infer/app/exercise.scm`（元数据 `;@id=exercise` /
+`;@title=运动` / `;@version=2026-12-24`），只针对 **Nano-WASM-GUI** 目标；**无 C/HAL/构建脚本改动**
 （`build_wasm_gui.sh` 会自动把 `app/` 整树镜像业务资源并把源码加入 manifest p1）。
 
 ## 功能与界面
@@ -30926,7 +30926,7 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
   每列 4 项可调倒计时：预备、抬起/收紧、放下/放松、组间休息；每项配 −/+ 按钮，每次调节 1 秒
   （范围：预备 1–30、发力/放松 1–60、休息 1–180）；「恢复默认」恢复 `5/5/3/30` 与 `5/5/5/30`，
   「完成」/Backspace/Enter 返回。修改即时重算菜单卡片、准备页节奏/总时长、完成页用时并写入
-  `data/exercisesnack.cfg`（WASM 经 Fs 同步 IndexedDB；重新进入 App 或刷新页面后保留）。
+  `data/exercise.cfg`（WASM 经 Fs 同步 IndexedDB；重新进入 App 或刷新页面后保留）。
 - **训练页（音游风格）**：
   - **开始前 5 秒准备倒计时**（坐姿提踵与提肛均适用，倒计时结束后才进入第 1 组第 1 次；
     期间音符从上方落入、倒计时环填充，暂停/重来同样冻结/重置倒计时；不计入训练进度与总时长）。
@@ -30963,9 +30963,9 @@ NEE/弹射/采样序列表、累积缓冲与隔拍交错）一行未改**，只�
 
 ## 验证（真 WASM + 无头 Chromium）
 
-- `python3 infer/tools/check_scm_arity.py infer/app/exercisesnack.scm`：0 处问题。
+- `python3 infer/tools/check_scm_arity.py infer/app/exercise.scm`：0 处问题。
 - `cd infer && bash build_wasm_gui.sh`：5 档分辨率全部编译通过（仅既有无关警告），manifest 含
-  `app/exercisesnack.scm`（p1）。
+  `app/exercise.scm`（p1）。
 - Playwright（Chromium 1248）端到端：主菜单进入 → 卡片/准备页 → 开始；开始后先有 5s 准备倒计时
   （`[snack] lead=5000`），倒计时结束进入第 1 阶段；坐姿提踵（相对训练起点）5s→放下（3 秒）、
   8s→第 2 次抬起、80s→组间休息、330s→完成；提肛 5s→放松、10s→第 2 次收紧、100s→组间休息、
