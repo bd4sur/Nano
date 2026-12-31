@@ -1,6 +1,6 @@
 ;@id=globe
 ;@title=玲珑地球仪
-;@version=2026-12-18
+;@version=2026-12-31
 ;; ============================================================================
 ;; 玲珑地球仪（Globe）—— 灵机应用程序
 ;;
@@ -55,10 +55,11 @@
 ;;   逐像素 dot = n·s 就是太阳天顶角余弦：>0 昼、<0 夜；dot=0 的大圆在屏幕上的投影
 ;;   即晨昏线（一个椭圆），dot∈[-0.2,0] 是暮光过渡带。
 ;;
-;; 渲染节奏（为什么不是每帧整屏重算）：一次整球绘制约 3 万像素、约 600 万条 VM 指令
-;;   （wasm 上实测 ≈0.35s 纯解释执行）。而太阳在屏幕上每分钟只移动 0.4 像素，所以：
-;;     · 场景（球体/大气）每 SCENE_S=30 秒重算一次，且**分条渐进**绘制
-;;       （每拍画 STRIP 行推一次屏），一次重绘跨 ~20 拍完成，看不出"刷"的感觉；
+;; 渲染节奏（为什么不是每帧整屏重算）：太阳在屏幕上每分钟只移动 0.4 像素，所以：
+;;     · 场景（球体/大气）每 SCENE_S=30 秒重算一次，按 STRIP 条带顺序绘制、每条推屏
+;;       （时间片不足时由宿主自动跨帧续跑）；逐像素内核做了**数值逐位等价**的优化
+;;       （局部槽化热循环、精确常量折叠、复用逐位相同的子表达式），WASM 实测较原版
+;;       快约 4 倍，且画质/像素与原版完全一致；
 ;;     · 只有左上角时钟每秒钟重画两行字（fill_rect + draw_text，脏区极小）。
 ;;   稳态 CPU 占用几个百分点（实测 2.6%，含空间站图层）。
 ;;   空间站图层另有一条轻路径：标记在屏幕上只走 0.09 px/s（92.3 分钟绕一圈 ~600 px），
@@ -279,6 +280,7 @@
       (if (< RAD 1.0) (set! RAD 1.0) #f)
       (set! RINV (/ 1.0 RAD))
       (set! R2I (/ 1.0 (* RAD RAD)))
+      (set! EDGE_K (* RAD EDGE_FADE))
       (set! XMAXR (* RAD XMAX))
       (set! XMAX2 (* XMAXR XMAXR))
       (set! ROW_Y0 (Math.ceil (- CY XMAXR)))
@@ -566,6 +568,12 @@
 (define AUR_PL (* AUR_PLO AUR_PLO))
 (define AUR_PH (* AUR_PHI AUR_PHI))
 
+;; 精确等价常量折叠（原表达式的常量部分只算一次，量化值与原逐像素计算逐位相同）
+(define HS2P1 (+ 1.0 HS2))
+(define ATM_AMB1 (- 1.0 ATM_AMB))
+(define SUN_FLOOR1 (- 1.0 SUN_FLOOR))
+(define EDGE_K 0.0)                 ; RAD × EDGE_FADE（layout_calc 现算）
+
 ;; 空间站图层（中国空间站 CSS / 天和）：绘制参数
 ;;
 ;; 比例：与地球同一把尺 —— 地球半径 RAD 像素 = RE_EQ 6378.137 km ⇒ 1 px ≈ 70.9 km。
@@ -659,6 +667,8 @@
 
 (define rnd_y ROW_Y0)               ; 下一待绘制行
 (define rnd_mode 0)                 ; 0 = 空闲，1 = 整质量分条绘制中
+(define prev_dirty 0)               ; 1 = 粗预览画过，整质量重绘前需清理预览越界环带
+(define bar_dirty 0)                ; 1 = 底栏按钮区被擦除/重绘覆盖，需补画底栏
 (define hud_dim 0)                  ; 1 = HUD 已隐藏
 (define clk_sec -1)                 ; 上次绘制时钟的 sim_s（-1 = 待重画）
 (define scen_sod 0.0)               ; 上次场景开始的 UTC 秒
@@ -886,6 +896,14 @@
       (set! i (+ i 1))
     })))
 
+;; 恢复底栏（工程底栏区无星点：星图只画在 INFO_Y 上方）：先按背景渐变重铺整条底栏，
+;; 再重画 5 枚按钮。仅在擦除/重绘确实压到按钮区后调用，避免非幂等 AA 重描与误伤。
+(define repair_bar
+  (lambda ()
+    (bg_fill 0 BOT_Y W (- H BOT_Y))
+    (draw_btns)
+    (set! bar_dirty 0)))
+
 ;; 触点落在哪个按钮上（不在控制条里返回 -1）
 (define btn_hit
   (lambda (px py)
@@ -1082,7 +1100,14 @@
 (define st_mark_b
   (lambda ()
     (set! st_bx0 st_nx0) (set! st_bx1 st_nx1)
-    (set! st_by0 st_ny0) (set! st_by1 st_ny1)))
+    (set! st_by0 st_ny0) (set! st_by1 st_ny1)
+    ;; 当前位置标记（含光晕）落到下沿按钮区时，画完标记后需恢复底栏按钮
+    (if (and (< (* 1.0 st_bx0) (- W BTN_X0))
+             (and (and (> (* 1.0 st_bx1) BTN_X0)
+                       (< (* 1.0 st_by0) (+ BTN_Y BTN_H)))
+                  (> (* 1.0 st_by1) BTN_Y)))
+        (set! bar_dirty 1)
+        #f)))
 
 ;; 一段轨道线，按行裁剪到 [ya, yb) 后**抗锯齿**绘制（1px、不透明混合）。
 ;; 为什么不用 (Gfx.set_clip) 限制范围：裁剪矩形只对 draw_point / fill_rect / 圆角矩形 /
@@ -1165,6 +1190,13 @@
 ;; 最多到 ~97px（含抗锯齿溢出），所以"背景 = 那条渐变公式"在这里是精确的。
 (define st_bg_out
   (lambda (x0 y0 x1 y1)
+    ;; 若擦除矩形压到底栏按钮区，记录待补画（背景重填会盖掉按钮）
+    (if (and (< (* 1.0 x0) (- W BTN_X0))
+             (and (and (> (* 1.0 x1) BTN_X0)
+                       (< (* 1.0 y0) (+ BTN_Y BTN_H)))
+                  (> (* 1.0 y1) BTN_Y)))
+        (set! bar_dirty 1)
+        #f)
     (define y y0)
     (define dy 0.0)
     (define dy2 0.0)
@@ -1245,6 +1277,71 @@
 (define st_erase_marker
   (lambda ()
     (st_bg_out st_bx0 st_by0 st_bx1 st_by1)))
+
+;; 清理粗预览块可能越出整质量渲染覆盖范围的环带（仅在预览后启动整质量重绘前调用）。
+;; 预览块（ST_PREV×ST_PREV）会涂到圆盘边缘外/整质量采样漏掉的最右列；这里在整质量
+;; 着色前把 [RIN, ROUT] 环带先填回背景渐变，随后整质量只覆盖自己实际绘制的像素，
+;; 未被覆盖的边缘像素就保持正确的背景（不再留预览残影）；环/标记/HUD 稍后按原顺序重画。
+;; 预览帧本身的绘制路径完全不变。
+(define st_clean_band
+  (lambda ()
+    (define y 0)
+    (define dy 0.0)
+    (define dy2 0.0)
+    (define rin 0.0)
+    (define rout 0.0)
+    (define rin2 0.0)
+    (define rout2 0.0)
+    (define xo 0.0)
+    (define xi 0.0)
+    (define xl 0.0)
+    (define xr 0.0)
+    (define xa 0.0)
+    (define xb 0.0)
+    (define w 0.0)
+    (set! rin (- XMAXR 3.0))
+    (if (< rin 0.0) (set! rin 0.0) #f)
+    (set! rout (+ XMAXR (- ST_PREV 0.5)))
+    (set! rin2 (* rin rin))
+    (set! rout2 (* rout rout))
+    (if (and (< (- CY rout) (+ BTN_Y BTN_H))
+             (> (+ CY rout) BTN_Y))
+        (set! bar_dirty 1)
+        #f)
+    (while (< y H) {
+      (set! dy (- (* 1.0 y) CY))
+      (set! dy2 (* dy dy))
+      (if (< dy2 rout2)
+          {
+            (set! xo (Math.sqrt (- rout2 dy2)))
+            (set! xl (- CX xo))
+            (set! xr (+ CX xo))
+            (if (< dy2 rin2)
+                {
+                  (set! xi (Math.sqrt (- rin2 dy2)))
+                  ;; 左环带 [xl, CX-xi)，右环带 (CX+xi, xr]
+                  (set! xa (Math.floor (- xl 1.0)))
+                  (set! xb (Math.floor (+ (- CX xi) 1.0)))
+                  (if (< xa 0.0) (set! xa 0.0) #f)
+                  (if (> xb (* 1.0 W)) (set! xb (* 1.0 W)) #f)
+                  (if (> xb xa) (bg_fill xa y (- xb xa) 1.0) #f)
+                  (set! xa (Math.floor (- (+ CX xi) 1.0)))
+                  (set! xb (Math.floor (+ xr 2.0)))
+                  (if (< xa 0.0) (set! xa 0.0) #f)
+                  (if (> xb (* 1.0 W)) (set! xb (* 1.0 W)) #f)
+                  (if (> xb xa) (bg_fill xa y (- xb xa) 1.0) #f)
+                }
+                {
+                  (set! xa (Math.floor (- xl 1.0)))
+                  (set! xb (Math.floor (+ xr 2.0)))
+                  (if (< xa 0.0) (set! xa 0.0) #f)
+                  (if (> xb (* 1.0 W)) (set! xb (* 1.0 W)) #f)
+                  (if (> xb xa) (bg_fill xa y (- xb xa) 1.0) #f)
+                })
+          }
+          #f)
+      (set! y (+ y 1))
+    })))
 
 ;; 背景重填的"只在渲染窗之外"版本（st_bg_out 的矩形封装，x1/y1 为并集边界）。
 ;; 贴在屏幕四边的文字带（信息行、空间站信息卡）用了它：**绝不能拿不透明的背景色
@@ -1329,7 +1426,7 @@
             (set! xb (+ CX xe))
           }
           #f)
-      (if (< xa 0.0) (set! xa 0.0) #f)
+      (set! xa (if (< xa 0.0) 0.0 xa))
       (if (> xb (* 1.0 W)) (set! xb (* 1.0 W)) #f)
       ;; 左段 [x0, xa) 与右段 [xb, x1] 在着色窗之外
       (set! la x0)
@@ -1376,6 +1473,12 @@
     (if (> y1 H) (set! y1 H) #f)
     (if (< x0 0) (set! x0 0) #f)
     (if (> x1 W) (set! x1 W) #f)
+    (if (and (< (* 1.0 x0) (- W BTN_X0))
+             (and (and (> (* 1.0 x1) BTN_X0)
+                       (< (* 1.0 y0) (+ BTN_Y BTN_H)))
+                  (> (* 1.0 y1) BTN_Y)))
+        (set! bar_dirty 1)
+        #f)
     (st_repaint y0 y1 x0 x1)        ; 这一带先精确擦回背景状态
     (st_ring y0 y1)                 ; 环只补这一带（AA 线不受裁剪区约束 ⇒ 行裁剪）
     (st_marker)
@@ -1395,6 +1498,7 @@
     (if (rect_hit x0 y0 x1 y1 0 0 (+ (+ CLK_X CLK_W) (u 2)) TOP_H)
         (if (== hud_dim 0) (draw_clock) #f)
         #f)
+    (if (== bar_dirty 1) (repair_bar) #f)
     (Gfx.refresh)
     (set! st_bx0 st_nx0) (set! st_bx1 st_nx1)
     (set! st_by0 st_ny0) (set! st_by1 st_ny1)
@@ -1542,6 +1646,13 @@
           (st_erase_marker)
         }
         #f)
+    (if (== prev_dirty 1)
+        {
+          (st_clean_band)
+          (set! prev_dirty 0)
+        }
+        #f)
+    (if (== bar_dirty 1) (repair_bar) #f)
     (st_begin)                      ; 空间站图层缓存（与当前视点/时刻一致）
     (set! scen_sod sim_s)
     (set! scene_dirty 0)
@@ -1553,6 +1664,41 @@
 
 (define rnd_draw
   (lambda (y0 y1 st)
+    ;; 热循环只读局部槽（原模块变量的值在本调用内不变 → 数值逐位相同，仅省去逐像素 load）
+    (define W_ W) (define CX_ CX) (define CY_ CY) (define R2I_ R2I)
+    (define XM2_ XMAX2) (define RAD_ RAD) (define DEG_ DEG) (define ROWH_ ROWH)
+    (define TCOLS_ TCOLS) (define ROWLAST_ ROWLAST) (define RC_ RC)
+    (define RS_ RS) (define RSn_ RSn) (define vlat_s_ vlat_s) (define vlat_c_ vlat_c)
+    (define SE_ SE) (define SN_ SN) (define SU_ SU) (define lonbase_ lonbase)
+    (define HX_ HX) (define HY_ HY) (define HZ_ HZ) (define clouds_ clouds_on)
+    (define ATM_R_ ATM_R) (define ATM_G_ ATM_G) (define ATM_B_ ATM_B)
+    (define ATM_FLOOR_ ATM_FLOOR) (define ATM_AMB_ ATM_AMB) (define ATM_AMB1_ ATM_AMB1)
+    (define ATM_LIFT_ ATM_LIFT) (define ATM_LIFT_K_ ATM_LIFT_K)
+    (define EDGE_K_ EDGE_K) (define HS2P1_ HS2P1)
+    (define SUN_FLOOR_ SUN_FLOOR) (define SUN_FLOOR1_ SUN_FLOOR1)
+    (define SUN_SOFT_ SUN_SOFT) (define DUSK_HI_ DUSK_HI) (define DUSK_SPAN_ DUSK_SPAN)
+    (define CLOUD_K_ CLOUD_K) (define CIRRUS_K_ CIRRUS_K)
+    (define CIRRUS_ALB_ CIRRUS_ALB) (define CLOUD_LIFT_ CLOUD_LIFT)
+    (define CLOUD_BASE_ CLOUD_BASE) (define CLOUD_DENSE_ CLOUD_DENSE)
+    (define GLINT_CORE_ GLINT_CORE) (define GLINT_CORE_K_ GLINT_CORE_K)
+    (define GLINT_WIDE_ GLINT_WIDE) (define GLINT_WIDE_K_ GLINT_WIDE_K)
+    (define SUN_RED_ SUN_RED) (define MIE_A_ MIE_A) (define MIE_FLAT_ MIE_FLAT)
+    (define MIE_PHASE_ MIE_PHASE)
+    (define ME_ ME) (define MN_ MN) (define MU_ MU)
+    (define PE_ PE) (define PN_ PN) (define PU_ PU)
+    (define QE_ QE) (define QN_ QN) (define QU_ QU)
+    (define AUR_R1Q_ AUR_R1Q) (define AUR_R2Q_ AUR_R2Q) (define AUR_R3Q_ AUR_R3Q)
+    (define AUR_I1_ AUR_I1) (define AUR_I2_ AUR_I2) (define AUR_I3_ AUR_I3)
+    (define AUR_C1_ AUR_C1) (define AUR_C2_ AUR_C2) (define AUR_C3_ AUR_C3)
+    (define AUR_V1_ AUR_V1) (define AUR_V2_ AUR_V2) (define AUR_V3_ AUR_V3)
+    (define AUR_ASY_ AUR_ASY) (define AUR_WAVS_ AUR_WAVS)
+    (define AUR_D0_ AUR_D0) (define AUR_DK_ AUR_DK) (define AUR_NB_ AUR_NB)
+    (define AUR_G1_ AUR_G1) (define AUR_G2_ AUR_G2) (define AUR_G3_ AUR_G3)
+    (define AUR_PL_ AUR_PL) (define AUR_PH_ AUR_PH)
+    (define HALO_U_ HALO_U) (define AIR0_ AIR0) (define S3L_ S3L)
+    (define BG_R_ BG_R) (define BG_G_ BG_G) (define BG_B_ BG_B)
+    (define TXR_ TXR) (define TXG_ TXG) (define TXB_ TXB)
+    (define TXN_ TXN) (define TXW_ TXW) (define TXC_ TXC)
     (define y y0)
     (define yend y1)
     (define hf (* 0.5 (- st 1.0)))      ; 块中心相对块左上角的偏移
@@ -1600,6 +1746,9 @@
     (define mie 0.0)
     (define ca 0.0)
     (define csun 0.0)
+    (define scloud SUN_FLOOR_)
+    (define ca1 0.0)
+    (define clca 0.0)
     (define cl 0.0)
     (define lit 0.0)
     (define air 0.0)
@@ -1642,74 +1791,67 @@
     (define g3 0.0)
     (define wv 0.0)
     (while (< y yend) {
-      (set! dyf (- (+ y hf) CY))
+      (set! dyf (- (+ y hf) CY_))
       (set! dy2 (* dyf dyf))
       ;; 粗预览的像素块不越出渲染窗（否则会在窗口下沿留一条被压暗的缝）
       (set! bh st)
       (if (> (+ y st) yend) (set! bh (- yend y)) #f)
-      (if (< dy2 XMAX2)
+      (if (< dy2 XM2_)
           {
             ;; 屏幕切平面 → 视点局部系（东,北）：按滚转角旋转。dyf 对一行是常量，
             ;; 所以 rowc/rown 提到行外算，逐像素只剩两次乘法。
-            (set! rowc (* (- 0.0 dyf) RS))
-            (set! rown (* (- 0.0 dyf) RC))
-            (set! xext (Math.sqrt (- XMAX2 dy2)))
-            (set! xa (- CX xext))
-            (set! xb (+ CX xext))
-            (if (< xa 0.0) (set! xa 0.0) #f)
-            (if (> xb (- W 1)) (set! xb (- W 1)) #f)
+            (set! rowc (* (- 0.0 dyf) RS_))
+            (set! rown (* (- 0.0 dyf) RC_))
+            (set! xext (Math.sqrt (- XM2_ dy2)))
+            (set! xa (- CX_ xext))
+            (set! xb (+ CX_ xext))
+            (set! xa (if (< xa 0.0) 0.0 xa))
+            (set! xb (if (> xb (- W_ 1)) (- W_ 1) xb))
             (set! x xa)
             (while (< x xb) {
-              (set! dxf (- (+ x hf) CX))
-              (set! q (* (+ (* dxf dxf) dy2) R2I))
+              (set! dxf (- (+ x hf) CX_))
+              (set! q (* (+ (* dxf dxf) dy2) R2I_))
               (if (< q 1.0)
                   { ; ==================== 球面 ====================
                     (set! w (Math.sqrt (- 1.0 q)))
-                    (set! xe (+ (* dxf RC) rowc))
-                    (set! xn (+ (* dxf RSn) rown))
-                    ;; 球面点的纬度：sinLat = sinφ0·xU + cosφ0·xN
-                    (set! sny (+ (* vlat_s w) (* vlat_c xn)))
-                    (set! dot (+ (* xe SE) (+ (* xn SN) (* w SU))))
+                    (set! xe (+ (* dxf RC_) rowc))
+                    (set! xn (+ (* dxf RSn_) rown))
+                    (set! dot (+ (* xe SE_) (+ (* xn SN_) (* w SU_))))
                     ;; 经度偏移：Δλ = atan2(xE, cosφ0·xU - sinφ0·xN)
-                    (set! dlon (Math.atan2 xe (- (* vlat_c w) (* vlat_s xn))))
-                    (set! col (+ (* dlon DEG) lonbase))
-                    ;; 列环绕（lonbase ∈ [60,420)、Δλ ∈ (-180,180] ⇒ 至多溢出一次）
-                    (if (< col 0.0) (set! col (+ col 360.0)) #f)
-                    (if (>= col 360.0) (set! col (- col 360.0)) #f)
+                    (set! col (+ (* (Math.atan2 xe (- (* vlat_c_ w) (* vlat_s_ xn))) DEG_) lonbase_))
+                    ;; 列环绕（lonbase_ ∈ [60,420)、Δλ ∈ (-180,180] ⇒ 至多溢出一次）
+                    (set! col (if (< col 0.0) (+ col 360.0) col))
+                    (set! col (if (>= col 360.0) (- col 360.0) col))
                     ;; 行号必须先取整再乘列数：idx = rowoff + col 、charCodeAt 向下截断，
                     ;; 行号的小数部分会被当成列偏移（旧版 lat=0 时 (1-sinLat)*90 恒为整数，
                     ;; 所以这个隷没暴露；一有纬度/滚转就是满屏环形噪点）。
                     ;; 四舍五入（不是向下取整）：贴图第 r 行的中心在行号 r+0.5 处，
                     ;; 而默认视角下每行恰好落在 .0 —— 向下取整会让 1e-14 的浮点噪声
                     ;; 把整行错到上一行（与旧版逐位不一致），四舍五入稳定。
-                    (set! sny (* (- 1.0 sny) ROWH))
-                    (if (< sny 0.0) (set! sny 0.0) #f)
-                    (if (> sny ROWLAST) (set! sny ROWLAST) #f)
-                    (set! rowoff (* (Math.floor (+ sny 0.5)) TCOLS))
-                    (set! idx (+ rowoff col))
-                    (set! cr (- (String.charCodeAt idx TXR) 256.0))
-                    (set! cg (- (String.charCodeAt idx TXG) 256.0))
-                    (set! cb (- (String.charCodeAt idx TXB) 256.0))
+                    (set! sny (* (- 1.0 (+ (* vlat_s_ w) (* vlat_c_ xn))) ROWH_))
+                    (set! sny (if (< sny 0.0) 0.0 (if (> sny ROWLAST_) ROWLAST_ sny)))
+                    (set! idx (+ (* (Math.floor (+ sny 0.5)) TCOLS_) col))
+                    (set! cr (- (String.charCodeAt idx TXR_) 256.0))
+                    (set! cg (- (String.charCodeAt idx TXG_) 256.0))
+                    (set! cb (- (String.charCodeAt idx TXB_) 256.0))
                     ;; ---- 地表：太阳漫射（余弦定律）+ 城市灯（随暮色渐亮），**一式到底** ----
                     ;;   sunv = max(0,dot) 只是"直射"的余弦；dot<0 时它连续地变为 0，
-                    ;;   残余反照率 SUN_FLOOR 在两侧取同一个值 ⇒ 晨昏线上亮度连续。
+                    ;;   残余反照率 SUN_FLOOR_ 在两侧取同一个值 ⇒ 晨昏线上亮度连续。
                     ;;   色相也连续：没有任何"昼/夜两套系数"。
                     (set! sunv (if (> dot 0.0) dot 0.0))
-                    (set! sfac (+ SUN_FLOOR
-                                  (* (- 1.0 SUN_FLOOR) (/ sunv (+ sunv SUN_SOFT)))))
-                    (set! k (* sfac (+ 0.44 (* 0.56 w))))      ; 视线角暗化（limb darkening）
+                    (set! k (* (+ SUN_FLOOR_
+                                  (* SUN_FLOOR1_ (/ sunv (+ sunv SUN_SOFT_))))
+                                (+ 0.44 (* 0.56 w))))      ; 视线角暗化（limb darkening）
                     (set! r (* cr k))
                     (set! g (* cg k))
                     (set! b (* cb k))
-                    ;; 城市灯：dot 从 DUSK_HI 降到 DUSK_HI-DUSK_SPAN 之间连续点亮
-                    (set! dusk (/ (- DUSK_HI dot) DUSK_SPAN))
-                    (if (< dusk 0.0) (set! dusk 0.0) #f)
-                    (if (> dusk 1.0) (set! dusk 1.0) #f)
+                    ;; 城市灯：dot 从 DUSK_HI_ 降到 DUSK_HI_-DUSK_SPAN_ 之间连续点亮
+                    (set! dusk (/ (- DUSK_HI_ dot) DUSK_SPAN_))
+                    (set! dusk (if (< dusk 0.0) 0.0 (if (> dusk 1.0) 1.0 dusk)))
                     (if (> dusk 0.0)
                         {
-                          (set! nc (String.charCodeAt idx TXN))
-                          (set! nv (if (> nc 511.0) (- nc 512.0) (- nc 256.0)))
-                          (set! lk (* nv dusk))
+                          (set! nc (String.charCodeAt idx TXN_))
+                          (set! lk (* (if (> nc 511.0) (- nc 512.0) (- nc 256.0)) dusk))
                           (set! r (+ r (* lk 1.28)))
                           (set! g (+ g (* lk 0.98)))
                           (set! b (+ b (* lk 0.62)))
@@ -1718,14 +1860,14 @@
                     ;; 海面太阳反光：半角向量 nh，nh≤0 处光斑自然为 0（连续）
                     (if (> (- cb cr) 6.0)
                         {
-                          (set! nh (+ (* xe HX) (+ (* xn HY) (* w HZ))))
+                          (set! nh (+ (* xe HX_) (+ (* xn HY_) (* w HZ_))))
                           (if (> nh 0.0)
                               {
                                 (set! dev (- 1.0 nh))
-                                (set! t1 (+ 1.0 (* dev GLINT_CORE_K)))
-                                (set! t2 (+ 1.0 (* dev GLINT_WIDE_K)))
-                                (set! gl (+ (/ GLINT_CORE (* t1 t1))
-                                            (/ GLINT_WIDE (* t2 t2))))
+                                (set! t1 (+ 1.0 (* dev GLINT_CORE_K_)))
+                                (set! t2 (+ 1.0 (* dev GLINT_WIDE_K_)))
+                                (set! gl (+ (/ GLINT_CORE_ (* t1 t1))
+                                            (/ GLINT_WIDE_ (* t2 t2))))
                                 (set! r (+ r gl))
                                 (set! g (+ g (* gl 0.98)))
                                 (set! b (+ b (* gl 0.94)))
@@ -1735,45 +1877,47 @@
                         #f)
                     ;; ---- 云层合成（在边缘羽化之前，于是云也随地表一起在视圆盘边缘淡出）----
                     ;;   两层：低云（团块，随厚度由灰白到纯白）+ 高空卷云（薄、丝缕、略偏冷）
-                    (set! ca 0.0)
-                    (if (== clouds_on 1)
-                        (set! ca (* (- (String.charCodeAt idx TXW) 256.0) CLOUD_K))
-                        #f)
+                    (set! ca (if (== clouds_ 1)
+                                 (* (- (String.charCodeAt idx TXW_) 256.0) CLOUD_K_)
+                                 0.0))
                     (if (> ca 0.0)
                         {
                           ;; 云体亮度随"云量/厚度"变化：薄云/边缘发灰、厚云顶纯白
                           ;; —— 只有单一 alpha 通道时，这一项是唯一的"体积感"来源。
-                          ;; 云顶高度带来的"晚变暗"：照明里把太阳高度抬 CLOUD_LIFT（≈2°）
-                          (set! csun (+ sunv CLOUD_LIFT))
-                          (set! cl (* (* (+ SUN_FLOOR (* (- 1.0 SUN_FLOOR)
-                                                 (/ csun (+ csun SUN_SOFT))))
+                          ;; 云顶高度带来的"晚变暗"：照明里把太阳高度抬 CLOUD_LIFT_（≈2°）
+                          (set! csun (+ sunv CLOUD_LIFT_))
+                          (set! scloud (+ SUN_FLOOR_ (* SUN_FLOOR1_
+                                                 (/ csun (+ csun SUN_SOFT_)))))
+                          (set! cl (* (* scloud
                                          (+ 0.62 (* 0.38 w)))
-                                      (+ CLOUD_BASE (* CLOUD_DENSE ca))))
-                          (set! r (+ (* r (- 1.0 ca)) (* cl ca)))
-                          (set! g (+ (* g (- 1.0 ca)) (* cl ca)))
-                          (set! b (+ (* b (- 1.0 ca)) (* (* cl 1.03) ca)))
+                                      (+ CLOUD_BASE_ (* CLOUD_DENSE_ ca))))
+                          (set! ca1 (- 1.0 ca))
+                          (set! clca (* cl ca))
+                          (set! r (+ (* r ca1) clca))
+                          (set! g (+ (* g ca1) clca))
+                          (set! b (+ (* b ca1) (* (* cl 1.03) ca)))
                         }
                         #f)
-                    (set! ca 0.0)
-                    (if (== clouds_on 1)
-                        (set! ca (* (- (String.charCodeAt idx TXC) 256.0) CIRRUS_K))
-                        #f)
+                    (set! ca (if (== clouds_ 1)
+                                 (* (- (String.charCodeAt idx TXC_) 256.0) CIRRUS_K_)
+                                 0.0))
                     (if (> ca 0.0)
                         {
-                          (set! cl (* (* (+ SUN_FLOOR (* (- 1.0 SUN_FLOOR)
-                                                 (/ csun (+ csun SUN_SOFT))))
+                          (set! cl (* (* scloud
                                          (+ 0.70 (* 0.30 w)))
-                                      CIRRUS_ALB))
-                          (set! r (+ (* r (- 1.0 ca)) (* cl ca)))
-                          (set! g (+ (* g (- 1.0 ca)) (* cl ca)))
-                          (set! b (+ (* b (- 1.0 ca)) (* (* cl 1.05) ca)))
+                                      CIRRUS_ALB_))
+                          (set! ca1 (- 1.0 ca))
+                          (set! clca (* cl ca))
+                          (set! r (+ (* r ca1) clca))
+                          (set! g (+ (* g ca1) clca))
+                          (set! b (+ (* b ca1) (* (* cl 1.05) ca)))
                         }
                         #f)
                     ;; 地表边缘羽化：掠射处贴图被压缩成互相矛盾的明暗 texel（锯齿环），
                     ;; 而且大气厚度被夸大后边缘本就该"化开"，所以表面要在最外 ~7px 平滑淡出、
                     ;; 让大气层接管（smoothstep，避免线性斜坡留下环带）。
-                    (set! cov (* (- 1.0 q) (* RAD EDGE_FADE)))
-                    (if (> cov 1.0) (set! cov 1.0) #f)
+                    (set! cov (* (- 1.0 q) EDGE_K_))
+                    (set! cov (if (> cov 1.0) 1.0 cov))
                     (set! cov (* cov (* cov (- 3.0 (* 2.0 cov)))))
                     (set! r (* r cov))
                     (set! g (* g cov))
@@ -1783,24 +1927,23 @@
                     ;;   1/sqrt(1-b²+2H)）：天顶 ≈1，掠射（b→1）≈5；
                     ;;   立方后掠射/天顶的比值 ≈125 —— 这正是"宝石蓝只在天顶附近淡淡一层、
                     ;;   越靠边缘越浓、最后在边缘处过曝成青白"的物理来源。
-                    (set! air (/ 1.0 (Math.sqrt (- (+ 1.0 HS2) q))))
-                    (set! s3 (- (* air (* air air)) ATM_FLOOR))
-                    (if (< s3 0.0) (set! s3 0.0) #f)
+                    (set! air (/ 1.0 (Math.sqrt (- HS2P1_ q))))
+                    (set! s3 (- (* air (* air air)) ATM_FLOOR_))
+                    (set! s3 (if (< s3 0.0) 0.0 s3))
                     ;; 大气照明用**切点法向的太阳投影** dl = xE·sEast + xN·sNorth
                     ;;（**不含 w 项**）。理由：决定这段大气亮不亮的是"视线掠射路径上
                     ;;  最近点的法向"，而球面在天顶方向每像素只转 0.6°、在视圆盘边缘却
                     ;;  一转就是 6°（球面与视线相切）——用含 w 的地表法向做照明，亮环内侧
                     ;;  必然出现 1px 的亮度断层；dl 跨边缘连续且平滑。
-                    (set! dl (+ (* xe SE) (* xn SN)))
+                    (set! dl (+ (* xe SE_) (* xn SN_)))
                     ;; 照明/入射气柱用的天顶角余弦：取 "地表法向" 与 "切点法向" 的较大者
                     ;;   datm = dl + max(0, w·sUp)（= max(dot, dl)）
                     ;;   · 盘面内部（w 大）：= dot —— 散射层就在地表附近，太阳高度取地表值
                     ;;   · 视圆盘边缘（w→0）：= dl —— 与球外连续，且不会因球面相切而 1px 跳变
                     (set! datm dl)
-                    (if (> SU 0.0) (set! datm (+ dl (* w SU))) #f)
-                    (set! lit (* (+ datm ATM_LIFT) ATM_LIFT_K))
-                    (if (< lit 0.0) (set! lit 0.0) #f)
-                    (if (> lit 1.0) (set! lit 1.0) #f)
+                    (if (> SU_ 0.0) (set! datm (+ dl (* w SU_))) #f)
+                    (set! lit (* (+ datm ATM_LIFT_) ATM_LIFT_K_))
+                    (set! lit (if (< lit 0.0) 0.0 (if (> lit 1.0) 1.0 lit)))
                     ;; 拆成两股：**被阳光照到的那股**（沿视线看到的日照大气）与**环境那股**
                     ;; （气辉/多次散射）。只有前者按"入射阳光穿过的气柱长度"红化并衰减，
                     ;; 后者保持蓝 —— 否则夜半球的边缘会被红化成灰，而真实轨道照片里它仍是蓝的。
@@ -1808,97 +1951,88 @@
                     ;;   warm = 蓝的保留率（1/(1+0.3(airs-1))：天顶 1 → 晨昏 ~0.51）
                     ;;   透射率取 warm³ ⇒ 晨昏线附近既偏暖又明显变暗，不会与正午亮环同亮。
                     (set! sunv (if (< datm 0.0) 0.0 datm))
-                    (set! airs (/ 1.0 (Math.sqrt (+ (* sunv sunv) HS2))))
-                    (set! warm (/ 1.0 (+ 1.0 (* SUN_RED (- airs 1.0)))))
-                    (set! sl (* (* (* s3 (- 1.0 ATM_AMB)) lit) (* warm (* warm warm))))
-                    (set! sa (* s3 ATM_AMB))
+                    (set! warm (/ 1.0 (+ 1.0 (* SUN_RED_
+                                  (- (/ 1.0 (Math.sqrt (+ (* sunv sunv) HS2))) 1.0)))))
+                    (set! sl (* (* (* s3 ATM_AMB1_) lit) (* warm (* warm warm))))
+                    (set! sa (* s3 ATM_AMB_))
                     ;; 米氏白雾：与瑞利同源衰减（入射光谱），但**三通道等权** ⇒
                     ;;   叠在蓝调之上会把亮区压向灰白、并抬起暗部（朦胧感）。
-                    (set! mie (* (* (+ MIE_FLAT (* MIE_A (* air air))) (* lit MIE_PHASE))
+                    (set! mie (* (* (+ MIE_FLAT_ (* MIE_A_ (* air air))) (* lit MIE_PHASE_))
                                 warm))
-                    (set! ar (+ (+ (* (* sl ATM_R) (- 2.0 warm)) (* sa ATM_R)) mie))
-                    (set! ag (+ (+ (* (* sl ATM_G) (+ 0.4 (* 0.6 warm))) (* sa ATM_G)) mie))
-                    (set! ab (+ (+ (* (* sl ATM_B) warm) (* sa ATM_B)) mie))
+                    (set! ar (+ (+ (* (* sl ATM_R_) (- 2.0 warm)) (* sa ATM_R_)) mie))
+                    (set! ag (+ (+ (* (* sl ATM_G_) (+ 0.4 (* 0.6 warm))) (* sa ATM_G_)) mie))
+                    (set! ab (+ (+ (* (* sl ATM_B_) warm) (* sa ATM_B_)) mie))
                     (set! rr (+ r (/ (* 255.0 ar) (+ ar 1.0))))
                     (set! gg (+ g (/ (* 255.0 ag) (+ ag 1.0))))
                     (set! bb (+ b (/ (* 255.0 ab) (+ ab 1.0))))}
                   { ; ==================== 球外：只有大气（柔和边缘） ====================
                     ;; 球外只有大气：柱密度从 b=1 处的值起，按三次缓出平滑归零
                     ;;   用 exp(-u/H)³ 曾让辉光每 1px 掉一半（1/e 尺度只剩 3px），
-                    ;;   肉眼就是"一圈硬边的亮环"；三次窗在整个 HALO_U（≈12px）上
+                    ;;   肉眼就是"一圈硬边的亮环"；三次窗在整个 HALO_U_（≈12px）上
                     ;;   连续衰减且末端斜率为 0 ⇒ 边缘化开、与球内在 b=1 严格连续。
-                    (set! bo (- (Math.sqrt q) 1.0))
-                    (set! xo (- 1.0 (/ bo HALO_U)))
-                    (if (< xo 0.0) (set! xo 0.0) #f)
-                    (set! s3 (* S3L (* xo (* xo xo))))
-                    (set! xe (+ (* dxf RC) rowc))
-                    (set! xn (+ (* dxf RSn) rown))
-                    (set! dl (+ (* xe SE) (* xn SN)))   ; 缘上法向的太阳投影（可为负）
-                    (set! lit (* (+ dl ATM_LIFT) ATM_LIFT_K))
-                    (if (< lit 0.0) (set! lit 0.0) #f)
-                    (if (> lit 1.0) (set! lit 1.0) #f)
+                    (set! xo (- 1.0 (/ (- (Math.sqrt q) 1.0) HALO_U_)))
+                    (set! xo (if (< xo 0.0) 0.0 xo))
+                    (set! s3 (* S3L_ (* xo (* xo xo))))
+                    (set! xe (+ (* dxf RC_) rowc))
+                    (set! xn (+ (* dxf RSn_) rown))
+                    (set! dl (+ (* xe SE_) (* xn SN_)))   ; 缘上法向的太阳投影（可为负）
+                    (set! lit (* (+ dl ATM_LIFT_) ATM_LIFT_K_))
+                    (set! lit (if (< lit 0.0) 0.0 (if (> lit 1.0) 1.0 lit)))
                     ;; 球外没有地表法向，入射气柱就看切点方向（w = 0）：sunv = max(0, dl)
                     (set! sunv (if (< dl 0.0) 0.0 dl))
-                    (set! airs (/ 1.0 (Math.sqrt (+ (* sunv sunv) HS2))))
-                    (set! warm (/ 1.0 (+ 1.0 (* SUN_RED (- airs 1.0)))))
-                    (set! sl (* (* (* s3 (- 1.0 ATM_AMB)) lit) (* warm (* warm warm))))
-                    (set! sa (* s3 ATM_AMB))
-                    (set! air (* AIR0 xo))          ; 与球内在 b=1 处衔接的等效空气量
-                    (set! mie (* (* (+ MIE_FLAT (* MIE_A (* air air))) (* lit MIE_PHASE))
+                    (set! warm (/ 1.0 (+ 1.0 (* SUN_RED_
+                                  (- (/ 1.0 (Math.sqrt (+ (* sunv sunv) HS2))) 1.0)))))
+                    (set! sl (* (* (* s3 ATM_AMB1_) lit) (* warm (* warm warm))))
+                    (set! sa (* s3 ATM_AMB_))
+                    (set! air (* AIR0_ xo))          ; 与球内在 b=1 处衔接的等效空气量
+                    (set! mie (* (* (+ MIE_FLAT_ (* MIE_A_ (* air air))) (* lit MIE_PHASE_))
                                 warm))
-                    (set! ar (+ (+ (* (* sl ATM_R) (- 2.0 warm)) (* sa ATM_R)) mie))
-                    (set! ag (+ (+ (* (* sl ATM_G) (+ 0.4 (* 0.6 warm))) (* sa ATM_G)) mie))
-                    (set! ab (+ (+ (* (* sl ATM_B) warm) (* sa ATM_B)) mie))
-                    (set! rr (+ BG_R (/ (* 255.0 ar) (+ ar 1.0))))
-                    (set! gg (+ BG_G (/ (* 255.0 ag) (+ ag 1.0))))
-                    (set! bb (+ BG_B (/ (* 255.0 ab) (+ ab 1.0))))})
+                    (set! ar (+ (+ (* (* sl ATM_R_) (- 2.0 warm)) (* sa ATM_R_)) mie))
+                    (set! ag (+ (+ (* (* sl ATM_G_) (+ 0.4 (* 0.6 warm))) (* sa ATM_G_)) mie))
+                    (set! ab (+ (+ (* (* sl ATM_B_) warm) (* sa ATM_B_)) mie))
+                    (set! rr (+ BG_R_ (/ (* 255.0 ar) (+ ar 1.0))))
+                    (set! gg (+ BG_G_ (/ (* 255.0 ag) (+ ag 1.0))))
+                    (set! bb (+ BG_B_ (/ (* 255.0 ab) (+ ab 1.0))))})
               ;; ==================== 极光（体发射；三层球壳 = 垂直结构）====================
               ;; 视线（正交投影 ⇒ 方向恒为视轴）与三层发射壳求交：命中点地磁纬决定是否
               ;; 落在椭圆上。外层（红）最宽，先算它做窗口预筛 —— 绝大多数像素在这里就退出。
-              (set! go 0)
-              (if (< q AUR_R3Q)
+              (if (< q AUR_R3Q_)
                   {
-                    (set! hxy (+ (* xe ME) (* xn MN)))       ; 三层共用的切平面投影
-                    (set! us3 (Math.sqrt (- AUR_R3Q q)))
-                    (set! at3 (* (+ hxy (* us3 MU)) AUR_I3))
+                    (set! hxy (+ (* xe ME_) (* xn MN_)))       ; 三层共用的切平面投影
+                    (set! us3 (Math.sqrt (- AUR_R3Q_ q)))
+                    (set! at3 (* (+ hxy (* us3 MU_)) AUR_I3_))
                     ;; 预筛用 |cos|²（南北共轭对称 ⇒ 一个窗口覆盖两极），省 abs 与除法
                     (set! av3 (* at3 at3))
-                    (if (and (> av3 AUR_PL) (< av3 AUR_PH)) (set! go 1) #f)
-                  }
-                  #f)
-              (if (== go 1)
-                  {
+                    (if (and (> av3 AUR_PL_) (< av3 AUR_PH_))
+                        {
                     ;; ---- 沿椭圆的折叠与亮暗结（磁经度前两阶谐波；纯乘加）----
-                    (set! aa (* (+ (* xe PE) (+ (* xn PN) (* us3 PU))) AUR_I3))
-                    (set! ab2 (* (+ (* xe QE) (+ (* xn QN) (* us3 QU))) AUR_I3))
-                    (set! wv (* AUR_WAVS (+ (* 0.55 aa) (+ (* 0.35 ab2)
+                    (set! aa (* (+ (* xe PE_) (+ (* xn PN_) (* us3 PU_))) AUR_I3_))
+                    (set! ab2 (* (+ (* xe QE_) (+ (* xn QN_) (* us3 QU_))) AUR_I3_))
+                    (set! wv (* AUR_WAVS_ (+ (* 0.55 aa) (+ (* 0.35 ab2)
                                             (* 0.40 (- (* aa aa) (* ab2 ab2)))))))
                     (set! md (+ 1.0 (+ (* 0.45 ab2) (+ (* 0.25 aa)
                                           (* 0.35 (- (* ab2 ab2) (* aa aa)))))))
-                    (if (< md 0.35) (set! md 0.35) #f)
-                    (if (> md 1.7) (set! md 1.7) #f)
+                    (set! md (if (< md 0.35) 0.35 (if (> md 1.7) 1.7 md)))
                     ;; ---- 夜侧门控 + 磁午夜增亮（用外层壳算**太阳**天顶角；三层差别 <2px）----
-                    (set! dn (* (+ (* xe SE) (+ (* xn SN) (* us3 SU))) AUR_I3))
-                    (set! dk (* (+ (- 0.0 dn) AUR_D0) AUR_DK))
-                    (if (< dk 0.0) (set! dk 0.0) #f)
-                    (if (> dk 1.0) (set! dk 1.0) #f)
+                    (set! dn (* (+ (* xe SE_) (+ (* xn SN_) (* us3 SU_))) AUR_I3_))
+                    (set! dk (* (+ (- 0.0 dn) AUR_D0_) AUR_DK_))
+                    (set! dk (if (< dk 0.0) 0.0 (if (> dk 1.0) 1.0 dk)))
                     (set! nb (- 0.0 dn))
-                    (if (< nb 0.0) (set! nb 0.0) #f)
-                    (if (> nb 1.0) (set! nb 1.0) #f)
-                    (set! dk (* dk (* md (+ AUR_NB (* (- 1.0 AUR_NB) nb)))))
+                    (set! nb (if (< nb 0.0) 0.0 (if (> nb 1.0) 1.0 nb)))
+                    (set! dk (* dk (* md (+ AUR_NB_ (* (- 1.0 AUR_NB_) nb)))))
                     ;; ---- 层 1（86km，绿，下缘锐）----
                     ;; 注意：南北两个椭圆关于地磁轴共轭 ⇒ 每层都要先取 |cos| 再算带宽坐标
                     ;; （只对北侧取绝对值的话，南半球的极光会整块消失）。
                     (set! g1 0.0)
-                    (if (< q AUR_R1Q)
+                    (if (< q AUR_R1Q_)
                         {
-                          (set! us (Math.sqrt (- AUR_R1Q q)))
-                          (set! av1 (* (+ hxy (* us MU)) AUR_I1))
-                          (if (< av1 0.0) (set! av1 (- 0.0 av1)) #f)
-                          (set! av1 (* (- (+ av1 wv) AUR_C1) AUR_V1))
-                          (if (< av1 0.0) (set! av1 (* av1 AUR_ASY)) #f)
+                          (set! us (Math.sqrt (- AUR_R1Q_ q)))
+                          (set! av1 (* (+ hxy (* us MU_)) AUR_I1_))
+                          (set! av1 (if (< av1 0.0) (- 0.0 av1) av1))
+                          (set! av1 (* (- (+ av1 wv) AUR_C1_) AUR_V1_))
+                          (set! av1 (if (< av1 0.0) (* av1 AUR_ASY_) av1))
                           (set! g1 (- 1.0 (* av1 av1)))
-                          (if (< g1 0.0) (set! g1 0.0) #f)
+                          (set! g1 (if (< g1 0.0) 0.0 g1))
                           (set! g1 (* g1 g1))
                         }
                         #f)
@@ -1910,22 +2044,22 @@
                     (if (== st 1.0)
                         {
                           ;; 层 2（201km，绿青，过渡）
-                          (if (< q AUR_R2Q)
+                          (if (< q AUR_R2Q_)
                               {
-                                (set! us (Math.sqrt (- AUR_R2Q q)))
-                                (set! av2 (* (+ hxy (* us MU)) AUR_I2))
-                                (if (< av2 0.0) (set! av2 (- 0.0 av2)) #f)
-                                (set! av2 (* (- (+ av2 wv) AUR_C2) AUR_V2))
+                                (set! us (Math.sqrt (- AUR_R2Q_ q)))
+                                (set! av2 (* (+ hxy (* us MU_)) AUR_I2_))
+                                (set! av2 (if (< av2 0.0) (- 0.0 av2) av2))
+                                (set! av2 (* (- (+ av2 wv) AUR_C2_) AUR_V2_))
                                 (set! g2 (- 1.0 (* av2 av2)))
-                                (if (< g2 0.0) (set! g2 0.0) #f)
+                                (set! g2 (if (< g2 0.0) 0.0 g2))
                                 (set! g2 (* g2 g2))
                               }
                               #f)
-                          (if (< at3 0.0) (set! at3 (- 0.0 at3)) #f)   ; 南北共轭
+                          (set! at3 (if (< at3 0.0) (- 0.0 at3) at3))   ; 南北共轭
                           ;; 层 3（277km，红，弥散上缘）
-                          (set! av3 (* (- (+ at3 wv) AUR_C3) AUR_V3))
+                          (set! av3 (* (- (+ at3 wv) AUR_C3_) AUR_V3_))
                           (set! g3 (- 1.0 (* av3 av3)))
-                          (if (< g3 0.0) (set! g3 0.0) #f)
+                          (set! g3 (if (< g3 0.0) 0.0 g3))
                           (set! g3 (* g3 g3))
                         }
                         #f)
@@ -1933,15 +2067,17 @@
                     (set! g1 (* g1 dk))
                     (set! g2 (* g2 dk))
                     (set! g3 (* g3 dk))
-                    (set! rr (+ rr (* g1 (* AUR_G1 0.34))))
-                    (set! rr (+ rr (* g2 (* AUR_G2 0.32))))
-                    (set! rr (+ rr (* g3 AUR_G3)))
-                    (set! gg (+ gg (* g1 AUR_G1)))
-                    (set! gg (+ gg (* g2 (* AUR_G2 0.92))))
-                    (set! gg (+ gg (* g3 (* AUR_G3 0.28))))
-                    (set! bb (+ bb (* g1 (* AUR_G1 0.50))))
-                    (set! bb (+ bb (* g2 (* AUR_G2 0.66))))
-                    (set! bb (+ bb (* g3 (* AUR_G3 0.34))))
+                    (set! rr (+ (+ (+ rr (* g1 (* AUR_G1_ 0.34)))
+                                      (* g2 (* AUR_G2_ 0.32)))
+                                   (* g3 AUR_G3_)))
+                    (set! gg (+ (+ (+ gg (* g1 AUR_G1_))
+                                      (* g2 (* AUR_G2_ 0.92)))
+                                   (* g3 (* AUR_G3_ 0.28))))
+                    (set! bb (+ (+ (+ bb (* g1 (* AUR_G1_ 0.50)))
+                                      (* g2 (* AUR_G2_ 0.66)))
+                                   (* g3 (* AUR_G3_ 0.34))))
+                        }
+                        #f)
                   }
                   #f)
               (if (== st 1.0)
@@ -1957,16 +2093,20 @@
 ;; 整质量：每拍画 STRIP 行
 (define rnd_step
   (lambda ()
-    (define y0 rnd_y)
-    (define yend (+ y0 STRIP))
-    (if (> yend ROW_Y1) (set! yend ROW_Y1) #f)
-    (rnd_draw y0 yend 1.0)
-    (set! rnd_y yend)
-    (if (>= rnd_y ROW_Y1) (set! rnd_mode 0) #f)
-    (ui_repair y0 yend)             ; 这一带擦到的 HUD（矮屏上球会顶到文字带）
-    ;; 分条重绘期间**不画**图层：抗锯齿线不是幂等的（重画会更实），所以环与标记都
-    ;; 留到 rnd_finish 一次画完（此时每一行都已经落在刚算出的背景/地表上）。
-    (Gfx.refresh)))
+    ;; 一次拍内按原 STRIP 边界顺序画完全部条带：保留每次 rnd_draw 调用边界（含 csun
+    ;; 跨像素状态）、每条的 ui_repair 与 Gfx.refresh，输出帧序列与逐条拍完全一致。
+    (define y0 0)
+    (define yend 0)
+    (while (< rnd_y ROW_Y1) {
+      (set! y0 rnd_y)
+      (set! yend (+ y0 STRIP))
+      (if (> yend ROW_Y1) (set! yend ROW_Y1) #f)
+      (rnd_draw y0 yend 1.0)
+      (set! rnd_y yend)
+      (if (>= rnd_y ROW_Y1) (set! rnd_mode 0) #f)
+      (ui_repair y0 yend)
+      (Gfx.refresh)
+    })))
 
 ;; 粗预览：本拍把整帧（粗采样）画完 —— 拖动时每拍一张，够跟手。
 ;; 视点一变，旧图层就"错位"了：球内那部分由粗预览重画盖掉，球外那部分必须自己擦
@@ -1981,6 +2121,8 @@
     (st_marker)
     (ui_repair ROW_Y0 ROW_Y1)
     (st_mark_b)                     ; 下一帧要按**这一帧**的标记位置去擦（预览帧之间也在动）
+    (set! prev_dirty 1)
+    (if (== bar_dirty 1) (repair_bar) #f)
     (Gfx.refresh)))
 
 ;; 一帧整质量场景画完后的收尾（诊断行；渲染窗只到第 ROW_Y1-1 行，球外的 HUD 不会被它擦到）
@@ -1996,6 +2138,7 @@
     (set! st_dd sim_d)
     (set! st_ds sim_s)
     (ui_repair ROW_Y0 ROW_Y1)
+    (if (== bar_dirty 1) (repair_bar) #f)
     (display "[globe] scene done heap=")
     (display (get_item (System.memstat) 3)) (newline)))
 
@@ -2414,12 +2557,14 @@
     (draw_stars)
     (EX.draw_button_at EXIT_X EXIT_Y)
     (draw_btns)
+    (set! bar_dirty 0)
     ;; 先补 HUD（球体由随后的分条绘制补），退出确认框关掉后立刻恢复原样
     (draw_clock)
     (draw_view)
     (draw_info)
     (st_card)
     (set! clk_sec -1)
+    (set! prev_dirty 0)
     (set! rnd_y ROW_Y0)
     (set! rnd_mode 1)
     (st_begin)
@@ -2512,6 +2657,7 @@
       (draw_stars)
       (EX.draw_button_at EXIT_X EXIT_Y)
       (draw_btns)
+      (set! bar_dirty 0)
       (rnd_start)
       (draw_clock)
       (draw_view)
@@ -2520,6 +2666,9 @@
       (Gfx.refresh)
     }))
 
+(if (String.equals (App.platform) "wasm-gui")
+    (App.set_timeslice 1250000)
+    #f)
 (EX.install_with redraw_all)
 (layout_init)
 (mkc_stars)
@@ -2531,6 +2680,7 @@
 (draw_stars)
 (EX.draw_button_at EXIT_X EXIT_Y)   ; 右上角「退出」
 (draw_btns)
+(set! bar_dirty 0)
 (rnd_start)                 ; 第一帧场景（分条渐进，由定时器逐拍推进）
 (draw_clock)
 (draw_view)                 ; 顶栏正中的视角读数（整数度）
