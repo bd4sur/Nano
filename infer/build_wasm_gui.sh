@@ -202,10 +202,8 @@ LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
 # 字体相关编译开关：
 #   -DLLOS_FONT_BAKED=1     编入「预置字库」（12px/16px 等宽烧录字模，约 1.5MB）：
 #                           它是兜底字体，也是 320x240 基本分辨率下的标准字体
-#   -DLLOS_ALPHA_BIG_FONTS=0 不编入 18/24/32/36px 烧录字模（约 8.2MB）——
-#                           这些字号由矢量字体按需栅格化，无需烧录
 # 想完全不要内置字模（纯矢量、无兜底）：LLOS_FONT_BAKED=0 ./build_wasm_gui.sh
-WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1} -DLLOS_ALPHA_BIG_FONTS=${LLOS_ALPHA_BIG_FONTS:-0}"
+WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1}"
 # 单档逻辑分辨率的编译（$1 = "<W>x<H>"，如 480x360）。
 # 各档之间的差异**只有** -DLLOS_SCREEN_WIDTH/HEIGHT 与输出目录：源码、优化选项、
 # 字体开关、导出符号全部一致，保证「换档」只换版面，不换行为。
@@ -245,10 +243,6 @@ build_one() {
     flip.c \
     gfx_font_12.c \
     gfx_font_16.c \
-    gfx_font_24.c \
-    gfx_font_32.c \
-    gfx_font_18.c \
-    gfx_font_36.c \
     gfx_font_ttf.c \
     font_scale.c \
     graphics.c \

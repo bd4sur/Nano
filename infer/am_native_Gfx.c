@@ -69,10 +69,7 @@ static Nano_GFX *native_gfx(am_runtime_t *rt) {
 //   font 0  12px 点阵   : 墨迹 y_top+0 … y_top+10（行高 13 / 基线 12，字模本身就贴行顶）
 //   font 1  12px 抗锯齿 : 墨迹 y_top+2 … y_top+12（行高 15 / 基线 12，CJK 基线上高 10）
 //   font 2  16px 抗锯齿 : 墨迹 y_top+1 … y_top+15（行高 18 / 基线 14，CJK 基线上高 13）
-//   font 3  24px 抗锯齿 : 行高 30 / 基线 23（MiSans，CJK 基线上高 21）
-//   font 4  32px 抗锯齿 : 行高 41 / 基线 32（MiSans，CJK 基线上高 30）
-//   font 5  18px 抗锯齿 : 行高 23 / 基线 18（MiSans）
-//   font 6  36px 抗锯齿 : 行高 45 / 基线 35（MiSans）
+//   其它字号 : 由矢量字体按精确 px 现栅格化，空隙同样按度量现算
 //   空隙一律由 (基线 − CJK 基线上高) 现算（gfx_font_glyph_metrics），不写死。
 // 而灵机 App 的版面坐标是**面向 12px 点阵形成的约定**：y 就是一行文字墨迹的顶边
 // （页眉 16px 里写 y=2、16px 按钮里写 y=+2、20px 输入框里写 y=+4…）。抗锯齿字模按同一个
@@ -1365,8 +1362,8 @@ int32_t am_native_Gfx_draw_sprite_rotated(am_runtime_t *rt, am_process_t *proc) 
 }
 
 // (Gfx.set_font id:Number) : Boolean
-// —— 选择 Gfx.draw_text 使用的字模：0 = 12px 二值点阵、1 = 12px 抗锯齿、2 = 16px 抗锯齿、
-//    3 = 24px、4 = 32px、5 = 18px、6 = 36px 抗锯齿（MiSans 备用字号）。
+// —— 选择 Gfx.draw_text 使用的字模：0 = 12px 二值点阵、1 = 12px 抗锯齿、2 = 16px 抗锯齿；
+//    也接受语义档位 / 显式 px 等其它合法 font id（见 graphics.h）。
 //    非法 id 返回 #f（软失败，不报错）。字模影响**行高与步进**，调用方切换后应按
 //    (Gfx.font_info id) 重新排版（见 app/markdown.scm 的 apply_font）。
 int32_t am_native_Gfx_set_font(am_runtime_t *rt, am_process_t *proc) {

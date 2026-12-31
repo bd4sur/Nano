@@ -18,7 +18,7 @@
 //
 // 字号取法：
 //   * 矢量字体：用**精确 px**（round(基准 × s)，上限系统最大字号 48）；
-//   * 内置（烧录）字模：没有该 px 时取**最接近的档位**（12/16/18/24/32/36 里挑最近的），
+//   * 内置（烧录）字模：没有该 px 时取**最接近的档位**（12/16 里挑最近的），
 //     绝不做字形缩放（不使用 gfx_font_draw_glyph_scaled）。
 //   * 字号与用户自定义字号设置无关（不读 font_scale）。
 //
@@ -150,7 +150,7 @@ static void sp_scrim_bottom(Nano_GFX *g, int32_t y_top, int32_t y_bot,
 
 // ---------------------------------------------------------------------------
 // 字体：只取「当前字体真实存在的字号」（不做字形缩放）
-//   矢量字体：任意 8..48px 都精确可用；内置字模：只有若干档位（12/16/18/24/32/36）。
+//   矢量字体：任意 8..48px 都精确可用；内置字模：只有 12/16px 两档。
 // ---------------------------------------------------------------------------
 
 static int sp_native_ok(int32_t px) {
@@ -285,10 +285,6 @@ static Gfx_Font_Fetch_Fn sp_fetch_fn(int32_t px, int bold) {
     switch (sp_nearest_native_px(px)) {
         case 12: return (Gfx_Font_Fetch_Fn)gfx_font_12_get_glyph;
         case 16: return (Gfx_Font_Fetch_Fn)gfx_font_16_get_glyph;
-        case 18: return (Gfx_Font_Fetch_Fn)gfx_font_18_get_glyph;
-        case 24: return (Gfx_Font_Fetch_Fn)gfx_font_24_get_glyph;
-        case 32: return (Gfx_Font_Fetch_Fn)gfx_font_32_get_glyph;
-        case 36: return (Gfx_Font_Fetch_Fn)gfx_font_36_get_glyph;
         default: return NULL;
     }
 }

@@ -180,13 +180,9 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
  *   GFX_FONT_BITMAP_12 - 12px 黑白二值点阵字模（glyph.h），行高13（字高12+间距1）
  *   GFX_FONT_ALPHA_12  - 12px alpha 平滑字模（glyph_12.h），行高15，基线12
  *   GFX_FONT_ALPHA_16  - 16px alpha 平滑字模（glyph_16.h），行高18，基线14
- *   GFX_FONT_ALPHA_24  - 24px alpha 平滑字模（glyph_misans_24.h，MiSans Regular），行高30，基线23
- *   GFX_FONT_ALPHA_32  - 32px alpha 平滑字模（glyph_misans_32.h，MiSans Regular），行高41，基线32
- *   GFX_FONT_ALPHA_18  - 18px alpha 平滑字模（glyph_misans_18.h，MiSans Regular），行高23，基线18
- *   GFX_FONT_ALPHA_36  - 36px alpha 平滑字模（glyph_misans_36.h，MiSans Regular），行高45，基线35
  *
- *   18/24/32/36px 是**备用字号**（MiSans 常规体取模，字符集与 12/16px 相同 7540 个码点），
- *   由 LLOS_ALPHA_BIG_FONTS 统一开关；默认 UI 字体仍是 GFX_FONT_ALPHA_16。
+ *   固件只内置 12/16px 两套 alpha 烧录字模；其它字号由矢量字体（gfx_font_ttf.c）
+ *   从文件系统运行时栅格化，或回落到最接近的 12/16px 烧录字模。
  *
  * 约定：
  *   - 同一套字体的行高固定（gfx_font_line_height），与具体字符无关；
@@ -196,24 +192,12 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
  *     baseline_y = y_top + gfx_font_baseline(font_id)。
  * ========================================================================== */
 
-/* 18/24/32/36px 备用字号（MiSans）统一开关，默认启用。ESP32 目标的 Flash 装不下
- * 这四套字模（RLE 数据合计约 8.2MB），在 platformio.ini 里用 -DLLOS_ALPHA_BIG_FONTS=0 关掉：
- * 此时 gfx_font_{18,24,32,36}.c 编译成「全部缺字」的空桩，字模数据不进固件。
- *
- * LLOS_FONT_BAKED=0 则把所有字号（含 12/16px）的烧录字模一并关掉：字形全部改由
+/* LLOS_FONT_BAKED=0 则把 12/16px 的烧录字模也关掉：字形全部改由
  * gfx_font_ttf.c 从文件系统的矢量字体（stb_truetype）运行时栅格化，固件里不含任何
  * 字形数据。见 gfx_font_ttf.h。 */
-#ifndef LLOS_ALPHA_BIG_FONTS
-#define LLOS_ALPHA_BIG_FONTS (1)
-#endif
-
 #define GFX_FONT_BITMAP_12 (0)
 #define GFX_FONT_ALPHA_12  (1)
 #define GFX_FONT_ALPHA_16  (2)
-#define GFX_FONT_ALPHA_24  (3)   // MiSans 24px
-#define GFX_FONT_ALPHA_32  (4)   // MiSans 32px
-#define GFX_FONT_ALPHA_18  (5)   // MiSans 18px
-#define GFX_FONT_ALPHA_36  (6)   // MiSans 36px
 
 /* 语义字号（font_scale.h）：px 按逻辑分辨率预置，用户可在运行时调整。
  *   GFX_FONT_SMALL  小号（脚注/次要信息）
@@ -240,25 +224,12 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
 #define GFX_FONT_BASE_ID(id)  ((uint32_t)(id) & ~GFX_FONT_ID_BOLD_FLAG)
 #define GFX_FONT_PX_BOLD(px)  GFX_FONT_BOLD(GFX_FONT_PX(px))
 
-// alpha 字模包装函数（分别由 gfx_font_12.c / gfx_font_16.c / gfx_font_24.c /
-// gfx_font_32.c / gfx_font_18.c / gfx_font_36.c 实现；自动生成的字模头文件内部符号
-// 相互冲突，不能被同一编译单元包含）
+// alpha 字模包装函数（分别由 gfx_font_12.c / gfx_font_16.c 实现；自动生成的
+// 字模头文件内部符号相互冲突，不能被同一编译单元包含）
 uint8_t gfx_font_12_get_glyph(uint32_t codepoint, uint8_t *alpha,
                               uint8_t *w, uint8_t *h,
                               int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
 uint8_t gfx_font_16_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
-uint8_t gfx_font_24_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
-uint8_t gfx_font_32_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
-uint8_t gfx_font_18_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
-uint8_t gfx_font_36_get_glyph(uint32_t codepoint, uint8_t *alpha,
                               uint8_t *w, uint8_t *h,
                               int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
 
