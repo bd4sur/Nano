@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include "utils.h"
+#include "font.h"
 
 // 图像缓存大小（最大缓存图像数量，LRU 淘汰；每项是一份**已缩放**的 RGB888 位图）。
 // 2 → 4：Markdown 插图（见 am_native_Gfx 的 draw_image）会在滚动时反复命中不同图片，
@@ -176,62 +177,21 @@ void gfx_draw_textline(Nano_GFX *gfx, wchar_t *line, uint32_t x, uint32_t y, uin
 /* ============================================================================
  * 统一字体接口
  *
- * 支持多套字体（font_id）：
- *   GFX_FONT_BITMAP_12 - 12px 黑白二值点阵字模（glyph.h），行高13（字高12+间距1）
- *   GFX_FONT_ALPHA_12  - 12px alpha 平滑字模（glyph_12.h），行高15，基线12
- *   GFX_FONT_ALPHA_16  - 16px alpha 平滑字模（glyph_16.h），行高18，基线14
+ * font_id 支持三套内嵌字模（点阵 12、Alpha 12、Alpha 16）以及语义档位
+ * （GFX_FONT_SMALL/MEDIUM/LARGE，px 由 font_scale 现取）和显式 px。
  *
- *   固件只内置 12/16px 两套 alpha 烧录字模；其它字号由矢量字体（gfx_font_ttf.c）
- *   从文件系统运行时栅格化，或回落到最接近的 12/16px 烧录字模。
+ * 字形来源只有两级：优先使用已加载的 TTF 矢量字体；TTF 不可用（或用户选了
+ * “预置字库”）时回退到内嵌字模。三套内嵌字模在所有目标上无条件编入。
+ * font_manager.c 把请求解析成实际来源/实际 px/字重/行高/基线，渲染层据此绘制。
+ * 内嵌 12/16px Alpha 字模的行高/基线直接来自生成头文件（当前为 15/12、20/16）。
  *
  * 约定：
- *   - 同一套字体的行高固定（gfx_font_line_height），与具体字符无关；
+ *   - 行高、基线以 gfx_font_line_height / gfx_font_baseline 为准；
  *   - 每个字符的宽度（笔位步进 x_advance）不定，必须逐字符用
  *     gfx_font_char_advance 获取（缺字时返回回退字符的宽度）；
- *   - 文本绘制位置均以“行顶”(y_top) 为基准，基线对齐由字体内部处理：
+ *   - 文本绘制位置均以“行顶”(y_top) 为基准：
  *     baseline_y = y_top + gfx_font_baseline(font_id)。
  * ========================================================================== */
-
-/* LLOS_FONT_BAKED=0 则把 12/16px 的烧录字模也关掉：字形全部改由
- * gfx_font_ttf.c 从文件系统的矢量字体（stb_truetype）运行时栅格化，固件里不含任何
- * 字形数据。见 gfx_font_ttf.h。 */
-#define GFX_FONT_BITMAP_12 (0)
-#define GFX_FONT_ALPHA_12  (1)
-#define GFX_FONT_ALPHA_16  (2)
-
-/* 语义字号（font_scale.h）：px 按逻辑分辨率预置，用户可在运行时调整。
- *   GFX_FONT_SMALL  小号（脚注/次要信息）
- *   GFX_FONT_MEDIUM 中号（标准正文；= 旧 GFX_FONT_ALPHA_12 的语义）
- *   GFX_FONT_LARGE  大号（标题/强调；= 旧 GFX_FONT_ALPHA_16 的语义）
- * 另有 GFX_FONT_PX(px) 直接指定像素字号（8..48）。
- *
- * 字重（0x400 位）与字号/档位正交：任何 font id 都可以套 GFX_FONT_BOLD()。
- *   GFX_FONT_BOLD(GFX_FONT_LARGE)      大号粗体
- *   GFX_FONT_BOLD(GFX_FONT_PX(16))     16px 粗体
- * 有配套 Bold 矢量字体时用真实粗体字形；没有（或预置点阵字库）时图形层做
- * 1px 横向膨胀的合成粗体。字重只影响字形与 Bold 自己的行高/基线，Regular 的
- * 度量与渲染结果完全不变；同一行混排 Regular/Bold 时，调用方要用「公共基线」
- * 对齐（y_top = 公共基线 - gfx_font_baseline(该段 font_id)）。 */
-#define GFX_FONT_ID_ROLE_FLAG (0x100u)
-#define GFX_FONT_ID_PX_FLAG   (0x200u)
-#define GFX_FONT_ID_BOLD_FLAG (0x400u)
-#define GFX_FONT_SMALL        (GFX_FONT_ID_ROLE_FLAG | 0u)
-#define GFX_FONT_MEDIUM       (GFX_FONT_ID_ROLE_FLAG | 1u)
-#define GFX_FONT_LARGE        (GFX_FONT_ID_ROLE_FLAG | 2u)
-#define GFX_FONT_PX(px)       (GFX_FONT_ID_PX_FLAG | ((uint32_t)(px) & 0xFFu))
-#define GFX_FONT_BOLD(id)     ((uint32_t)(id) | GFX_FONT_ID_BOLD_FLAG)
-#define GFX_FONT_IS_BOLD(id)  (((uint32_t)(id) & GFX_FONT_ID_BOLD_FLAG) != 0u)
-#define GFX_FONT_BASE_ID(id)  ((uint32_t)(id) & ~GFX_FONT_ID_BOLD_FLAG)
-#define GFX_FONT_PX_BOLD(px)  GFX_FONT_BOLD(GFX_FONT_PX(px))
-
-// alpha 字模包装函数（分别由 gfx_font_12.c / gfx_font_16.c 实现；自动生成的
-// 字模头文件内部符号相互冲突，不能被同一编译单元包含）
-uint8_t gfx_font_12_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
-uint8_t gfx_font_16_get_glyph(uint32_t codepoint, uint8_t *alpha,
-                              uint8_t *w, uint8_t *h,
-                              int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);
 
 // 字体整体参数：行高（固定）、基线（行顶到基线的距离）
 int32_t gfx_font_line_height(uint32_t font_id);
@@ -247,7 +207,8 @@ static inline int32_t gfx_font_run_top(uint32_t font_id, int32_t common_baseline
 // 逐字符笔位步进宽度（'\n' 为 0；缺字时返回回退字符的宽度）
 int32_t gfx_font_char_advance(uint32_t font_id, uint32_t codepoint);
 
-// 作废整个 alpha 字形缓存（切换矢量字体文件后必须调用）
+// 作废整个 Alpha 字形缓存（缓存键已带 TTF 数据代际，正常情况下无需手动调用；
+// 保留给诊断/强制刷新使用）
 void gfx_glyph_cache_flush(void);
 
 // 在 (x, y_top) 处绘制一个字符，返回实际笔位步进宽度（缺字时绘制回退字符）
@@ -315,11 +276,12 @@ float gfx_font_draw_glyph_scaled(Nano_GFX *gfx, uint32_t font_id, uint32_t codep
                                  uint8_t red, uint8_t green, uint8_t blue);
 
 // ----------------------------------------------------------------------------
-// 以下为 16px alpha 字模（GFX_FONT_ALPHA_16）的兼容接口，
+// 以下为 16px Alpha 字模（GFX_FONT_ALPHA_16）的兼容接口，
 // 实现已迁移到统一字体接口之上，新代码请直接使用 gfx_font_* 系列。
+// 这两个常量对应内嵌 16px 字模自身的度量（生成头文件中的值）。
 // ----------------------------------------------------------------------------
-#define GFX_ALPHA_FONT_LINE_HEIGHT (18)
-#define GFX_ALPHA_FONT_BASELINE    (14)
+#define GFX_ALPHA_FONT_LINE_HEIGHT (20)
+#define GFX_ALPHA_FONT_BASELINE    (16)
 uint8_t gfx_get_glyph_alpha(uint32_t codepoint, uint8_t *alpha,
                             uint8_t *w, uint8_t *h,
                             int8_t *x_offset, int8_t *y_offset, uint8_t *x_advance);

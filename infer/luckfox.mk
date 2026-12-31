@@ -112,11 +112,14 @@ $(BIN): $(ANIMAC_SRCS) $(ANIMAC_HEADERS) $(ANIMAC_DIR)/am_native_String.c \
                         ll_scene.c \
                         ephemeris.c \
                         flip.c \
-                        gfx_font_12.c \
-                        gfx_font_16.c \
-                        gfx_font_ttf.c \
+                        font_baked_12.c \
+                        font_baked_16.c \
+                        font_baked.c \
+                        font_ttf.c \
+                        font_manager.c \
                         font_scale.c \
                         graphics.c \
+                        gfx_text.c \
                         infer.c \
                         nano_fft.c \
                         nano_min.c \

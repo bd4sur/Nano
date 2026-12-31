@@ -38,7 +38,7 @@
 #include "ui_splash.h"
 #include "platform.h"
 #include "font_scale.h"
-#include "gfx_font_ttf.h"
+#include "font.h"
 #include "nongli.h"
 #include "utils.h"
 
@@ -275,31 +275,22 @@ static void sp_colon(Nano_GFX *g, int32_t slot_x, int32_t slot_w, int32_t ink_cy
 // 没有全局透明度参数；需要「80% 叠加」这类效果时，这里直接取字形位图自己混合。
 #define SP_GLYPH_BUF (56)      // 单字形位图缓冲（px ≤ 48 ⇒ 位图 ≤ 48×48）
 
-static Gfx_Font_Fetch_Fn sp_fetch_fn(int32_t px, int bold) {
-    if (gfx_font_ttf_usable()) {
-        Gfx_Font_Fetch_Fn fn = NULL;
-        if (bold) fn = gfx_font_ttf_fetch_for_px_w((uint32_t)px, GFX_TTF_WEIGHT_BOLD);
-        if (fn == NULL) fn = gfx_font_ttf_fetch_for_px((uint32_t)px);
-        if (fn != NULL) return fn;
-    }
-    switch (sp_nearest_native_px(px)) {
-        case 12: return (Gfx_Font_Fetch_Fn)gfx_font_12_get_glyph;
-        case 16: return (Gfx_Font_Fetch_Fn)gfx_font_16_get_glyph;
-        default: return NULL;
-    }
+// 解析出与 (px, bold) 对应的最终字形来源（TTF 优先，回退内嵌字模）。
+static int32_t sp_resolve_style(int32_t px, int bold, font_style_t *style) {
+    return font_resolve_px(px, bold ? FONT_WEIGHT_BOLD : FONT_WEIGHT_REGULAR, style);
 }
 
 // 以 (pen_x, baseline_y) 为笔位、按全局 alpha `a` 混合绘制一个字符
-static void sp_draw_char_alpha(Nano_GFX *g, Gfx_Font_Fetch_Fn fn, uint32_t cp,
+static void sp_draw_char_alpha(Nano_GFX *g, const font_style_t *style, uint32_t cp,
                                int32_t pen_x, int32_t baseline_y, SpRGB c, uint8_t a) {
     uint8_t w = 0, h = 0, adv = 0;
     int8_t xo = 0, yo = 0;
-    if (fn == NULL) return;
-    if (!fn(cp, NULL, &w, &h, &xo, &yo, &adv)) return;          // 先取元数据
+    if (style == NULL) return;
+    if (!font_style_get_glyph(style, cp, NULL, &w, &h, &xo, &yo, &adv)) return; // 先取元数据
     if (w == 0 || h == 0) return;
     if ((int32_t)w > SP_GLYPH_BUF || (int32_t)h > SP_GLYPH_BUF) return;
     uint8_t alpha[SP_GLYPH_BUF * SP_GLYPH_BUF];
-    if (!fn(cp, alpha, &w, &h, &xo, &yo, &adv)) return;          // 再取位图
+    if (!font_style_get_glyph(style, cp, alpha, &w, &h, &xo, &yo, &adv)) return; // 再取位图
     int32_t dx = pen_x + (int32_t)xo;
     int32_t dy = baseline_y - (int32_t)yo;
     for (int32_t j = 0; j < (int32_t)h; j++) {
@@ -328,15 +319,16 @@ static void sp_time_draw(Nano_GFX *g, const SplashMetrics *m, const wchar_t *dig
     int32_t y_top = sp_y_for_ink_top(font, ink_cy - ink_h / 2);
 
     // 全局 alpha < 255（亮色风格下的"80% 叠加黑"）时用手绘字形，否则走引擎快路径
-    Gfx_Font_Fetch_Fn fn = (a < 255) ? sp_fetch_fn(m->hero_px, 1) : NULL;
+    font_style_t style;
+    const font_style_t *stylep = (a < 255 && sp_resolve_style(m->hero_px, 1, &style)) ? &style : NULL;
     int32_t baseline_y = y_top + gfx_font_baseline(font);
     static const int32_t SLOT_OF_DIGIT[6] = { 0, 1, 3, 4, 6, 7 };
     for (int32_t i = 0; i < 6; i++) {
         int32_t sx = x + SLOT_OF_DIGIT[i] * slot;
         int32_t adv = gfx_font_char_advance(font, (uint32_t)digits[i]);
         int32_t dx = sx + (slot - adv) / 2;         // 数字在格内居中（等宽格，位置稳定）
-        if (fn != NULL) {
-            sp_draw_char_alpha(g, fn, (uint32_t)digits[i], dx, baseline_y, c, a);
+        if (stylep != NULL) {
+            sp_draw_char_alpha(g, stylep, (uint32_t)digits[i], dx, baseline_y, c, a);
         } else {
             gfx_font_draw_char(g, font, (uint32_t)digits[i], dx, y_top, c.r, c.g, c.b, a);
         }

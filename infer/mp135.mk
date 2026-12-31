@@ -67,11 +67,14 @@ $(BIN_DIR)/nano_pod: $(ANIMAC_SRCS) \
                         ll_scene.c \
                         ephemeris.c \
                         flip.c \
-                        gfx_font_12.c \
-                        gfx_font_16.c \
-                        gfx_font_ttf.c \
+                        font_baked_12.c \
+                        font_baked_16.c \
+                        font_baked.c \
+                        font_ttf.c \
+                        font_manager.c \
                         font_scale.c \
                         graphics.c \
+                        gfx_text.c \
                         infer.c \
                         nano_fft.c \
                         nano_min.c \
@@ -136,11 +139,14 @@ $(BIN_DIR)/nano_tty: $(ANIMAC_SRCS) \
                         nano_fft.c \
                         nano_min.c \
                         ofdm_modem.c \
-                        graphics.c \
-                        gfx_font_12.c \
-                        gfx_font_16.c \
-                        gfx_font_ttf.c \
+                        font_baked_12.c \
+                        font_baked_16.c \
+                        font_baked.c \
+                        font_ttf.c \
+                        font_manager.c \
                         font_scale.c \
+                        graphics.c \
+                        gfx_text.c \
                         pinyin_ime.c \
                         ui_button.c \
                         ui.c \

@@ -54,7 +54,7 @@
 #include "ui_color.h"
 #include "ui_app.h"
 #include "font_scale.h"
-#include "gfx_font_ttf.h"
+#include "font.h"
 
 #include "ui_animac.h"
 
@@ -813,7 +813,7 @@ int32_t main_init(Key_Event *key_event, Global_State *global_state) {
 
     // 矢量字体：扫描 font/ 目录并按持久化的选择加载（切换字体走设置页）。
     // 必须放在 fs_init() 之后；失败时 graphics.c 自动回落到烧录字模。
-    (void)gfx_font_ttf_init_saved();
+    (void)font_manager_init_saved();
 
 
     global_state->timezone = 8.0f;

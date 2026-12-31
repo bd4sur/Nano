@@ -74,7 +74,7 @@ void font_scale_reset(void);
 uint32_t font_scale_generation(void);
 
 // 锁定/解锁「预置字库」模式：锁定后三档固定为 12/12/16（与分辨率无关），
-// set_px/step 一律无效（返回当前生效值）。由字体选择（gfx_font_ttf_select）驱动。
+// set_px/step 一律无效（返回当前生效值）。由字体管理器的选择（font_manager_select）驱动。
 void font_scale_lock(int32_t on);
 int32_t font_scale_locked(void);
 

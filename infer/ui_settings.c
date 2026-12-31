@@ -26,7 +26,7 @@
 #include "ui_color.h"
 #include "ui_settings.h"
 #include "font_scale.h"
-#include "gfx_font_ttf.h"
+#include "font.h"
 
 // ===============================================================================
 // 主题与通用绘图
@@ -717,14 +717,14 @@ static void settings_menu_row_value(Global_State *gs, int32_t id, wchar_t *out, 
     }
     else if (id == ROW_FONT) {
         // 注意：这里的 n 是调用方给的**缓冲区长度**，字体个数另用 cnt，别遮蔽
-        int32_t cnt = gfx_font_ttf_count();
-        int32_t sel = gfx_font_ttf_selected();
+        int32_t cnt = font_manager_count();
+        int32_t sel = font_manager_selected();
         if (cnt <= 0) {
             wcsncpy(out, L"未找到字体", n - 1);
             out[n - 1] = L'\0';
         }
         else {
-            const wchar_t *nm = gfx_font_ttf_display_name(sel >= 0 ? sel : 0);
+            const wchar_t *nm = font_manager_display_name(sel >= 0 ? sel : 0);
             wcsncpy(out, nm, n - 1);
             out[n - 1] = L'\0';
         }
@@ -1171,10 +1171,10 @@ static int32_t settings_menu_activate(Global_State *gs, const SettingsHit *hit) 
                     gs->llm_enable_observation = (gs->llm_enable_observation == 0) ? 1 : 0;
                     return 0;
                 case ROW_FONT: {
-                    int32_t n = gfx_font_ttf_count();
+                    int32_t n = font_manager_count();
                     if (n > 1) {
-                        int32_t cur = gfx_font_ttf_selected();
-                        (void)gfx_font_ttf_select((cur + 1) % n);
+                        int32_t cur = font_manager_selected();
+                        (void)font_manager_select((cur + 1) % n);
                     }
                     return 0;
                 }

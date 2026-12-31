@@ -70,7 +70,7 @@ OUT_DIR=webgui
 mkdir -p "$OUT_DIR"
 ln -sfn "$LINGLONG" "$OUT_DIR/files"
 
-# 运行时矢量字体（gfx_font_ttf.c 经 hal_fs 读取）：MiSans 子集 TTF（7540 码点，约 1.6MB）。
+# 运行时矢量字体（font_ttf.c 经 hal_fs 读取）：MiSans 子集 TTF（7540 码点，约 1.6MB）。
 # Regular / Bold 由 tools/gen_font_subset.py 分别从 tools/fonts/MiSans-{Regular,Bold}.ttf
 # 生成（两套必须同版本）；这里只做「拷进资源目录」——生成是显式步骤（字体文件不应由
 # 每次构建隐式重算）。同名 family 的 *-Regular/-Bold 在运行时自动配对。
@@ -199,11 +199,6 @@ if [ "$WASM_LTO" = "1" ]; then WASM_OPT="$WASM_OPT -flto"; fi
 LLOS_VERSION=${LLOS_VERSION:-$(date +%g%V)}
 
 # -DAM_NATIVE_MAX_LIBS=32：宿主本地库数量上限（默认 16 已用满，第 17 个是 am_native_Audio.c）
-# 字体相关编译开关：
-#   -DLLOS_FONT_BAKED=1     编入「预置字库」（12px/16px 等宽烧录字模，约 1.5MB）：
-#                           它是兜底字体，也是 320x240 基本分辨率下的标准字体
-# 想完全不要内置字模（纯矢量、无兜底）：LLOS_FONT_BAKED=0 ./build_wasm_gui.sh
-WASM_FONT_FLAGS="-DLLOS_FONT_BAKED=${LLOS_FONT_BAKED:-1}"
 # 单档逻辑分辨率的编译（$1 = "<W>x<H>"，如 480x360）。
 # 各档之间的差异**只有** -DLLOS_SCREEN_WIDTH/HEIGHT 与输出目录：源码、优化选项、
 # 字体开关、导出符号全部一致，保证「换档」只换版面，不换行为。
@@ -214,7 +209,7 @@ build_one() {
     DIR="$OUT_DIR/res/$RES"
     mkdir -p "$DIR"
     echo "[build] 逻辑分辨率 ${W}x${H} → $DIR/llos_gui.{js,wasm}"
-"$EMCC" $WASM_OPT $WASM_FONT_FLAGS -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
+"$EMCC" $WASM_OPT -DNANO_WASM_GUI -DAM_NATIVE_MAX_LIBS=32 -DLLOS_VERSION="\"$LLOS_VERSION\"" \
     -DLLOS_SCREEN_WIDTH=$W -DLLOS_SCREEN_HEIGHT=$H \
     -I. -I$ANIMAC_DIR \
     $ANIMAC_SRCS \
@@ -241,11 +236,14 @@ build_one() {
     ll_scene.c \
     ephemeris.c \
     flip.c \
-    gfx_font_12.c \
-    gfx_font_16.c \
-    gfx_font_ttf.c \
+    font_baked_12.c \
+    font_baked_16.c \
+    font_baked.c \
+    font_ttf.c \
+    font_manager.c \
     font_scale.c \
     graphics.c \
+    gfx_text.c \
     am_native_Gfx.c \
     am_native_Time.c \
     am_native_Diag.c \
