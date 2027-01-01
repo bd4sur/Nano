@@ -1,3 +1,6 @@
+;@id=lvdou_tts
+;@title=绿豆TTS库
+;@version=2027-01-01
 ;; ============================================================================
 ;; lvdou_tts.scm —— 绿豆 TTS（lvdou-tts 89KB 模型）纯 Scheme 推理引擎
 ;; 来源 / upstream: https://github.com/di404/lvdou-tts
@@ -9,9 +12,10 @@
 ;;   · 声学网络忠实移植：3 层音素编码器、时长预测、2 层基频网络、5 层解码器
 ;;     （深度可分离卷积 + 两层前馈 + RMSNorm + ReLU）。纯 Scheme 在 wasm32 解释器
 ;;     里跑 15.9 万权重需数秒，故按块/帧上报细粒度进度（(LV.set_progress fn)）。
-;;   · 声码器：原版用每 128 样本一次 1024 点 FFT 做最小相位滤波（Scheme 里不可行），
-;;     这里改成等价的时域近似：按 64 带谐波包络做 128 点波表谐波叠加 + 24 带噪声
-;;     包络驱动的 4 路带通白噪声，再做逐帧 RMS 归一与 tanh 软限幅（mixdown 同原版）。
+;;   · 声码器：谐波部分按 64 带包络做 128 点波表叠加；噪声部分改为每 128 样本做一次
+;;     256 点逆 FFT，直接把 24 带对数包络（梅尔→线性频率插值）乘到随机复谱上，再以
+;;     sqrt-Hann 窗做 50% 重叠相加（与参考实现的 STFT 噪声整形等价），最后逐帧 RMS
+;;     归一与 tanh 软限幅（mixdown 同原版）。
 ;;   · 支持原版声音预设参数（音高/起伏/声道粗细/语速/声带/气流/颤抖），由调用方
 ;;     传入 8 元列表 (#f 表示默认绿豆声)；不含多人齐说与地点混响。
 ;;
@@ -100,7 +104,6 @@
 (define blks (newl))
 (define phase_w (newl)) (define nmod_w (newl))
 (define LV_GP (newl))
-(define LV_NOISE_HZ (newl))
 (define LV_MEL_DEN 2.9931827)
 (define N_DEPTH 0.0) (define N_OFF 0.0)
 
@@ -245,6 +248,296 @@
       })
     gp))
 
+;; ---- 噪声合成（256 点随机谱逆变换 + 50% 重叠相加）--------------------------
+;; 参考实现按 128 样本一帧做 1024 点 STFT：噪声经 24 带对数幅度谱（梅尔中心上线性
+;; 频率插值）做最小相位整形。纯 Scheme 逐帧 1024 点 FFT 太慢，这里改为直接生成
+;; 频域系数：每 128 样本用 256 点逆 FFT 得到一段具有同一幅度包络的随机噪声，乘
+;; sqrt-Hann 窗做 50% 叠加（窗平方和恒为 1，功率不抖动）。只做一次 FFT/帧，且
+;; 噪声谱与 24 带包络逐频点一致，不再有 4 路带通的宽带白噪声尾巴。
+(define NZ_N 256)
+(define NZ_HALF 128)
+(define NZ_READY #f)
+(define NZ_SEED 0)
+(define NZ_RE (newl))
+(define NZ_IM (newl))
+(define NZ_TR (newl))
+(define NZ_TI (newl))
+(define NZ_BR (newl))
+(define NZ_WIN (newl))
+(define NZ_B0 (newl))
+(define NZ_BW (newl))
+(define NZ_GC (newl))
+;; 随机谱系数缩放：使逆变换后的时域方差等于 exp(2L)（均匀分布方差 1/3），
+;; 再乘 0.945 校准到参考声码器噪声的 RMS；NZ_GC 另对 9 kHz 以上做四阶滚降，
+;; 补偿 256 点短窗相对参考 512/1024 点 STFT 的谱展宽（消除高频嘶声）。
+(define NZ_SC 18.52)
+(define NZ_S0 26.19)
+
+(define nz_bitrev
+  (lambda (v bits)
+    (define r 0)
+    (define i 0)
+    (while (< i bits)
+      {
+        (set! r (* r 2))
+        (if (== 0 (Math.bit_and v 1)) #f (set! r (+ r 1)))
+        (set! v (Math.bit_ashr v 1))
+        (set! i (+ i 1))
+      })
+    r))
+
+(define nz_init
+  (lambda ()
+    (define i 0)
+    (define a 0.0)
+    (define f 0.0)
+    (define j 0)
+    (define lo 0.0)
+    (define hi 0.0)
+    (define ww 0.0)
+    (define melmax 0.0)
+    (define cents (newl))
+    (define rr 0.0)
+    (define rr2 0.0)
+    (define corr 0.0)
+    {
+      (set! NZ_RE (make_zeros NZ_N 0.0))
+      (set! NZ_IM (make_zeros NZ_N 0.0))
+      (set! NZ_TR (make_zeros NZ_HALF 0.0))
+      (set! NZ_TI (make_zeros NZ_HALF 0.0))
+      (set! NZ_BR (newl))
+      (set! NZ_WIN (newl))
+      (set! i 0)
+      (while (< i NZ_N)
+        {
+          (push NZ_BR (nz_bitrev i 8))
+          (push NZ_WIN (Math.sqrt (* 0.5 (- 1.0 (Math.cos (* TWO_PI (/ (* 1.0 i) (* 1.0 NZ_N))))))))
+          (set! i (+ i 1))
+        })
+      (set! i 0)
+      (while (< i NZ_HALF)
+        {
+          (set! a (- 0.0 (* TWO_PI (/ (* 1.0 i) (* 1.0 NZ_N)))))
+          (set_item! NZ_TR i (Math.cos a))
+          (set_item! NZ_TI i (Math.sin a))
+          (set! i (+ i 1))
+        })
+      ;; 24 个噪声梅尔带中心（0..12000 Hz）与 129 个线性频点的插值权重
+      (set! melmax (Math.log (+ 1.0 (/ 12000.0 700.0))))
+      (set! i 0)
+      (while (< i KN)
+        {
+          (push cents (* 700.0 (- (Math.exp (* melmax (/ (* 1.0 i) (* 1.0 (- KN 1))))) 1.0)))
+          (set! i (+ i 1))
+        })
+      (set! NZ_B0 (newl))
+      (set! NZ_BW (newl))
+      (set! NZ_GC (newl))
+      (set! i 0)
+      (while (<= i NZ_HALF)
+        {
+          (set! f (* (* 1.0 i) (/ SR_F (* 1.0 NZ_N))))
+          (set! j 0)
+          (while (and (< j (- KN 2)) (<= (get_item cents (+ j 1)) f))
+            (set! j (+ j 1)))
+          (set! lo (get_item cents j))
+          (set! hi (get_item cents (+ j 1)))
+          (set! ww (/ (- f lo) (- hi lo)))
+          (if (< ww 0.0) (set! ww 0.0) #f)
+          (if (> ww 1.0) (set! ww 1.0) #f)
+          (push NZ_B0 j)
+          (push NZ_BW ww)
+          ;; 高频幅度修正：补偿 256 点窗相对参考 512/1024 STFT 的谱展宽，并抑制 10k 以上嘶声
+          (set! rr (/ f 9000.0))
+          (set! rr2 (* rr rr))
+          (set! corr (/ 1.0 (+ 1.0 (* rr2 rr2))))
+          (push NZ_GC corr)
+          (set! i (+ i 1))
+        })
+      (set! NZ_READY #t)
+      #t
+    }))
+
+;; 256 点基 2 迭代 FFT（DIT；对共轭对称的输入谱做正变换，实部/N 即逆变换的实序列）
+(define nz_fft
+  (lambda ()
+    (define n NZ_N)
+    (define re NZ_RE)
+    (define im NZ_IM)
+    (define tr NZ_TR)
+    (define ti NZ_TI)
+    (define br NZ_BR)
+    (define i 0)
+    (define j 0)
+    (define tmp 0.0)
+    (define len 2)
+    (define half 1)
+    (define step 1)
+    (define blk 0)
+    (define k 0)
+    (define tw 0)
+    (define wr 0.0)
+    (define wi 0.0)
+    (define p 0)
+    (define q 0)
+    (define ar 0.0) (define ai 0.0)
+    (define brr 0.0) (define bii 0.0)
+    (define t1 0.0) (define t2 0.0)
+    {
+      (set! i 0)
+      (while (< i n)
+        {
+          (set! j (get_item br i))
+          (if (> j i)
+              {
+                (set! tmp (get_item re i)) (set_item! re i (get_item re j)) (set_item! re j tmp)
+                (set! tmp (get_item im i)) (set_item! im i (get_item im j)) (set_item! im j tmp)
+              }
+              #f)
+          (set! i (+ i 1))
+        })
+      (set! len 2)
+      (while (<= len n)
+        {
+          (set! half (Math.floor (/ len 2)))
+          (set! step (Math.floor (/ n len)))
+          (set! blk 0)
+          (while (< blk n)
+            {
+              (set! k 0)
+              (while (< k half)
+                {
+                  (set! tw (* k step))
+                  (set! wr (get_item tr tw))
+                  (set! wi (get_item ti tw))
+                  (set! p (+ blk k))
+                  (set! q (+ (+ blk k) half))
+                  (set! brr (get_item re q))
+                  (set! bii (get_item im q))
+                  (set! t1 (- (* brr wr) (* bii wi)))
+                  (set! t2 (+ (* brr wi) (* bii wr)))
+                  (set! ar (get_item re p))
+                  (set! ai (get_item im p))
+                  (set_item! re q (- ar t1))
+                  (set_item! im q (- ai t2))
+                  (set_item! re p (+ ar t1))
+                  (set_item! im p (+ ai t2))
+                  (set! k (+ k 1))
+                })
+              (set! blk (+ blk len))
+            })
+          (set! len (* len 2))
+        })
+      #t
+    }))
+
+;; xorshift24 均匀随机数 [-1,1]（周期 2^23-1；位运算在 27 位 uint 语义下安全）
+(define nz_rand
+  (lambda ()
+    (define val 0)
+    {
+      (set! NZ_SEED (Math.bit_xor NZ_SEED
+        (Math.bit_and (Math.bit_shl NZ_SEED 5) 16777215)))
+      (set! NZ_SEED (Math.bit_xor NZ_SEED (Math.bit_lshr NZ_SEED 7)))
+      (set! NZ_SEED (Math.bit_xor NZ_SEED
+        (Math.bit_and (Math.bit_shl NZ_SEED 6) 16777215)))
+      (set! val (Math.bit_and NZ_SEED 65535))
+      (- (/ (* 1.0 val) 32767.5) 1.0)
+    }))
+
+;; 按 24 带噪声包络合成 n_samp 个噪声样本（env 为 T*KK 的完整声学包络表）
+(define nz_render
+  (lambda (env T)
+    (define n_samp (* T HOP))
+    (define nbuf (newl))
+    (define m 0)
+    (define t 0)
+    (define b 0)
+    (define w2 0.0)
+    (define k 0)
+    (define i 0)
+    (define ri 0)
+    (define idx 0)
+    (define off 0)
+    (define basea 0)
+    (define baseb 0)
+    (define b0 0)
+    (define bw 0.0)
+    (define ea0 0.0)
+    (define ea1 0.0)
+    (define eb0 0.0)
+    (define eb1 0.0)
+    (define ll 0.0)
+    (define mag 0.0)
+    (define rv 0.0)
+    (define av 0.0)
+    (define bv 0.0)
+    (define vv 0.0)
+    {
+      (set! nbuf (make_zeros n_samp 0.0))
+      (set! m 0)
+      (while (< m (* 2 T))
+        {
+          (set! t (Math.floor (/ m 2)))
+          (if (== (mod2 m 2) 0) (set! w2 0.0) (set! w2 0.5))
+          (set! b (min2 (+ t 1) (- T 1)))
+          (set! basea (* t KK))
+          (set! baseb (* b KK))
+          (set! k 0)
+          (while (<= k NZ_HALF)
+            {
+              (set! b0 (get_item NZ_B0 k))
+              (set! bw (get_item NZ_BW k))
+              (set! ea0 (get_item env (+ (+ basea KH) b0)))
+              (set! ea1 (get_item env (+ (+ basea KH) (+ b0 1))))
+              (set! eb0 (get_item env (+ (+ baseb KH) b0)))
+              (set! eb1 (get_item env (+ (+ baseb KH) (+ b0 1))))
+              (set! ll (+ (* (- 1.0 bw) (+ (* (- 1.0 w2) ea0) (* w2 eb0)))
+                          (* bw (+ (* (- 1.0 w2) ea1) (* w2 eb1)))))
+              (if (< ll -14.0) (set! ll -14.0) #f)
+              (if (> ll 6.0) (set! ll 6.0) #f)
+              (set! mag (* (Math.exp ll) (get_item NZ_GC k)))
+              (cond
+                ((or (== k 0) (== k NZ_HALF))
+                 (begin
+                   (set! rv (* (* mag NZ_S0) (nz_rand)))
+                   (set_item! NZ_RE k rv)
+                   (set_item! NZ_IM k 0.0)))
+                (else
+                 (begin
+                   (set! av (* (* mag NZ_SC) (nz_rand)))
+                   (set! bv (* (* mag NZ_SC) (nz_rand)))
+                   (set_item! NZ_RE k av)
+                   (set_item! NZ_IM k bv)
+                   (set_item! NZ_RE (- NZ_N k) av)
+                   (set_item! NZ_IM (- NZ_N k) (- 0.0 bv)))))
+              (set! k (+ k 1))
+            })
+          (nz_fft)
+          (set! off (* m 128))
+          (set! i 0)
+          (while (< i NZ_N)
+            {
+              (set! idx (+ off i))
+              (if (< idx n_samp)
+                  (begin
+                    (if (== i 0) (set! ri 0) (set! ri (- NZ_N i)))
+                    (set! vv (* (* (get_item NZ_RE ri) 0.00390625)
+                                (get_item NZ_WIN i)))
+                    (set_item! nbuf idx (+ (get_item nbuf idx) vv)))
+                  #f)
+              (set! i (+ i 1))
+            })
+          (if (== (mod2 m 16) 0)
+              (report_progress "声码器合成"
+                (+ 0.78 (* 0.06 (/ (* 1.0 m) (* 2.0 T))))
+                "噪声谱合成")
+              #f)
+          (set! m (+ m 1))
+        })
+      nbuf
+    }))
+
 (define load_text
   (lambda (sym_a sym_b rows_txt)
     (define vals (newl))
@@ -318,13 +611,6 @@
                   (set! phase_w (take_tensor 1 16))
                   (set! nmod_w (take_tensor 1 2))
                   (set! LV_GP (build_gp))
-                  (set! LV_NOISE_HZ (newl))
-                  (set! i 0)
-                  (while (< i KN)
-                    (begin
-                      (set! hz (* 700.0 (- (Math.exp (* LV_MEL_DEN (/ (* 1.0 i) (* 1.0 (- KN 1))))) 1.0)))
-                      (push LV_NOISE_HZ hz)
-                      (set! i (+ i 1))))
                   (set! N_DEPTH (/ 0.9 (+ 1.0 (Math.exp (- 0.0 (get_item nmod_w 0))))))
                   (set! N_OFF (get_item nmod_w 1))
                   (set! LV_SYM (newl))
@@ -726,7 +1012,7 @@
     (define ix (newl)) (define pos (newl))
     (define lf0 (newl)) (define net (newl)) (define tract (newl))
     (define yv (newl)) (define env (newl))
-    (define pcm (newl)) (define peaks (newl))
+    (define pcm (newl)) (define peaks (newl)) (define nbuf (newl))
     (define n_samp 0)
     (define prev_brk 4)
     (define base 0) (define s 0.0) (define e 0.0) (define acc 0.0)
@@ -744,26 +1030,12 @@
     (define eh 0.0) (define amp 0.0) (define p_harm 0.0)
     (define stepw 0.0) (define sw 0.0) (define cw 0.0) (define s0 0.0) (define c0 0.0)
     (define cr 0.0) (define sr 0.0) (define ncr 0.0) (define iv 0)
-    (define bg1 0.0) (define bg2 0.0) (define bg3 0.0) (define bg4 0.0)
-    (define ag1 0.0) (define ag2 0.0) (define ag3 0.0) (define ag4 0.0)
-    (define b01 0.0) (define a11 0.0) (define a21 0.0)
-    (define b02 0.0) (define a12 0.0) (define a22 0.0)
-    (define b03 0.0) (define a13 0.0) (define a23 0.0)
-    (define b04 0.0) (define a14 0.0) (define a24 0.0)
-    (define bx1 (make_zeros 4 0.0)) (define bx2 (make_zeros 4 0.0))
-    (define by1 (make_zeros 4 0.0)) (define by2 (make_zeros 4 0.0))
-    (define b0a (make_zeros 4 0.0)) (define a1a (make_zeros 4 0.0)) (define a2a (make_zeros 4 0.0))
-    (define gains (make_zeros 4 0.0))
-    (define y0v 0.0) (define xn 0.0) (define x1v 0.0) (define x2v 0.0) (define y1v 0.0) (define y2v 0.0)
-    (define gidx 0) (define sumpw 0.0) (define sumfr 0.0) (define fc 0.0) (define al 0.0)
-    (define inval 0.0) (define swc 0.0) (define cwc 0.0) (define pval 0.0)
-    (define lv 0.0) (define rng1 1234.0) (define rng2 2345.0) (define wn 0.0)
     (define jj 0) (define ot 0) (define ph_frac 0.0) (define i0 0) (define i1 0) (define fr 0.0)
     (define vp 0.0) (define vc 0.0) (define hv 0.0) (define nsum 0.0)
     (define maxe 0.0) (define sumsq 0.0) (define cnt 0) (define rms 0.0)
     (define quiet 1.0) (define gg 1.0) (define vv 0.0) (define pkt 0.0)
     (define n_bins 96) (define bin 0) (define ps 0) (define pe 0) (define pv 0.0)
-    (define hz 0.0) (define q 0) (define phmod 0.0)
+    (define phmod 0.0)
     {
       ;; ---- 参数 ----
       (if voice
@@ -994,26 +1266,21 @@
                     (set! k (+ k 1))))
                 (set! t (+ t 1))))
             (report_progress "频谱预测" 0.78 "包络完成")
-            ;; ---- 声码器（时域谐波 + 4 路带通噪声）----
+            ;; ---- 声码器（谐波波表 + 256 点随机谱噪声）----
             (report_progress "声码器合成" 0.78 "初始化")
+            (if (not NZ_READY) (nz_init) #f)
+            (set! NZ_SEED 1193046)
+            (set! nbuf (nz_render env T))
             (set! n_samp (* T HOP))
             (set! pcm (newl))
             (set! k 0)
             (while (< k 128) { (set_item! wt_prev k 0.0) (set_item! wt_cur k 0.0) (set! k (+ k 1)) })
-            (set! k 0)
-            (while (< k 4)
-              {
-                (set_item! bx1 k 0.0) (set_item! bx2 k 0.0)
-                (set_item! by1 k 0.0) (set_item! by2 k 0.0)
-                (set! k (+ k 1))
-              })
             (set! ph 0.0)
-            (set! rng1 1234.0) (set! rng2 2345.0)
             (set! t 0)
             (while (< t T)
               (begin
                 (report_progress "声码器合成"
-                  (+ 0.78 (* 0.17 (/ (* 1.0 t) (* 1.0 T))))
+                  (+ 0.84 (* 0.11 (/ (* 1.0 t) (* 1.0 T))))
                   (String.concat "帧 "
                     (String.concat (String.atom_to_string (+ t 1))
                       (String.concat "/" (String.atom_to_string T)))))
@@ -1075,32 +1342,6 @@
                       (set! k 0)
                       (while (< k 128) { (set_item! wt_prev k (get_item wt_cur k)) (set! k (+ k 1)) }))
                     #f)
-                ;; 噪声 4 组：24 带分成 4 组，每组 6 带；加权平均频率 + 平均功率
-                (set! gidx 0)
-                (while (< gidx 4)
-                  (begin
-                    (set! sumpw 0.0)
-                    (set! sumfr 0.0)
-                    (set! k 0)
-                    (while (< k 6)
-                      (begin
-                        (set! iv (+ (* gidx 6) k))
-                        (set! pval (clamp (get_item env (+ (+ base KH) iv)) -14.0 6.0))
-                        (set! s (Math.exp (* 2.0 pval)))
-                        (set! sumpw (+ sumpw s))
-                        (set! sumfr (+ sumfr (* s (get_item LV_NOISE_HZ iv))))
-                        (set! k (+ k 1))))
-                    (if (<= sumpw 1e-12) (set! sumpw 1e-12) #f)
-                    (set! fc (clamp (/ sumfr sumpw) 200.0 11000.0))
-                    (set! swc (Math.sin (* (/ TWO_PI SR_F) fc)))
-                    (set! cwc (Math.cos (* (/ TWO_PI SR_F) fc)))
-                    (set! al (/ swc (* 2.0 1.15)))
-                    (set! inval (/ 1.0 (+ 1.0 al)))
-                    (set_item! b0a gidx (* al inval))
-                    (set_item! a1a gidx (* (* -2.0 cwc) inval))
-                    (set_item! a2a gidx (* (- 1.0 al) inval))
-                    (set_item! gains gidx (* (Math.sqrt (/ sumpw 6.0)) 0.72))
-                    (set! gidx (+ gidx 1))))
                 (set! f f_cur)
                 (set! df (/ (- f_nxt f_cur) (* 1.0 HOP)))
                 (set! ot (* t HOP))
@@ -1120,31 +1361,8 @@
                     (set! vc (+ (get_item wt_cur i0)
                                 (* (- (get_item wt_cur i1) (get_item wt_cur i0)) fr)))
                     (set! hv (+ vp (* (- vc vp) (/ (* 1.0 j) (* 1.0 HOP)))))
-                    ;; 白噪声（双模加性 PRNG，均匀分布）
-                    (set! rng1 (+ rng1 rng2))
-                    (if (>= rng1 4093.0) (set! rng1 (- rng1 4093.0)) #f)
-                    (set! rng2 (+ rng1 rng2))
-                    (if (>= rng2 4093.0) (set! rng2 (- rng2 4093.0)) #f)
-                    (set! wn (* (- (/ rng1 2046.5) 1.0) 1.73205))
-                    (set! phmod (* 1.0 (+ 1.0 (* N_DEPTH (Math.cos (+ (* TWO_PI ph) N_OFF))))))
-                    (set! wn (* wn phmod))
-                    (set! nsum 0.0)
-                    (set! gidx 0)
-                    (while (< gidx 4)
-                      (begin
-                        (set! x1v (get_item bx1 gidx))
-                        (set! x2v (get_item bx2 gidx))
-                        (set! y1v (get_item by1 gidx))
-                        (set! y2v (get_item by2 gidx))
-                        (set! y0v (- (* (get_item b0a gidx) (- wn x2v))
-                                     (+ (* (get_item a1a gidx) y1v)
-                                        (* (get_item a2a gidx) y2v))))
-                        (set_item! bx2 gidx x1v)
-                        (set_item! bx1 gidx wn)
-                        (set_item! by2 gidx y1v)
-                        (set_item! by1 gidx y0v)
-                        (set! nsum (+ nsum (* y0v (get_item gains gidx))))
-                        (set! gidx (+ gidx 1))))
+                    (set! phmod (+ 1.0 (* N_DEPTH (Math.cos (+ (* TWO_PI ph) N_OFF)))))
+                    (set! nsum (* (get_item nbuf (+ ot j)) phmod))
                     (push pcm (+ (* hv v_cord) (* nsum v_air)))
                     (set! f (+ f df))
                     (set! j (+ j 1))))
