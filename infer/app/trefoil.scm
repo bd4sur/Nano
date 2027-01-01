@@ -848,7 +848,7 @@
   (lambda (dx dy)
     {
       (set! yaw (+ yaw (* dx DK)))
-      (set! pitch (- pitch (* dy DK)))
+      (set! pitch (+ pitch (* dy DK)))
       (if (< pitch (- 0.0 PITCH_MAX)) (set! pitch (- 0.0 PITCH_MAX)) #f)
       (if (> pitch PITCH_MAX) (set! pitch PITCH_MAX) #f)
       (set! view_dirty 1)
