@@ -135,7 +135,8 @@
 (define BW1 56) (define BW2 44) (define BW3 56) (define BW4 44)
 (define BX1 8.0) (define BX2 140.0) (define BX3 260.0) (define BX4 272.0)
 (define BTN_Y 217)
-(define BTNGAP 54)
+(define BTNGAP 4)
+(define BTM 4)                     ; 底栏按钮左右边距（与按钮间隔相等）
 
 ;; 7×5 选择面板
 (define LCOLS 7)
@@ -366,21 +367,39 @@
       (if (> BAR_H SH) (set! ok 0) #f)
       (if (> (* 2 BAR_H) SH) (set! ok 0) #f)
 
-      ;; 底栏四枚按钮：宽度按标签实测宽 + 两侧内边距；剩余空间平分到三处间隔
-      (set! BTPAD (u 7))
+      ;; 底栏四枚按钮：等宽铺满底栏，左右边距与三处按钮间距一致、均匀分布
+      ;; 宽度先取 floor(可用宽度/4)，余下 0–3px 依次分给前几枚，保证总宽精确填满
+      (set! BTPAD (u 2))
       (set! BTH (max2 1 (min2 (- BAR_H (* 2 (u 2))) (+ LH (u 4)))))
-      (set! BW1 (+ (rnd (tw "上一个")) (* 2 BTPAD)))
-      (set! BW2 (+ (rnd (tw "列表")) (* 2 BTPAD)))
-      (set! BW3 (+ (rnd (tw "下一个")) (* 2 BTPAD)))
-      (set! BW4 (+ (rnd (tw "松弛")) (* 2 BTPAD)))
+      (set! BTM (u 4))
+      (set! BTNGAP (u 4))
+      (set! avail (- (- SW (* 2 BTM)) (* 3 BTNGAP)))
+      (if (< avail 1) (set! ok 0) #f)
+      (set! BW1 (Math.floor (/ avail 4.0)))
+      (set! BW2 BW1) (set! BW3 BW1) (set! BW4 BW1)
+      (set! avail (- avail (* 4 BW1)))
+      (if (> avail 0.5)
+          { (set! BW1 (+ BW1 1)) (set! avail (- avail 1)) }
+          #f)
+      (if (> avail 0.5)
+          { (set! BW2 (+ BW2 1)) (set! avail (- avail 1)) }
+          #f)
+      (if (> avail 0.5)
+          { (set! BW3 (+ BW3 1)) (set! avail (- avail 1)) }
+          #f)
+      (if (> avail 0.5)
+          { (set! BW4 (+ BW4 1)) (set! avail (- avail 1)) }
+          #f)
       (set! BTN_Y (+ BOT_Y (Math.floor (/ (- BAR_H BTH) 2.0))))
-      (set! avail (- (- SW (* 2 (u 8))) (+ (+ BW1 BW2) (+ BW3 BW4))))
-      (if (< avail 0) (set! ok 0) #f)
-      (set! BTNGAP (if (< avail 0) 0 (Math.floor (/ avail 3.0))))
-      (set! BX1 (u 8))
+      (set! BX1 (+ BTM 0.0))
       (set! BX2 (+ (+ BX1 BW1) BTNGAP))
       (set! BX3 (+ (+ BX2 BW2) BTNGAP))
       (set! BX4 (+ (+ BX3 BW3) BTNGAP))
+      (if (< BW1 (+ (max2 (tw "上一个") (max2 (tw "列表")
+                          (max2 (tw "下一个") (tw "松弛"))))
+                    (* 2 BTPAD)))
+          (set! ok 0)
+          #f)
       (if (< BTH IH) (set! ok 0) #f)
       (BTN.set_rect BTN_PREV (rnd BX1) BTN_Y (rnd BW1) (rnd BTH))
       (BTN.set_rect BTN_LIST (rnd BX2) BTN_Y (rnd BW2) (rnd BTH))
