@@ -1,15 +1,15 @@
-;@id=zhima
-;@title=芝麻语音
+;@id=tts
+;@title=语音合成
 ;@version=2027-01-01
 ;; ============================================================================
-;; 芝麻语音（zhima）—— 灵机应用程序：芝麻 TTS + 绿豆 TTS 纯 Scheme 实现
+;; 语音合成（tts）—— 灵机应用程序：芝麻 TTS + 绿豆 TTS 纯 Scheme 实现
 ;; 来源 / upstream: https://github.com/di404/zhima-tts
 ;;                   https://github.com/di404/lvdou-tts
 ;;
 ;; 功能：
 ;;   · 输入汉字或带调拼音（如 "zao3 shang4 hao3"），离线合成 24kHz 单声道语音并播放；
-;;   · 双引擎：芝麻 TTS 四档极小模型（2KB / 765B / 500B / 248B，app/lib/zhima_tts.scm）
-;;     与绿豆 TTS 89KB 模型（app/lib/lvdou_tts.scm，支持 9 种音色/语速/音高/声道变声）；
+;;   · 双引擎：芝麻 TTS 四档极小模型（芝麻2kB / 芝麻765B / 芝麻500B / 芝麻248B，
+;;     app/lib/zhima_tts.scm）与绿豆 TTS 89kB 模型（app/lib/lvdou_tts.scm，支持 9 种音色/语速/音高/声道变声）；
 ;;     中文 G2P 共用 app/lib/zhima_g2p.scm（绿豆项目同样使用芝麻 G2P 模型）；
 ;;   · 引擎解耦：两个引擎模块各自封装装载/推理/进度回调，对外提供同形
 ;;     load_text / ready / set_progress / synth 接口；本文件只做模型表分发、
@@ -18,9 +18,9 @@
 ;;   · 播放走宿主既有 (native Music) 的 PCM 源模式（音量、静音走带、进度均由宿主管）。
 ;;
 ;; 界面（320x240 + 中号 12px / 大号 16px 为设计基准，按现测屏尺寸与宿主字号适配）：
-;;   · 顶栏：大号标题「芝麻语音」+ 右上角标准「退出」按钮（app/lib/exit.scm）；
+;;   · 顶栏：大号标题「语音合成」+ 右上角标准「退出」按钮（app/lib/exit.scm）；
 ;;   · 文本卡：「输入文本（点按修改）」+ 当前文本，点卡或底栏「输入」调 (Ui.input_with)；
-;;   · 模型条：五枚并排芯片 2KB / 765B / 500B / 248B / 绿豆（绿豆=89KB 模型），选中高亮；
+;;   · 模型条：五枚并排芯片 芝麻2kB / 芝麻765B / 芝麻500B / 芝麻248B / 绿豆89kB，选中高亮；
 ;;   · 波形卡：顶部一行带调拼音（合成后的读音），中间 96 桶波形（已播进度金色），
 ;;     底部状态行（就绪/合成中/播放中/错误提示）；合成中显示阶段/百分比/进度条/帧明细；
 ;;   · 底栏：输入 / 示例 / 存WAV / 变声（绿豆音色循环，选中绿豆后显示当前音色）/ 合成播放。
@@ -77,8 +77,8 @@
   "绿豆TTS是一个只有89KB的中文语音合成模型。"))
 
 (define M_KEYS '("2kb" "754b" "500b" "252b" "lvdou"))
-(define M_LABS '("2KB" "765B" "500B" "248B" "绿豆"))
-(define M_NAMES '("2,044字节" "765字节" "500字节" "248字节" "89KB"))
+(define M_LABS '("芝麻2kB" "芝麻765B" "芝麻500B" "芝麻248B" "绿豆89kB"))
+(define M_NAMES '("2,044字节" "765字节" "500字节" "248字节" "89kB"))
 (define M_KINDS '("zt" "zt" "zt" "zt" "lv"))
 (define M_PATHS '("app/zhima/voice_2kb.txt" "app/zhima/voice_754b.txt"
                   "app/zhima/voice_500b.txt" "app/zhima/voice_252b.txt"
@@ -313,15 +313,15 @@
       (set! BT_W (max2 1 (Math.floor (/ (- usable BT_MAIN_W) 4.0))))
 
       ;; 放得下吗（放不下由 layout_init 逐 px 收小 PM）
-      (if (> (+ TITLE_X (+ (rnd (twl "芝麻语音")) (u 4))) (- (rnd (EX.bx)) (u 2))) (set! ok 0) #f)
+      (if (> (+ TITLE_X (+ (rnd (twl "语音合成")) (u 4))) (- (rnd (EX.bx)) (u 2))) (set! ok 0) #f)
       (if (< (- (- BOT_Y (u 4)) WAVE_Y) 16) (set! ok 0) #f)
       (if (< WV_H 10) (set! ok 0) #f)
       (if (> (+ TXT_Y TXT_H) MODEL_Y) (set! ok 0) #f)
-      (if (> (tw "2KB") (- CHIP_W (u 8))) (set! ok 0) #f)
-      (if (> (tw "765B") (- CHIP_W (u 8))) (set! ok 0) #f)
-      (if (> (tw "500B") (- CHIP_W (u 8))) (set! ok 0) #f)
-      (if (> (tw "248B") (- CHIP_W (u 8))) (set! ok 0) #f)
-      (if (> (tw "绿豆") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "芝麻2kB") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "芝麻765B") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "芝麻500B") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "芝麻248B") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "绿豆89kB") (- CHIP_W (u 8))) (set! ok 0) #f)
       (if (> (tw "输入") (- BT_W (u 8))) (set! ok 0) #f)
       (if (> (tw "示例") (- BT_W (u 8))) (set! ok 0) #f)
       (if (> (tw "存WAV") (- BT_W (u 8))) (set! ok 0) #f)
@@ -446,11 +446,11 @@
 (define setup_buttons
   (lambda ()
     {
-      (style_chip chip0 "2KB")
-      (style_chip chip1 "765B")
-      (style_chip chip2 "500B")
-      (style_chip chip3 "248B")
-      (style_chip chip4 "绿豆")
+      (style_chip chip0 (get_item M_LABS 0))
+      (style_chip chip1 (get_item M_LABS 1))
+      (style_chip chip2 (get_item M_LABS 2))
+      (style_chip chip3 (get_item M_LABS 3))
+      (style_chip chip4 (get_item M_LABS 4))
       (style_btn btn_in "输入")
       (style_btn btn_sample "示例")
       (style_btn btn_save "存WAV")
@@ -550,7 +550,7 @@
   (lambda ()
     (if (== model_sel 4)
         (if (== lv_voice_sel 0)
-            "绿豆89KB"
+            "绿豆89kB"
             (String.concat "绿豆·" (get_item (LV.voice_names) lv_voice_sel)))
         (get_item M_LABS model_sel))))
 
@@ -1007,7 +1007,7 @@
       (Gfx.fill_rect 0 (- TOP_H 1) SW 1 C_EDG_R C_EDG_G C_EDG_B)
 
       ;; 顶栏标题
-      (dtl "芝麻语音" TITLE_X TITLE_Y C_TXT_R C_TXT_G C_TXT_B)
+      (dtl "语音合成" TITLE_X TITLE_Y C_TXT_R C_TXT_G C_TXT_B)
 
       ;; 文本卡
       (set! rad (max2 1 (u 8)))
