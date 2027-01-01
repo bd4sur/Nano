@@ -23,13 +23,18 @@
 ;;   · 模型条：五枚并排芯片 芝麻2kB / 芝麻765B / 芝麻500B / 芝麻248B / 绿豆89kB，选中高亮；
 ;;   · 波形卡：顶部一行带调拼音（合成后的读音），中间 96 桶波形（已播进度金色），
 ;;     底部状态行（就绪/合成中/播放中/错误提示）；合成中显示阶段/百分比/进度条/帧明细；
-;;   · 底栏：输入 / 示例 / 存WAV / 变声（绿豆音色循环，选中绿豆后显示当前音色）/ 合成播放。
+;;   · 底栏：输入 / 示例 / 存WAV / 参数（绿豆：打开合成参数模态框；芝麻：提示）/ 合成播放。
 ;;     示例键轮换 6 句官方示例；存WAV 写入 music/zhima-<模型>.wav（音乐盒可见）。
+;;   · 绿豆参数模态框：音高 / 语调起伏 / 嗓门粗细 / 语速 / 声带 / 气流 / 发抖 / 一起说，
+;;     以及说话地方（身边/电话里/山洞里/大喇叭）与音色预设、重置、完成按钮。
+;;     参数定义、取值范围与默认值参照 lvdou-tts/web/js/try.js 的 KNOBS 与 engine.js。
 ;;
 ;; 诊断行（供自动化回归）：
 ;;   [zhima] layout screen=WxH k=... pm=... bars...   （每次 layout 一条）
 ;;   [zhima] synth model=... samples=... dur_ms=... reading=...
 ;;   [zhima] play model=... progress=...   （开始播放/完成时各一条）
+;;   [zhima] lv_modal open=0/1
+;;   [zhima] lv_param key=value   /   [zhima] lv_place=...
 ;;
 ;; 解释器约束（manual.md）：算术/比较恒二参数；无 let/list/map/append；define 只写
 ;;   在 lambda 体顶层（循环体内不 define）；cond 每子句单个表达式；/ 与 mod 恒浮点；
@@ -86,10 +91,29 @@
 (define N_MODELS 5)
 (define LV_WHISPER 0)
 
+;; ---- 绿豆合成参数描述（参照 lvdou-tts/web/js/try.js 的 KNOBS）---------------
+;; 滑块顺序 = 参考界面顺序；P_VIDX 映射到 LV.synth 参数表 (speed pitch range tract cord air shake crowd place)
+(define P_NAMES '("音高" "语调起伏" "嗓门粗细" "语速" "声带" "气流" "发抖" "一起说"))
+(define P_KEYS '("pitch" "range" "tract" "speed" "cord" "air" "shake" "crowd"))
+(define P_MIN '(-18.0 0.0 0.65 0.5 0.0 0.0 0.0 1.0))
+(define P_MAX '(18.0 2.5 1.5 2.0 1.5 4.0 4.0 30.0))
+(define P_STEP '(0.5 0.05 0.01 0.05 0.05 0.1 0.1 1.0))
+(define P_REV '(0 0 1 0 0 0 0 0))
+(define P_VIDX '(1 2 3 0 4 5 6 7))
+(define PL_IDS '("none" "phone" "cave" "horn"))
+(define PL_NAMES '("身边" "电话里" "山洞里" "大喇叭"))
+
 (define text "早上好，今天天气真不错。")
 (define text_idx 0)
 (define model_sel 0)
 (define lv_voice_sel 0)
+(define lv_place "none")
+(define lv_custom #f)
+(define lv_p (newl))
+(define lv_modal_open 0)
+(define lv_drag_idx -1)
+(define lv_btn_armed 0)
+(define lv_esc_guard 0)
 (define cur_mkey "")
 (define g2p_ok #f)
 
@@ -163,6 +187,15 @@
 (define BT_W 48)
 (define BT_MAIN_W 100)
 
+;; ---- 绿豆参数模态框版面（layout_modal 现算）--------------------------------
+(define MD_X 8) (define MD_Y 24) (define MD_W 304) (define MD_H 212)
+(define MD_INX 16) (define MD_INW 288) (define MD_TITLE_Y 28)
+(define MD_ROW_Y 46) (define MD_ROW_H 18)
+(define MD_LAB_W 58) (define MD_VAL_W 68)
+(define MD_TRK_X 78) (define MD_TRK_W 154)
+(define MD_BTN_Y 218) (define MD_BTN_H 17)
+(define MD_PRESET_W 130) (define MD_BTN_W2 70)
+
 ;; ---- 配色（深色主题；强调青蓝 + 播放金色）----------------------------------
 (define C_BG_R 12) (define C_BG_G 16) (define C_BG_B 22)
 (define C_PAN_R 22) (define C_PAN_G 28) (define C_PAN_B 38)
@@ -184,6 +217,13 @@
 (define btn_save (BTN.new))
 (define btn_voice (BTN.new))
 (define btn_main (BTN.new))
+(define mbtn_preset (BTN.new))
+(define mbtn_reset (BTN.new))
+(define mbtn_done (BTN.new))
+(define pbtn0 (BTN.new))
+(define pbtn1 (BTN.new))
+(define pbtn2 (BTN.new))
+(define pbtn3 (BTN.new))
 
 ;; ============================================================================
 ;; 通用小工具
@@ -249,6 +289,322 @@
       (set! f (- n (* w 10)))
       (String.concat (String.atom_to_string w)
         (String.concat "." (String.concat (String.atom_to_string f) " 秒")))
+    }))
+
+;; ---- 参数格式化与取值（避开 wasm32 浮点 %g 的长尾脏数字）-------------------
+(define fmt_fix
+  (lambda (v places)
+    (define neg #f)
+    (define a 0.0)
+    (define sc 1)
+    (define n 0)
+    (define w 0)
+    (define f 0)
+    (define ws "")
+    (define fs "")
+    {
+      (if (< v 0.0) (set! neg #t) #f)
+      (set! a (if neg (- 0.0 v) v))
+      (cond
+        ((== places 1) (set! sc 10))
+        ((== places 2) (set! sc 100))
+        (else (set! sc 1)))
+      (set! n (Math.round (* a (* 1.0 sc))))
+      (set! w (Math.floor (/ n (* 1.0 sc))))
+      (set! f (- n (* w sc)))
+      (set! ws (String.atom_to_string (+ 0.0 w)))
+      (if (== places 0)
+          (set! fs "")
+          (begin
+            (set! fs (String.atom_to_string (+ 0.0 f)))
+            (if (== places 2)
+                (if (< f 10) (set! fs (String.concat "0" fs)) #f)
+                #f)
+            (set! fs (String.concat "." fs))))
+      (set! ws (String.concat ws fs))
+      (if neg (set! ws (String.concat "-" ws)) #f)
+      ws
+    }))
+
+(define p_get
+  (lambda (i)
+    (get_item lv_p (get_item P_VIDX i))))
+
+(define p_set_raw
+  (lambda (i v)
+    (set_item! lv_p (get_item P_VIDX i) v)
+    #t))
+
+(define p_format
+  (lambda (i v)
+    (cond
+      ((== i 0)
+       (if (< (Math.abs v) 0.01)
+           "原样"
+           (if (> v 0.0)
+               (String.concat "+" (String.concat (fmt_fix v 1) "半音"))
+               (String.concat (fmt_fix v 1) "半音"))))
+      ((== i 1)
+       (if (== v 0.0) "直线" (String.concat (fmt_fix v 2) "×")))
+      ((== i 2)
+       (if (< (Math.abs (- v 1.0)) 0.005)
+           "原样"
+           (if (> v 1.0)
+               (String.concat "细 " (String.concat (fmt_fix v 2) "×"))
+               (String.concat "粗 " (String.concat (fmt_fix (/ 1.0 v) 2) "×")))))
+      ((== i 3) (String.concat (fmt_fix v 2) "×"))
+      ((== i 4) (if (== v 0.0) "关掉" (String.concat (fmt_fix v 2) "×")))
+      ((== i 5) (if (== v 0.0) "关掉" (String.concat (fmt_fix v 2) "×")))
+      ((== i 6) (if (== v 0.0) "不抖" (String.concat (fmt_fix v 1) "半音")))
+      (else (String.concat (String.atom_to_string (Math.floor (+ v 0.5))) " 颗")))))
+
+(define p_frac
+  (lambda (i v)
+    (define lo (get_item P_MIN i))
+    (define hi (get_item P_MAX i))
+    (define f 0.0)
+    {
+      (set! f (/ (- v lo) (- hi lo)))
+      (if (== (get_item P_REV i) 1) (set! f (- 1.0 f)) #f)
+      (clampg f 0.0 1.0)
+    }))
+
+(define lv_params_from_preset
+  (lambda (i)
+    (define base (LV.voice_params i))
+    (define p (newl))
+    (define j 0)
+    {
+      (set! lv_voice_sel i)
+      (set! j 0)
+      (while (< j 7)
+        { (push p (get_item base j)) (set! j (+ j 1)) })
+      (push p 1.0)
+      (push p lv_place)
+      (set! lv_p p)
+      (set! lv_custom #f)
+      #t
+    }))
+
+(define lv_param_changed
+  (lambda ()
+    {
+      (set! lv_custom #t)
+      (stop_and_free)
+      (invalidate_result)
+      (set! status "参数已调整 · 点按「合成播放」")
+      (set! dirty #t)
+      #t
+    }))
+
+(define lv_param_apply
+  (lambda (i v)
+    (define old 0.0)
+    {
+      (set! old (p_get i))
+      (if (< (Math.abs (- v old)) 0.0001)
+          #f
+          (begin
+            (p_set_raw i v)
+            (lv_param_changed)
+            (display "[zhima] lv_param ") (display (get_item P_KEYS i))
+            (display "=") (display (p_format i v)) (newline)))
+      #t
+    }))
+
+(define modal_slider_set
+  (lambda (i px)
+    (define lo (get_item P_MIN i))
+    (define hi (get_item P_MAX i))
+    (define st (get_item P_STEP i))
+    (define f 0.0)
+    (define v 0.0)
+    {
+      (set! f (/ (- px MD_TRK_X) (* 1.0 (max2 1 MD_TRK_W))))
+      (set! f (clampg f 0.0 1.0))
+      (if (== (get_item P_REV i) 1) (set! f (- 1.0 f)) #f)
+      (set! v (+ lo (* f (- hi lo))))
+      (set! v (+ lo (* (Math.round (/ (- v lo) st)) st)))
+      (if (< v lo) (set! v lo) #f)
+      (if (> v hi) (set! v hi) #f)
+      (if (== i 7) (set! v (Math.floor (+ v 0.5))) #f)
+      (lv_param_apply i v)
+      #t
+    }))
+
+(define place_index_of
+  (lambda (id)
+    (define i 0)
+    (define r 0)
+    (define n (length PL_IDS))
+    {
+      (set! i 0)
+      (while (< i n)
+        {
+          (if (String.equals id (get_item PL_IDS i)) (set! r i) #f)
+          (set! i (+ i 1))
+        })
+      r
+    }))
+
+(define do_lv_preset_next
+  (lambda ()
+    (define n (length (LV.voice_ids)))
+    (define ni 0)
+    {
+      (set! ni (modi (+ lv_voice_sel 1) n))
+      (lv_params_from_preset ni)
+      (stop_and_free)
+      (invalidate_result)
+      (set! status (String.concat "绿豆音色："
+                      (String.concat (get_item (LV.voice_names) ni)
+                        " · 点按合成播放")))
+      (set! dirty #t)
+      (display "[zhima] lv_voice=")
+      (display (get_item (LV.voice_ids) ni))
+      (newline)
+      #t
+    }))
+
+(define do_lv_reset
+  (lambda ()
+    {
+      (set! lv_place "none")
+      (lv_params_from_preset 0)
+      (stop_and_free)
+      (invalidate_result)
+      (set! status "参数已重置 · 点按「合成播放」")
+      (set! dirty #t)
+      (display "[zhima] lv_reset") (newline)
+      #t
+    }))
+
+(define do_lv_place
+  (lambda (idx)
+    (define id (get_item PL_IDS idx))
+    {
+      (set! lv_place id)
+      (set_item! lv_p 8 id)
+      (stop_and_free)
+      (invalidate_result)
+      (set! status (String.concat "说话地方："
+                      (String.concat (get_item PL_NAMES idx)
+                        " · 点按合成播放")))
+      (set! dirty #t)
+      (display "[zhima] lv_place=") (display id) (newline)
+      #t
+    }))
+
+(define do_lv_modal_close
+  (lambda ()
+    {
+      (set! lv_modal_open 0)
+      (set! lv_drag_idx -1)
+      (set! lv_btn_armed 0)
+      (set! dirty #t)
+      (display "[zhima] lv_modal open=0") (newline)
+      #t
+    }))
+
+(define modal_hit_btn
+  (lambda (px py)
+    (cond
+      ((in_rect px py (BTN.x_of mbtn_preset) (BTN.y_of mbtn_preset)
+                (BTN.w_of mbtn_preset) (BTN.h_of mbtn_preset)) 1)
+      ((in_rect px py (BTN.x_of mbtn_reset) (BTN.y_of mbtn_reset)
+                (BTN.w_of mbtn_reset) (BTN.h_of mbtn_reset)) 2)
+      ((in_rect px py (BTN.x_of mbtn_done) (BTN.y_of mbtn_done)
+                (BTN.w_of mbtn_done) (BTN.h_of mbtn_done)) 3)
+      ((in_rect px py (BTN.x_of pbtn0) (BTN.y_of pbtn0)
+                (BTN.w_of pbtn0) (BTN.h_of pbtn0)) 10)
+      ((in_rect px py (BTN.x_of pbtn1) (BTN.y_of pbtn1)
+                (BTN.w_of pbtn1) (BTN.h_of pbtn1)) 11)
+      ((in_rect px py (BTN.x_of pbtn2) (BTN.y_of pbtn2)
+                (BTN.w_of pbtn2) (BTN.h_of pbtn2)) 12)
+      ((in_rect px py (BTN.x_of pbtn3) (BTN.y_of pbtn3)
+                (BTN.w_of pbtn3) (BTN.h_of pbtn3)) 13)
+      (else 0))))
+
+(define modal_slider_hit
+  (lambda (px py)
+    (define i 0)
+    (define r -1)
+    (define ry 0)
+    {
+      (set! i 0)
+      (while (and (< i 8) (< r 0))
+        {
+          (set! ry (+ MD_ROW_Y (* i MD_ROW_H)))
+          (if (and (>= py ry) (< py (+ ry MD_ROW_H)))
+              (if (and (>= px (- MD_TRK_X (u 8)))
+                       (<= px (+ (+ MD_TRK_X MD_TRK_W) (u 8))))
+                  (set! r i)
+                  #f)
+              #f)
+          (set! i (+ i 1))
+        })
+      r
+    }))
+
+(define handle_modal_touch
+  (lambda ()
+    (define down (Touch.take_press))
+    (define up (Touch.take_release))
+    (define px 0)
+    (define py 0)
+    (define si -1)
+    (define b 0)
+    (define rel 0)
+    {
+      (set! px (Touch.x))
+      (set! py (Touch.y))
+      (if down
+          {
+            (set! lv_btn_armed 0)
+            (set! lv_drag_idx -1)
+            (if (in_rect px py MD_X MD_Y MD_W MD_H)
+                (begin
+                  (set! si (modal_slider_hit px py))
+                  (if (>= si 0)
+                      {
+                        (set! lv_drag_idx si)
+                        (modal_slider_set si px)
+                        (set! dirty #t)
+                      }
+                      (begin
+                        (set! b (modal_hit_btn px py))
+                        (if (> b 0)
+                            { (set! lv_btn_armed b) (set! dirty #t) }
+                            #f))))
+                (if (> py TOP_H)
+                    (do_lv_modal_close)
+                    #f))
+          }
+          #f)
+      (if (and (>= lv_drag_idx 0) (Touch.is_pressed))
+          (modal_slider_set lv_drag_idx (Touch.x))
+          #f)
+      (if up
+          {
+            (set! px (Touch.x))
+            (set! py (Touch.y))
+            (if (>= lv_drag_idx 0) (set! lv_drag_idx -1) #f)
+            (if (> lv_btn_armed 0)
+                (begin
+                  (set! rel (modal_hit_btn px py))
+                  (if (== rel lv_btn_armed)
+                      (cond
+                        ((== rel 1) (do_lv_preset_next))
+                        ((== rel 2) (do_lv_reset))
+                        ((== rel 3) (do_lv_modal_close))
+                        ((>= rel 10) (do_lv_place (- rel 10))))
+                      #f)
+                  (set! lv_btn_armed 0)
+                  (set! dirty #t))
+                #f)
+          }
+          #f)
+      #t
     }))
 
 ;; ============================================================================
@@ -370,6 +726,74 @@
       #t
     }))
 
+(define layout_modal
+  (lambda ()
+    (define pad 0)
+    (define btn_h 0)
+    (define gap 0)
+    (define avail 0)
+    (define rowh 0)
+    (define bx 0)
+    (define py 0)
+    (define ph 0)
+    (define plabw 0)
+    (define chipw 0)
+    (define chipgap 0)
+    {
+      (set! pad (u 4))
+      (set! MD_X (u 8))
+      (set! MD_W (- SW (* 2 (u 8))))
+      (set! MD_Y (+ TOP_H (u 2)))
+      (set! MD_H (- (- SH MD_Y) (u 4)))
+      (set! MD_INX (+ MD_X (u 8)))
+      (set! MD_INW (- MD_W (* 2 (u 8))))
+      (set! MD_TITLE_Y (+ MD_Y (u 4)))
+      (set! btn_h (max2 BTN_H (max2 (u 16) (+ IH (u 4)))))
+      (set! MD_BTN_H btn_h)
+      (set! MD_ROW_Y (+ (+ MD_Y (u 4)) LHL))
+      (set! MD_ROW_Y (+ MD_ROW_Y (u 2)))
+      (set! MD_BTN_Y (- (- (+ MD_Y MD_H) (u 4)) btn_h))
+      (set! avail (- (- MD_BTN_Y (u 4)) MD_ROW_Y))
+      (set! rowh (max2 12 (Math.floor (/ avail 9.0))))
+      (set! MD_ROW_H rowh)
+      (set! MD_LAB_W (u 58))
+      (set! MD_VAL_W (u 68))
+      (set! MD_TRK_X (+ (+ MD_INX MD_LAB_W) (u 4)))
+      (set! MD_TRK_W (- (- (- (+ MD_INX MD_INW) MD_VAL_W) (u 4)) MD_TRK_X))
+      (if (< MD_TRK_W 24) (set! MD_TRK_W 24) #f)
+
+      ;; 底栏按钮：预设 / 重置 / 完成
+      (set! gap (u 4))
+      (set! MD_PRESET_W (max2 1 (Math.floor (* (* 1.0 MD_INW) 0.45))))
+      (set! MD_BTN_W2 (max2 1 (Math.floor (/ (- (- MD_INW MD_PRESET_W) (* 2 gap)) 2.0))))
+      (set! bx MD_INX)
+      (BTN.set_rect mbtn_preset bx MD_BTN_Y MD_PRESET_W btn_h)
+      (set! bx (+ (+ bx MD_PRESET_W) gap))
+      (BTN.set_rect mbtn_reset bx MD_BTN_Y MD_BTN_W2 btn_h)
+      (set! bx (+ (+ bx MD_BTN_W2) gap))
+      (BTN.set_rect mbtn_done bx MD_BTN_Y MD_BTN_W2 btn_h)
+
+      ;; 说话地方 4 枚芯片
+      (set! py (+ MD_ROW_Y (* 8 MD_ROW_H)))
+      (set! ph (max2 12 (- MD_ROW_H (u 2))))
+      (set! py (+ py (Math.floor (/ (- MD_ROW_H ph) 2.0))))
+      (set! plabw MD_LAB_W)
+      (set! chipgap (max2 2 (u 2)))
+      (set! chipw (Math.floor (/ (- (- (+ MD_INX MD_INW) (+ (+ MD_INX plabw) (u 4)))
+                                    (* 3 chipgap))
+                                 4.0)))
+      (if (< chipw 1) (set! chipw 1) #f)
+      (set! bx (+ (+ MD_INX plabw) (u 4)))
+      (BTN.set_rect pbtn0 bx py chipw ph)
+      (set! bx (+ (+ bx chipw) chipgap))
+      (BTN.set_rect pbtn1 bx py chipw ph)
+      (set! bx (+ (+ bx chipw) chipgap))
+      (BTN.set_rect pbtn2 bx py chipw ph)
+      (set! bx (+ (+ bx chipw) chipgap))
+      (BTN.set_rect pbtn3 bx py chipw ph)
+      #t
+    }))
+
 (define diag_layout
   (lambda ()
     {
@@ -413,6 +837,7 @@
         })
       (EX.set_bar_h TOP_H)
       (place_buttons)
+      (layout_modal)
       (diag_layout)
       #t
     }))
@@ -459,6 +884,13 @@
       (BTN.set_bg btn_main 36 104 148)
       (BTN.set_active_bg btn_main 56 189 248)
       (BTN.set_border btn_main 76 150 200)
+      (style_btn mbtn_preset "预设:绿豆")
+      (style_btn mbtn_reset "重置")
+      (style_btn mbtn_done "完成")
+      (style_chip pbtn0 "身边")
+      (style_chip pbtn1 "电话里")
+      (style_chip pbtn2 "山洞里")
+      (style_chip pbtn3 "大喇叭")
       #t
     }))
 
@@ -549,9 +981,13 @@
 (define model_label
   (lambda ()
     (if (== model_sel 4)
-        (if (== lv_voice_sel 0)
-            "绿豆89kB"
-            (String.concat "绿豆·" (get_item (LV.voice_names) lv_voice_sel)))
+        (if lv_custom
+            "绿豆·自定义"
+            (if (== lv_voice_sel 0)
+                (if (String.equals lv_place "none")
+                    "绿豆89kB"
+                    (String.concat "绿豆·" (get_item PL_NAMES (place_index_of lv_place))))
+                (String.concat "绿豆·" (get_item (LV.voice_names) lv_voice_sel))))
         (get_item M_LABS model_sel))))
 
 (define synth_progress
@@ -686,7 +1122,7 @@
                        (synth_progress "文本转拼音" 0.06 "转换完成")
                        (set! t0 (Math.floor (System.timestamp)))
                        (if (== model_sel 4)
-                           (set! r (LV.synth reading0 (LV.voice_params lv_voice_sel)))
+                           (set! r (LV.synth reading0 lv_p))
                            (set! r (ZT.synth reading0)))
                        (set! t1 (Math.floor (System.timestamp)))
                        (if (not r)
@@ -823,18 +1259,13 @@
     {
       (if (== model_sel 4)
           (begin
-            (stop_and_free)
-            (set! lv_voice_sel (modi (+ lv_voice_sel 1) (length (LV.voice_ids))))
-            (invalidate_result)
-            (set! status (String.concat "绿豆音色："
-                            (String.concat (get_item (LV.voice_names) lv_voice_sel)
-                              " · 点按合成播放")))
+            (set! lv_modal_open 1)
+            (set! lv_drag_idx -1)
+            (set! lv_btn_armed 0)
             (set! dirty #t)
-            (display "[zhima] lv_voice=")
-            (display (get_item (LV.voice_ids) lv_voice_sel))
-            (newline))
+            (display "[zhima] lv_modal open=1") (newline))
           (begin
-            (set! status "先选「绿豆」模型，再用变声切换 9 种音色")
+            (set! status "先选「绿豆」模型，再点「参数」调节")
             (set! dirty #t)))
       #t
     }))
@@ -879,7 +1310,7 @@
         (else (set! lbl "合成播放")))
       (BTN.set_label btn_main lbl)
       (if (== model_sel 4)
-          (BTN.set_label btn_voice (get_item (LV.voice_names) lv_voice_sel))
+          (BTN.set_label btn_voice "参数")
           (BTN.set_label btn_voice "变声"))
       #t
     }))
@@ -997,6 +1428,69 @@
       #t
     }))
 
+(define draw_modal
+  (lambda ()
+    (define i 0)
+    (define ry 0)
+    (define cy 0)
+    (define ty 0)
+    (define v 0.0)
+    (define frac 0.0)
+    (define kx 0)
+    (define kr 0)
+    (define th 0)
+    (define s "")
+    (define rad 0)
+    (define tx 0)
+    {
+      (Gfx.rounded_rect 0 TOP_H SW (- SH TOP_H) 0 0 0 0 0 0 0 130)
+      (set! rad (max2 1 (u 8)))
+      (panel MD_X MD_Y MD_W MD_H rad)
+      (dtl "绿豆合成参数" (+ MD_X (u 8)) MD_TITLE_Y C_TXT_R C_TXT_G C_TXT_B)
+      (set! i 0)
+      (while (< i 8)
+        {
+          (set! ry (+ MD_ROW_Y (* i MD_ROW_H)))
+          (set! cy (+ ry (Math.floor (/ MD_ROW_H 2.0))))
+          (set! ty (+ ry (max2 0 (Math.floor (/ (- MD_ROW_H IH) 2.0)))))
+          (dt (get_item P_NAMES i) MD_INX ty C_TXT_R C_TXT_G C_TXT_B)
+          (set! v (p_get i))
+          (set! s (clip_px (p_format i v) MD_VAL_W))
+          (set! tx (- (+ MD_INX MD_INW) (tw s)))
+          (dt s tx ty C_ACC_R C_ACC_G C_ACC_B)
+          (set! th (max2 3 (u 4)))
+          (Gfx.fill_rect MD_TRK_X (- cy (Math.floor (/ th 2.0)))
+                         MD_TRK_W th C_TRK_R C_TRK_G C_TRK_B)
+          (set! frac (p_frac i v))
+          (set! kx (+ MD_TRK_X (Math.floor (* frac (max2 1 (- MD_TRK_W 1))))))
+          (if (> kx MD_TRK_X)
+              (Gfx.fill_rect MD_TRK_X (- cy (Math.floor (/ th 2.0)))
+                             (- kx MD_TRK_X) th C_ACC_R C_ACC_G C_ACC_B)
+              #f)
+          (set! kr (max2 3 (u 4)))
+          (if (== i lv_drag_idx)
+              (Gfx.rounded_rect (- kx kr) (- cy kr) (* kr 2) (* kr 2)
+                                kr kr kr kr C_GLD_R C_GLD_G C_GLD_B 1)
+              (Gfx.rounded_rect (- kx kr) (- cy kr) (* kr 2) (* kr 2)
+                                kr kr kr kr C_TXT_R C_TXT_G C_TXT_B 1))
+          (set! i (+ i 1))
+        })
+      (set! ry (+ MD_ROW_Y (* 8 MD_ROW_H)))
+      (set! ty (+ ry (max2 0 (Math.floor (/ (- MD_ROW_H IH) 2.0)))))
+      (dt "说话地方" MD_INX ty C_TXT_R C_TXT_G C_TXT_B)
+      (BTN.draw_state pbtn0 (if (String.equals lv_place "none") #t (== lv_btn_armed 10)))
+      (BTN.draw_state pbtn1 (if (String.equals lv_place "phone") #t (== lv_btn_armed 11)))
+      (BTN.draw_state pbtn2 (if (String.equals lv_place "cave") #t (== lv_btn_armed 12)))
+      (BTN.draw_state pbtn3 (if (String.equals lv_place "horn") #t (== lv_btn_armed 13)))
+      (BTN.set_label mbtn_preset
+        (String.concat "预设:"
+          (if lv_custom "自定义" (get_item (LV.voice_names) lv_voice_sel))))
+      (BTN.draw_state mbtn_preset (== lv_btn_armed 1))
+      (BTN.draw_state mbtn_reset (== lv_btn_armed 2))
+      (BTN.draw_state mbtn_done (== lv_btn_armed 3))
+      #t
+    }))
+
 (define draw_all
   (lambda ()
     (define s "")
@@ -1095,39 +1589,69 @@
                  (set! dirty #t) })) }
           #f)
 
-      ;; 键盘 Enter / 空格 = 主按钮
-      (set! kc (Key.take_press))
-      (if (or (== kc 13) (== kc 32))
-          (handle_main)
+      ;; 模态框打开时：返回请求 / ESC 只关闭模态框（吞掉同一手势的后续返回请求）
+      (if (> lv_esc_guard 0)
+          {
+            (App.back_requested)
+            (set! lv_esc_guard (- lv_esc_guard 1))
+          }
+          #f)
+      (if (== lv_modal_open 1)
+          (if (App.back_requested)
+              {
+                (do_lv_modal_close)
+                (set! lv_esc_guard 3)
+              }
+              #f)
           #f)
 
-      ;; 触屏按钮
-      (if (BTN.track chip0) (do_model_click 0) #f)
-      (if (BTN.track chip1) (do_model_click 1) #f)
-      (if (BTN.track chip2) (do_model_click 2) #f)
-      (if (BTN.track chip3) (do_model_click 3) #f)
-      (if (BTN.track chip4) (do_model_click 4) #f)
-      (if (BTN.track btn_in) (do_input) #f)
-      (if (BTN.track btn_sample) (do_sample) #f)
-      (if (BTN.track btn_save) (do_save) #f)
-      (if (BTN.track btn_voice) (do_voice_click) #f)
-      (if (BTN.track btn_main) (handle_main) #f)
+      (if (== lv_modal_open 1)
+          {
+            (set! kc (Key.take_press))
+            (if (== kc 27)
+                {
+                  (do_lv_modal_close)
+                  (set! lv_esc_guard 3)
+                }
+                #f)
+            (handle_modal_touch)
+          }
+          {
+            ;; 键盘 Enter / 空格 = 主按钮
+            (set! kc (Key.take_press))
+            (if (or (== kc 13) (== kc 32))
+                (handle_main)
+                #f)
 
-      ;; 文本卡 / 波形卡上的点按（按钮之外的按下沿）
-      (if (Touch.take_press)
-          (begin
-            (if (in_rect (Touch.x) (Touch.y) TXT_X TXT_Y TXT_W TXT_H)
-                (do_input)
-                (if (in_rect (Touch.x) (Touch.y) WAVE_X WAVE_Y WAVE_W WAVE_H)
-                    (handle_main)
-                    #f))
-            #f)
-          #f)
+            ;; 触屏按钮
+            (if (BTN.track chip0) (do_model_click 0) #f)
+            (if (BTN.track chip1) (do_model_click 1) #f)
+            (if (BTN.track chip2) (do_model_click 2) #f)
+            (if (BTN.track chip3) (do_model_click 3) #f)
+            (if (BTN.track chip4) (do_model_click 4) #f)
+            (if (BTN.track btn_in) (do_input) #f)
+            (if (BTN.track btn_sample) (do_sample) #f)
+            (if (BTN.track btn_save) (do_save) #f)
+            (if (BTN.track btn_voice) (do_voice_click) #f)
+            (if (BTN.track btn_main) (handle_main) #f)
+
+            ;; 文本卡 / 波形卡上的点按（按钮之外的按下沿）
+            (if (Touch.take_press)
+                (begin
+                  (if (in_rect (Touch.x) (Touch.y) TXT_X TXT_Y TXT_W TXT_H)
+                      (do_input)
+                      (if (in_rect (Touch.x) (Touch.y) WAVE_X WAVE_Y WAVE_W WAVE_H)
+                          (handle_main)
+                          #f))
+                  #f)
+                #f)
+          })
 
       (update_main_label)
 
       (if dirty
           { (draw_all)
+            (if (== lv_modal_open 1) (draw_modal) #f)
             (set! dirty #f)
             (EX.draw_button)
             (EX.check)
@@ -1163,7 +1687,15 @@
 (ZT.set_progress on_engine_progress)
 (LV.set_progress on_engine_progress)
 (App.set_timeslice 1250000)
-(EX.install_with draw_all)
+(define redraw_screen
+  (lambda ()
+    {
+      (draw_all)
+      (if (== lv_modal_open 1) (draw_modal) #f)
+      #t
+    }))
+(lv_params_from_preset 0)
+(EX.install_with redraw_screen)
 (EX.on_exit cleanup)
 (EX.on_resume on_resume)
 (layout_init)

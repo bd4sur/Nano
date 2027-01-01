@@ -16,15 +16,15 @@
 ;;     256 点逆 FFT，直接把 24 带对数包络（梅尔→线性频率插值）乘到随机复谱上，再以
 ;;     sqrt-Hann 窗做 50% 重叠相加（与参考实现的 STFT 噪声整形等价），最后逐帧 RMS
 ;;     归一与 tanh 软限幅（mixdown 同原版）。
-;;   · 支持原版声音预设参数（音高/起伏/声道粗细/语速/声带/气流/颤抖），由调用方
-;;     传入 8 元列表 (#f 表示默认绿豆声)；不含多人齐说与地点混响。
+;;   · 支持原版全部合成参数（音高/起伏/声道粗细/语速/声带/气流/颤抖/一起说/说话地方），
+;;     由调用方传入列表（#f 表示默认绿豆声）；兼容旧的 7 元参数表。
 ;;
 ;; 对外接口（与 zhima_tts.scm 同形，便于 App 层后端解耦）：
 ;;   (LV.load_text sym_a sym_b rows_txt)  #t/#f
 ;;   (LV.ready)                           #t/#f
 ;;   (LV.set_progress fn)                 fn: (lambda (stage frac detail) ...)
 ;;   (LV.synth reading voice)             #f 或 (pcm n_samp peaks)
-;;        voice = #f（默认）或 (speed pitch range tract cord air shake)
+;;        voice = #f（默认）或 (speed pitch range tract cord air shake [crowd place])
 ;;   (LV.voice_ids) / (LV.voice_names) / (LV.voice_params i)
 ;;
 ;; 解释器约束：算术/比较恒二参数；无 let/list/map/append；define 只写 lambda 体顶层；
@@ -447,7 +447,7 @@
 
 ;; 按 24 带噪声包络合成 n_samp 个噪声样本（env 为 T*KK 的完整声学包络表）
 (define nz_render
-  (lambda (env T)
+  (lambda (env T tract)
     (define n_samp (* T HOP))
     (define nbuf (newl))
     (define m 0)
@@ -473,6 +473,12 @@
     (define av 0.0)
     (define bv 0.0)
     (define vv 0.0)
+    (define al 1.0)
+    (define frq 0.0)
+    (define fw 0.0)
+    (define uu 0.0)
+    (define ui 0)
+    (define uw 0.0)
     {
       (set! nbuf (make_zeros n_samp 0.0))
       (set! m 0)
@@ -483,11 +489,31 @@
           (set! b (min2 (+ t 1) (- T 1)))
           (set! basea (* t KK))
           (set! baseb (* b KK))
+          (set! al (get_item tract t))
+          (if (<= al 0.0) (set! al 1.0) #f)
           (set! k 0)
           (while (<= k NZ_HALF)
             {
-              (set! b0 (get_item NZ_B0 k))
-              (set! bw (get_item NZ_BW k))
+              (if (== al 1.0)
+                  {
+                    (set! b0 (get_item NZ_B0 k))
+                    (set! bw (get_item NZ_BW k))
+                  }
+                  {
+                    (set! frq (* (* 1.0 k) (/ SR_F (* 1.0 NZ_N))))
+                    (set! fw (/ frq al))
+                    (if (< fw 0.0) (set! fw 0.0) #f)
+                    (if (> fw 12000.0) (set! fw 12000.0) #f)
+                    (set! uu (* (/ (Math.log (+ 1.0 (/ fw 700.0))) LV_MEL_DEN)
+                                (* 1.0 (- KN 1))))
+                    (if (< uu 0.0) (set! uu 0.0) #f)
+                    (if (> uu (* 1.0 (- KN 1))) (set! uu (* 1.0 (- KN 1))) #f)
+                    (set! ui (Math.floor uu))
+                    (if (>= ui (- KN 1)) (set! ui (- KN 2)) #f)
+                    (set! uw (- uu ui))
+                    (set! b0 ui)
+                    (set! bw uw)
+                  })
               (set! ea0 (get_item env (+ (+ basea KH) b0)))
               (set! ea1 (get_item env (+ (+ basea KH) (+ b0 1))))
               (set! eb0 (get_item env (+ (+ baseb KH) b0)))
@@ -978,6 +1004,240 @@
         (if (< x -3.0) -1.0
             (* x (/ (+ 27.0 (* x x)) (+ 27.0 (* 9.0 (* x x)))))))))
 
+(define lv_hash
+  (lambda (i)
+    (define x 0.0)
+    (set! x (* (Math.sin (+ (* (* 1.0 i) 127.1) 11.7)) 43758.5453))
+    (- x (Math.floor x))))
+
+;; 一起说：在已合成波形上叠 N 份带音高/延迟抖动的声音（近似参考实现的多人齐说）
+(define lv_crowd_mix
+  (lambda (pcm n crowd)
+    (define N 1)
+    (define n2 0)
+    (define mix (newl))
+    (define i 0)
+    (define k 0)
+    (define up 0.0)
+    (define rate 1.0)
+    (define delay 0)
+    (define j 0)
+    (define src 0.0)
+    (define idx 0)
+    (define frac 0.0)
+    (define s0 0.0)
+    (define s1 0.0)
+    (define vv 0.0)
+    (define g 1.0)
+    (set! N (Math.floor crowd))
+    (if (< N 1) (set! N 1) #f)
+    (if (> N 30) (set! N 30) #f)
+    (if (<= N 1)
+        (cons pcm (cons n (newl)))
+        {
+          (set! n2 (+ n 7200))
+          (set! mix (make_zeros n2 0.0))
+          (set! i 0)
+          (while (< i n)
+            { (set_item! mix i (get_item pcm i)) (set! i (+ i 1)) })
+          (set! k 1)
+          (while (< k N)
+            {
+              (set! up (- (* (lv_hash k) 2.0) 1.0))
+              (set! rate (pow 2.0 (/ (* up 7.0) 12.0)))
+              (if (< rate 0.6) (set! rate 0.6) #f)
+              (if (> rate 1.6) (set! rate 1.6) #f)
+              (set! delay (Math.floor (* (lv_hash (+ k 80)) (* 0.07 24000.0))))
+              (set! j 0)
+              (set! src 0.0)
+              (while (and (< src (* 1.0 n)) (< (+ delay j) n2))
+                {
+                  (set! idx (Math.floor src))
+                  (set! frac (- src (Math.floor src)))
+                  (set! s0 (get_item pcm idx))
+                  (if (< (+ idx 1) n)
+                      (set! s1 (get_item pcm (+ idx 1)))
+                      (set! s1 s0))
+                  (set! vv (+ s0 (* (- s1 s0) frac)))
+                  (set_item! mix (+ delay j)
+                    (+ (get_item mix (+ delay j)) (* vv 0.75)))
+                  (set! src (+ src rate))
+                  (set! j (+ j 1))
+                })
+              (set! k (+ k 1))
+            })
+          (set! g (/ 1.5 (Math.sqrt (* 1.0 N))))
+          (set! i 0)
+          (while (< i n2)
+            {
+              (set_item! mix i (lv_tanh (* (get_item mix i) g)))
+              (set! i (+ i 1))
+            })
+          (cons mix (cons n2 (newl)))
+        })))
+
+;; 地点效果用二阶级联滤波器（与参考实现 biquad 公式一致）
+(define lv_biquad
+  (lambda (x n low f q)
+    (define w 0.0)
+    (define c 0.0)
+    (define a 0.0)
+    (define kk 0.0)
+    (define b0 0.0)
+    (define b1 0.0)
+    (define a1 0.0)
+    (define a2 0.0)
+    (define x1 0.0)
+    (define x2 0.0)
+    (define y1 0.0)
+    (define y2 0.0)
+    (define out (newl))
+    (define i 0)
+    (define vx 0.0)
+    (define vy 0.0)
+    {
+      (set! w (/ (* TWO_PI f) SR_F))
+      (set! c (Math.cos w))
+      (set! a (/ (Math.sin w) (* 2.0 q)))
+      (if low (set! kk (- 1.0 c)) (set! kk (+ 1.0 c)))
+      (set! b0 (/ (* 0.5 kk) (+ 1.0 a)))
+      (if low
+          (set! b1 (/ kk (+ 1.0 a)))
+          (set! b1 (/ (- 0.0 kk) (+ 1.0 a))))
+      (set! a1 (/ (* -2.0 c) (+ 1.0 a)))
+      (set! a2 (/ (- 1.0 a) (+ 1.0 a)))
+      (set! out (make_zeros n 0.0))
+      (set! i 0)
+      (while (< i n)
+        {
+          (set! vx (get_item x i))
+          (set! vy (- (+ (+ (* b0 vx) (* b1 x1)) (* b0 x2))
+                      (+ (* a1 y1) (* a2 y2))))
+          (set! x2 x1) (set! x1 vx)
+          (set! y2 y1) (set! y1 vy)
+          (set_item! out i vy)
+          (set! i (+ i 1))
+        })
+      out
+    }))
+
+(define lv_comb
+  (lambda (x n d g damp)
+    (define out (newl))
+    (define i 0)
+    (define lp 0.0)
+    (define p 0.0)
+    {
+      (set! out (make_zeros n 0.0))
+      (set! i 0)
+      (while (< i n)
+        {
+          (if (>= i d) (set! p (get_item out (- i d))) (set! p 0.0))
+          (set! lp (+ (* p (- 1.0 damp)) (* lp damp)))
+          (set_item! out i (+ (get_item x i) (* lp g)))
+          (set! i (+ i 1))
+        })
+      out
+    }))
+
+(define lv_place_phone
+  (lambda (pcm n)
+    (define q (newl))
+    (define i 0)
+    {
+      (set! q (lv_biquad pcm n #f 420.0 0.707))
+      (set! q (lv_biquad q n #f 420.0 0.707))
+      (set! q (lv_biquad q n #t 3000.0 0.707))
+      (set! q (lv_biquad q n #t 3000.0 0.707))
+      (set! i 0)
+      (while (< i n)
+        {
+          (set_item! q i (* (lv_tanh (* (get_item q i) 4.0)) 0.5))
+          (set! i (+ i 1))
+        })
+      (cons q (cons n (newl)))
+    }))
+
+(define lv_place_horn
+  (lambda (pcm n)
+    (define q (newl))
+    (define nn 0)
+    (define y (newl))
+    (define o (newl))
+    (define i 0)
+    {
+      (set! q (lv_biquad pcm n #f 550.0 0.707))
+      (set! q (lv_biquad q n #t 3600.0 0.707))
+      (set! i 0)
+      (while (< i n)
+        {
+          (set_item! q i (* (lv_tanh (* (get_item q i) 7.0)) 0.42))
+          (set! i (+ i 1))
+        })
+      (set! nn (+ n 26400))
+      (set! y (make_zeros nn 0.0))
+      (set! i 0)
+      (while (< i n) { (set_item! y i (get_item q i)) (set! i (+ i 1)) })
+      (set! o (make_zeros nn 0.0))
+      (set! i 0)
+      (while (< i nn) { (set_item! o i (get_item y i)) (set! i (+ i 1)) })
+      (set! i 0)
+      (while (< i (- nn 6480))
+        { (set_item! o (+ i 6480) (+ (get_item o (+ i 6480)) (* (get_item y i) 0.42))) (set! i (+ i 1)) })
+      (set! i 0)
+      (while (< i (- nn 12960))
+        { (set_item! o (+ i 12960) (+ (get_item o (+ i 12960)) (* (get_item y i) 0.24))) (set! i (+ i 1)) })
+      (set! i 0)
+      (while (< i (- nn 19440))
+        { (set_item! o (+ i 19440) (+ (get_item o (+ i 19440)) (* (get_item y i) 0.12))) (set! i (+ i 1)) })
+      (cons o (cons nn (newl)))
+    }))
+
+(define lv_place_cave
+  (lambda (pcm n)
+    (define nn 0)
+    (define dry (newl))
+    (define wet (newl))
+    (define c (newl))
+    (define i 0)
+    (define v 0.0)
+    {
+      (set! nn (+ n 43200))
+      (set! dry (make_zeros nn 0.0))
+      (set! i 0)
+      (while (< i n) { (set_item! dry i (get_item pcm i)) (set! i (+ i 1)) })
+      (set! wet (make_zeros nn 0.0))
+      (set! c (lv_comb dry nn 1049 0.84 0.35))
+      (set! i 0)
+      (while (< i nn) { (set_item! wet i (+ (get_item wet i) (* (get_item c i) 0.11))) (set! i (+ i 1)) })
+      (set! c (lv_comb dry nn 1226 0.82 0.35))
+      (set! i 0)
+      (while (< i nn) { (set_item! wet i (+ (get_item wet i) (* (get_item c i) 0.11))) (set! i (+ i 1)) })
+      (set! c (lv_comb dry nn 1414 0.80 0.35))
+      (set! i 0)
+      (while (< i nn) { (set_item! wet i (+ (get_item wet i) (* (get_item c i) 0.11))) (set! i (+ i 1)) })
+      (set! c (lv_comb dry nn 1615 0.78 0.35))
+      (set! i 0)
+      (while (< i nn) { (set_item! wet i (+ (get_item wet i) (* (get_item c i) 0.11))) (set! i (+ i 1)) })
+      (set! i (- nn 1))
+      (while (>= i 0)
+        {
+          (set! v (+ (+ (* (get_item dry i) 0.7) (get_item wet i))
+                      (if (> i 4800) (* 0.5 (get_item wet (- i 4800))) 0.0)))
+          (set_item! dry i (lv_tanh v))
+          (set! i (- i 1))
+        })
+      (cons dry (cons nn (newl)))
+    }))
+
+(define lv_place_apply
+  (lambda (pcm n place)
+    (cond
+      ((String.equals place "phone") (lv_place_phone pcm n))
+      ((String.equals place "cave") (lv_place_cave pcm n))
+      ((String.equals place "horn") (lv_place_horn pcm n))
+      (else (cons pcm (cons n (newl)))))))
+
 (define lv_voice_ids '("lvdou" "whisper" "robot" "child" "uncle" "elf" "drama" "sleepy" "cold"))
 (define lv_voice_names '("绿豆" "悄悄话" "机器人" "小朋友" "大叔" "小精灵" "戏精" "没睡醒" "冻僵了"))
 ;; (speed pitch range tract cord air shake)
@@ -1036,6 +1296,10 @@
     (define quiet 1.0) (define gg 1.0) (define vv 0.0) (define pkt 0.0)
     (define n_bins 96) (define bin 0) (define ps 0) (define pe 0) (define pv 0.0)
     (define phmod 0.0)
+    (define v_crowd 1)
+    (define v_place "none")
+    (define fw 0.0)
+    (define tmpres (newl))
     {
       ;; ---- 参数 ----
       (if voice
@@ -1046,9 +1310,12 @@
             (set! v_tract (get_item voice 3))
             (set! v_cord (get_item voice 4))
             (set! v_air (get_item voice 5))
-            (set! v_shake (get_item voice 6)))
+            (set! v_shake (get_item voice 6))
+            (if (> (length voice) 7) (set! v_crowd (get_item voice 7)) #f)
+            (if (> (length voice) 8) (set! v_place (get_item voice 8)) #f))
           #f)
       (if (<= speed 0.0) (set! speed 1.0) #f)
+      (if (<= v_tract 0.0) (set! v_tract 1.0) #f)
       (report_progress "解析拼音" 0.00 "绿豆拼音解析")
       (set! pr (lv_parse reading))
       (if (not pr)
@@ -1270,7 +1537,7 @@
             (report_progress "声码器合成" 0.78 "初始化")
             (if (not NZ_READY) (nz_init) #f)
             (set! NZ_SEED 1193046)
-            (set! nbuf (nz_render env T))
+            (set! nbuf (nz_render env T tract))
             (set! n_samp (* T HOP))
             (set! pcm (newl))
             (set! k 0)
@@ -1302,8 +1569,9 @@
                 (while (<= m nharm)
                   (begin
                     (set! fh (* f_cur m))
-                    ;; 谐波包络插值（KH 带）
-                    (set! uu (* (/ (Math.log (+ 1.0 (/ fh 700.0))) LV_MEL_DEN)
+                    ;; 谐波包络插值（KH 带）；tract 拉伸频谱包络（参考 warp）
+                    (set! fw (/ fh v_tract))
+                    (set! uu (* (/ (Math.log (+ 1.0 (/ fw 700.0))) LV_MEL_DEN)
                                  (* 1.0 (- KH 1))))
                     (if (< uu 0.0) (set! uu 0.0) #f)
                     (if (> uu (* 1.0 (- KH 1))) (set! uu (* 1.0 (- KH 1))) #f)
@@ -1417,6 +1685,13 @@
                 (set_item! pcm j vv)
                 (set! pkt (max2 pkt (if (< vv 0.0) (- 0.0 vv) vv)))
                 (set! j (+ j 1))))
+            ;; ---- 一起说 / 说话地方（对应参考实现 crowd / place）----
+            (set! tmpres (lv_crowd_mix pcm n_samp v_crowd))
+            (set! pcm (get_item tmpres 0))
+            (set! n_samp (get_item tmpres 1))
+            (set! tmpres (lv_place_apply pcm n_samp v_place))
+            (set! pcm (get_item tmpres 0))
+            (set! n_samp (get_item tmpres 1))
             (report_progress "响度归一" 1.00 "生成波形包络")
             ;; ---- 波形峰值包络（96 桶，UI 用）----
             (set! bin 0)
