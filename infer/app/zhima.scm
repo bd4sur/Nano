@@ -1,26 +1,29 @@
 ;@id=zhima
 ;@title=芝麻语音
 ;@version=2027-01-01
-; 来源 / upstream: https://github.com/di404/lvdou-tts
 ;; ============================================================================
-;; 芝麻语音（zhima）—— 灵机应用程序：超小中文 TTS（芝麻 TTS）的纯 Scheme 实现
+;; 芝麻语音（zhima）—— 灵机应用程序：芝麻 TTS + 绿豆 TTS 纯 Scheme 实现
+;; 来源 / upstream: https://github.com/di404/zhima-tts
+;;                   https://github.com/di404/lvdou-tts
 ;;
 ;; 功能：
-;;   · 输入汉字或带调拼音（如 "zao3 shang4 hao3"），用芝麻 TTS 的四档语音模型
-;;     （2KB / 765B / 500B / 248B）在浏览器内离线合成 24kHz 单声道语音并播放；
-;;   · 纯 Scheme 实现（无新增本地库）：中文 G2P 在 app/lib/zhima_g2p.scm，
-;;     声学模型（神经栈 + 零 FFT 声码器）在 app/lib/zhima_tts.scm，
-;;     模型权重数据在 app/zhima/*.txt（由原项目模型离线解包，见两个 lib 的头注释）；
-;;   · 中文多音字上下文、数字/年份/百分数/英文缩写、一/不变调、三声连读全部实现；
+;;   · 输入汉字或带调拼音（如 "zao3 shang4 hao3"），离线合成 24kHz 单声道语音并播放；
+;;   · 双引擎：芝麻 TTS 四档极小模型（2KB / 765B / 500B / 248B，app/lib/zhima_tts.scm）
+;;     与绿豆 TTS 89KB 模型（app/lib/lvdou_tts.scm，支持 9 种音色/语速/音高/声道变声）；
+;;     中文 G2P 共用 app/lib/zhima_g2p.scm（绿豆项目同样使用芝麻 G2P 模型）；
+;;   · 引擎解耦：两个引擎模块各自封装装载/推理/进度回调，对外提供同形
+;;     load_text / ready / set_progress / synth 接口；本文件只做模型表分发、
+;;     进度展示与 UI 交互，不包含任何声学/声码器算法；
+;;   · 模型权重数据在 app/zhima/*.txt 与 app/lvdou/*（由原项目模型离线解包）；
 ;;   · 播放走宿主既有 (native Music) 的 PCM 源模式（音量、静音走带、进度均由宿主管）。
 ;;
 ;; 界面（320x240 + 中号 12px / 大号 16px 为设计基准，按现测屏尺寸与宿主字号适配）：
 ;;   · 顶栏：大号标题「芝麻语音」+ 右上角标准「退出」按钮（app/lib/exit.scm）；
 ;;   · 文本卡：「输入文本（点按修改）」+ 当前文本，点卡或底栏「输入」调 (Ui.input_with)；
-;;   · 模型条：四枚并排芯片 2KB / 765B / 500B / 248B，选中高亮；
+;;   · 模型条：五枚并排芯片 2KB / 765B / 500B / 248B / 绿豆（绿豆=89KB 模型），选中高亮；
 ;;   · 波形卡：顶部一行带调拼音（合成后的读音），中间 96 桶波形（已播进度金色），
-;;     底部状态行（就绪/合成中/播放中/错误提示）；
-;;   · 底栏：输入 / 示例 / 存WAV / 合成播放（播放中变「停止」；暂停后可重播）。
+;;     底部状态行（就绪/合成中/播放中/错误提示）；合成中显示阶段/百分比/进度条/帧明细；
+;;   · 底栏：输入 / 示例 / 存WAV / 变声（绿豆音色循环，选中绿豆后显示当前音色）/ 合成播放。
 ;;     示例键轮换 6 句官方示例；存WAV 写入 music/zhima-<模型>.wav（音乐盒可见）。
 ;;
 ;; 诊断行（供自动化回归）：
@@ -48,6 +51,7 @@
 (import EX "app/lib/exit.scm")
 (import ZG "app/lib/zhima_g2p.scm")
 (import ZT "app/lib/zhima_tts.scm")
+(import LV "app/lib/lvdou_tts.scm")
 
 ;; ============================================================================
 ;; 常量与状态
@@ -69,17 +73,23 @@
   "芝麻TTS是一个只有2KB的中文语音合成模型。"
   "2026年，我在浏览器里用252字节合成了中文语音！"
   "一二三四五，上山打老虎，你好吗？"
-  "99.5%的人觉得音乐让人快乐。"))
+  "99.5%的人觉得音乐让人快乐。"
+  "绿豆TTS是一个只有89KB的中文语音合成模型。"))
 
-(define M_KEYS '("2kb" "754b" "500b" "252b"))
-(define M_LABS '("2KB" "765B" "500B" "248B"))
-(define M_NAMES '("2,044字节" "765字节" "500字节" "248字节"))
+(define M_KEYS '("2kb" "754b" "500b" "252b" "lvdou"))
+(define M_LABS '("2KB" "765B" "500B" "248B" "绿豆"))
+(define M_NAMES '("2,044字节" "765字节" "500字节" "248字节" "89KB"))
+(define M_KINDS '("zt" "zt" "zt" "zt" "lv"))
 (define M_PATHS '("app/zhima/voice_2kb.txt" "app/zhima/voice_754b.txt"
-                  "app/zhima/voice_500b.txt" "app/zhima/voice_252b.txt"))
+                  "app/zhima/voice_500b.txt" "app/zhima/voice_252b.txt"
+                  "app/lvdou/lvdou_rows.txt"))
+(define N_MODELS 5)
+(define LV_WHISPER 0)
 
 (define text "早上好，今天天气真不错。")
 (define text_idx 0)
 (define model_sel 0)
+(define lv_voice_sel 0)
 (define cur_mkey "")
 (define g2p_ok #f)
 
@@ -134,7 +144,7 @@
 (define TXT_H 44)
 (define MODEL_Y 76)
 (define MODEL_H 22)
-(define CHIP_W 72)
+(define CHIP_W 56)
 (define CHIP_GAP 4)
 (define WAVE_X 10)
 (define WAVE_Y 102)
@@ -150,8 +160,8 @@
 (define BTN_Y 218)
 (define BTN_H 20)
 (define BT_GAP 4)
-(define BT_W 56)
-(define BT_MAIN_W 116)
+(define BT_W 48)
+(define BT_MAIN_W 100)
 
 ;; ---- 配色（深色主题；强调青蓝 + 播放金色）----------------------------------
 (define C_BG_R 12) (define C_BG_G 16) (define C_BG_B 22)
@@ -168,9 +178,11 @@
 (define chip1 (BTN.new))
 (define chip2 (BTN.new))
 (define chip3 (BTN.new))
+(define chip4 (BTN.new))
 (define btn_in (BTN.new))
 (define btn_sample (BTN.new))
 (define btn_save (BTN.new))
+(define btn_voice (BTN.new))
 (define btn_main (BTN.new))
 
 ;; ============================================================================
@@ -227,7 +239,17 @@
 
 (define fmt_sec
   (lambda (ms)
-    (String.concat (String.atom_to_string (Math.to_fixed (/ ms 1000.0) 1)) " 秒")))
+    (define n 0)
+    (define w 0)
+    (define f 0)
+    {
+      (set! n (Math.floor (+ (/ (* ms 10.0) 1000.0) 0.5)))
+      (if (< n 0) (set! n 0) #f)
+      (set! w (Math.floor (/ n 10.0)))
+      (set! f (- n (* w 10)))
+      (String.concat (String.atom_to_string w)
+        (String.concat "." (String.concat (String.atom_to_string f) " 秒")))
+    }))
 
 ;; ============================================================================
 ;; 版面计算与控件摆放
@@ -266,7 +288,7 @@
       (set! MODEL_Y (+ (+ TXT_Y TXT_H) (u 4)))
       (set! MODEL_H (max2 (rnd (* 1.45 LH)) (rnd (* 22.0 K))))
       (set! CHIP_GAP (u 4))
-      (set! CHIP_W (Math.floor (/ (- (- SW (* 2 MARGIN)) (* 3 CHIP_GAP)) 4.0)))
+      (set! CHIP_W (Math.floor (/ (- (- SW (* 2 MARGIN)) (* 4 CHIP_GAP)) 5.0)))
       (if (< CHIP_W 1) (set! CHIP_W 1) #f)
 
       ;; 波形卡
@@ -286,9 +308,9 @@
       (set! BT_GAP (u 4))
       (set! BTN_Y (+ BOT_Y (u 2)))
       (set! BTN_H (max2 1 (- BOT_H (* 2 (u 2)))))
-      (set! usable (- (- SW (* 2 BTN_X0)) (* 3 BT_GAP)))
-      (set! BT_MAIN_W (min2 (max2 (rnd (* 116.0 K)) 1) (max2 1 (- usable 3))))
-      (set! BT_W (max2 1 (Math.floor (/ (- usable BT_MAIN_W) 3.0))))
+      (set! usable (- (- SW (* 2 BTN_X0)) (* 4 BT_GAP)))
+      (set! BT_MAIN_W (min2 (max2 (rnd (* 100.0 K)) 1) (max2 1 (- usable 4))))
+      (set! BT_W (max2 1 (Math.floor (/ (- usable BT_MAIN_W) 4.0))))
 
       ;; 放得下吗（放不下由 layout_init 逐 px 收小 PM）
       (if (> (+ TITLE_X (+ (rnd (twl "芝麻语音")) (u 4))) (- (rnd (EX.bx)) (u 2))) (set! ok 0) #f)
@@ -299,9 +321,11 @@
       (if (> (tw "765B") (- CHIP_W (u 8))) (set! ok 0) #f)
       (if (> (tw "500B") (- CHIP_W (u 8))) (set! ok 0) #f)
       (if (> (tw "248B") (- CHIP_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "绿豆") (- CHIP_W (u 8))) (set! ok 0) #f)
       (if (> (tw "输入") (- BT_W (u 8))) (set! ok 0) #f)
       (if (> (tw "示例") (- BT_W (u 8))) (set! ok 0) #f)
       (if (> (tw "存WAV") (- BT_W (u 8))) (set! ok 0) #f)
+      (if (> (tw "悄悄话") (- BT_W (u 8))) (set! ok 0) #f)
       (if (> (tw "合成播放") (- BT_MAIN_W (u 8))) (set! ok 0) #f)
       (if (> (tw "停止") (- BT_MAIN_W (u 8))) (set! ok 0) #f)
       ok
@@ -314,28 +338,35 @@
     (define x1 0)
     (define x2 0)
     (define x3 0)
+    (define x4 0)
     {
       (set! x0 TXT_X)
       (set! x1 (+ (+ x0 CHIP_W) CHIP_GAP))
       (set! x2 (+ (+ x1 CHIP_W) CHIP_GAP))
       (set! x3 (+ (+ x2 CHIP_W) CHIP_GAP))
+      (set! x4 (+ (+ x3 CHIP_W) CHIP_GAP))
       (BTN.set_rect chip0 x0 MODEL_Y CHIP_W MODEL_H)
       (BTN.set_rect chip1 x1 MODEL_Y CHIP_W MODEL_H)
       (BTN.set_rect chip2 x2 MODEL_Y CHIP_W MODEL_H)
       (BTN.set_rect chip3 x3 MODEL_Y CHIP_W MODEL_H)
+      (BTN.set_rect chip4 x4 MODEL_Y CHIP_W MODEL_H)
       (BTN.set_radius chip0 rad) (BTN.set_radius chip1 rad)
       (BTN.set_radius chip2 rad) (BTN.set_radius chip3 rad)
+      (BTN.set_radius chip4 rad)
 
       (set! x0 BTN_X0)
       (set! x1 (+ (+ x0 BT_W) BT_GAP))
       (set! x2 (+ (+ x1 BT_W) BT_GAP))
       (set! x3 (+ (+ x2 BT_W) BT_GAP))
+      (set! x4 (+ (+ x3 BT_W) BT_GAP))
       (BTN.set_rect btn_in x0 BTN_Y BT_W BTN_H)
       (BTN.set_rect btn_sample x1 BTN_Y BT_W BTN_H)
       (BTN.set_rect btn_save x2 BTN_Y BT_W BTN_H)
-      (BTN.set_rect btn_main x3 BTN_Y BT_MAIN_W BTN_H)
+      (BTN.set_rect btn_voice x3 BTN_Y BT_W BTN_H)
+      (BTN.set_rect btn_main x4 BTN_Y BT_MAIN_W BTN_H)
       (BTN.set_radius btn_in rad) (BTN.set_radius btn_sample rad)
-      (BTN.set_radius btn_save rad) (BTN.set_radius btn_main rad)
+      (BTN.set_radius btn_save rad) (BTN.set_radius btn_voice rad)
+      (BTN.set_radius btn_main rad)
       #t
     }))
 
@@ -419,9 +450,11 @@
       (style_chip chip1 "765B")
       (style_chip chip2 "500B")
       (style_chip chip3 "248B")
+      (style_chip chip4 "绿豆")
       (style_btn btn_in "输入")
       (style_btn btn_sample "示例")
       (style_btn btn_save "存WAV")
+      (style_btn btn_voice "变声")
       (style_btn btn_main "合成播放")
       (BTN.set_bg btn_main 36 104 148)
       (BTN.set_active_bg btn_main 56 189 248)
@@ -483,19 +516,43 @@
   (lambda ()
     (define key "")
     (define txt #null)
+    (define a #null)
+    (define b #null)
+    (define rows #null)
     {
       (set! key (get_item M_KEYS model_sel))
-      (if (and (ZT.ready) (String.equals cur_mkey key))
-          #t
-          (begin
-            (set! txt (Fs.read (get_item M_PATHS model_sel)))
-            (if (or (null? txt) (undefined? txt))
-                #f
-                (if (ZT.load_text txt)
-                    { (set! cur_mkey key) #t }
-                    #f)))
-      )
+      (cond
+        ((== model_sel 4)
+         (if (and (LV.ready) (String.equals cur_mkey key))
+             #t
+             (begin
+               (set! a (Fs.read "app/lvdou/lvdou_sym_a.b64"))
+               (set! b (Fs.read "app/lvdou/lvdou_sym_b.b64"))
+               (set! rows (Fs.read "app/lvdou/lvdou_rows.txt"))
+               (if (or (null? a) (or (null? b) (or (null? rows) (or (undefined? a) (or (undefined? b) (undefined? rows))))))
+                   #f
+                   (if (LV.load_text a b rows)
+                       { (set! cur_mkey key) #t }
+                       #f)))))
+        (else
+         (if (and (ZT.ready) (String.equals cur_mkey key))
+             #t
+             (begin
+               (set! txt (Fs.read (get_item M_PATHS model_sel)))
+               (if (or (null? txt) (undefined? txt))
+                   #f
+                   (if (ZT.load_text txt)
+                       { (set! cur_mkey key) #t }
+                       #f))))))
     }))
+
+(define model_label
+  (lambda ()
+    (if (== model_sel 4)
+        (if (== lv_voice_sel 0)
+            "绿豆89KB"
+            (String.concat "绿豆·" (get_item (LV.voice_names) lv_voice_sel)))
+        (get_item M_LABS model_sel))))
 
 (define synth_progress
   (lambda (stage frac detail)
@@ -628,7 +685,9 @@
                        (set! reading reading0)
                        (synth_progress "文本转拼音" 0.06 "转换完成")
                        (set! t0 (Math.floor (System.timestamp)))
-                       (set! r (ZT.synth reading0))
+                       (if (== model_sel 4)
+                           (set! r (LV.synth reading0 (LV.voice_params lv_voice_sel)))
+                           (set! r (ZT.synth reading0)))
                        (set! t1 (Math.floor (System.timestamp)))
                        (if (not r)
                            (synth_fail "合成失败（请检查拼音格式）")
@@ -657,7 +716,7 @@
                                    (set! status (String.concat "就绪 · "
                                                    (String.concat (fmt_sec dur)
                                                      (String.concat " · "
-                                                       (String.concat (get_item M_LABS model_sel)
+                                                       (String.concat (model_label)
                                                          " 模型")))))
                                    (set! dirty #t)
                                    (display "[zhima] synth model=") (display key)
@@ -752,9 +811,31 @@
             (set! model_sel i)
             (invalidate_result)
             (set! status (String.concat "模型已切换为 "
-                            (String.concat (get_item M_LABS i) " · 点按合成播放")))
+                            (String.concat (model_label) " · 点按合成播放")))
             (set! dirty #t)
             (display "[zhima] model sel=") (display (get_item M_KEYS i)) (newline)))
+      #t
+    }))
+
+
+(define do_voice_click
+  (lambda ()
+    {
+      (if (== model_sel 4)
+          (begin
+            (stop_and_free)
+            (set! lv_voice_sel (modi (+ lv_voice_sel 1) (length (LV.voice_ids))))
+            (invalidate_result)
+            (set! status (String.concat "绿豆音色："
+                            (String.concat (get_item (LV.voice_names) lv_voice_sel)
+                              " · 点按合成播放")))
+            (set! dirty #t)
+            (display "[zhima] lv_voice=")
+            (display (get_item (LV.voice_ids) lv_voice_sel))
+            (newline))
+          (begin
+            (set! status "先选「绿豆」模型，再用变声切换 9 种音色")
+            (set! dirty #t)))
       #t
     }))
 
@@ -797,6 +878,9 @@
          (set! lbl "播放"))
         (else (set! lbl "合成播放")))
       (BTN.set_label btn_main lbl)
+      (if (== model_sel 4)
+          (BTN.set_label btn_voice (get_item (LV.voice_names) lv_voice_sel))
+          (BTN.set_label btn_voice "变声"))
       #t
     }))
 
@@ -940,6 +1024,7 @@
       (BTN.draw_state chip1 (if (== model_sel 1) #t (BTN.armed chip1)))
       (BTN.draw_state chip2 (if (== model_sel 2) #t (BTN.armed chip2)))
       (BTN.draw_state chip3 (if (== model_sel 3) #t (BTN.armed chip3)))
+      (BTN.draw_state chip4 (if (== model_sel 4) #t (BTN.armed chip4)))
 
       ;; 波形卡
       (panel WAVE_X WAVE_Y WAVE_W WAVE_H rad)
@@ -956,6 +1041,7 @@
       (BTN.draw_state btn_in (BTN.armed btn_in))
       (BTN.draw_state btn_sample (BTN.armed btn_sample))
       (BTN.draw_state btn_save (BTN.armed btn_save))
+      (BTN.draw_state btn_voice (BTN.armed btn_voice))
       (BTN.draw_state btn_main (BTN.armed btn_main))
       #t
     }))
@@ -1020,9 +1106,11 @@
       (if (BTN.track chip1) (do_model_click 1) #f)
       (if (BTN.track chip2) (do_model_click 2) #f)
       (if (BTN.track chip3) (do_model_click 3) #f)
+      (if (BTN.track chip4) (do_model_click 4) #f)
       (if (BTN.track btn_in) (do_input) #f)
       (if (BTN.track btn_sample) (do_sample) #f)
       (if (BTN.track btn_save) (do_save) #f)
+      (if (BTN.track btn_voice) (do_voice_click) #f)
       (if (BTN.track btn_main) (handle_main) #f)
 
       ;; 文本卡 / 波形卡上的点按（按钮之外的按下沿）
@@ -1073,6 +1161,7 @@
 
 (setup_buttons)
 (ZT.set_progress on_engine_progress)
+(LV.set_progress on_engine_progress)
 (App.set_timeslice 1250000)
 (EX.install_with draw_all)
 (EX.on_exit cleanup)
