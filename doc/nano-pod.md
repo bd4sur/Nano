@@ -197,46 +197,6 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-**第6步：部署TTS服务，并设置开机自启**
-
-首先安装conda环境：`conda create -n melotts-onnx -y python==3.10`
-
-执行`sudo nano /etc/systemd/system/nano-tts.timer`，增加以下内容：
-
-```
-[Unit]
-Description=Run MeloTTS ONNX Inference Server after boot
-Requires=nano-tts.service
-
-[Timer]
-OnBootSec=2min
-Unit=nano-tts.service
-
-[Install]
-WantedBy=timers.target
-```
-
-执行`sudo nano /etc/systemd/system/nano-tts.service`，增加以下内容：
-
-```
-[Unit]
-Description=MeloTTS ONNX Inference Server
-After=network.target
-
-[Service]
-Type=simple
-User=bd4sur
-WorkingDirectory=/home/bd4sur/ai/Nano/infer/tts
-ExecStart=/home/bd4sur/miniconda3/bin/conda run -n melotts-onnx python /home/bd4sur/ai/Nano/infer/tts/tts-server-melotts-onnx.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-
-
 **第4步：拉取代码并编译**
 
 首先，拉取代码仓库到本地，并进入代码目录：
@@ -299,7 +259,7 @@ cd ..
 
 **按键说明：**
 - **0-9**：数字键，兼作拼音/字母输入
-- **A**：返回 / 删除字符 / 停止TTS
+- **A**：返回 / 删除字符
 - **B**：切换输入法（汉/英/数）
 - **C**：Ctrl键（第二功能键）
 - **D**：确认 / 提交 / 进入
@@ -383,8 +343,7 @@ cd ..
 #### 查看结果
 
 - **⁎/#**：向上/向下滚动查看长文本
-- **短按 A**：停止TTS语音朗读
-- **短按 A**（无TTS时）：返回输入界面
+- **短按 A**：返回输入界面
 
 ### 玲珑天象仪
 
@@ -436,8 +395,6 @@ cd ..
 
 - 显示聊天记录文件内容
 - **⁎/#**：向上/向下滚动
-- **短按 A**：停止TTS
-- **短按 D**：请求TTS朗读全文（需启用TTS）
 
 ### Bad Apple！动画播放
 
@@ -455,7 +412,6 @@ cd ..
 | 设置项 | 说明 |
 |--------|------|
 | 语言模型生成参数 | 暂未实现 |
-| 语音合成(TTS)设置 | 配置TTS模式 |
 | 语音识别(ASR)设置 | 配置ASR自动提交 |
 
 ### 安全关机

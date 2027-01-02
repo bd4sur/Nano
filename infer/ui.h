@@ -119,9 +119,6 @@ typedef struct Global_State {
     int32_t is_recording; // 录音状态
     uint64_t asr_start_timestamp; // 录音起始的时间戳
 
-    // TTS相关
-    int32_t tts_req_mode; // TTS请求方式：0-关闭（默认值）   1-实时（每生成“一句话”立刻请求TTS）   2-全部生成完成后统一请求TTS
-
     // IMU相关
     float pitch;
     float roll;

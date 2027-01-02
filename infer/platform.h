@@ -414,9 +414,8 @@ uint8_t platform_get_master_volume(void);
     #define UPS_ENABLED
     #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     #define ASR_ENABLED
-    #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -471,9 +470,8 @@ uint8_t platform_get_master_volume(void);
     #define UPS_ENABLED
     #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     #define ASR_ENABLED
-    #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -507,9 +505,8 @@ uint8_t platform_get_master_volume(void);
     #define SCREEN_WIDTH  (320)
     #define SCREEN_HEIGHT (240)
 
-    // ASR和TTS（无麦克风，ASR 实际不可用；TTS 经本机或外部 TTS 服务，FIFO 非阻塞，无服务时静默失败）
+    // ASR（无麦克风，ASR 实际不可用）
     #define ASR_ENABLED
-    #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
 
@@ -553,9 +550,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     #define ASR_ENABLED
-    #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -601,9 +597,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -658,9 +653,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -729,9 +723,8 @@ uint8_t platform_get_master_volume(void);
     #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -777,9 +770,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -825,9 +817,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -873,9 +864,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -921,9 +911,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -969,9 +958,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -1017,9 +1005,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）
@@ -1055,9 +1042,8 @@ uint8_t platform_get_master_volume(void);
     // 无串口设备文件（IMU_DEVFILE 不定义，web 目标不编译 hal_imu_imu10_linux.c）。
     #define IMU_ENABLED
 
-    // ASR和TTS（无麦克风/扬声器，均不启用）
+    // ASR（无麦克风/扬声器，不启用）
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
 
 
 
@@ -1103,10 +1089,8 @@ uint8_t platform_get_master_volume(void);
     // DeviceMotion/DeviceOrientation 事件经 ccall 注入（hal_imu_wasm.c）。
     #define IMU_ENABLED
 
-    // ASR和TTS（未启用；注意：麦克风/扬声器采集播放**已具备**，这里只是两个
-    // 上层业务开关——ASR 需语音模型、TTS 需 Piper，均未移植到本目标）
+    // ASR（未启用；注意：麦克风/扬声器采集播放**已具备**，这里只是上层业务开关）
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
 
 
 
@@ -1148,9 +1132,8 @@ uint8_t platform_get_master_volume(void);
     // #define UPS_ENABLED
     // #define UPS_I2C_ADDR (0x36)
 
-    // ASR和TTS
+    // ASR
     // #define ASR_ENABLED
-    // #define TTS_ENABLED
     // #define ASR_SERVER_LOG_PATH "/home/bd4sur/ai/_model/FunASR/log.txt"
 
     // 是否使用pthread实现的matmul？（用于OpenWrt等对OpenMP不友好的场景）

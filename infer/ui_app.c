@@ -37,10 +37,6 @@
     #include "asr.h"
 #endif
 
-#ifdef TTS_ENABLED
-    #include "tts.h"
-#endif
-
 
 #include "ui_flip.h"    // 番茄表/电子沙漏（原在本文件内的 STATE_FLIP 界面与交互）
 

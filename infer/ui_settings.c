@@ -436,7 +436,6 @@ enum {
     ROW_KEYFB,
     ROW_IMU,
     ROW_LLM,
-    ROW_TTS,
     ROW_ASR,
     ROW_AUTOOFF,
     ROW_COUNT
@@ -475,7 +474,6 @@ static const SettingsRowDef SETTINGS_ROWS[ROW_COUNT] = {
     {SEC_SOUND,   ROW_KEYFB,    L"按键提示"},
     {SEC_SYSTEM,  ROW_IMU,      L"姿态传感器"},
     {SEC_SYSTEM,  ROW_LLM,      L"LLM 演示"},
-    {SEC_SYSTEM,  ROW_TTS,      L"TTS 设置"},
     {SEC_SYSTEM,  ROW_ASR,      L"ASR 设置"},
     {SEC_SYSTEM,  ROW_AUTOOFF,  L"自动关机"},
 };
@@ -607,7 +605,6 @@ static int32_t settings_chip_count(int32_t id) {
         case ROW_SPLASH_STYLE: return 2;
         case ROW_SPLASH_COLOR: return 2;
         case ROW_KEYFB: return 4;
-        case ROW_TTS:   return 3;
         case ROW_ASR:   return 2;
         default:        return 0;
     }
@@ -618,7 +615,6 @@ static void settings_chip_text(int32_t id, int32_t idx, const wchar_t **out) {
     static const wchar_t *SPLASH_STYLE[] = {L"底栏渐隐", L"浮动卡片"};
     static const wchar_t *SPLASH_COLOR[] = {L"亮色", L"暗色"};
     static const wchar_t *KEYFB[] = {L"无", L"灯光", L"蜂鸣", L"灯光+蜂鸣"};
-    static const wchar_t *TTS[]   = {L"关闭", L"实时", L"统一"};
     static const wchar_t *ASR[]   = {L"编辑后提交", L"立刻提交"};
     *out = L"";
     switch (id) {
@@ -626,7 +622,6 @@ static void settings_chip_text(int32_t id, int32_t idx, const wchar_t **out) {
         case ROW_SPLASH_STYLE: if (idx >= 0 && idx < 2) *out = SPLASH_STYLE[idx]; break;
         case ROW_SPLASH_COLOR: if (idx >= 0 && idx < 2) *out = SPLASH_COLOR[idx]; break;
         case ROW_KEYFB: if (idx >= 0 && idx < 4) *out = KEYFB[idx]; break;
-        case ROW_TTS:   if (idx >= 0 && idx < 3) *out = TTS[idx]; break;
         case ROW_ASR:   if (idx >= 0 && idx < 2) *out = ASR[idx]; break;
         default: break;
     }
@@ -638,7 +633,6 @@ static int32_t settings_chip_selected(Global_State *gs, int32_t id) {
         case ROW_SPLASH_STYLE: return (gs->splash_style == SPLASH_STYLE_BAR) ? 0 : 1;
         case ROW_SPLASH_COLOR: return (gs->splash_color_style == SPLASH_COLOR_LIGHT) ? 0 : 1;
         case ROW_KEYFB: return gs->key_feedback_mode & 3;
-        case ROW_TTS:   return settings_clamp(gs->tts_req_mode, 0, 2);
         case ROW_ASR:   return (gs->is_auto_submit_after_asr != 0) ? 1 : 0;
         default:        return 0;
     }
@@ -1056,9 +1050,6 @@ static void settings_apply_chip(Global_State *gs, int32_t id, int32_t idx) {
         case ROW_KEYFB:
             gs->key_feedback_mode = idx & 3;
             break;
-        case ROW_TTS:
-            gs->tts_req_mode = settings_clamp(idx, 0, 2);
-            break;
         case ROW_ASR:
             gs->is_auto_submit_after_asr = (idx == 0) ? 0 : 1;
             break;
@@ -1071,9 +1062,6 @@ static void settings_menu_cycle_key(Global_State *gs, int32_t key_code) {
     switch (key_code) {
         case NANO_KEY_9:
             gs->is_auto_submit_after_asr = (gs->is_auto_submit_after_asr == 0) ? 1 : 0;
-            break;
-        case NANO_KEY_8:
-            gs->tts_req_mode = (settings_clamp(gs->tts_req_mode, 0, 2) + 1) % 3;
             break;
         case NANO_KEY_7:
             gs->llm_enable_observation = (gs->llm_enable_observation == 0) ? 1 : 0;

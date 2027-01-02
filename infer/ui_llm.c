@@ -27,10 +27,6 @@
     #include "model/nano_psycho_230k_q80.h"
 #endif
 
-#ifdef TTS_ENABLED
-    #include "tts.h"
-#endif
-
 #include "ui_app.h"
 #include "ui_llm.h"
 #include "nano_min.h"  // 小鹦鹉笼引擎适配层（nano_min 极小内存引擎，见本文件下方隔离区块）
@@ -940,10 +936,6 @@ int32_t on_llm_prefilling(Key_Event *key_event, Global_State *global_state) {
         global_state->llm_refresh_timestamp = global_state->timestamp;
     }
 
-#ifdef TTS_ENABLED
-    reset_tts_split_status();
-#endif
-
     // PREFILL_LED_OFF
     return LLM_RUNNING_IN_PREFILLING;
 }
@@ -992,12 +984,6 @@ int32_t on_llm_decoding(Key_Event *key_event, Global_State *global_state) {
 
     // DECODE_LED_OFF
 
-#ifdef TTS_ENABLED
-    if (global_state->tts_req_mode > 0) {
-        send_tts_request(session->output_text, 0);
-    }
-#endif
-
     return LLM_RUNNING_IN_DECODING;
 }
 
@@ -1015,13 +1001,6 @@ int32_t on_llm_finished(Key_Event *key_event, Global_State *global_state) {
 
     // 将本轮对话写入日志
     // write_chat_log(LOG_FILE_PATH, global_state->timestamp, session->prompt, global_state->llm_output_of_last_session);
-
-#ifdef TTS_ENABLED
-    if (global_state->tts_req_mode > 0) {
-        send_tts_request(session->output_text, 1);
-    }
-    reset_tts_split_status();
-#endif
 
     global_state->tps_of_last_session = session->tps;
     global_state->token_num_of_last_session = session->pos;
@@ -1601,11 +1580,6 @@ int32_t ui_llm_on_infer_event_handler(Key_Event *key_event, Global_State *global
         global_state->llm_status = on_llm_decoding(key_event, global_state);
         // 外部被动中止
         if (global_state->llm_status == LLM_STOPPED_IN_DECODING) {
-#ifdef TTS_ENABLED
-            if (global_state->tts_req_mode > 0) {
-                stop_tts();
-            }
-#endif
             ui_llm_session_free(global_state);
             return STATE_LLM_AFTER_INFER;
         }
@@ -1704,15 +1678,5 @@ int32_t ui_llm_after_infer_event_handler(Key_Event *key_event, Global_State *glo
     if (key_event->key_edge == -1 && key_event->key_code == NANO_KEY_enter) {
         return STATE_LLM_ON_INFER;
     }
-    else {
-        // 短按A键：停止TTS
-        if (key_event->key_edge == -1 && key_event->key_code == NANO_KEY_esc) {
-#ifdef TTS_ENABLED
-            if (global_state->tts_req_mode > 0) {
-                stop_tts();
-            }
-#endif
-        }
-        return ui_widget_textarea_event_handler(key_event, global_state, global_state->w_textarea_main, STATE_LLM_INPUT, STATE_LLM_AFTER_INFER);
-    }
+    return ui_widget_textarea_event_handler(key_event, global_state, global_state->w_textarea_main, STATE_LLM_INPUT, STATE_LLM_AFTER_INFER);
 }
